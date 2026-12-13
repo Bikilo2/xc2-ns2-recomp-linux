@@ -2500,7 +2500,7 @@ void main() {
         // 4.5f) Gen-2 M3 Stylized Character Sub-Material Pass (decoupled from relink_mode; off = bit-identical to M2)
         if (ubo.gen2_char_cfg0.x > 0.5) {
             float m3_eye = (toon_row == 1u && metalness < 0.15 && center_z < 8.0 && raw_albedo_luma > 0.015) ? 1.0 : 0.0;
-            float m3_hair = (((flags & 0x40u) != 0u || toon_row == 6u || toon_row == 123u || toon_row == 4u) && metalness < 0.30 && m3_eye < 0.5) ? 1.0 : 0.0;
+            float m3_hair = (((flags & 0x40u) != 0u || toon_row == 6u || toon_row == 122u || toon_row == 123u || toon_row == 4u) && metalness < 0.30 && m3_eye < 0.5) ? 1.0 : 0.0;
             // High-roughness fabric (e.g. Nia dress r0=0.902, m0=0.443) is cloth, not shiny metal armor.
             float m3_metal = (m3_eye < 0.5 && m3_hair < 0.5) ? char_metal * (1.0 - smoothstep(0.76, 0.86, roughness)) : 0.0;
             float m3_skin_row = ((toon_row == 2u || toon_row == 5u) && metalness < 0.05 && roughness > 0.85) ? 1.0 : 0.0;
@@ -2623,7 +2623,7 @@ void main() {
         float c_min = min(gcol.r, min(gcol.g, gcol.b));
         float c_sat = (c_max - c_min) / max(c_max, 1e-4);
         bool is_char_crystal = (mat_id == 2u) && char_skin < 0.15
-                            && toon_row_c != 1u && toon_row_c != 123u && toon_row_c != 4u
+                            && toon_row_c != 1u && toon_row_c != 122u && toon_row_c != 123u && toon_row_c != 4u
                             && roughness < 0.45 && metalness < 0.35
                             && c_sat > 0.28 && raw_scene_luma > 0.18 && est_lit > 1.15;
         bool is_world_crystal = (mat_id == 1u) && roughness < 0.38 && metalness < 0.35
@@ -2730,7 +2730,7 @@ void main() {
         uint tr_m = uint(getc.b * 256.0);
         float is_acc_metal = (mat_id == 3u) ? 1.0 : 0.0;
         float m3_eye = (is_acc_metal < 0.5 && tr_m == 1u && metalness < 0.15 && center_z < 8.0 && raw_albedo_luma > 0.015) ? 1.0 : 0.0;
-        float m3_hair = (is_acc_metal < 0.5 && ((flags & 0x40u) != 0u || tr_m == 6u || tr_m == 123u || tr_m == 4u) && metalness < 0.30 && m3_eye < 0.5) ? 1.0 : 0.0;
+        float m3_hair = (is_acc_metal < 0.5 && ((flags & 0x40u) != 0u || tr_m == 6u || tr_m == 122u || tr_m == 123u || tr_m == 4u) && metalness < 0.30 && m3_eye < 0.5) ? 1.0 : 0.0;
         float m3_metal = (is_acc_metal > 0.5) ? 1.0 : ((m3_eye < 0.5 && m3_hair < 0.5) ? char_metal * (1.0 - smoothstep(0.76, 0.86, roughness)) : 0.0);
         float m3_skin_row = (is_acc_metal < 0.5 && (tr_m == 2u || tr_m == 5u) && metalness < 0.05 && roughness > 0.85) ? 1.0 : 0.0;
         float m3_skin = (is_acc_metal < 0.5 && m3_eye < 0.5 && m3_hair < 0.5) ? max(char_skin, m3_skin_row) * (1.0 - m3_metal) : 0.0;

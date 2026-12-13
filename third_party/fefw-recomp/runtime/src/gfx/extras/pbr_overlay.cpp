@@ -1040,6 +1040,143 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
     CardGrid grid;
     grid.begin(s);
 
+    // ---- Card 0: Transient World Time & Weather Debug Control (pinned at top for M4 weather testing) ----
+    grid.next();
+    if (ue_card_begin("##c_env_dbg", "世界时间与天气调试 (内存态)", "直调原生引擎 setWeatherSlot / setTime / stopTime；重启恢复", nullptr, nullptr, alpha)) {
+        auto weather_id_name = [](uint32_t wid) -> const char* {
+            switch (wid) {
+                case 0:  return "晴天";
+                case 1:  return "阴天";
+                case 2:  return "雷";
+                case 3:  return "雨";
+                case 4:  return "雷雨";
+                case 5:  return "暴风雨";
+                case 6:  return "雾";
+                case 7:  return "雪";
+                case 8:  return "沙尘暴";
+                case 9:  return "喷气结晶";
+                case 10: return "地热喷射";
+                case 11: return "夜香";
+                case 12: return "阴天";
+                case 13: return "极光";
+                case 14: return "云海雾";
+                default: return nullptr;
+            }
+        };
+        const WorldEnvDebugSnapshot env = world_env_debug_snapshot();
+        static float s_fade_sec = 0.5f;
+        static int s_edit_hour = 12;
+        static int s_edit_min = 0;
+        static bool s_time_synced = false;
+        if (env.valid && !s_time_synced) {
+            s_edit_hour = env.hour;
+            s_edit_min = env.minute;
+            s_time_synced = true;
+        }
+        if (env.valid) {
+            ImGui::Text("地图: %u  |  时间: %02d:%02d%s", env.map_id, env.hour, env.minute, env.time_stopped ? " [已冻结]" : "");
+            if (env.current_slot == 5u) {
+                ImGui::Text("当前天气: 晴天 (默认)%s", env.weather_locked ? " [已锁定]" : "");
+            } else {
+                const char* wname = weather_id_name(env.current_weather_id);
+                if (wname) {
+                    ImGui::Text("当前天气: %s (槽%u / ID%u)%s", wname, env.current_slot, env.current_weather_id, env.weather_locked ? " [已锁定]" : "");
+                } else {
+                    ImGui::Text("当前天气: 天气#%u (槽%u)%s", env.current_weather_id, env.current_slot, env.weather_locked ? " [已锁定]" : "");
+                }
+            }
+        } else {
+            ImGui::TextDisabled("未进入地图场景（载入存档后生效）");
+        }
+        if (env.last_status[0] != '\0') {
+            ImGui::TextDisabled("状态: %s", env.last_status);
+        }
+        ImGui::Separator();
+
+        // Weather controls (only show default clear + valid weather slots on the current map)
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderFloat("天气渐变时长 (秒)##env_fade", &s_fade_sec, 0.0f, 4.0f, "%.1fs");
+        auto weather_btn = [&](int slot, const char* label, bool enabled) {
+            const bool active = env.valid && static_cast<int>(env.current_slot) == slot;
+            if (!enabled) ImGui::BeginDisabled();
+            if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.52f, 0.36f, 0.90f));
+            if (ImGui::Button(label)) {
+                WorldEnvDebugCmd cmd{};
+                cmd.kind = WorldEnvCmdKind::SetWeatherSlot;
+                cmd.arg0 = slot;
+                cmd.fade_sec = s_fade_sec;
+                world_env_debug_push_cmd(cmd);
+            }
+            if (active) ImGui::PopStyleColor();
+            if (!enabled) ImGui::EndDisabled();
+        };
+        weather_btn(5, "晴天(默认)##env_ws5", env.valid);
+        if (env.valid) {
+            for (int s_idx = 1; s_idx <= 4; ++s_idx) {
+                const uint32_t wid = env.slot_weather_ids[s_idx - 1];
+                if (wid == 0) continue;  // hide unused/invalid weather slots for this map
+                ImGui::SameLine();
+                const char* wname = weather_id_name(wid);
+                char bname[64];
+                if (wname) std::snprintf(bname, sizeof(bname), "%s##env_ws%d", wname, s_idx);
+                else std::snprintf(bname, sizeof(bname), "天气#%u##env_ws%d", wid, s_idx);
+                weather_btn(s_idx, bname, true);
+            }
+        }
+        bool wlock = env.weather_locked;
+        if (!env.valid) ImGui::BeginDisabled();
+        if (ImGui::Checkbox("锁定天气（阻止自然轮换）##env_wlock", &wlock)) {
+            WorldEnvDebugCmd cmd{};
+            cmd.kind = WorldEnvCmdKind::SetWeatherLock;
+            cmd.arg0 = wlock ? 1 : 0;
+            world_env_debug_push_cmd(cmd);
+        }
+        ImGui::Separator();
+
+        // Time controls
+        auto time_preset = [&](const char* label, int hh, int mm) {
+            if (ImGui::Button(label)) {
+                s_edit_hour = hh;
+                s_edit_min = mm;
+                WorldEnvDebugCmd cmd{};
+                cmd.kind = WorldEnvCmdKind::SetTime;
+                cmd.arg0 = hh;
+                cmd.arg1 = mm;
+                world_env_debug_push_cmd(cmd);
+            }
+        };
+        time_preset("清晨 06:00", 6, 0);
+        ImGui::SameLine();
+        time_preset("正午 12:00", 12, 0);
+        ImGui::SameLine();
+        time_preset("黄昏 17:30", 17, 30);
+        ImGui::SameLine();
+        time_preset("深夜 23:00", 23, 0);
+
+        ImGui::SetNextItemWidth(130.0f * s);
+        ImGui::SliderInt("时##env_hh", &s_edit_hour, 0, 23);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(130.0f * s);
+        ImGui::SliderInt("分##env_mm", &s_edit_min, 0, 59);
+        ImGui::SameLine();
+        if (ImGui::Button("应用时间##env_apply_t")) {
+            WorldEnvDebugCmd cmd{};
+            cmd.kind = WorldEnvCmdKind::SetTime;
+            cmd.arg0 = s_edit_hour;
+            cmd.arg1 = s_edit_min;
+            world_env_debug_push_cmd(cmd);
+        }
+        bool tstop = env.time_stopped;
+        if (ImGui::Checkbox("冻结时间流逝##env_tstop", &tstop)) {
+            WorldEnvDebugCmd cmd{};
+            cmd.kind = WorldEnvCmdKind::SetTimeStop;
+            cmd.arg0 = tstop ? 1 : 0;
+            world_env_debug_push_cmd(cmd);
+        }
+        if (!env.valid) ImGui::EndDisabled();
+    }
+    ue_card_end();
+
     // ---- Gen-2 M0/M1/M2/M3 Cards (pinned to top for rapid iteration) ----
     // Card A: Gen-2 M3 Stylized Character Sub-Material (transient)
     grid.next();

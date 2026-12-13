@@ -495,4 +495,46 @@ void pbr_sync_toggles() {
     }
 }
 
+namespace {
+std::mutex g_world_env_dbg_mu;
+WorldEnvDebugSnapshot g_world_env_dbg_snap{};
+constexpr size_t kWorldEnvCmdCap = 16;
+WorldEnvDebugCmd g_world_env_cmd_ring[kWorldEnvCmdCap] = {};
+size_t g_world_env_cmd_head = 0;
+size_t g_world_env_cmd_tail = 0;
+size_t g_world_env_cmd_count = 0;
+}  // namespace
+
+void world_env_debug_push_cmd(const WorldEnvDebugCmd& cmd) {
+    if (cmd.kind == WorldEnvCmdKind::None) return;
+    std::lock_guard lock(g_world_env_dbg_mu);
+    if (g_world_env_cmd_count >= kWorldEnvCmdCap) {
+        g_world_env_cmd_head = (g_world_env_cmd_head + 1) % kWorldEnvCmdCap;
+        --g_world_env_cmd_count;
+    }
+    g_world_env_cmd_ring[g_world_env_cmd_tail] = cmd;
+    g_world_env_cmd_tail = (g_world_env_cmd_tail + 1) % kWorldEnvCmdCap;
+    ++g_world_env_cmd_count;
+}
+
+bool world_env_debug_pop_cmd(WorldEnvDebugCmd* out) {
+    if (!out) return false;
+    std::lock_guard lock(g_world_env_dbg_mu);
+    if (g_world_env_cmd_count == 0) return false;
+    *out = g_world_env_cmd_ring[g_world_env_cmd_head];
+    g_world_env_cmd_head = (g_world_env_cmd_head + 1) % kWorldEnvCmdCap;
+    --g_world_env_cmd_count;
+    return true;
+}
+
+void world_env_debug_set_snapshot(const WorldEnvDebugSnapshot& snap) {
+    std::lock_guard lock(g_world_env_dbg_mu);
+    g_world_env_dbg_snap = snap;
+}
+
+WorldEnvDebugSnapshot world_env_debug_snapshot() {
+    std::lock_guard lock(g_world_env_dbg_mu);
+    return g_world_env_dbg_snap;
+}
+
 }  // namespace nxrt::extras

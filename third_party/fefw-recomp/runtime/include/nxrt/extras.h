@@ -509,4 +509,40 @@ void pbr_request_diag_pack();
 bool pbr_diag_pack_active();
 bool pbr_diag_pack_tick(bool capture_busy, std::string* out_shot_path, std::string* out_done_dir);
 
+// ---- Transient World Time & Weather Debug Control (memory-only, never saved to presets) -----------------------------------------
+// Populated on the guest main thread (GameApplet::update) from XC2's native weather queue and time manager; commands are pushed
+// from the End debug panel and consumed safely on the guest thread via nxrt::dispatch_call.
+enum class WorldEnvCmdKind : uint8_t {
+    None = 0,
+    SetWeatherSlot,  // arg0 = slot (1..4 map weather slots, 5 = default/clear), fade_sec = transition seconds
+    SetWeatherLock,  // arg0 = 1 (freeze auto weather rotation) / 0 (resume auto rotation)
+    SetTime,         // arg0 = hour (0..23), arg1 = minute (0..59)
+    SetTimeStop,     // arg0 = 1 (freeze clock) / 0 (resume clock)
+};
+
+struct WorldEnvDebugCmd {
+    WorldEnvCmdKind kind = WorldEnvCmdKind::None;
+    int arg0 = 0;
+    int arg1 = 0;
+    float fade_sec = 0.5f;
+};
+
+struct WorldEnvDebugSnapshot {
+    bool valid = false;
+    uint32_t map_id = 0;
+    uint32_t current_slot = 5;        // 1..4 = map weather slot, 5 = default/clear
+    uint32_t current_weather_id = 0;  // native FLD_WeatherInfo ID (0 = default/none)
+    uint32_t slot_weather_ids[4] = {};
+    bool weather_locked = false;      // true when auto weather rotation is frozen
+    bool time_stopped = false;        // true when clock progression is frozen
+    int hour = 0;
+    int minute = 0;
+    char last_status[96] = {};
+};
+
+void world_env_debug_push_cmd(const WorldEnvDebugCmd& cmd);
+bool world_env_debug_pop_cmd(WorldEnvDebugCmd* out);
+void world_env_debug_set_snapshot(const WorldEnvDebugSnapshot& snap);
+WorldEnvDebugSnapshot world_env_debug_snapshot();
+
 }  // namespace nxrt::extras
