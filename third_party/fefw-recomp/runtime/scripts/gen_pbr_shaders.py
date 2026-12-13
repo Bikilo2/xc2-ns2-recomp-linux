@@ -629,6 +629,108 @@ void main() {
 }
 """
 
+COMP_UBO_BODY = r"""    vec4 dims;             // x: w, y: h, z: 1/w, w: 1/h
+    vec4 proj_xy;          // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
+    vec4 inv_v_row0;       // xyz: row 0 of inv(view) rotation, w: cam_valid
+    vec4 inv_v_row1;       // xyz: row 1 of inv(view) rotation
+    vec4 inv_v_row2;       // xyz: row 2 of inv(view) rotation
+    vec4 inv_v_trans;      // xyz: camera world pos, w: inv_v_trans valid
+    vec4 manual_sun_ws;    // xyz: normalized manual sun world dir, w: auto_sun
+    vec4 engine_sun_dir;   // xyz: engine sun dir (toward sun), w: smoothed sun_weight [0, 1]
+    vec4 engine_sun_col;   // rgb: engine sun color, a: sun_intensity
+    vec4 engine_amb_col;   // rgb: engine ambient color, a: snapshot_valid
+    vec4 engine_char_dir;  // xyz: engine char/toon key dir, w: point_light_count
+    vec4 pt_pos_rad[8];    // xyz: world pos, w: radius
+    vec4 pt_col_int[8];    // rgb: linear color, a: intensity
+    vec4 cfg0;             // x: gtao_strength, y: cs_strength, z: toon_protection, w: split_x
+    vec4 cfg1;             // x: debug_view, y: gtao_enable, z: cs_enable, w: ssgi_enable
+    vec4 cfg2;             // x: ssgi_strength, y: ssgi_saturation, z: ssr_enable, w: ssr_strength
+    vec4 cfg3;             // x: ibl_enable, y: ibl_strength, z: wetness, w: skylight_enable
+    vec4 cfg4;             // x: skylight_strength, y: shadow_contrast, z: atmo_enable, w: atmo_strength
+    vec4 cfg5;             // x: atmo_density, y: atmo_sun_halo, z: atmo_start_dist, w: relink_mode
+    vec4 cfg6;             // x: relink_ao_tint, y: relink_shadow_tint, z: relink_shadow_sat, w: relink_terminator_sss
+    vec4 cfg7;             // x: relink_rim_strength, y: relink_rim_width, z: relink_rough_floor, w: relink_metal_boost
+    vec4 cfg8;             // x: (unused - was the Mat=3 foliage SSS strength), y: relink_black_lift, z: shadow_mask_valid, w: point_light_pbr_strength
+    vec4 cfg9;             // x: char_shadow_weight, y: char_armor_spec, z: cs_full_res, w: moon_strength
+    vec4 cfg10;            // x: relink_char_light_couple, y: macro_variation, z: micro_normal_strength, w: delight_strength
+    vec4 cfg11;            // x: atmo_height_fog, y: crystal_refract_strength, z: volumetric_strength, w: froxel_active
+    vec4 csm_m0[4];        // LightViewProj cascade 0
+    vec4 csm_m1[4];        // LightViewProj cascade 1
+    vec4 csm_m2[4];        // LightViewProj cascade 2
+    vec4 csm_dist;         // x: d0, y: d1, z: d2, w: csm_valid
+    vec4 csm_bias;         // x: b0, y: b1, z: b2, w: convention_flags
+    vec4 toon_cfg;         // x: ramp mode (0 off, 1 finished rgb, 2 base albedo), y: strength, z: DLC table, w: day-weight override (-1 = auto)
+    vec4 eye_cfg2;         // x: environment colour (engine ambient + local GI), y: iris refraction/limbal, z: lid + sclera
+    vec4 late_depth;       // rational depth transform, all zero when unavailable
+    vec4 eye_cfg3;         // x: sky reflection, y: limbal/pupil layer contrast, z: highlight level
+    // ---- Gen-2 Material Remap & Unified Lighting (M0/M1/M2) ----
+    vec4 gen2_mat_cfg;         // x: enabled, y: show_hit_mask, z: highlight_rule (-1 = all), w: version
+    vec4 gen2_rule_match[8];   // x: enabled, y: flags, z: match_etc_b, w: etc_b
+    vec4 gen2_rule_gate[8];    // x: r0_min, y: r0_max, z: m0_min, w: m0_max
+    vec4 gen2_rule_adj[8];     // x: rough_scale, y: rough_bias, z: rough_min, w: rough_max
+    vec4 gen2_rule_ext[8];     // x: metal_bias, y: spec_scale, z: 0, w: 0
+    vec4 gen2_light_cfg0;      // x: enabled, y: pt_diffuse_scale, z: pt_spec_scale, w: native_light_dedup
+    vec4 gen2_light_cfg1;      // x: night_ambient_floor, y: indoor_outdoor_blend, z: 0, w: 0
+"""
+
+GEN2_MATERIAL_GLSL = r"""
+struct Gen2MatResult {
+    uint flags;
+    uint etc_b;
+    uint mat_id;
+    float r0;
+    float m0;
+    float r1;
+    float m1;
+    float spec_scale;
+    int hit_rule;
+};
+
+Gen2MatResult pbr_eval_material(vec4 getc) {
+    Gen2MatResult res;
+    res.flags = uint(getc.a * 255.0 + 0.1);
+    res.etc_b = uint(clamp(floor(getc.b * 255.0 + 0.5), 0.0, 255.0));
+    res.mat_id = res.flags & 3u;
+    res.m0 = getc.r;
+    res.r0 = clamp(1.0 - getc.g, 0.04, 0.995);
+    res.r1 = res.r0;
+    res.m1 = res.m0;
+    res.spec_scale = 1.0;
+    res.hit_rule = -1;
+
+    bool want_eval = (ubo.gen2_mat_cfg.x > 0.5) || (ubo.gen2_mat_cfg.y > 0.5);
+    if (!want_eval) return res;
+    // Characters (mat_id == 2), character accessories (mat_id == 3), and sky (flags == 0) are strictly protected.
+    if (res.mat_id == 2u || res.mat_id == 3u || res.flags == 0u) return res;
+
+    for (int i = 0; i < 8; ++i) {
+        vec4 rm = ubo.gen2_rule_match[i];
+        if (rm.x < 0.5) continue;
+        uint want_flags = uint(rm.y + 0.5);
+        if (res.flags != want_flags) continue;
+        if (rm.z > 0.5) {
+            uint want_b = uint(rm.w + 0.5);
+            if (res.etc_b != want_b) continue;
+        }
+        vec4 rg = ubo.gen2_rule_gate[i];
+        if (res.r0 < rg.x || res.r0 > rg.y) continue;
+        if (res.m0 < rg.z || res.m0 > rg.w) continue;
+        res.hit_rule = i;
+        if (ubo.gen2_mat_cfg.x > 0.5) {
+            vec4 ra = ubo.gen2_rule_adj[i];
+            vec4 re = ubo.gen2_rule_ext[i];
+            float rmin = clamp(ra.z, 0.04, 0.995);
+            float rmax = clamp(max(ra.w, rmin), 0.04, 0.995);
+            res.r1 = clamp(res.r0 * ra.x + ra.y, rmin, rmax);
+            res.m1 = clamp(res.m0 + re.x, 0.0, 1.0);
+            res.spec_scale = max(re.y, 0.0);
+        }
+        break;
+    }
+    return res;
+}
+"""
+
 SSR_COMP = r"""#version 450
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -637,7 +739,9 @@ layout(set = 0, binding = 1) uniform sampler2D u_gbuf_nom;
 layout(set = 0, binding = 2) uniform sampler2D u_gbuf_etc;
 layout(set = 0, binding = 3) uniform sampler2D u_radiance_half;
 layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D u_ssr_raw;
-
+layout(set = 0, binding = 5, std140) uniform CompUbo {
+""" + COMP_UBO_BODY + r"""} ubo;
+""" + GEN2_MATERIAL_GLSL + r"""
 layout(push_constant) uniform Push {
     vec4 dims;     // x: half_w, y: half_h, z: 1/half_w, w: 1/half_h
     vec4 proj_xy;  // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
@@ -684,10 +788,11 @@ void main() {
     }
 
     vec4 getc = textureLod(u_gbuf_etc, uv, 0.0);
-    float metalness = getc.r;
-    float roughness = clamp(1.0 - getc.g, 0.04, 0.995);
-    uint flags = uint(getc.a * 255.0 + 0.1);
-    uint mat_id = flags & 3u;
+    Gen2MatResult gm = pbr_eval_material(getc);
+    float metalness = gm.m1;
+    float roughness = gm.r1;
+    uint flags = gm.flags;
+    uint mat_id = gm.mat_id;
     if (roughness > pc.params0.x) {
         imageStore(u_ssr_raw, hp, vec4(0.0));
         return;
@@ -1238,42 +1343,8 @@ layout(set = 0, binding = 14) uniform sampler2D u_late_depth;
 layout(set = 0, binding = 15, rgba16f) writeonly uniform image2D u_out;
 
 layout(set = 0, binding = 16, std140) uniform CompUbo {
-    vec4 dims;             // x: w, y: h, z: 1/w, w: 1/h
-    vec4 proj_xy;          // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
-    vec4 inv_v_row0;       // xyz: row 0 of inv(view) rotation, w: cam_valid
-    vec4 inv_v_row1;       // xyz: row 1 of inv(view) rotation
-    vec4 inv_v_row2;       // xyz: row 2 of inv(view) rotation
-    vec4 inv_v_trans;      // xyz: camera world pos, w: inv_v_trans valid
-    vec4 manual_sun_ws;    // xyz: normalized manual sun world dir, w: auto_sun
-    vec4 engine_sun_dir;   // xyz: engine sun dir (toward sun), w: smoothed sun_weight [0, 1]
-    vec4 engine_sun_col;   // rgb: engine sun color, a: sun_intensity
-    vec4 engine_amb_col;   // rgb: engine ambient color, a: snapshot_valid
-    vec4 engine_char_dir;  // xyz: engine char/toon key dir, w: point_light_count
-    vec4 pt_pos_rad[8];    // xyz: world pos, w: radius
-    vec4 pt_col_int[8];    // rgb: linear color, a: intensity
-    vec4 cfg0;             // x: gtao_strength, y: cs_strength, z: toon_protection, w: split_x
-    vec4 cfg1;             // x: debug_view, y: gtao_enable, z: cs_enable, w: ssgi_enable
-    vec4 cfg2;             // x: ssgi_strength, y: ssgi_saturation, z: ssr_enable, w: ssr_strength
-    vec4 cfg3;             // x: ibl_enable, y: ibl_strength, z: wetness, w: skylight_enable
-    vec4 cfg4;             // x: skylight_strength, y: shadow_contrast, z: atmo_enable, w: atmo_strength
-    vec4 cfg5;             // x: atmo_density, y: atmo_sun_halo, z: atmo_start_dist, w: relink_mode
-    vec4 cfg6;             // x: relink_ao_tint, y: relink_shadow_tint, z: relink_shadow_sat, w: relink_terminator_sss
-    vec4 cfg7;             // x: relink_rim_strength, y: relink_rim_width, z: relink_rough_floor, w: relink_metal_boost
-    vec4 cfg8;             // x: (unused - was the Mat=3 foliage SSS strength), y: relink_black_lift, z: shadow_mask_valid, w: point_light_pbr_strength
-    vec4 cfg9;             // x: char_shadow_weight, y: char_armor_spec, z: cs_full_res, w: moon_strength
-    vec4 cfg10;            // x: relink_char_light_couple, y: macro_variation, z: micro_normal_strength, w: delight_strength
-    vec4 cfg11;            // x: atmo_height_fog, y: crystal_refract_strength, z: volumetric_strength, w: froxel_active
-    vec4 csm_m0[4];        // LightViewProj cascade 0
-    vec4 csm_m1[4];        // LightViewProj cascade 1
-    vec4 csm_m2[4];        // LightViewProj cascade 2
-    vec4 csm_dist;         // x: d0, y: d1, z: d2, w: csm_valid
-    vec4 csm_bias;         // x: b0, y: b1, z: b2, w: convention_flags
-    vec4 toon_cfg;         // x: ramp mode (0 off, 1 finished rgb, 2 base albedo), y: strength, z: DLC table, w: day-weight override (-1 = auto)
-    vec4 eye_cfg2;         // x: environment colour (engine ambient + local GI), y: iris refraction/limbal, z: lid + sclera
-    vec4 late_depth; // rational depth transform, all zero when unavailable
-    vec4 eye_cfg3;         // x: sky reflection, y: limbal/pupil layer contrast, z: highlight level
-} ubo;
-
+""" + COMP_UBO_BODY + r"""} ubo;
+""" + GEN2_MATERIAL_GLSL + r"""
 // The official XC2 toon gradient LUTs, uploaded once by the runtime: 4 tables (day / night / DLC day / DLC night) of
 // 512 columns (lighting u) x 256 rows (toon id) RGBA8, each texel one uint with R in the low byte.
 layout(set = 0, binding = 17, std430) readonly buffer ToonGradBuf {
@@ -1833,8 +1904,9 @@ void main() {
         sun_tint = mix(vec3(1.0), clamp(sc / sl, vec3(0.65), vec3(1.45)), sun_w);
     }
     vec3 albedo_lin = is_clay ? vec3(0.5) : pow(max(gcol.rgb, vec3(0.0)), vec3(2.2));
-    float metalness = getc.r;
-    float roughness = clamp(1.0 - getc.g, 0.04, 0.995);
+    Gen2MatResult gm = pbr_eval_material(getc);
+    float metalness = gm.m1;
+    float roughness = gm.r1;
 
     // 4.5a-2b) Official ramp placement: the game multiplies the base albedo, so only the diffuse terms are graded and
     // specular/IBL keep their own colour. Mode 2 of toon_cfg.x selects this; mode 1 multiplies the finished rgb below.
@@ -1852,7 +1924,8 @@ void main() {
         wet_mask = clamp(ubo.cfg3.z, 0.0, 1.0) * smoothstep(0.15, 0.75, N_ws.y) * (1.0 - smoothstep(120.0, 400.0, center_z));
     }
     float eff_rough = mix(roughness, 0.08, wet_mask);
-    if (is_relink && mat_id != 2u && metalness < 0.30) {
+    bool gen2_rule_active = (ubo.gen2_mat_cfg.x > 0.5 && gm.hit_rule >= 0);
+    if (is_relink && mat_id != 2u && metalness < 0.30 && !gen2_rule_active) {
         eff_rough = max(eff_rough, clamp(ubo.cfg7.z, 0.04, 0.75));
     }
     vec3 albedo_wet = albedo_lin * mix(1.0, 0.72, wet_mask * (1.0 - metalness));
@@ -2053,7 +2126,7 @@ void main() {
         ? mix(nonmetal_refl, clamp(0.90 * char_armor_spec, 0.0, 1.5), smoothstep(0.30, 0.60, metalness))
         : 1.0;
     float metal_gain = (is_relink && metalness > 0.45) ? ubo.cfg7.w : 1.0;
-    vec3 refl_w = clamp(F * refl_char * metal_gain, vec3(0.0), vec3(0.95));
+    vec3 refl_w = clamp(F * refl_char * metal_gain * gm.spec_scale, vec3(0.0), vec3(0.95));
 
     if (dbg == 11) {
         if (p.y >= 16 && p.y < 52 && p.x >= 16 && p.x < 160) {
@@ -2086,7 +2159,7 @@ void main() {
             float Gv = NdotV / (NdotV * (1.0 - k) + k);
             float pt_spec_char = (mat_id == 2u)
                 ? mix(char_scale * 0.20 * (1.0 - 0.65 * char_skin), char_armor_spec, char_metal)
-                : 1.0;
+                : gm.spec_scale;
             float pt_diff_char = (mat_id == 2u)
                 ? mix(mix(0.35, 0.75, char_scale), 0.85, char_metal) * mix(1.0, 0.85, char_skin)
                 : 1.0;
@@ -2483,6 +2556,18 @@ void main() {
         out_rgb = max(out_rgb, vec3(0.0)) + vec3(ubo.cfg8.y) * vec3(0.92, 0.95, 1.08) * (1.0 - smoothstep(0.0, 0.04, out_luma));
     }
 
+    // M0/M1 Rule Hit Mask diagnostic overlay (preserves scene luminance underneath; does not modify history)
+    if (dbg == 0 && ubo.gen2_mat_cfg.y > 0.5 && gm.hit_rule >= 0) {
+        int want_rule = int(floor(ubo.gen2_mat_cfg.z + 0.5));
+        if (want_rule < 0 || gm.hit_rule == want_rule) {
+            vec3 mask_col = (gm.hit_rule == 0) ? vec3(1.0, 0.15, 0.85) :
+                            (gm.hit_rule == 1) ? vec3(0.10, 0.95, 1.0) :
+                            (gm.hit_rule == 2) ? vec3(1.0, 0.85, 0.10) :
+                                                 vec3(0.25, 1.0, 0.35);
+            out_rgb = mix(max(out_rgb, vec3(0.0)), mask_col, 0.58);
+        }
+    }
+
     imageStore(u_out, p, vec4(max(out_rgb, vec3(0.0)), scene.a));
 }
 """
@@ -2551,6 +2636,52 @@ void main() {
 }
 """
 
+PROBE_COMP = r"""#version 450
+layout(local_size_x = 1, local_size_y = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_gbuf_col;
+layout(set = 0, binding = 1) uniform sampler2D u_gbuf_etc;
+layout(set = 0, binding = 2) uniform sampler2D u_gbuf_nom;
+layout(set = 0, binding = 3) uniform sampler2D u_lin_depth;
+layout(set = 0, binding = 4, std140) uniform CompUbo {
+""" + COMP_UBO_BODY + r"""} ubo;
+layout(set = 0, binding = 5, std430) writeonly buffer ProbeOut {
+    vec4 data[8];
+} probe_out;
+""" + GEN2_MATERIAL_GLSL + r"""
+layout(push_constant) uniform ProbePush {
+    vec4 uv_dims;     // x: u, y: v, z: gbuf_w, w: gbuf_h
+    vec4 scene_info;  // x: scene_w, y: scene_h, z: flip_nom_y, w: 0
+} pc;
+
+void main() {
+    vec2 uv = clamp(pc.uv_dims.xy, vec2(0.0), vec2(0.999999));
+    vec4 gcol = textureLod(u_gbuf_col, uv, 0.0);
+    vec4 getc = textureLod(u_gbuf_etc, uv, 0.0);
+    vec4 gnom = textureLod(u_gbuf_nom, uv, 0.0);
+    float lin_z = textureLod(u_lin_depth, uv, 0.0).r;
+
+    Gen2MatResult gm = pbr_eval_material(getc);
+    float nx = gnom.x * 2.0 - 1.0;
+    float ny = gnom.y * 2.0 - 1.0;
+    if (pc.scene_info.z > 0.5) ny = -ny;
+    float nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.0));
+    vec3 N = normalize(vec3(nx, ny, nz));
+
+    vec2 gpx = floor(uv * max(pc.uv_dims.zw, vec2(1.0)));
+    vec2 spx = floor(uv * max(pc.scene_info.xy, vec2(1.0)));
+
+    probe_out.data[0] = gcol;
+    probe_out.data[1] = getc;
+    probe_out.data[2] = vec4(N, lin_z);
+    probe_out.data[3] = vec4(gm.r0, gm.m0, gm.r1, gm.m1);
+    probe_out.data[4] = vec4(float(gm.flags), float(gm.etc_b), float(gm.mat_id), float(gm.hit_rule));
+    probe_out.data[5] = vec4(gpx.x, gpx.y, spx.x, spx.y);
+    probe_out.data[6] = vec4(gm.spec_scale, 0.0, 0.0, 0.0);
+    probe_out.data[7] = vec4(0.0);
+}
+"""
+
 SHADERS = [
     ("kPbrDepthLinearizeCs", "pbr_depth_lin.comp", DEPTH_LINEARIZE_COMP),
     ("kPbrPrepHalfCs", "pbr_prep_half.comp", PREP_HALF_COMP),
@@ -2564,6 +2695,7 @@ SHADERS = [
     ("kPbrFroxelInjectCs", "pbr_froxel_inject.comp", FROXEL_INJECT_COMP),
     ("kPbrFroxelIntegrateCs", "pbr_froxel_integrate.comp", FROXEL_INTEGRATE_COMP),
     ("kPbrCompositeCs", "pbr_composite.comp", COMPOSITE_COMP),
+    ("kPbrProbeCs", "pbr_probe.comp", PROBE_COMP),
 ]
 
 HEADER = """// GENERATED by scripts/gen_pbr_shaders.py: do not edit

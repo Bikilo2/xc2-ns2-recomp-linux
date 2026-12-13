@@ -300,6 +300,14 @@ std::mutex g_pbr_dbg_mu;
 std::atomic<uint64_t> g_pbr_dbg_seq{0};
 PbrDebugLive g_pbr_debug_live;
 
+std::mutex g_pbr_gen2_mat_mu;
+std::atomic<uint64_t> g_pbr_gen2_mat_seq{0};
+PbrGen2MaterialLive g_pbr_gen2_mat_live;
+
+std::mutex g_pbr_gen2_light_mu;
+std::atomic<uint64_t> g_pbr_gen2_light_seq{0};
+PbrGen2LightingLive g_pbr_gen2_light_live;
+
 // Master-switch sync for the F1 > Graphics toggles (`[pbr] lighting`, `[pbr] world`). -1 = not applied yet, so the
 // first frame always applies the value read from nxrt.ini. Edge-triggered: a value change from the panel is kept until
 // the ini switch itself changes again.
@@ -417,6 +425,32 @@ void set_pbr_debug_live(const PbrDebugLive& s) {
     std::lock_guard lock(g_pbr_dbg_mu);
     g_pbr_debug_live = s;
     g_pbr_dbg_seq.fetch_add(1, std::memory_order_release);
+}
+
+PbrGen2MaterialLive pbr_gen2_material_live() {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    return live_snapshot<g_pbr_gen2_mat_live, g_pbr_gen2_mat_mu, g_pbr_gen2_mat_seq>();
+}
+
+void set_pbr_gen2_material_live(const PbrGen2MaterialLive& s) {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    std::lock_guard lock(g_pbr_gen2_mat_mu);
+    PbrGen2MaterialLive next = s;
+    next.version = g_pbr_gen2_mat_live.version + 1u;
+    g_pbr_gen2_mat_live = next;
+    g_pbr_gen2_mat_seq.fetch_add(1, std::memory_order_release);
+}
+
+PbrGen2LightingLive pbr_gen2_lighting_live() {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    return live_snapshot<g_pbr_gen2_light_live, g_pbr_gen2_light_mu, g_pbr_gen2_light_seq>();
+}
+
+void set_pbr_gen2_lighting_live(const PbrGen2LightingLive& s) {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    std::lock_guard lock(g_pbr_gen2_light_mu);
+    g_pbr_gen2_light_live = s;
+    g_pbr_gen2_light_seq.fetch_add(1, std::memory_order_release);
 }
 
 void pbr_sync_toggles() {

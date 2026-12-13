@@ -940,7 +940,29 @@ void draw_tab_world(WorldOverrideLive& world, bool& world_chg, float s, float al
     grid.end();
 }
 
-void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, const PbrDiagSnapshot& diag, float s, float alpha) {
+struct ProbeUiState {
+    bool armed = false;
+    int edit_rule = 0;
+};
+
+ProbeUiState& probe_ui() {
+    static ProbeUiState s;
+    return s;
+}
+
+const char* mat_id_label(uint32_t mat_id, uint32_t flags) {
+    if (flags == 0u) return "天空/背景";
+    switch (mat_id) {
+        case 0u: return "地形/草地候选";
+        case 1u: return "世界物件候选";
+        case 2u: return "角色 (受保护)";
+        case 3u: return "附属/特殊";
+        default: return "未知";
+    }
+}
+
+void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, bool& mat_chg,
+                    const PbrDiagSnapshot& diag, const PbrLookDevLive& look, float s, float alpha) {
     static constexpr const char* kDbgItems[] = {
         "0  最终合成 (Final)",
         "1  Albedo 漫反射 (t8)",
@@ -1038,6 +1060,147 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, const PbrDiagSnapshot& dia
     }
     ue_card_end();
 
+    // Card 4: Gen-2 Read-Only G-Buffer Pixel Probe (M0)
+    grid.next();
+    if (ue_card_begin("##c_probe", "Gen-2 像素探针 (只读 G-Buffer)", "点击游戏画面取样；关闭时零额外开销，不写入预设", nullptr, nullptr, alpha)) {
+        ProbeUiState& pui = probe_ui();
+        const PbrProbeResult pr = pbr_probe_result();
+        if (!look.enabled) {
+            ImGui::TextDisabled("请先开启顶部「PBR 渲染管线总开关」以捕获 G-Buffer");
+            pui.armed = false;
+        } else {
+            ue_toggle("probe_arm", "启用画面左键点选取样 (点击面板外画面)", &pui.armed);
+            if (pui.armed) {
+                ImGui::TextColored(ImVec4(0.35f, 0.92f, 1.0f, 1.0f), "已就绪：在面板外左键点击目标表面取样");
+            }
+        }
+
+        if (pr.pending) {
+            ImGui::TextDisabled("状态: 采样中 (req #%u)...", pr.request_id);
+        } else if (pr.valid) {
+            ImGui::Text("场景 (%u,%u) / GBuf (%u,%u) | 深度 %.2f",
+                        pr.scene_x, pr.scene_y, pr.gbuf_x, pr.gbuf_y, pr.lin_depth);
+            ImGui::Text("flags 0x%02X (%u)  B %u  mat_id %u [%s]",
+                        pr.flags, pr.flags, pr.etc_b, pr.mat_id, mat_id_label(pr.mat_id, pr.flags));
+            ImGui::Text("粗糙度 r0 %.3f -> r1 %.3f | 金属度 m0 %.3f -> m1 %.3f",
+                        pr.r0, pr.r1, pr.m0, pr.m1);
+            if (pr.matched_rule >= 0) {
+                ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.88f, 1.0f), "命中规则: 规则 %d", pr.matched_rule);
+            } else {
+                ImGui::TextDisabled("命中规则: 无");
+            }
+            if (pr.stale) {
+                ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f), "提示: 设备已重建，读数已过期 (%s)", pr.status);
+            }
+            const bool is_protected = (pr.mat_id == 2u || pr.mat_id == 3u || pr.flags == 0u);
+            if (is_protected) {
+                ImGui::BeginDisabled();
+            }
+            if (ImGui::Button("带入当前规则 (自动按 r0±0.08 框选)")) {
+                const int slot = std::clamp(pui.edit_rule, 0, static_cast<int>(PbrGen2MaterialLive::kMaxRules) - 1);
+                PbrMatRule& r = mat.rules[slot];
+                r.enabled = true;
+                r.flags = static_cast<int>(pr.flags);
+                r.match_etc_b = true;
+                r.etc_b = static_cast<int>(pr.etc_b);
+                r.r0_min = std::clamp(pr.r0 - 0.08f, 0.0f, 1.0f);
+                r.r0_max = std::clamp(pr.r0 + 0.08f, 0.0f, 1.0f);
+                r.m0_min = 0.0f;
+                r.m0_max = 1.0f;
+                mat.show_hit_mask = true;
+                mat.highlight_rule = slot;
+                mat_chg = true;
+            }
+            if (is_protected) {
+                ImGui::EndDisabled();
+                ImGui::TextDisabled("角色/附属/天空受保护，禁止带入世界材质规则");
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("复制读数")) {
+                char buf[384];
+                std::snprintf(buf, sizeof buf,
+                              "scene=(%u,%u)/%ux%u gbuf=(%u,%u)/%ux%u flags=0x%02X(%u) B=%u mat_id=%u r0=%.3f r1=%.3f m0=%.3f m1=%.3f depth=%.2f rule=%d",
+                              pr.scene_x, pr.scene_y, pr.scene_w, pr.scene_h,
+                              pr.gbuf_x, pr.gbuf_y, pr.gbuf_w, pr.gbuf_h,
+                              pr.flags, pr.flags, pr.etc_b, pr.mat_id,
+                              pr.r0, pr.r1, pr.m0, pr.m1, pr.lin_depth, pr.matched_rule);
+                ImGui::SetClipboardText(buf);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("清除")) {
+                pbr_probe_clear();
+            }
+        } else {
+            ImGui::TextDisabled("尚未取样");
+        }
+    }
+    ue_card_end();
+
+    // Card 5: Gen-2 Material Roughness Rules (M0/M1 transient debug)
+    grid.next();
+    if (ue_card_begin("##c_gen2_mat", "Gen-2 材质粗糙度规则 (M0/M1 内存态)", "先开命中遮罩确认范围，再启用重构；角色(mat_id=2/3)与天空强制保护", &mat.enabled, &mat_chg, alpha)) {
+        ProbeUiState& pui = probe_ui();
+        if (ue_toggle("g2_en_in", "启用材质规则生效 (命中后跳过 Relink 粗糙度下限)", &mat.enabled)) mat_chg = true;
+        if (ue_toggle("g2_mask", "显示规则命中遮罩 (不改光照/历史)", &mat.show_hit_mask)) mat_chg = true;
+        static constexpr const char* kRuleSlots[] = {
+            "规则 0", "规则 1", "规则 2", "规则 3", "规则 4", "规则 5", "规则 6", "规则 7"
+        };
+        static constexpr const char* kMaskTargets[] = {
+            "全部启用规则", "仅规则 0", "仅规则 1", "仅规则 2", "仅规则 3", "仅规则 4", "仅规则 5", "仅规则 6", "仅规则 7"
+        };
+        int hl_idx = std::clamp(mat.highlight_rule + 1, 0, 8);
+        ImGui::SetNextItemWidth(150.0f * s);
+        if (ImGui::Combo("遮罩高亮##g2_hl", &hl_idx, kMaskTargets, IM_ARRAYSIZE(kMaskTargets))) {
+            mat.highlight_rule = hl_idx - 1;
+            mat_chg = true;
+        }
+        ImGui::Separator();
+        pui.edit_rule = std::clamp(pui.edit_rule, 0, static_cast<int>(PbrGen2MaterialLive::kMaxRules) - 1);
+        ImGui::SetNextItemWidth(110.0f * s);
+        ImGui::Combo("编辑槽位##g2_slot", &pui.edit_rule, kRuleSlots, IM_ARRAYSIZE(kRuleSlots));
+        PbrMatRule& r = mat.rules[pui.edit_rule];
+        ImGui::SameLine();
+        if (ImGui::Checkbox("本条启用##g2_ren", &r.enabled)) mat_chg = true;
+
+        if (ImGui::InputInt("flags (Etc.a)##g2_flg", &r.flags)) {
+            r.flags = std::clamp(r.flags, 0, 255);
+            mat_chg = true;
+        }
+        if (ImGui::Checkbox("精确匹配 Etc.b##g2_mb", &r.match_etc_b)) mat_chg = true;
+        if (r.match_etc_b) {
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(90.0f * s);
+            if (ImGui::InputInt("##g2_eb", &r.etc_b)) {
+                r.etc_b = std::clamp(r.etc_b, 0, 255);
+                mat_chg = true;
+            }
+        }
+        if (ue_slider("g2_r0min", "r0 下限", &r.r0_min, 0.0f, 1.0f, 0.0f, "%.2f")) mat_chg = true;
+        if (ue_slider("g2_r0max", "r0 上限", &r.r0_max, 0.0f, 1.0f, 1.0f, "%.2f")) mat_chg = true;
+        if (ue_slider("g2_m0min", "m0 下限", &r.m0_min, 0.0f, 1.0f, 0.0f, "%.2f")) mat_chg = true;
+        if (ue_slider("g2_m0max", "m0 上限", &r.m0_max, 0.0f, 1.0f, 1.0f, "%.2f")) mat_chg = true;
+        ImGui::Separator();
+        if (ue_slider("g2_rscale", "粗糙度倍率 (scale)", &r.roughness_scale, 0.20f, 2.00f, 1.0f, "%.2f")) mat_chg = true;
+        if (ue_slider("g2_rbias", "粗糙度偏移 (bias)", &r.roughness_bias, -0.80f, 0.50f, 0.0f, "%+.2f")) mat_chg = true;
+        if (ue_slider("g2_spec", "高光/反射倍率 (spec)", &r.spec_scale, 0.00f, 3.00f, 1.0f, "%.2f")) mat_chg = true;
+        if (ue_slider("g2_mbias", "金属度偏移 (metal)", &r.metal_bias, -0.50f, 0.50f, 0.0f, "%+.2f")) mat_chg = true;
+        if (ImGui::Button("放开 r0/m0")) {
+            r.r0_min = 0.0f; r.r0_max = 1.0f; r.m0_min = 0.0f; r.m0_max = 1.0f;
+            mat_chg = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("重置本条")) {
+            r = PbrMatRule{};
+            mat_chg = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("清空全部")) {
+            mat = PbrGen2MaterialLive{};
+            mat_chg = true;
+        }
+    }
+    ue_card_end();
+
     grid.end();
 }
 
@@ -1118,10 +1281,12 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
         const auto before_look = look;
         const auto before_world = world;
         PbrDebugLive dbg = pbr_debug_live();
+        PbrGen2MaterialLive mat = pbr_gen2_material_live();
         const PbrDiagSnapshot diag = pbr_diag_snapshot();
         bool look_chg = false;
         bool world_chg = false;
         bool dbg_chg = false;
+        bool mat_chg = false;
 
         // Compact top bar line 1: runtime status + panel alpha
         const char* cam_name = diag.cam_source == 2 ? "GfInfo" : diag.cam_source == 1 ? "UBO" : "Fallback";
@@ -1183,7 +1348,7 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                 tab_body("##pane_wd", [&] { draw_tab_world(world, world_chg, s, ps.bg_alpha); });
             }
             if (ImGui::BeginTabItem("诊断与实验")) {
-                tab_body("##pane_db", [&] { draw_tab_debug(dbg, dbg_chg, diag, s, ps.bg_alpha); });
+                tab_body("##pane_db", [&] { draw_tab_debug(dbg, dbg_chg, mat, mat_chg, diag, look, s, ps.bg_alpha); });
             }
             ImGui::EndTabBar();
         }
@@ -1194,8 +1359,45 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
         if (look_chg) set_pbr_lookdev_live(clamped_lookdev(look), &before_look);
         if (world_chg) set_world_override_live(clamped_world(world), &before_world);
         if (dbg_chg) set_pbr_debug_live(clamped_debug(dbg));
+        if (mat_chg) set_pbr_gen2_material_live(mat);
     }
     ImGui::End();
+
+    // Handle click-to-pick outside the End panel when the read-only probe is armed.
+    {
+        ProbeUiState& pui = probe_ui();
+        if (!keep_open) {
+            pui.armed = false;
+        } else {
+            const ImGuiIO& io = ImGui::GetIO();
+            if (pui.armed && !io.WantCaptureMouse && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                const float dw = io.DisplaySize.x > 0.0f ? io.DisplaySize.x : static_cast<float>(viewport_w);
+                const float dh = io.DisplaySize.y > 0.0f ? io.DisplaySize.y : static_cast<float>(viewport_h);
+                if (dw > 1.0f && dh > 1.0f) {
+                    const float qx = io.MousePos.x / dw;
+                    const float qy = io.MousePos.y / dh;
+                    if (qx >= 0.0f && qx < 1.0f && qy >= 0.0f && qy < 1.0f) {
+                        pbr_probe_request(qx, qy);
+                    }
+                }
+            }
+            const PbrProbeResult pr = pbr_probe_result();
+            if (pr.valid || pr.pending) {
+                const float dw = io.DisplaySize.x > 0.0f ? io.DisplaySize.x : static_cast<float>(viewport_w);
+                const float dh = io.DisplaySize.y > 0.0f ? io.DisplaySize.y : static_cast<float>(viewport_h);
+                const ImVec2 pt(pr.qx * dw, pr.qy * dh);
+                ImDrawList* bg = ImGui::GetBackgroundDrawList();
+                const ImU32 col = pr.pending ? IM_COL32(255, 220, 80, 220) : IM_COL32(80, 240, 255, 235);
+                const ImU32 out = IM_COL32(0, 0, 0, 200);
+                bg->AddCircle(pt, 7.0f * s, out, 16, 2.5f);
+                bg->AddCircle(pt, 7.0f * s, col, 16, 1.5f);
+                bg->AddLine(ImVec2(pt.x - 11.0f * s, pt.y), ImVec2(pt.x + 11.0f * s, pt.y), out, 2.5f);
+                bg->AddLine(ImVec2(pt.x, pt.y - 11.0f * s), ImVec2(pt.x, pt.y + 11.0f * s), out, 2.5f);
+                bg->AddLine(ImVec2(pt.x - 11.0f * s, pt.y), ImVec2(pt.x + 11.0f * s, pt.y), col, 1.2f);
+                bg->AddLine(ImVec2(pt.x, pt.y - 11.0f * s), ImVec2(pt.x, pt.y + 11.0f * s), col, 1.2f);
+            }
+        }
+    }
 
     ImGui::PopStyleColor(11);
     ImGui::PopStyleVar(4);

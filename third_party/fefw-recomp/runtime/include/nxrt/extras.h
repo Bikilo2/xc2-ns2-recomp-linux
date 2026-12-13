@@ -271,8 +271,8 @@ struct PbrLookDevLive {
     float delight_strength = 0.40f;
     float crystal_refract_strength = 0.75f;
 
-    // Character & anime stylization (25)
-    bool relink_mode = true;
+    // Character & anime stylization (25) — relink_mode defaults off during M1/M2 material & lighting baseline
+    bool relink_mode = false;
     float relink_ao_tint = 0.65f;
     float relink_shadow_tint = 0.45f;
     float relink_shadow_sat = 1.18f;
@@ -321,6 +321,74 @@ struct PbrDebugLive {
 };
 PbrDebugLive pbr_debug_live();
 void set_pbr_debug_live(const PbrDebugLive& s);
+
+// ---- Gen-2 Material Remap, Unified Lighting & Read-Only Pixel Probe (M0/M1/M2 transient state) -----------------------------------
+struct PbrMatRule {
+    bool enabled = false;
+    int flags = 1;                // exact Etc.a byte (world objects: e.g. 1 or 17; characters mat_id==2 are always protected)
+    bool match_etc_b = false;     // when true, require exact Etc.b byte
+    int etc_b = 0;                // 0..255
+    float r0_min = 0.0f;          // inclusive base roughness gate [0, 1]
+    float r0_max = 1.0f;
+    float m0_min = 0.0f;          // inclusive base metalness gate [0, 1]
+    float m0_max = 1.0f;
+    float roughness_scale = 1.0f; // r1 = clamp(r0 * scale + bias, roughness_min, roughness_max)
+    float roughness_bias = 0.0f;
+    float roughness_min = 0.04f;
+    float roughness_max = 0.995f;
+    float metal_bias = 0.0f;      // reserved for M1+ (0 = unchanged)
+    float spec_scale = 1.0f;      // reserved for M1+/M2 (1 = unchanged)
+};
+
+struct PbrGen2MaterialLive {
+    static constexpr uint32_t kMaxRules = 8;
+    bool enabled = false;         // master switch for Gen-2 material remap (off = bit-identical Gen-1)
+    bool show_hit_mask = false;   // highlight matching pixels in composite without altering lighting or history
+    int highlight_rule = -1;      // -1 = all enabled rules, 0..7 = single rule
+    uint32_t version = 0;         // auto-bumped on every edit to invalidate SSR/temporal history
+    PbrMatRule rules[kMaxRules] = {};
+};
+PbrGen2MaterialLive pbr_gen2_material_live();
+void set_pbr_gen2_material_live(const PbrGen2MaterialLive& s);
+
+// M2 Unified Lighting Budget (neutral defaults = exact Gen-1 behavior during M0/M1)
+struct PbrGen2LightingLive {
+    bool enabled = false;
+    float pt_diffuse_scale = 1.0f;            // 1.0 = Gen-1 diff_fill; M2 reduces to prevent native+PBR double-lighting
+    float pt_spec_scale = 1.0f;               // 1.0 = Gen-1 GGX specular
+    float native_light_dedup_strength = 0.0f; // 0.0 = off; M2 suppresses duplicate native+PBR local light energy
+    float night_ambient_floor = 0.0f;         // 0.0 = off; M2 dark-level anchor
+    float indoor_outdoor_blend = -1.0f;       // <0 = auto; 0..1 manual override
+};
+PbrGen2LightingLive pbr_gen2_lighting_live();
+void set_pbr_gen2_lighting_live(const PbrGen2LightingLive& s);
+
+struct PbrProbeResult {
+    bool valid = false;
+    bool pending = false;
+    bool stale = false;
+    uint32_t request_id = 0;
+    uint64_t capture_gen = 0;
+    uint32_t scene_w = 0, scene_h = 0;
+    uint32_t gbuf_w = 0, gbuf_h = 0;
+    uint32_t scene_x = 0, scene_y = 0;
+    uint32_t gbuf_x = 0, gbuf_y = 0;
+    float qx = 0.0f, qy = 0.0f;
+    uint32_t flags = 0;
+    uint32_t etc_b = 0;
+    uint32_t mat_id = 0;
+    float r0 = 0.0f, m0 = 0.0f;
+    float r1 = 0.0f, m1 = 0.0f;
+    int matched_rule = -1;        // -1 = no match, 0..7 = first matching enabled rule
+    float lin_depth = 0.0f;
+    float col_rgb[3] = {};
+    float nom_xyz[3] = {};
+    char status[64] = {};
+};
+uint32_t pbr_probe_request(float qx, float qy);
+void pbr_probe_clear();
+PbrProbeResult pbr_probe_result();
+
 void pbr_set_camera_matrices(const float view[16], const float vp[16]);
 
 struct PbrPointLight {
