@@ -2514,4 +2514,31 @@ nxrt::gfx::PickerCallbacks make_picker_callbacks() {
     return cb;
 }
 
+bool resolve_map_label(uint32_t map_id, char* out_name, size_t name_n, char* out_res, size_t res_n) {
+    if (out_name && name_n > 0) out_name[0] = '\0';
+    if (out_res && res_n > 0) out_res[0] = '\0';
+    const uint64_t mb = g_main_base.load(std::memory_order_relaxed);
+    if (!mb || map_id == 0) return false;
+    uint64_t bdat_mgr = 0, map_tbl = 0, map_msg_tbl = 0;
+    if (!safe_read(mb + off301::kDataBdatSingleton, bdat_mgr) || !bdat_mgr) return false;
+    safe_read(bdat_mgr + 0x10ull + static_cast<uint64_t>(off301::kBdatIdxFldMapList) * 8ull, map_tbl);
+    safe_read(bdat_mgr + 0x10ull + static_cast<uint64_t>(off301::kBdatIdxFldMapInfoMsg) * 8ull, map_msg_tbl);
+    if (!map_tbl) return false;
+    bool got = false;
+    if (out_name && name_n > 1 && map_msg_tbl) {
+        uint32_t map_name_id = 0;
+        if (bdat_read_uint(map_tbl, map_id, "nameID", map_name_id) && map_name_id > 0) {
+            if (bdat_read_string(map_msg_tbl, map_name_id, "name", out_name, name_n) && out_name[0]) {
+                got = true;
+            }
+        }
+    }
+    if (out_res && res_n > 1) {
+        if (read_map_resource_name(mb, map_id, out_res, res_n) && out_res[0]) {
+            got = true;
+        }
+    }
+    return got;
+}
+
 }  // namespace xc2::nav

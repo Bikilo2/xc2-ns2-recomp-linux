@@ -1,0 +1,114 @@
+name: Anti-Scam Comment Guard
+
+on:
+  issue_comment:
+    types: [created, edited]
+  issues:
+    types: [opened, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Detect and remove malicious command comments
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const isComment = context.eventName === 'issue_comment';
+            const item = isComment ? context.payload.comment : context.payload.issue;
+            const assoc = (item.author_association || '').toUpperCase();
+            if (assoc === 'OWNER' || assoc === 'MEMBER' || assoc === 'COLLABORATOR') {
+              core.info(`Skipping trusted author (${item.user?.login}, ${assoc}).`);
+              return;
+            }
+
+            const rawText = isComment
+              ? (item.body || '')
+              : `${item.title || ''}\n${item.body || ''}`;
+
+            // Normalize common obfuscation (zero-width chars, Windows caret/backtick escapes)
+            const text = rawText
+              .replace(/[\u200B-\u200D\uFEFF]/g, '')
+              .replace(/`/g, '');
+
+            const rules = [
+              {
+                name: 'ps-remote-iex',
+                re: /\b(irm|iwr|invoke-restmethod|invoke-webrequest|downloadstring|downloadfile)\b[\s\S]{0,240}\b(iex|invoke-expression|start-process)\b/i,
+              },
+              {
+                name: 'iex-ps-remote',
+                re: /\b(iex|invoke-expression)\b[\s\S]{0,240}\b(irm|iwr|invoke-restmethod|invoke-webrequest|downloadstring)\b/i,
+              },
+              {
+                name: 'ps-encoded-or-hidden',
+                re: /\b(powershell|pwsh)(\.exe)?\b[\s\S]{0,180}(-(e|ec|enc|encodedcommand)\b|-(w|win|windowstyle)\s+hidden\b|-(ep|executionpolicy)\s+bypass\b|frombase64string)/i,
+              },
+              {
+                name: 'lolbins-remote-exec',
+                re: /\b(mshta\s+https?:\/\/|certutil\b[^\n]{0,120}-urlcache|bitsadmin\b[^\n]{0,120}\/transfer|regsvr32\b[^\n]{0,120}\/i:https?:\/\/)/i,
+              },
+              {
+                name: 'curl-pipe-shell',
+                re: /\b(curl|wget)\b[^\n]{0,220}https?:\/\/[^\n]{0,220}\|\s*(ba|z|da)?sh\b/i,
+              },
+            ];
+
+            const matched = rules.filter((r) => r.re.test(text)).map((r) => r.name);
+            if (matched.length === 0) {
+              core.info('No malicious command pattern detected.');
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const issueNumber = context.payload.issue.number;
+            const author = item.user?.login || 'unknown';
+            core.warning(`Matched [${matched.join(', ')}] from @${author} on #${issueNumber}.`);
+
+            if (isComment) {
+              await github.rest.issues.deleteComment({
+                owner,
+                repo,
+                comment_id: item.id,
+              });
+              core.info(`Deleted malicious comment ${item.id} on #${issueNumber}.`);
+            } else {
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                state: 'closed',
+                state_reason: 'not_planned',
+              });
+              core.info(`Closed suspicious issue #${issueNumber}.`);
+            }
+
+            // Post a single bilingual safety notice if one isn't already present on this issue.
+            const marker = '<!-- anti-scam-notice -->';
+            const comments = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              per_page: 20,
+            });
+            const alreadyWarned = comments.data.some((c) => (c.body || '').includes(marker));
+            if (!alreadyWarned) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: [
+                  marker,
+                  '> [!CAUTION]',
+                  '> **Security Notice / 安全提醒**',
+                  '> An automated moderation rule just removed a suspicious reply containing a remote-execution command (e.g. fake "clear cache / quick fix" PowerShell `irm | iex` malware).',
+                  '> Maintainers will **never** ask you to run `irm | iex`, `powershell -enc`, `mshta`, or download/execute external scripts from issue comments. Only trust replies from accounts with the **Owner** or **Collaborator** badge.',
+                  '>',
+                  '> 系统刚刚自动拦截并删除了一条疑似木马/钓鱼回复（常见伪装为「清缓存修复」的 `irm | iex` / `powershell -enc` 命令）。',
+                  '> 本项目维护者**绝不会**在 Issue 评论区让你运行任何远程下载执行脚本的命令。请仅信任带有 **Owner / Collaborator** 徽章的回复，遇到可疑命令切勿复制执行！',
+                ].join('\n'),
+              });
+            }

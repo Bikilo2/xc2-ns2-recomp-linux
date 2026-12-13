@@ -7,7 +7,9 @@
 #include <atomic>
 #include <cctype>
 #include <cstdio>
+#include <deque>
 #include <mutex>
+#include <utility>
 
 #include "nxrt/config.h"
 #include "nxrt/log.h"
@@ -332,6 +334,21 @@ void publish_debug_fast(const PbrDebugLive& s) {
     g_pbr_sim_sun_fast.store(s.sim_sun_arc, std::memory_order_relaxed);
 }
 
+std::mutex g_pbr_gen2_mat_mu;
+std::atomic<uint64_t> g_pbr_gen2_mat_seq{0};
+PbrGen2MaterialLive g_pbr_gen2_mat_live;
+
+std::mutex g_pbr_gen2_light_mu;
+std::atomic<uint64_t> g_pbr_gen2_light_seq{0};
+PbrGen2LightingLive g_pbr_gen2_light_live;
+
+std::mutex g_pbr_gen2_char_mu;
+std::atomic<uint64_t> g_pbr_gen2_char_seq{0};
+PbrGen2CharacterLive g_pbr_gen2_char_live;
+std::mutex g_pbr_gen2_world_mu;
+std::atomic<uint64_t> g_pbr_gen2_world_seq{0};
+PbrGen2WorldLive g_pbr_gen2_world_live;
+
 // Master-switch sync for the F1 > Graphics toggles (`[pbr] lighting`, `[pbr] world`). -1 = not applied yet, so the
 // first frame always applies the value read from nxrt.ini. Edge-triggered: a value change from the panel is kept until
 // the ini switch itself changes again.
@@ -365,9 +382,79 @@ void apply_tuning(WorldOverrideLive& w, const WorldTuning& t) {
     w.csm_res_scale = t.shadow_res;
 }
 
+void apply_gen2_recommended_defaults(PbrGen2MaterialLive& mat, PbrGen2LightingLive& lt,
+                                     PbrGen2CharacterLive& ch, PbrGen2WorldLive& wd) {
+    mat = PbrGen2MaterialLive{};
+    mat.enabled = true;
+    mat.highlight_rule = -1;
+    // Rule 0: Metal (e.g. Port railings: flags=1, B=0, r0~0.435, m0~0.094)
+    mat.rules[0].enabled = true;
+    mat.rules[0].flags = 1;
+    mat.rules[0].match_etc_b = true;
+    mat.rules[0].etc_b = 0;
+    mat.rules[0].r0_min = 0.20f;
+    mat.rules[0].r0_max = 0.56f;
+    mat.rules[0].m0_min = 0.04f;
+    mat.rules[0].m0_max = 1.00f;
+    mat.rules[0].roughness_scale = 0.65f;
+    mat.rules[0].roughness_bias = -0.04f;
+    mat.rules[0].metal_bias = 0.65f;
+    mat.rules[0].spec_scale = 1.35f;
+    // Rule 1: Wood (e.g. Torigoth bridge: flags=1, B=0, r0~0.702, m0~0.000)
+    mat.rules[1].enabled = true;
+    mat.rules[1].flags = 1;
+    mat.rules[1].match_etc_b = true;
+    mat.rules[1].etc_b = 0;
+    mat.rules[1].r0_min = 0.58f;
+    mat.rules[1].r0_max = 0.78f;
+    mat.rules[1].m0_min = 0.00f;
+    mat.rules[1].m0_max = 0.04f;
+    mat.rules[1].roughness_scale = 1.00f;
+    mat.rules[1].roughness_bias = -0.24f;
+    mat.rules[1].metal_bias = 0.00f;
+    mat.rules[1].spec_scale = 1.35f;
+    // Rule 2: Stone (e.g. Torigoth walls: flags=1, B=0, r0~0.878, m0~0.000)
+    mat.rules[2].enabled = true;
+    mat.rules[2].flags = 1;
+    mat.rules[2].match_etc_b = true;
+    mat.rules[2].etc_b = 0;
+    mat.rules[2].r0_min = 0.80f;
+    mat.rules[2].r0_max = 1.00f;
+    mat.rules[2].m0_min = 0.00f;
+    mat.rules[2].m0_max = 0.04f;
+    mat.rules[2].roughness_scale = 1.00f;
+    mat.rules[2].roughness_bias = 0.05f;
+    mat.rules[2].metal_bias = 0.00f;
+    mat.rules[2].spec_scale = 0.60f;
+
+    lt = PbrGen2LightingLive{};
+    lt.enabled = true;
+    lt.pt_diffuse_scale = 0.0f;
+    lt.pt_spec_scale = 1.20f;
+    lt.native_light_dedup_strength = 0.65f;
+    lt.night_ambient_floor = 0.25f;
+    lt.indoor_outdoor_blend = -1.0f;
+    lt.soft_bloom_enable = true;
+    lt.soft_bloom_strength = 0.26f;
+    lt.soft_bloom_threshold = 0.90f;
+    lt.soft_bloom_radius = 0.70f;
+
+    ch = PbrGen2CharacterLive{};
+    ch.enabled = true;
+
+    wd = PbrGen2WorldLive{};
+    wd.enabled = true;
+}
+
 void init_pbr_live_once() {
     const char* pbr_env = std::getenv("NXRT_PBR_FORCE_ENABLE");
     const bool force_on = config_get_bool("pbr", "force_enable", false);
+    const char* gen2_env = std::getenv("NXRT_PBR_GEN2");
+    bool want_gen2 = config_get_bool("pbr", "gen2", false);
+    if (gen2_env && gen2_env[0]) {
+        const std::string v = lower(gen2_env);
+        want_gen2 = !(v == "0" || v == "false" || v == "off");
+    }
     const char* csm_env = std::getenv("NXRT_CSM_FORCE_ENABLE");
     const bool force_csm = csm_env && csm_env[0] && csm_env[0] != '0';
     const char* csm_res_env = std::getenv("NXRT_CSM_FORCE_RES");
@@ -413,6 +500,34 @@ void init_pbr_live_once() {
         if (force_hist) g_pbr_debug_live.flags_hist = true;
         if (view_env && view_env[0]) {
             g_pbr_debug_live.debug_view = std::clamp(static_cast<int>(std::atoi(view_env)), 0, 21);
+        }
+    }
+    if (want_gen2) {
+        PbrGen2MaterialLive mat;
+        PbrGen2LightingLive lt;
+        PbrGen2CharacterLive ch;
+        PbrGen2WorldLive wd;
+        apply_gen2_recommended_defaults(mat, lt, ch, wd);
+        {
+            std::lock_guard<std::mutex> lk(g_pbr_gen2_mat_mu);
+            mat.version = g_pbr_gen2_mat_live.version + 1u;
+            g_pbr_gen2_mat_live = mat;
+            g_pbr_gen2_mat_seq.fetch_add(1, std::memory_order_release);
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_pbr_gen2_light_mu);
+            g_pbr_gen2_light_live = lt;
+            g_pbr_gen2_light_seq.fetch_add(1, std::memory_order_release);
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_pbr_gen2_char_mu);
+            g_pbr_gen2_char_live = ch;
+            g_pbr_gen2_char_seq.fetch_add(1, std::memory_order_release);
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_pbr_gen2_world_mu);
+            g_pbr_gen2_world_live = wd;
+            g_pbr_gen2_world_seq.fetch_add(1, std::memory_order_release);
         }
     }
     // A headless run sets these through the environment; then the F1 switches must not fight them.
@@ -535,6 +650,56 @@ void set_pbr_debug_live(const PbrDebugLive& s) {
     g_pbr_dbg_seq.fetch_add(1, std::memory_order_release);
 }
 
+PbrGen2MaterialLive pbr_gen2_material_live() {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    return live_snapshot<g_pbr_gen2_mat_live, g_pbr_gen2_mat_mu, g_pbr_gen2_mat_seq>();
+}
+
+void set_pbr_gen2_material_live(const PbrGen2MaterialLive& s) {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    std::lock_guard lock(g_pbr_gen2_mat_mu);
+    PbrGen2MaterialLive next = s;
+    next.version = g_pbr_gen2_mat_live.version + 1u;
+    g_pbr_gen2_mat_live = next;
+    g_pbr_gen2_mat_seq.fetch_add(1, std::memory_order_release);
+}
+
+PbrGen2LightingLive pbr_gen2_lighting_live() {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    return live_snapshot<g_pbr_gen2_light_live, g_pbr_gen2_light_mu, g_pbr_gen2_light_seq>();
+}
+
+void set_pbr_gen2_lighting_live(const PbrGen2LightingLive& s) {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    std::lock_guard lock(g_pbr_gen2_light_mu);
+    g_pbr_gen2_light_live = s;
+    g_pbr_gen2_light_seq.fetch_add(1, std::memory_order_release);
+}
+
+PbrGen2CharacterLive pbr_gen2_character_live() {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    return live_snapshot<g_pbr_gen2_char_live, g_pbr_gen2_char_mu, g_pbr_gen2_char_seq>();
+}
+
+void set_pbr_gen2_character_live(const PbrGen2CharacterLive& s) {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    std::lock_guard lock(g_pbr_gen2_char_mu);
+    g_pbr_gen2_char_live = s;
+    g_pbr_gen2_char_seq.fetch_add(1, std::memory_order_release);
+}
+
+PbrGen2WorldLive pbr_gen2_world_live() {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    return live_snapshot<g_pbr_gen2_world_live, g_pbr_gen2_world_mu, g_pbr_gen2_world_seq>();
+}
+
+void set_pbr_gen2_world_live(const PbrGen2WorldLive& s) {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    std::lock_guard lock(g_pbr_gen2_world_mu);
+    g_pbr_gen2_world_live = s;
+    g_pbr_gen2_world_seq.fetch_add(1, std::memory_order_release);
+}
+
 void pbr_sync_toggles() {
     static std::mutex sync_mu;   // called from more than one thread
     std::lock_guard sync(sync_mu);
@@ -561,6 +726,224 @@ void pbr_sync_toggles() {
             g_world_ovr_seq.fetch_add(1, std::memory_order_release);
         }
     }
+}
+
+namespace {
+std::mutex g_world_env_dbg_mu;
+WorldEnvDebugSnapshot g_world_env_dbg_snap{};
+constexpr size_t kWorldEnvCmdCap = 16;
+WorldEnvDebugCmd g_world_env_cmd_ring[kWorldEnvCmdCap] = {};
+size_t g_world_env_cmd_head = 0;
+size_t g_world_env_cmd_tail = 0;
+size_t g_world_env_cmd_count = 0;
+}  // namespace
+
+void world_env_debug_push_cmd(const WorldEnvDebugCmd& cmd) {
+    if (cmd.kind == WorldEnvCmdKind::None) return;
+    std::lock_guard lock(g_world_env_dbg_mu);
+    if (g_world_env_cmd_count >= kWorldEnvCmdCap) {
+        g_world_env_cmd_head = (g_world_env_cmd_head + 1) % kWorldEnvCmdCap;
+        --g_world_env_cmd_count;
+    }
+    g_world_env_cmd_ring[g_world_env_cmd_tail] = cmd;
+    g_world_env_cmd_tail = (g_world_env_cmd_tail + 1) % kWorldEnvCmdCap;
+    ++g_world_env_cmd_count;
+}
+
+bool world_env_debug_pop_cmd(WorldEnvDebugCmd* out) {
+    if (!out) return false;
+    std::lock_guard lock(g_world_env_dbg_mu);
+    if (g_world_env_cmd_count == 0) return false;
+    *out = g_world_env_cmd_ring[g_world_env_cmd_head];
+    g_world_env_cmd_head = (g_world_env_cmd_head + 1) % kWorldEnvCmdCap;
+    --g_world_env_cmd_count;
+    return true;
+}
+
+void world_env_debug_set_snapshot(const WorldEnvDebugSnapshot& snap) {
+    std::lock_guard lock(g_world_env_dbg_mu);
+    g_world_env_dbg_snap = snap;
+}
+
+WorldEnvDebugSnapshot world_env_debug_snapshot() {
+    std::lock_guard lock(g_world_env_dbg_mu);
+    return g_world_env_dbg_snap;
+}
+
+namespace {
+std::mutex g_dpick_mu;
+std::atomic<bool> g_dpick_has_req{false};
+uint32_t g_dpick_next_id = 1;
+uint32_t g_dpick_req_id = 0;
+float g_dpick_req_qx = 0.0f;
+float g_dpick_req_qy = 0.0f;
+PbrDeepPickResult g_dpick_res{};
+}  // namespace
+
+uint32_t pbr_deep_pick_request(float qx, float qy) {
+    std::lock_guard lock(g_dpick_mu);
+    const uint32_t id = g_dpick_next_id++;
+    g_dpick_req_id = id;
+    g_dpick_req_qx = std::clamp(qx, 0.0f, 0.99999f);
+    g_dpick_req_qy = std::clamp(qy, 0.0f, 0.99999f);
+    g_dpick_res.pending = true;
+    g_dpick_res.request_id = id;
+    g_dpick_res.qx = g_dpick_req_qx;
+    g_dpick_res.qy = g_dpick_req_qy;
+    std::snprintf(g_dpick_res.status, sizeof g_dpick_res.status, "queued");
+    g_dpick_has_req.store(true, std::memory_order_release);
+    return id;
+}
+
+void pbr_deep_pick_clear() {
+    std::lock_guard lock(g_dpick_mu);
+    g_dpick_has_req.store(false, std::memory_order_release);
+    g_dpick_res = {};
+}
+
+PbrDeepPickResult pbr_deep_pick_result() {
+    std::lock_guard lock(g_dpick_mu);
+    return g_dpick_res;
+}
+
+bool pbr_deep_pick_consume(uint32_t* req_id, float* qx, float* qy) {
+    if (!g_dpick_has_req.load(std::memory_order_acquire)) return false;
+    std::lock_guard lock(g_dpick_mu);
+    if (!g_dpick_has_req.load(std::memory_order_relaxed)) return false;
+    g_dpick_has_req.store(false, std::memory_order_release);
+    if (req_id) *req_id = g_dpick_req_id;
+    if (qx) *qx = g_dpick_req_qx;
+    if (qy) *qy = g_dpick_req_qy;
+    return true;
+}
+
+void pbr_deep_pick_publish(const PbrDeepPickResult& res) {
+    std::lock_guard lock(g_dpick_mu);
+    if (g_dpick_res.request_id != 0 && res.request_id != g_dpick_res.request_id) return;
+    g_dpick_res = res;
+    g_dpick_res.pending = false;
+}
+
+namespace {
+std::mutex g_tex_exp_mu;
+std::atomic<bool> g_tex_exp_has_req{false};
+std::deque<std::pair<uint32_t, uint64_t>> g_tex_exp_queue;
+TexExportStatus g_tex_exp_status{};
+
+std::mutex g_tex_ovr_mu;
+std::atomic<bool> g_tex_ovr_en{true};
+std::atomic<uint32_t> g_tex_ovr_reload_seq{1};
+TexOverrideStats g_tex_ovr_stats{};
+
+std::mutex g_sscan_mu;
+std::atomic<bool> g_sscan_req{false};
+SceneScanResult g_sscan_res{};
+std::atomic<uint64_t> g_tex_hl_hash{0};
+}  // namespace
+
+void pbr_request_tex_export(uint32_t tex_id, uint64_t content_hash) {
+    std::lock_guard lock(g_tex_exp_mu);
+    bool dup = false;
+    for (const auto& kv : g_tex_exp_queue) {
+        if (kv.first == tex_id) { dup = true; break; }
+    }
+    if (!dup && g_tex_exp_queue.size() < 64) {
+        g_tex_exp_queue.emplace_back(tex_id, content_hash);
+    }
+    if (!g_tex_exp_status.pending) {
+        g_tex_exp_status = {};
+        g_tex_exp_status.pending = true;
+        g_tex_exp_status.tex_id = tex_id;
+        g_tex_exp_status.content_hash = content_hash;
+        std::snprintf(g_tex_exp_status.message, sizeof g_tex_exp_status.message, "export queued...");
+    }
+    g_tex_exp_status.queued_remaining = static_cast<uint32_t>(g_tex_exp_queue.size());
+    g_tex_exp_has_req.store(!g_tex_exp_queue.empty(), std::memory_order_release);
+}
+
+bool pbr_take_tex_export_request(uint32_t* tex_id, uint64_t* content_hash) {
+    if (!g_tex_exp_has_req.load(std::memory_order_acquire)) return false;
+    std::lock_guard lock(g_tex_exp_mu);
+    if (g_tex_exp_queue.empty()) {
+        g_tex_exp_has_req.store(false, std::memory_order_release);
+        return false;
+    }
+    const auto item = g_tex_exp_queue.front();
+    g_tex_exp_queue.pop_front();
+    g_tex_exp_has_req.store(!g_tex_exp_queue.empty(), std::memory_order_release);
+    g_tex_exp_status.queued_remaining = static_cast<uint32_t>(g_tex_exp_queue.size());
+    if (tex_id) *tex_id = item.first;
+    if (content_hash) *content_hash = item.second;
+    return true;
+}
+
+void pbr_publish_tex_export_status(const TexExportStatus& st) {
+    std::lock_guard lock(g_tex_exp_mu);
+    g_tex_exp_status = st;
+    g_tex_exp_status.queued_remaining = static_cast<uint32_t>(g_tex_exp_queue.size());
+    if (!g_tex_exp_queue.empty()) {
+        g_tex_exp_status.pending = true;
+    }
+}
+
+TexExportStatus pbr_tex_export_status() {
+    std::lock_guard lock(g_tex_exp_mu);
+    return g_tex_exp_status;
+}
+
+void pbr_tex_override_set_enabled(bool en) {
+    g_tex_ovr_en.store(en, std::memory_order_release);
+}
+
+bool pbr_tex_override_enabled() {
+    return g_tex_ovr_en.load(std::memory_order_acquire);
+}
+
+void pbr_tex_override_request_reload() {
+    g_tex_ovr_reload_seq.fetch_add(1, std::memory_order_release);
+}
+
+uint32_t pbr_tex_override_reload_seq() {
+    return g_tex_ovr_reload_seq.load(std::memory_order_acquire);
+}
+
+void pbr_publish_tex_override_stats(const TexOverrideStats& st) {
+    std::lock_guard lock(g_tex_ovr_mu);
+    g_tex_ovr_stats = st;
+}
+
+TexOverrideStats pbr_tex_override_stats() {
+    std::lock_guard lock(g_tex_ovr_mu);
+    return g_tex_ovr_stats;
+}
+
+void pbr_scene_scan_request() {
+    std::lock_guard lock(g_sscan_mu);
+    g_sscan_res.pending = true;
+    std::snprintf(g_sscan_res.status, sizeof g_sscan_res.status, "scanning next frame...");
+    g_sscan_req.store(true, std::memory_order_release);
+}
+
+bool pbr_scene_scan_consume() {
+    return g_sscan_req.exchange(false, std::memory_order_acq_rel);
+}
+
+void pbr_scene_scan_publish(const SceneScanResult& res) {
+    std::lock_guard lock(g_sscan_mu);
+    g_sscan_res = res;
+}
+
+SceneScanResult pbr_scene_scan_result() {
+    std::lock_guard lock(g_sscan_mu);
+    return g_sscan_res;
+}
+
+void pbr_tex_highlight_set(uint64_t content_hash) {
+    g_tex_hl_hash.store(content_hash, std::memory_order_release);
+}
+
+uint64_t pbr_tex_highlight_hash() {
+    return g_tex_hl_hash.load(std::memory_order_acquire);
 }
 
 }  // namespace nxrt::extras

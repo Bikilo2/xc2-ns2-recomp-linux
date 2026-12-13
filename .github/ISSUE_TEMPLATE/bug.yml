@@ -9,8 +9,10 @@ body:
         - Update to the [latest release](https://github.com/weile10000/xc2-ns2-recomp/releases/latest) first (**About → Check now** in the launcher).
         - Common non-bugs: NVIDIA App global DLSS model M/L override causes horizontal black lines; Switch 1 mods/cheats are not directly compatible with Switch 2 3.0.1. ([Known issues](https://github.com/weile10000/xc2-ns2-recomp/blob/main/docs/COMPATIBILITY.md))
         - **Content policy:** Do **not** upload or link to game files, dumps, keys, lifted binaries, or external voice/subtitle packs.
+        - **⚠️ Security warning:** Maintainers will **never** ask you to run `irm | iex`, `powershell -enc`, or any external "cache-clear / quick-fix" command in issue comments. Ignore & report such replies from non-maintainers.
 
         **提交前请顺手确认：** 先在启动器 **关于 → 检查更新** 升级到最新版；N 卡横条黑线通常是 NVIDIA App 全局强开了 DLSS 模型 M/L 覆盖；NS1 模组/金手指与 NS2 3.0.1 不直接通用；**严禁在 Issue 中上传或分享游戏本体、密钥、举升程序及任何外部语音/字幕包或其下载链接。**
+        **⚠️ 防骗提醒：** 维护者**绝不会**在评论区让你运行 `irm | iex`、`powershell -enc` 等所谓「清缓存修复」的远程脚本命令，请仅信任带 **Owner / Collaborator** 徽章的回复，遇可疑回复切勿运行并直接举报！
 
         ---
 
