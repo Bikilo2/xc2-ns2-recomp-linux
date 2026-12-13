@@ -582,3 +582,7 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 ## 2026-12-13 - PBR Gen-2 R3 character sub-material & outfit classifier fixes
 
 - `runtime/scripts/gen_pbr_shaders.py` and generated `runtime/src/gfx/extras/pbr_shaders.inc`: tighten hair metalness gate to `< 0.08` and exclude `0x10`-bit flags (`0x52` Mythra boots, `0x12` Blade Nia DLC dress `m0=0.271`, `0x42` NS2 Mythra dress `m0=0.157`), add `B=181` (DLC Blade Nia hair) and `B=7` (Driver Nia hair), exclude `B=15` (Driver Nia yellow jumpsuit) and `B=228` (Nopon fur / Pyra plush cloak) from the RGB skin heuristic, and gate `mat_id == 3` metallic accessories by `center_z < 20.0` so distant world crystals never enter M3.
+
+## 2026-12-13 - PBR Gen-2 R4 End panel promotion
+
+- `runtime/src/gfx/extras/pbr_overlay.cpp`: promote Gen-2 suite master toggle + `gen2_active.json` I/O into `概览与预设` (removing retired Relink preset buttons), M2 lighting & M4 world atmosphere into `光影与大气` (replacing the retired Gen-1 Skylighting/Atmo placeholder), M3 character sub-materials into `角色与二次元` (replacing the retired Relink placeholder), and M1 world material rules into `世界与阴影`; `诊断与实验` now holds pure diagnostics (time/weather debug, pixel probe, debug views, flags histogram, experimental overrides).
