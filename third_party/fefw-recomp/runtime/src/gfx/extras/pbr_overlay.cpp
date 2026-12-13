@@ -887,18 +887,19 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg, float s, float alph
     CardGrid grid;
     grid.begin(s);
 
-    // Card 1: Sky IBL, wetness, Point lights & Night moon
+    // Card 1: Unified Sky IBL (with merged Skylighting), Point lights (pure GGX), & Night moon
     grid.next();
-    if (ue_card_begin("##c_ibl", "Sky IBL · 点光源 · 月光", "环境反射与局部补光", nullptr, nullptr, alpha)) {
+    if (ue_card_begin("##c_ibl", "Sky IBL (含天光反差) · 点光源 · 月光", "R2 已合并 Skylighting 至统一 Sky IBL，点光源收口为纯 GGX 高光", nullptr, nullptr, alpha)) {
         if (ue_toggle("auto_sun", "自动追踪引擎太阳与天空方向", &look.auto_sun)) look_chg = true;
-        if (ue_toggle("ibl_on", "Sky IBL 天光高光", &look.ibl_enable)) look_chg = true;
+        if (ue_toggle("ibl_on", "Sky IBL 统一天光与反射", &look.ibl_enable)) look_chg = true;
         if (look.ibl_enable) {
             if (ue_slider("ibl_str", "天光反射强度", &look.ibl_strength, 0.0f, 2.5f, 0.85f, "%.2f")) look_chg = true;
-            if (ue_slider("wetness", "路面/岩石湿润度", &look.wetness, 0.0f, 1.0f, 0.15f, "%.2f")) look_chg = true;
+            if (ue_slider("sky_str", "天光立体反差 (室内自动衰减)", &look.skylight_strength, 0.0f, 2.0f, 0.65f, "%.2f")) look_chg = true;
+            if (ue_slider("shd_con", "暗部微对比度", &look.shadow_contrast, 0.0f, 1.0f, 0.35f, "%.2f")) look_chg = true;
         }
-        if (ue_toggle("pt_pbr_on", "动态点光源 PBR (Top-8)", &look.point_light_pbr_enable)) look_chg = true;
+        if (ue_toggle("pt_pbr_on", "动态点光源 GGX 高光 (Top-8)", &look.point_light_pbr_enable)) look_chg = true;
         if (look.point_light_pbr_enable) {
-            if (ue_slider("pt_pbr_str", "点光源 PBR 强度", &look.point_light_pbr_strength, 0.0f, 2.5f, 0.85f, "%.2f")) look_chg = true;
+            if (ue_slider("pt_pbr_str", "点光源高光强度", &look.point_light_pbr_strength, 0.0f, 2.5f, 0.85f, "%.2f")) look_chg = true;
         }
         if (ue_toggle("moon_on", "野外夜间月光 (火把优先)", &look.moon_enable)) look_chg = true;
         if (look.moon_enable) {
@@ -941,22 +942,11 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg, float s, float alph
     }
     ue_card_end();
 
-    // Card 6: Skylighting & Atmospheric Scattering (including height fog moved from World Detail)
+    // Card 6: Retired Gen-1 Skylighting & Atmospheric Scattering (R1/R2 merged into Sky IBL + M4)
     grid.next();
-    if (ue_card_begin("##c_atmo", "Skylighting & 大气散射", "天光立体反差、空气透视与高度雾", nullptr, nullptr, alpha)) {
-        if (ue_toggle("sky_on", "Skylighting 反差", &look.skylight_enable)) look_chg = true;
-        if (look.skylight_enable) {
-            if (ue_slider("sky_str", "天光立体反差强度", &look.skylight_strength, 0.0f, 2.0f, 0.65f, "%.2f")) look_chg = true;
-            if (ue_slider("shd_con", "暗部微对比度", &look.shadow_contrast, 0.0f, 1.0f, 0.35f, "%.2f")) look_chg = true;
-        }
-        if (ue_toggle("atmo_on", "大气散射与高度雾", &look.atmo_enable)) look_chg = true;
-        if (look.atmo_enable) {
-            if (ue_slider("atmo_str", "散射混合强度", &look.atmo_strength, 0.0f, 1.5f, 0.45f, "%.2f")) look_chg = true;
-            if (ue_slider("atmo_den", "空气雾浓度", &look.atmo_density, 0.05f, 3.0f, 0.65f, "%.2f")) look_chg = true;
-            if (ue_slider("atmo_start", "起雾起始距离", &look.atmo_start_dist, 10.0f, 200.0f, 55.0f, "%.0f m")) look_chg = true;
-            if (ue_slider("atmo_halo", "太阳 Mie 光晕", &look.atmo_sun_halo, 0.0f, 2.5f, 0.75f, "%.2f")) look_chg = true;
-            if (ue_slider("atmo_hfog", "世界高度雾增益", &look.atmo_height_fog, 0.0f, 2.00f, 0.55f, "%.2f")) look_chg = true;
-        }
+    if (ue_card_begin("##c_atmo", "旧版 Skylighting & 大气散射 (R1/R2 已合并退役)", "Skylighting 已并入 Sky IBL；远景雾已由 Gen-2 M4 空气透视单源接管", nullptr, nullptr, alpha)) {
+        ImGui::TextDisabled("天光立体反差与暗部微对比度已移至本页「Sky IBL」卡片；");
+        ImGui::TextDisabled("远景空气透视与雨天湿润请使用「诊断与实验 → Gen-2 M4 世界氛围层」。");
     }
     ue_card_end();
 
@@ -1347,7 +1337,7 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
             apply_m1_default_rules(mat);
             mat_chg = true;
             g2lt.enabled = true;
-            g2lt.pt_diffuse_scale = 0.15f;
+            g2lt.pt_diffuse_scale = 0.0f;
             g2lt.pt_spec_scale = 1.20f;
             g2lt.native_light_dedup_strength = 0.65f;
             g2lt.night_ambient_floor = 0.25f;
@@ -1472,7 +1462,7 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
         if (ue_toggle("g2lt_en", "启用 M2 统一光照去重", &g2lt.enabled)) g2lt_chg = true;
         if (ImGui::Button("加载 M2 夜景推荐值")) {
             g2lt.enabled = true;
-            g2lt.pt_diffuse_scale = 0.15f;
+            g2lt.pt_diffuse_scale = 0.0f;
             g2lt.pt_spec_scale = 1.20f;
             g2lt.native_light_dedup_strength = 0.65f;
             g2lt.night_ambient_floor = 0.22f;
@@ -1484,7 +1474,7 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
             g2lt = PbrGen2LightingLive{};
             g2lt_chg = true;
         }
-        if (ue_slider("g2lt_ptd", "点光源漫反射倍率 (防双重叠加)", &g2lt.pt_diffuse_scale, 0.0f, 2.0f, 1.0f, "%.2f")) g2lt_chg = true;
+        ImGui::TextDisabled("R2 已退役点光源漫反射重复叠加（漫反射由原版延迟管线唯一负责，PBR 仅保留纯 GGX 高光）");
         if (ue_slider("g2lt_pts", "点光源 GGX 高光倍率", &g2lt.pt_spec_scale, 0.0f, 2.0f, 1.0f, "%.2f")) g2lt_chg = true;
         if (ue_slider("g2lt_ded", "原生光照去重抑制", &g2lt.native_light_dedup_strength, 0.0f, 1.0f, 0.0f, "%.2f")) g2lt_chg = true;
         if (ue_slider("g2lt_nfl", "夜景暗部层次加深", &g2lt.night_ambient_floor, 0.0f, 0.50f, 0.0f, "%.2f")) g2lt_chg = true;

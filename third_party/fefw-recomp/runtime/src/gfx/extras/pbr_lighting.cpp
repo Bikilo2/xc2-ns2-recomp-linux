@@ -1988,8 +1988,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg2[3] = std::clamp(cfg.ssr_strength, 0.0f, 2.0f);
     ubo.cfg3[0] = cfg.ibl_enable ? 1.0f : 0.0f;
     ubo.cfg3[1] = std::clamp(cfg.ibl_strength, 0.0f, 2.5f);
-    ubo.cfg3[2] = std::clamp(cfg.wetness, 0.0f, 1.0f);
-    ubo.cfg3[3] = cfg.skylight_enable ? 1.0f : 0.0f;
+    ubo.cfg3[2] = 0.0f;  // R1 retired Gen-1 permanent wetness (owned by M4)
+    ubo.cfg3[3] = 0.0f;  // R2 merged Skylighting into unified Sky IBL (cfg3[0])
     ubo.cfg4[0] = std::clamp(cfg.skylight_strength, 0.0f, 2.0f);
     ubo.cfg4[1] = std::clamp(cfg.shadow_contrast, 0.0f, 1.0f);
     ubo.cfg4[2] = cfg.atmo_enable ? 1.0f : 0.0f;
