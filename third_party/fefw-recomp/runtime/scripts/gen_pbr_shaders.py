@@ -2378,7 +2378,7 @@ void main() {
             vec3 pure_iris = albedo_lin / max(max(albedo_lin.r, max(albedo_lin.g, albedo_lin.b)), 0.05);
             vec3 jewel_col = mix(albedo_lin, albedo_lin * (0.65 + 0.95 * pure_iris), m3_eye_boost ? 0.85 : 0.0);
             float iris_trans = mix(caustic_w, max(caustic_w * 0.75, crescent_grad * 1.45), m3_eye_boost ? 0.85 : 0.0);
-            vec3 iris_caustic = jewel_col * mix(vec3(1.0), eye_kcol, 0.55) * iris_trans * iris_mask * (1.0 - pupil_w) * (1.0 - baked_dot) * (m3_eye_boost ? 1.45 : 0.92) * eye_light_floor;
+            vec3 iris_caustic = jewel_col * mix(vec3(1.0), eye_kcol, 0.55) * iris_trans * iris_mask * (1.0 - pupil_w) * (1.0 - baked_dot) * (m3_eye_boost ? 1.15 : 0.92) * eye_light_floor;
 
             // 1) Cornea environment (Model B: engine ambient + local GI + luma-clamped sky probe Fresnel; SSR is 0 on convex front eyes)
             vec3 R_eye = reflect(-V_ray_ws, N_ws);
@@ -2442,14 +2442,17 @@ void main() {
                 : mix(0.18, 0.32, max(day_b, smoothstep(0.08, 0.35, raw_scene_luma)));
             vec3 over = max(eye_add - vec3(knee), vec3(0.0));
             eye_add = min(eye_add, vec3(knee)) + over / (vec3(1.0) + over / max(head, 0.05));
-            // Preserve crisp eye brilliance even in night / forest shade (prevents the 8% night-crush seen in shot_0029)
+            // Preserve crisp eye brilliance even in night / forest shade, while attenuating additive boost under bright torches/sun
+            float cur_eye_l = dot(max(out_rgb, vec3(0.0)), luma_w);
             float eye_light = m3_eye_boost
-                ? mix(0.55, 1.0, max(day_b, smoothstep(0.02, 0.16, dot(max(out_rgb, vec3(0.0)), luma_w))))
-                : mix(0.10, 1.0, max(day_b, smoothstep(0.0, 0.18, dot(max(out_rgb, vec3(0.0)), luma_w))));
-            out_rgb += eye_add * eye_str * eye_light;
+                ? mix(0.55, 1.0, max(day_b, smoothstep(0.02, 0.16, cur_eye_l)))
+                : mix(0.10, 1.0, max(day_b, smoothstep(0.0, 0.18, cur_eye_l)));
+            float eye_hi_atten = mix(1.0, 0.18, smoothstep(0.35, 0.95, cur_eye_l));
+            out_rgb += eye_add * eye_str * eye_light * eye_hi_atten;
             // HDR10 wet-glass sparkle on baked iris catchlight white dot (feeds 5-Mip Karis Soft Bloom cleanly)
             if (m3_eye_boost && baked_dot > 0.05) {
-                out_rgb += vec3(0.95, 0.98, 1.05) * baked_dot * dist_fade * clamp(eye_str, 0.0, 1.2) * mix(0.65, 1.0, day_b);
+                float dot_hi_atten = mix(1.0, 0.45, smoothstep(0.55, 1.20, cur_eye_l));
+                out_rgb += vec3(0.95, 0.98, 1.05) * baked_dot * dist_fade * clamp(eye_str, 0.0, 1.2) * mix(0.65, 1.0, day_b) * dot_hi_atten;
             }
         }
 
@@ -2545,6 +2548,8 @@ void main() {
             }
 
             // (a1) Facial / Skin Shadow Softening + XC3 2-Light Cool Shadow Fill + Skin Bloom + Velvet Peach-Fuzz
+            float cur_skin_l = dot(max(out_rgb, vec3(0.0)), luma_w);
+            float skin_hi_atten = mix(1.0, 0.12, smoothstep(0.45, 1.05, cur_skin_l));
             if (m3_skin > 0.05 && m3_eye < 0.5 && m3_face_soft > 0.005) {
                 float sh_band = (1.0 - smoothstep(0.08, 0.68, est_lit)) * smoothstep(0.01, 0.06, est_lit);
                 vec3 warm_lift = mix(vec3(1.0), vec3(1.22, 1.11, 1.06), clamp(sh_band * m3_face_soft * m3_skin * 0.62, 0.0, 0.62));
@@ -2553,12 +2558,12 @@ void main() {
                 vec3 k_dir2 = normalize(vec3(-k_dir.x, 0.48, -k_dir.z));
                 float fill2 = smoothstep(-0.10, 0.65, dot(N_face, k_dir2)) * m3_back;
                 vec3 fill2_col = mix(cool_hue, mix(hor, zen, 0.35), 0.45) * albedo_lin;
-                out_rgb += fill2_col * fill2 * 0.14 * m3_face_soft * m3_skin * max(m3_energy, 0.30);
-                // XC3 Skin Bloom: gentle sunlit porcelain diffusion on key-lit skin
+                out_rgb += fill2_col * fill2 * 0.14 * m3_face_soft * m3_skin * max(m3_energy, 0.30) * skin_hi_atten;
+                // XC3 Skin Bloom: gentle sunlit porcelain diffusion on key-lit skin (attenuated under bright torches/sun)
                 vec3 skin_bloom_col = albedo_lin * mix(vec3(1.05, 0.94, 0.89), k_col, 0.42);
-                out_rgb += skin_bloom_col * m3_lit * 0.13 * m3_face_soft * m3_skin * m3_energy;
+                out_rgb += skin_bloom_col * m3_lit * 0.13 * m3_face_soft * m3_skin * m3_energy * skin_hi_atten;
                 float peach_fuzz = pow(1.0 - clamp(NdotV, 0.0, 1.0), 4.0);
-                out_rgb += albedo_lin * vec3(1.08, 0.94, 0.88) * peach_fuzz * 0.08 * m3_face_soft * m3_skin * m3_energy * mix(0.45, 1.0, k_vis);
+                out_rgb += albedo_lin * vec3(1.08, 0.94, 0.88) * peach_fuzz * 0.08 * m3_face_soft * m3_skin * m3_energy * mix(0.45, 1.0, k_vis) * skin_hi_atten;
             }
 
             // (a) Directional anime shadow ramp + skin shadow cleanliness + cloth shadow saturation
@@ -2579,11 +2584,11 @@ void main() {
                 out_rgb *= mix(1.0, cs, clamp(cs_w * 0.65, 0.0, 0.65));
             }
 
-            // (c) Skin terminator SSS (warm translucent scattering strictly gated to skin)
+            // (c) Skin terminator SSS (warm translucent scattering strictly gated to skin, attenuated on already-bright skin)
             if (m3_skin > 0.01 && m3_skin_sss > 0.001) {
                 float term_band = exp(-pow((m3_nl - 0.04) / 0.24, 2.0));
                 vec3 sss_col = albedo_lin * vec3(1.0, 0.36, 0.18) * mix(vec3(1.0), k_col, 0.45);
-                out_rgb += sss_col * term_band * m3_skin * m3_skin_sss * 0.30 * m3_energy * mix(0.35, 1.0, k_vis);
+                out_rgb += sss_col * term_band * m3_skin * m3_skin_sss * 0.30 * m3_energy * mix(0.35, 1.0, k_vis) * skin_hi_atten;
             }
 
             // (d) UV-Locked Anisotropic Strand Kajiya-Kay + Backlit Hair Translucency (horizontal SNN omitted per handover 205 §798)
