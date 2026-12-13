@@ -1010,6 +1010,7 @@ void apply_m1_default_rules(PbrGen2MaterialLive& mat) {
 
 void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, bool& mat_chg,
                     PbrGen2LightingLive& g2lt, bool& g2lt_chg,
+                    PbrGen2CharacterLive& g2ch, bool& g2ch_chg,
                     const PbrDiagSnapshot& diag, const PbrLookDevLive& look, float s, float alpha) {
     static constexpr const char* kDbgItems[] = {
         "0  最终合成 (Final)",
@@ -1038,6 +1039,66 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
 
     CardGrid grid;
     grid.begin(s);
+
+    // ---- Gen-2 M0/M1/M2/M3 Cards (pinned to top for rapid iteration) ----
+    // Card A: Gen-2 M3 Stylized Character Sub-Material (transient)
+    grid.next();
+    if (ue_card_begin("##c_gen2_ch", "Gen-2 角色二次元子材质 (M3 内存态)", "5 色遮罩: 桃=皮肤 蓝=发丝 绿=布料 金=金属 白=眼", &g2ch.enabled, &g2ch_chg, alpha)) {
+        if (ue_toggle("g2ch_en", "启用 M3 角色子材质渲染", &g2ch.enabled)) g2ch_chg = true;
+        if (ue_toggle("g2ch_mask", "显示角色 5 色子材质诊断遮罩", &g2ch.show_submat_mask)) g2ch_chg = true;
+        if (ImGui::Button("加载 M3 推荐基线")) {
+            const bool prev_m = g2ch.show_submat_mask;
+            g2ch = PbrGen2CharacterLive{};
+            g2ch.enabled = true;
+            g2ch.show_submat_mask = prev_m;
+            g2ch_chg = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("重置 M3")) {
+            g2ch = PbrGen2CharacterLive{};
+            g2ch_chg = true;
+        }
+        ImGui::Separator();
+        if (ue_slider("g2ch_sss", "皮肤明暗交界透光 (SSS)", &g2ch.skin_sss_strength, 0.0f, 1.5f, 0.45f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_slift", "皮肤暗部清透保护", &g2ch.skin_shadow_lift, 0.0f, 1.0f, 0.20f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_hsp", "发丝高光强度 (全角色)", &g2ch.hair_spec_strength, 0.0f, 1.5f, 0.55f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_hstb", "发丝高光时域/角度稳定", &g2ch.hair_stability, 0.0f, 1.0f, 0.70f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_csh", "布料边缘柔光 (Velvet)", &g2ch.cloth_sheen_strength, 0.0f, 1.5f, 0.35f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_csat", "布料暗部色彩饱和", &g2ch.cloth_shadow_sat, 0.80f, 1.50f, 1.12f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_arm", "金属饰品/盔甲高光倍率", &g2ch.armor_spec_boost, 0.50f, 2.50f, 1.25f, "%.2f")) g2ch_chg = true;
+        ImGui::Separator();
+        if (ue_slider("g2ch_rmp", "角色暗部渐变强度", &g2ch.shadow_ramp_strength, 0.0f, 1.2f, 0.40f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_rim", "方向性深度边缘光强度", &g2ch.rim_strength, 0.0f, 1.5f, 0.45f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_rimw", "边缘光宽度 (px)", &g2ch.rim_width, 0.50f, 2.00f, 0.90f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_cs", "角色接触阴影加深", &g2ch.contact_shadow_boost, 0.0f, 1.0f, 0.35f, "%.2f")) g2ch_chg = true;
+    }
+    ue_card_end();
+
+    // Card B: Gen-2 M2 Unified Lighting & Night Deduplication (transient)
+    grid.next();
+    if (ue_card_begin("##c_gen2_lt", "Gen-2 统一光照与夜景去重 (M2 内存态)", "治理原生灯与 PBR 后期灯双重叠加；关闭时逐位等价 Gen-1", &g2lt.enabled, &g2lt_chg, alpha)) {
+        if (ue_toggle("g2lt_en", "启用 M2 统一光照去重", &g2lt.enabled)) g2lt_chg = true;
+        if (ImGui::Button("加载 M2 夜景推荐值")) {
+            g2lt.enabled = true;
+            g2lt.pt_diffuse_scale = 0.15f;
+            g2lt.pt_spec_scale = 1.20f;
+            g2lt.native_light_dedup_strength = 0.65f;
+            g2lt.night_ambient_floor = 0.22f;
+            g2lt.indoor_outdoor_blend = -1.0f;
+            g2lt_chg = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("重置 M2")) {
+            g2lt = PbrGen2LightingLive{};
+            g2lt_chg = true;
+        }
+        if (ue_slider("g2lt_ptd", "点光源漫反射倍率 (防双重叠加)", &g2lt.pt_diffuse_scale, 0.0f, 2.0f, 1.0f, "%.2f")) g2lt_chg = true;
+        if (ue_slider("g2lt_pts", "点光源 GGX 高光倍率", &g2lt.pt_spec_scale, 0.0f, 2.0f, 1.0f, "%.2f")) g2lt_chg = true;
+        if (ue_slider("g2lt_ded", "原生光照去重抑制", &g2lt.native_light_dedup_strength, 0.0f, 1.0f, 0.0f, "%.2f")) g2lt_chg = true;
+        if (ue_slider("g2lt_nfl", "夜景暗部层次加深", &g2lt.night_ambient_floor, 0.0f, 0.50f, 0.0f, "%.2f")) g2lt_chg = true;
+        if (ue_slider("g2lt_ind", "室内外过渡 (-1=自动, 0=室外, 1=室内)", &g2lt.indoor_outdoor_blend, -1.0f, 1.0f, -1.0f, "%.2f")) g2lt_chg = true;
+    }
+    ue_card_end();
 
     // Card 1: Debug View & 20-Layer Diag Pack
     grid.next();
@@ -1253,32 +1314,6 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
     }
     ue_card_end();
 
-    // Card 6: Gen-2 M2 Unified Lighting & Night Deduplication (transient)
-    grid.next();
-    if (ue_card_begin("##c_gen2_lt", "Gen-2 统一光照与夜景去重 (M2 内存态)", "治理原生灯与 PBR 后期灯双重叠加；关闭时逐位等价 Gen-1", &g2lt.enabled, &g2lt_chg, alpha)) {
-        if (ue_toggle("g2lt_en", "启用 M2 统一光照去重", &g2lt.enabled)) g2lt_chg = true;
-        if (ImGui::Button("加载 M2 夜景推荐值")) {
-            g2lt.enabled = true;
-            g2lt.pt_diffuse_scale = 0.15f;
-            g2lt.pt_spec_scale = 1.20f;
-            g2lt.native_light_dedup_strength = 0.65f;
-            g2lt.night_ambient_floor = 0.22f;
-            g2lt.indoor_outdoor_blend = -1.0f;
-            g2lt_chg = true;
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("重置 M2")) {
-            g2lt = PbrGen2LightingLive{};
-            g2lt_chg = true;
-        }
-        if (ue_slider("g2lt_ptd", "点光源漫反射倍率 (防双重叠加)", &g2lt.pt_diffuse_scale, 0.0f, 2.0f, 1.0f, "%.2f")) g2lt_chg = true;
-        if (ue_slider("g2lt_pts", "点光源 GGX 高光倍率", &g2lt.pt_spec_scale, 0.0f, 2.0f, 1.0f, "%.2f")) g2lt_chg = true;
-        if (ue_slider("g2lt_ded", "原生光照去重抑制", &g2lt.native_light_dedup_strength, 0.0f, 1.0f, 0.0f, "%.2f")) g2lt_chg = true;
-        if (ue_slider("g2lt_nfl", "夜景暗部层次加深", &g2lt.night_ambient_floor, 0.0f, 0.50f, 0.0f, "%.2f")) g2lt_chg = true;
-        if (ue_slider("g2lt_ind", "室内外过渡 (-1=自动, 0=室外, 1=室内)", &g2lt.indoor_outdoor_blend, -1.0f, 1.0f, -1.0f, "%.2f")) g2lt_chg = true;
-    }
-    ue_card_end();
-
     grid.end();
 }
 
@@ -1327,7 +1362,7 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
     const float s = ui_scale();
     const float W = static_cast<float>(std::max(1u, viewport_w));
     const float H = static_cast<float>(std::max(1u, viewport_h));
-    const float win_w = std::clamp(W * 0.24f, 380.0f * s, 460.0f * s);
+    const float win_w = std::clamp(W * 0.28f, 440.0f * s, 540.0f * s);
     const float win_h = std::min(H - 48.0f * s, 840.0f * s);
 
     ImGui::SetNextWindowPos(ImVec2(W - win_w - 16.0f * s, 24.0f * s), ImGuiCond_FirstUseEver);
@@ -1361,12 +1396,14 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
         PbrDebugLive dbg = pbr_debug_live();
         PbrGen2MaterialLive mat = pbr_gen2_material_live();
         PbrGen2LightingLive g2lt = pbr_gen2_lighting_live();
+        PbrGen2CharacterLive g2ch = pbr_gen2_character_live();
         const PbrDiagSnapshot diag = pbr_diag_snapshot();
         bool look_chg = false;
         bool world_chg = false;
         bool dbg_chg = false;
         bool mat_chg = false;
         bool g2lt_chg = false;
+        bool g2ch_chg = false;
 
         // Compact top bar line 1: runtime status + panel alpha
         const char* cam_name = diag.cam_source == 2 ? "GfInfo" : diag.cam_source == 1 ? "UBO" : "Fallback";
@@ -1428,7 +1465,7 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                 tab_body("##pane_wd", [&] { draw_tab_world(world, world_chg, s, ps.bg_alpha); });
             }
             if (ImGui::BeginTabItem("诊断与实验")) {
-                tab_body("##pane_db", [&] { draw_tab_debug(dbg, dbg_chg, mat, mat_chg, g2lt, g2lt_chg, diag, look, s, ps.bg_alpha); });
+                tab_body("##pane_db", [&] { draw_tab_debug(dbg, dbg_chg, mat, mat_chg, g2lt, g2lt_chg, g2ch, g2ch_chg, diag, look, s, ps.bg_alpha); });
             }
             ImGui::EndTabBar();
         }
@@ -1441,6 +1478,7 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
         if (dbg_chg) set_pbr_debug_live(clamped_debug(dbg));
         if (mat_chg) set_pbr_gen2_material_live(mat);
         if (g2lt_chg) set_pbr_gen2_lighting_live(g2lt);
+        if (g2ch_chg) set_pbr_gen2_character_live(g2ch);
     }
     ImGui::End();
 

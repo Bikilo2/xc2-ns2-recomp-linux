@@ -262,8 +262,13 @@ struct CompUbo {
     float gen2_rule_ext[8][4];
     float gen2_light_cfg0[4];
     float gen2_light_cfg1[4];
+    // ---- Gen-2 M3 Stylized Character Sub-Material & Shading ----
+    float gen2_char_cfg0[4];
+    float gen2_char_cfg1[4];
+    float gen2_char_cfg2[4];
+    float gen2_char_cfg3[4];
 };
-static_assert(sizeof(CompUbo) == 1472);
+static_assert(sizeof(CompUbo) == 1536);
 
 // ---- Vulkan resource management ----------------------------------------------------------------------------------------------------
 struct TrackedTex {
@@ -1853,6 +1858,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     const PbrDebugLive dbg = pbr_debug_live();
     const PbrGen2MaterialLive mat_live = pbr_gen2_material_live();
     const PbrGen2LightingLive light_live = pbr_gen2_lighting_live();
+    const PbrGen2CharacterLive char_live = pbr_gen2_character_live();
     if (!cfg.enabled) return VK_NULL_HANDLE;
 
     // Debug observation only: copy the Etc target back now and then so the flags byte can be counted for real.
@@ -2091,6 +2097,22 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.gen2_light_cfg1[1] = std::clamp(light_live.indoor_outdoor_blend, -1.0f, 1.0f);
     ubo.gen2_light_cfg1[2] = 0.0f;
     ubo.gen2_light_cfg1[3] = 0.0f;
+    ubo.gen2_char_cfg0[0] = char_live.enabled ? 1.0f : 0.0f;
+    ubo.gen2_char_cfg0[1] = char_live.show_submat_mask ? 1.0f : 0.0f;
+    ubo.gen2_char_cfg0[2] = std::clamp(char_live.skin_sss_strength, 0.0f, 1.5f);
+    ubo.gen2_char_cfg0[3] = std::clamp(char_live.skin_shadow_lift, 0.0f, 1.0f);
+    ubo.gen2_char_cfg1[0] = std::clamp(char_live.hair_spec_strength, 0.0f, 1.5f);
+    ubo.gen2_char_cfg1[1] = std::clamp(char_live.hair_stability, 0.0f, 1.0f);
+    ubo.gen2_char_cfg1[2] = std::clamp(char_live.cloth_sheen_strength, 0.0f, 1.5f);
+    ubo.gen2_char_cfg1[3] = std::clamp(char_live.cloth_shadow_sat, 0.8f, 1.5f);
+    ubo.gen2_char_cfg2[0] = std::clamp(char_live.armor_spec_boost, 0.5f, 2.5f);
+    ubo.gen2_char_cfg2[1] = std::clamp(char_live.shadow_ramp_strength, 0.0f, 1.2f);
+    ubo.gen2_char_cfg2[2] = std::clamp(char_live.rim_strength, 0.0f, 1.5f);
+    ubo.gen2_char_cfg2[3] = std::clamp(char_live.rim_width, 0.5f, 2.0f);
+    ubo.gen2_char_cfg3[0] = std::clamp(char_live.contact_shadow_boost, 0.0f, 1.0f);
+    ubo.gen2_char_cfg3[1] = 0.0f;
+    ubo.gen2_char_cfg3[2] = 0.0f;
+    ubo.gen2_char_cfg3[3] = 0.0f;
 
     const uint32_t cslot = s.p_comp.next;
     s.p_comp.next = (s.p_comp.next + 1) % PipeObj::kRing;

@@ -671,6 +671,11 @@ COMP_UBO_BODY = r"""    vec4 dims;             // x: w, y: h, z: 1/w, w: 1/h
     vec4 gen2_rule_ext[8];     // x: metal_bias, y: spec_scale, z: 0, w: 0
     vec4 gen2_light_cfg0;      // x: enabled, y: pt_diffuse_scale, z: pt_spec_scale, w: native_light_dedup
     vec4 gen2_light_cfg1;      // x: night_ambient_floor, y: indoor_outdoor_blend, z: 0, w: 0
+    // ---- Gen-2 M3 Stylized Character Sub-Material & Shading ----
+    vec4 gen2_char_cfg0;       // x: enabled, y: show_submat_mask, z: skin_sss_strength, w: skin_shadow_lift
+    vec4 gen2_char_cfg1;       // x: hair_spec_strength, y: hair_stability, z: cloth_sheen_strength, w: cloth_shadow_sat
+    vec4 gen2_char_cfg2;       // x: armor_spec_boost, y: shadow_ramp_strength, z: rim_strength, w: rim_width
+    vec4 gen2_char_cfg3;       // x: contact_shadow_boost, y: 0, z: 0, w: 0
 """
 
 GEN2_MATERIAL_GLSL = r"""
@@ -2491,6 +2496,124 @@ void main() {
                             * mix(0.25, 1.0, k_vis) * mix(0.25, 1.0, ao) * hair_energy * h_fade;
             out_rgb += hair_spec;
         }
+
+        // 4.5f) Gen-2 M3 Stylized Character Sub-Material Pass (decoupled from relink_mode; off = bit-identical to M2)
+        if (ubo.gen2_char_cfg0.x > 0.5) {
+            float m3_eye = (toon_row == 1u && metalness < 0.15 && center_z < 8.0 && raw_albedo_luma > 0.015) ? 1.0 : 0.0;
+            float m3_hair = (((flags & 0x40u) != 0u || toon_row == 6u || toon_row == 123u || toon_row == 4u) && metalness < 0.30 && m3_eye < 0.5) ? 1.0 : 0.0;
+            // High-roughness fabric (e.g. Nia dress r0=0.902, m0=0.443) is cloth, not shiny metal armor.
+            float m3_metal = (m3_eye < 0.5 && m3_hair < 0.5) ? char_metal * (1.0 - smoothstep(0.76, 0.86, roughness)) : 0.0;
+            float m3_skin_row = ((toon_row == 2u || toon_row == 5u) && metalness < 0.05 && roughness > 0.85) ? 1.0 : 0.0;
+            float m3_skin = (m3_eye < 0.5 && m3_hair < 0.5) ? max(char_skin, m3_skin_row) * (1.0 - m3_metal) : 0.0;
+            float m3_cloth = clamp(1.0 - m3_eye - m3_hair - m3_metal - m3_skin, 0.0, 1.0);
+
+            float m3_skin_sss = clamp(ubo.gen2_char_cfg0.z, 0.0, 1.5);
+            float m3_skin_lift = clamp(ubo.gen2_char_cfg0.w, 0.0, 1.0);
+            float m3_hair_str = clamp(ubo.gen2_char_cfg1.x, 0.0, 1.5);
+            float m3_hair_stab = clamp(ubo.gen2_char_cfg1.y, 0.0, 1.0);
+            float m3_cloth_sheen = clamp(ubo.gen2_char_cfg1.z, 0.0, 1.5);
+            float m3_cloth_sat = clamp(ubo.gen2_char_cfg1.w, 0.8, 1.5);
+            float m3_armor_boost = clamp(ubo.gen2_char_cfg2.x, 0.5, 2.5);
+            float m3_ramp_str = clamp(ubo.gen2_char_cfg2.y, 0.0, 1.2);
+            float m3_rim_str = clamp(ubo.gen2_char_cfg2.z, 0.0, 1.5);
+            float m3_rim_w = clamp(ubo.gen2_char_cfg2.w, 0.5, 2.0);
+            float m3_cs_boost = clamp(ubo.gen2_char_cfg3.x, 0.0, 1.0);
+
+            float m3_nl = dot(N_ws, k_dir);
+            float m3_lit = smoothstep(-0.18, 0.38, m3_nl) * k_vis;
+            float m3_back = 1.0 - m3_lit;
+            float m3_energy = max(max(sun_w, pt_w_char * 0.85), 0.22);
+
+            // (a) Directional anime shadow ramp + skin shadow cleanliness + cloth shadow saturation
+            if (m3_ramp_str > 0.001 && m3_eye < 0.5) {
+                float skin_prot = mix(1.0, 1.0 - 0.55 * m3_skin_lift, m3_skin);
+                float sh_mul = mix(1.0, 0.76, clamp(m3_back * 0.65 * m3_ramp_str * skin_prot, 0.0, 0.42));
+                vec3 sh_tint = mix(vec3(1.0), mix(cool_hue, vec3(0.84, 0.90, 1.06), 0.45), clamp(m3_back * 0.25 * m3_ramp_str * skin_prot, 0.0, 0.28));
+                out_rgb *= sh_mul * sh_tint;
+                if (m3_cloth > 0.01 && abs(m3_cloth_sat - 1.0) > 0.005) {
+                    float cl_l = dot(max(out_rgb, vec3(0.0)), luma_w);
+                    out_rgb = max(mix(vec3(cl_l), out_rgb, mix(1.0, m3_cloth_sat, m3_back * m3_cloth)), vec3(0.0));
+                }
+            }
+
+            // (b) Character contact shadow grounding (stronger on cloth/armor, gentle on skin/eyes)
+            if (m3_cs_boost > 0.001 && ubo.cfg1.z > 0.5 && m3_eye < 0.5) {
+                float cs_w = mix(1.0, 0.30, m3_skin) * m3_cs_boost;
+                out_rgb *= mix(1.0, cs, clamp(cs_w * 0.65, 0.0, 0.65));
+            }
+
+            // (c) Skin terminator SSS (warm translucent scattering strictly gated to skin)
+            if (m3_skin > 0.01 && m3_skin_sss > 0.001) {
+                float term_band = exp(-pow((m3_nl - 0.04) / 0.24, 2.0));
+                vec3 sss_col = albedo_lin * vec3(1.0, 0.36, 0.18) * mix(vec3(1.0), k_col, 0.45);
+                out_rgb += sss_col * term_band * m3_skin * m3_skin_sss * 0.30 * m3_energy * mix(0.35, 1.0, k_vis);
+            }
+
+            // (d) Stabilized hair highlight (covers all characters via flags&0x40 + Pyra/Mythra rows)
+            if (m3_hair > 0.01 && m3_hair_str > 0.001 && center_z < 22.0) {
+                vec3 N_h = normalize(mix(N_ws, normalize(N_ws * vec3(0.85, 1.0, 0.85) + vec3(0.0, 0.15, 0.0)), m3_hair_stab * 0.55));
+                vec3 T_raw = vec3(0.0, 1.0, 0.0) - N_h * N_h.y;
+                vec3 T_h = (dot(T_raw, T_raw) > 1e-4) ? normalize(T_raw) : normalize(vec3(1.0, 0.0, 0.0) - N_h * N_h.x);
+                vec3 H_h = normalize(k_dir + (-V_ray_ws));
+                vec3 T1 = normalize(T_h + N_h * 0.10);
+                vec3 T2 = normalize(T_h - N_h * 0.16);
+                float sin1 = sqrt(max(1.0 - pow(dot(T1, H_h), 2.0), 0.0));
+                float sin2 = sqrt(max(1.0 - pow(dot(T2, H_h), 2.0), 0.0));
+                float exp1 = mix(56.0, 24.0, m3_hair_stab);
+                float exp2 = mix(18.0, 10.0, m3_hair_stab);
+                float nl_g = smoothstep(-0.12, 0.42, dot(N_h, k_dir));
+                float sp1 = pow(sin1, exp1) * nl_g;
+                float sp2 = pow(sin2, exp2) * smoothstep(-0.18, 0.38, dot(N_h, k_dir));
+                float hf = 1.0 - smoothstep(14.0, 22.0, center_z);
+                vec3 h_col1 = mix(albedo_lin * 1.15, vec3(1.0), 0.30) * mix(vec3(1.0), k_col, 0.50);
+                vec3 h_add = (h_col1 * sp1 * 0.16 + albedo_lin * k_col * sp2 * 0.14) * m3_hair * m3_hair_str * m3_energy * mix(0.30, 1.0, k_vis) * mix(0.30, 1.0, ao) * hf;
+                out_rgb += min(h_add, vec3(0.55));
+            }
+
+            // (e) Cloth soft grazing Fresnel sheen
+            if (m3_cloth > 0.01 && m3_cloth_sheen > 0.001) {
+                float sheen_f = pow(1.0 - clamp(NdotV, 0.0, 1.0), 3.2);
+                vec3 sheen_col = mix(albedo_lin, vec3(1.0), 0.22) * mix(hor, k_col, 0.55);
+                out_rgb += sheen_col * sheen_f * m3_cloth * m3_cloth_sheen * 0.24 * m3_energy * mix(0.35, 1.0, k_vis);
+            }
+
+            // (f) Armor / Metal character accessory specular boost
+            if (m3_metal > 0.01 && abs(m3_armor_boost - 1.0) > 0.005) {
+                vec3 H_m = normalize(k_dir + (-V_ray_ws));
+                float ndh = max(dot(N_ws, H_m), 0.0);
+                float m_glint = pow(ndh, mix(72.0, 14.0, eff_rough)) * (smooth_f * smooth_f);
+                vec3 m_add = F0 * k_col * m_glint * m3_metal * max(m3_armor_boost - 1.0, 0.0) * 0.45 * m3_energy * mix(0.30, 1.0, k_vis);
+                out_rgb += min(m_add, vec3(1.2));
+            }
+
+            // (g) Directional depth-gated anime rim light
+            if (m3_rim_str > 0.001 && m3_eye < 0.5) {
+                vec2 rdir = normalize(vec2(N_vs.x, -N_vs.y) + vec2(1e-4, 0.0));
+                float rscale = max(ubo.dims.y / 720.0, 1.0);
+                float roff = clamp(m3_rim_w * rscale * (4.0 / max(center_z, 1.5)), 1.0, m3_rim_w * rscale * 1.5);
+                vec2 ruv = clamp(uv + rdir * ubo.dims.zw * roff, vec2(0.0), vec2(1.0));
+                float sz = textureLod(u_lin_depth, ruv, 0.0).r;
+                float sil = smoothstep(0.06, 0.30, (sz - center_z) / max(center_z, 0.5));
+                float rmask = pow(1.0 - NdotV, 3.2) * 0.35 + sil * pow(1.0 - NdotV, 1.3) * 1.10;
+                float k_align = smoothstep(-0.25, 0.55, m3_nl);
+                vec3 rcol = mix(mix(hor, zen, 0.25) * 0.65, k_col * 0.90, clamp(m3_energy, 0.25, 1.0));
+                out_rgb += rcol * clamp(rmask, 0.0, 1.3) * mix(0.25, 1.0, k_align) * mix(0.30, 1.0, k_vis) * m3_rim_str * 0.45 * m3_energy;
+            }
+        }
+    }
+
+    // 4.5f-ext) Gen-2 M3 Character Metallic Accessories (mat_id == 3, e.g. flags=0x03 B=128 m0=1.000)
+    if (!is_clay && ubo.gen2_char_cfg0.x > 0.5 && mat_id == 3u && metalness > 0.45) {
+        float m3_ab = clamp(ubo.gen2_char_cfg2.x, 0.5, 2.5);
+        if (m3_ab > 1.005) {
+            float pt_w_acc = clamp(best_pt_score * 3.5, 0.0, 1.0) * (1.0 - smoothstep(0.05, 0.30, sun_w));
+            vec3 acc_kdir = normalize(mix(mix(vec3(0.15, 0.85, 0.50), best_pt_dir_ws, pt_w_acc), eng_sun_d, smoothstep(0.08, 0.30, sun_w)));
+            vec3 acc_kcol = mix(mix(max(ubo.engine_sun_col.rgb, vec3(0.35, 0.50, 0.78)), best_pt_col, pt_w_acc), vec3(1.0), smoothstep(0.08, 0.30, sun_w));
+            vec3 H_acc = normalize(acc_kdir + (-V_ray_ws));
+            float m_glint = pow(max(dot(N_ws, H_acc), 0.0), mix(72.0, 14.0, eff_rough)) * (smooth_f * smooth_f);
+            float acc_e = max(max(sun_w, pt_w_acc * 0.85), 0.22);
+            out_rgb += min(F0 * acc_kcol * m_glint * (m3_ab - 1.0) * 0.45 * acc_e, vec3(1.2));
+        }
     }
 
     // 4.6) World Detail Item 5b: Core Crystal / Ether Crystal Fresnel Micro-Refraction
@@ -2599,6 +2722,26 @@ void main() {
                                                  vec3(0.08, 0.42, 0.14);
             out_rgb = mix(max(out_rgb, vec3(0.0)), mask_col, 0.62);
         }
+    }
+
+    // M3 Character Sub-Material diagnostic mask (Peach=Skin, Blue=Hair, Green=Cloth, Gold=Metal, White=Eye)
+    // Pure linear-safe color shaded only by normal (no out_rgb bleed) so bright armor/skin never clips to white in HDR.
+    if (dbg == 0 && ubo.gen2_char_cfg0.y > 0.5 && (mat_id == 2u || (mat_id == 3u && metalness > 0.45))) {
+        uint tr_m = uint(getc.b * 256.0);
+        float is_acc_metal = (mat_id == 3u) ? 1.0 : 0.0;
+        float m3_eye = (is_acc_metal < 0.5 && tr_m == 1u && metalness < 0.15 && center_z < 8.0 && raw_albedo_luma > 0.015) ? 1.0 : 0.0;
+        float m3_hair = (is_acc_metal < 0.5 && ((flags & 0x40u) != 0u || tr_m == 6u || tr_m == 123u || tr_m == 4u) && metalness < 0.30 && m3_eye < 0.5) ? 1.0 : 0.0;
+        float m3_metal = (is_acc_metal > 0.5) ? 1.0 : ((m3_eye < 0.5 && m3_hair < 0.5) ? char_metal * (1.0 - smoothstep(0.76, 0.86, roughness)) : 0.0);
+        float m3_skin_row = (is_acc_metal < 0.5 && (tr_m == 2u || tr_m == 5u) && metalness < 0.05 && roughness > 0.85) ? 1.0 : 0.0;
+        float m3_skin = (is_acc_metal < 0.5 && m3_eye < 0.5 && m3_hair < 0.5) ? max(char_skin, m3_skin_row) * (1.0 - m3_metal) : 0.0;
+        float m3_cloth = clamp(1.0 - m3_eye - m3_hair - m3_metal - m3_skin, 0.0, 1.0);
+        vec3 cmask = vec3(0.95, 0.95, 0.95) * m3_eye
+                   + vec3(0.05, 0.30, 0.95) * m3_hair
+                   + vec3(0.95, 0.65, 0.03) * m3_metal
+                   + vec3(0.95, 0.28, 0.22) * m3_skin
+                   + vec3(0.05, 0.78, 0.22) * m3_cloth;
+        float shade = mix(0.06, 0.16, clamp(dot(N_ws, normalize(vec3(0.25, 0.85, 0.45))) * 0.5 + 0.5, 0.0, 1.0));
+        out_rgb = cmask * shade;
     }
 
     imageStore(u_out, p, vec4(max(out_rgb, vec3(0.0)), scene.a));

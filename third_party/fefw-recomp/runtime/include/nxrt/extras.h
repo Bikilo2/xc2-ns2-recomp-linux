@@ -363,6 +363,25 @@ struct PbrGen2LightingLive {
 PbrGen2LightingLive pbr_gen2_lighting_live();
 void set_pbr_gen2_lighting_live(const PbrGen2LightingLive& s);
 
+// M3 Stylized Character Sub-Material & Shading (decoupled from relink_mode; off = bit-identical to M2)
+struct PbrGen2CharacterLive {
+    bool enabled = false;
+    bool show_submat_mask = false;    // 5-color diagnostic mask on mat_id==2: Peach=Skin, Blue=Hair, Green=Cloth, Gold=Metal, White=Eye
+    float skin_sss_strength = 0.45f;      // 0..1.5
+    float skin_shadow_lift = 0.20f;       // 0..1.0
+    float hair_spec_strength = 0.55f;     // 0..1.5
+    float hair_stability = 0.70f;         // 0..1.0
+    float cloth_sheen_strength = 0.35f;   // 0..1.5
+    float cloth_shadow_sat = 1.12f;       // 0.8..1.5
+    float armor_spec_boost = 1.25f;       // 0.5..2.5
+    float shadow_ramp_strength = 0.40f;   // 0..1.2
+    float rim_strength = 0.45f;           // 0..1.5
+    float rim_width = 0.90f;              // 0.5..2.0
+    float contact_shadow_boost = 0.35f;   // 0..1.0
+};
+PbrGen2CharacterLive pbr_gen2_character_live();
+void set_pbr_gen2_character_live(const PbrGen2CharacterLive& s);
+
 struct PbrProbeResult {
     bool valid = false;
     bool pending = false;
