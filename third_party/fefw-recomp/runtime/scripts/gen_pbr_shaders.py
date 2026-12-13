@@ -675,7 +675,7 @@ COMP_UBO_BODY = r"""    vec4 dims;             // x: w, y: h, z: 1/w, w: 1/h
     vec4 gen2_char_cfg0;       // x: enabled, y: show_submat_mask, z: skin_sss_strength, w: skin_shadow_lift
     vec4 gen2_char_cfg1;       // x: hair_spec_strength, y: hair_stability, z: cloth_sheen_strength, w: cloth_shadow_sat
     vec4 gen2_char_cfg2;       // x: armor_spec_boost, y: shadow_ramp_strength, z: rim_strength, w: rim_width
-    vec4 gen2_char_cfg3;       // x: contact_shadow_boost, y: 0, z: 0, w: 0
+    vec4 gen2_char_cfg3;       // x: contact_shadow_boost, y: skin_ssss_radius, z: hair_aniso_strand, w: face_shadow_softness
     // ---- Gen-2 M4 World Atmosphere & Environmental Response ----
     vec4 gen2_world_cfg0;      // x: enabled, y: eff_wetness, z: rain_roughness_drop, w: rain_albedo_darken
     vec4 gen2_world_cfg1;      // x: rain_puddle_strength, y: aerial_strength, z: aerial_start_dist, w: aerial_height_falloff
@@ -2060,16 +2060,20 @@ void main() {
         float sat_ok = 1.0 - smoothstep(0.42, 0.65, gcol.r - gcol.b);
         char_skin = nonmetal * warm_rg * warm_gb * bright_r * sat_ok;
     }
+    uint char_toon_row_early = uint(getc.b * 256.0);
+    bool is_char_eye_early = (!is_clay && mat_id == 2u && char_toon_row_early == 1u && metalness < 0.15 && center_z < 10.0);
+    float eye_exempt = (is_char_eye_early && ubo.gen2_char_cfg0.x > 0.5) ? 1.0 : 0.0;
+
     float char_armor_spec = max(ubo.cfg9.y, 0.5);
     float char_cs_scale = (mat_id == 2u)
-        ? mix(mix(ubo.cfg9.x, char_scale * 0.35, char_skin), max(ubo.cfg9.x, 0.85), char_metal)
+        ? mix(mix(ubo.cfg9.x, char_scale * 0.35, char_skin), max(ubo.cfg9.x, 0.85), char_metal) * mix(1.0, 0.08, eye_exempt)
         : 1.0;
     float char_ao_scale = (mat_id == 2u)
         ? mix(mix(char_scale, char_scale * 0.45, char_skin),
-              max(char_scale, 0.85), char_metal)
+              max(char_scale, 0.85), char_metal) * mix(1.0, 0.12, eye_exempt)
         : 1.0;
     float char_sky_scale = (mat_id == 2u)
-        ? mix(mix(char_scale, char_scale * 0.65, char_skin), max(char_scale, 0.85), char_metal)
+        ? mix(mix(char_scale, char_scale * 0.65, char_skin), max(char_scale, 0.85), char_metal) * mix(1.0, 0.15, eye_exempt)
         : 1.0;
 
     float raw_scene_luma = dot(max(scene.rgb, vec3(0.0)), luma_w);
@@ -2122,7 +2126,7 @@ void main() {
         out_rgb = out_rgb * sky_mod * shadow_tint;
     }
     if (ubo.cfg3.x > 0.5 && ubo.cfg4.y > 0.001) {
-        float char_sc_w = (mat_id == 2u) ? mix(char_scale * 0.25 * (1.0 - 0.6 * char_skin), 0.70, char_metal) : 1.0;
+        float char_sc_w = (mat_id == 2u) ? mix(char_scale * 0.25 * (1.0 - 0.6 * char_skin), 0.70, char_metal) * (1.0 - eye_exempt) : 1.0;
         float sc = clamp(ubo.cfg4.y, 0.0, 1.0) * char_sc_w;
         float lum = max(dot(out_rgb, luma_w), 1e-4);
         float target_lum = pow(lum / 0.18, 1.0 + sc * 0.42) * 0.18;
@@ -2134,7 +2138,7 @@ void main() {
         vec3 gi_rgb = max(gi_sample.rgb, vec3(0.0));
         float luma = dot(gi_rgb, luma_w);
         vec3 gi_sat = max(mix(vec3(luma), gi_rgb, ubo.cfg2.y), vec3(0.0));
-        float gi_char = (mat_id == 2u) ? mix(0.20, 1.0, char_scale) : 1.0;
+        float gi_char = (mat_id == 2u) ? mix(0.20, 1.0, char_scale) * mix(1.0, 0.18, eye_exempt) : 1.0;
         out_rgb += gi_sat * albedo_wet * (1.0 - metalness * 0.85) * ubo.cfg2.x * gi_char;
     }
 
@@ -2298,12 +2302,18 @@ void main() {
         vec3 d_key_col = mix(vec3(1.0), clamp(sun_tint, vec3(0.75), vec3(1.35)), 0.75);
         vec3 n_key_dir = normalize(mix((ubo.cfg9.w > 0.001 && ubo.engine_sun_dir.y > 0.08) ? eng_sun_d : vec3(0.15, 0.85, 0.50), best_pt_dir_ws, pt_w_char));
         vec3 n_key_col = mix(max(ubo.engine_sun_col.rgb, vec3(0.35, 0.50, 0.78)), best_pt_col, pt_w_char);
-        vec3 k_dir = normalize(mix(n_key_dir, eng_sun_d, day_b));
+        vec3 k_dir_raw = normalize(mix(n_key_dir, eng_sun_d, day_b));
+        // XC3 CEDEC 2022: clamp character key-light elevation to +/-40 deg (|y| <= 0.6428) to prevent harsh overhead socket/nose shadows
+        vec3 k_dir = (ubo.gen2_char_cfg0.x > 0.5)
+            ? normalize(vec3(k_dir_raw.x, clamp(k_dir_raw.y, -0.6428, 0.6428), k_dir_raw.z))
+            : k_dir_raw;
         vec3 k_col = mix(n_key_col, d_key_col, day_b);
         float d_vis = have_sm ? (sun_vis * mix(1.0, cs, 0.35)) : mix(1.0, cs, 0.35);
         float n_vis = mix(mix(0.55, 1.0, cs), mix(0.30, 1.0, cs), pt_w_char);
         float k_vis = mix(n_vis, d_vis, day_b);
-        float eye_light_floor = max(max(sun_w, pt_w_char), 0.25);
+        float eye_light_floor = (ubo.gen2_char_cfg0.x > 0.5)
+            ? max(max(sun_w, pt_w_char), 0.58)
+            : max(max(sun_w, pt_w_char), 0.25);
 
         // 4.5a) Official XC2 toon gradient (mode 1 finished-rgb multiply; mode 2 already applied to albedo_lin above)
         if (ubo.toon_cfg.x > 0.5 && ubo.toon_cfg.x < 1.5) {
@@ -2314,100 +2324,133 @@ void main() {
             out_rgb *= mix(vec3(1.0), grad_lin, clamp(ubo.toon_cfg.y, 0.0, 1.0));
         }
 
-        // 4.5d) Multi-Layer Translucent Eye (Cornea IBL + Dual Catchlight + Iris Caustic). cfg8.x is the strength
-        // (0 = off); this is our analytic stand-in for XC3's layered eye stack (eye5 / eye2_subs2 / add_eye2 / eye_hi6).
-        float eye_str = clamp(ubo.cfg8.x, 0.0, 1.5);
+        // 4.5d) Eye Jewel 2.1 (AO/CS-exempt Sclera Clarity + maxRGB Pupil Lock + Lower-Iris Crescent + HDR10 Baked Sparkle)
+        bool m3_eye_boost = (ubo.gen2_char_cfg0.x > 0.5);
+        float eye_str = m3_eye_boost ? max(clamp(ubo.cfg8.x, 0.0, 1.5), 1.00) : clamp(ubo.cfg8.x, 0.0, 1.5);
         if (toon_row == 1u && metalness < 0.15 && center_z < 8.0 && raw_albedo_luma > 0.015 && eye_str > 0.001) {
-            float iris_sat = max(max(gcol.r, gcol.g), gcol.b) - min(min(gcol.r, gcol.g), gcol.b);
-            float iris_mask = smoothstep(0.10, 0.28, iris_sat);
+            float gcol_max = max(gcol.r, max(gcol.g, gcol.b));
             float gcol_min = min(gcol.r, min(gcol.g, gcol.b));
-            float sclera_w = smoothstep(0.60, 0.88, gcol_min) * (1.0 - iris_mask);
+            float iris_sat = gcol_max - gcol_min;
+            float iris_mask = smoothstep(0.08, 0.24, iris_sat);
+            float eye_alb_l = max(dot(albedo_lin, luma_w), 0.0);
+            // True black pupil is dark in ALL channels (maxRGB), preventing red/blue/amber irises from being misclassified as pupil
+            float pupil_w = m3_eye_boost
+                ? (1.0 - smoothstep(0.14, 0.30, gcol_max))
+                : (1.0 - smoothstep(0.014, 0.070, eye_alb_l));
 
-            vec3 eye_kcol = min(k_col, vec3(1.15));
-            vec3 eye_zen = min(zen, vec3(0.85));
+            // Separate baked iris white catchlight dot from broad sclera using 4 tiny neighbors
+            float baked_dot = 0.0;
+            if (m3_eye_boost && gcol_min > 0.70 && iris_mask < 0.35) {
+                vec2 dot_off = ubo.dims.zw * 2.5;
+                vec3 n0 = textureLod(u_gbuf_col, clamp(uv + vec2( dot_off.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).rgb;
+                vec3 n1 = textureLod(u_gbuf_col, clamp(uv + vec2(-dot_off.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).rgb;
+                vec3 n2 = textureLod(u_gbuf_col, clamp(uv + vec2(0.0,  dot_off.y), vec2(0.0), vec2(1.0)), 0.0).rgb;
+                vec3 n3 = textureLod(u_gbuf_col, clamp(uv + vec2(0.0, -dot_off.y), vec2(0.0), vec2(1.0)), 0.0).rgb;
+                float nb_sat = 0.25 * ((max(n0.r, max(n0.g, n0.b)) - min(n0.r, min(n0.g, n0.b)))
+                                     + (max(n1.r, max(n1.g, n1.b)) - min(n1.r, min(n1.g, n1.b)))
+                                     + (max(n2.r, max(n2.g, n2.b)) - min(n2.r, min(n2.g, n2.b)))
+                                     + (max(n3.r, max(n3.g, n3.b)) - min(n3.r, min(n3.g, n3.b))));
+                float nb_max = 0.25 * (max(n0.r, max(n0.g, n0.b)) + max(n1.r, max(n1.g, n1.b))
+                                     + max(n2.r, max(n2.g, n2.b)) + max(n3.r, max(n3.g, n3.b)));
+                float surrounded_by_iris = max(smoothstep(0.08, 0.22, nb_sat), 1.0 - smoothstep(0.45, 0.72, nb_max));
+                baked_dot = smoothstep(0.72, 0.88, gcol_min) * surrounded_by_iris;
+            }
+            float sclera_w = smoothstep(0.58, 0.86, gcol_min) * (1.0 - iris_mask) * (1.0 - baked_dot);
 
+            vec3 eye_kcol = min(k_col, vec3(1.25));
+            vec3 eye_zen = min(zen, vec3(0.90));
+
+            // Restrained dynamic cornea catchlight so it complements (never fights) the game's baked iris white dot
             vec3 H_eye = normalize(k_dir + (-V_ray_ws));
-            float catch1 = pow(max(dot(N_ws, H_eye), 0.0), 128.0) * 0.48 * mix(0.45, 1.0, k_vis) * eye_light_floor;
+            float catch1 = pow(max(dot(N_ws, H_eye), 0.0), 144.0) * (m3_eye_boost ? 0.36 : 0.48) * mix(0.55, 1.0, k_vis) * eye_light_floor;
             vec3 sky_dir2 = normalize(vec3(-k_dir.x * 0.5, 0.88, -k_dir.z * 0.5));
             vec3 H_eye2 = normalize(sky_dir2 + (-V_ray_ws));
-            float catch2 = pow(max(dot(N_ws, H_eye2), 0.0), 48.0) * 0.18 * eye_light_floor;
-            float wet_sheen = pow(NdotV, 16.0) * 0.08 * eye_light_floor;
+            float catch2 = pow(max(dot(N_ws, H_eye2), 0.0), 56.0) * 0.22 * eye_light_floor;
+            float wet_sheen = pow(NdotV, 16.0) * 0.09 * eye_light_floor;
             vec3 catch_col = (eye_kcol * catch1 + mix(eye_zen, vec3(1.0), 0.55) * (catch2 + wet_sheen))
-                           * mix(1.0, 0.25, sclera_w);
+                           * mix(1.0, 0.22, sclera_w) * (1.0 - baked_dot);
 
-            float caustic_w = pow(clamp(dot(-N_ws, k_dir) * 0.5 + 0.5, 0.0, 1.0), 2.2)
+            // Lower-iris translucent jewel crescent: maxRGB-driven so red/amber/gold/blue irises all glow like translucent gems
+            float caustic_w = pow(clamp(dot(-N_ws, k_dir) * 0.5 + 0.5, 0.0, 1.0), 1.8)
                             * smoothstep(0.05, 0.45, NdotV);
-            vec3 iris_caustic = albedo_lin * eye_kcol * caustic_w * iris_mask * 0.85 * eye_light_floor;
+            float crescent_grad = smoothstep(0.32, 0.76, gcol_max) * smoothstep(0.14, 0.38, iris_sat);
+            // Boost chroma purity of the iris color (self-colored internal scatter)
+            vec3 pure_iris = albedo_lin / max(max(albedo_lin.r, max(albedo_lin.g, albedo_lin.b)), 0.05);
+            vec3 jewel_col = mix(albedo_lin, albedo_lin * (0.65 + 0.95 * pure_iris), m3_eye_boost ? 0.85 : 0.0);
+            float iris_trans = mix(caustic_w, max(caustic_w * 0.75, crescent_grad * 1.45), m3_eye_boost ? 0.85 : 0.0);
+            vec3 iris_caustic = jewel_col * mix(vec3(1.0), eye_kcol, 0.55) * iris_trans * iris_mask * (1.0 - pupil_w) * (1.0 - baked_dot) * (m3_eye_boost ? 1.45 : 0.92) * eye_light_floor;
 
-            // XC3 layer stand-ins (Nia first): eye5 (PBR iris) -> cornea reflection + SSR env, eye2_subs2 (sclera)
-            // -> shaded warmth, add_eye2 -> iris refraction glow, eye_hi6 -> the catchlight above.
-            // 1) Cornea environment. Screen-space SSR cannot serve an eyeball (convex + camera-facing means the
-            //    reflection vector points behind the viewer, so the pass rejects R.z > 0.85 and the buffer is zero
-            //    on the whole visible eyeball). Build the reflection from the local scene instead, the way XC3's
-            //    eye2_subs2/eye5 layers read as an environment rather than a skybox:
-            //      environment colour = engine ambient + local SSGI, scaled by how much sky/light this point sees;
-            //      sky reflection     = sky probe along R_eye, gated by the same visibility;
-            //    each layer is luma-normalised against the eye albedo, so it can never clip to white -- the white
-            //    highlight stays on the small catchlights below.
+            // 1) Cornea environment (Model B: engine ambient + local GI + luma-clamped sky probe Fresnel; SSR is 0 on convex front eyes)
             vec3 R_eye = reflect(-V_ray_ws, N_ws);
             float eye_up = clamp(R_eye.y, -1.0, 1.0);
             vec3 env_eye_sky = (eye_up >= 0.0)
                 ? mix(hor, zen, smoothstep(0.0, 0.55, eye_up))
                 : mix(hor, gnd, smoothstep(0.0, 0.65, -eye_up));
-            float eye_sky_vis = clamp(N_ws.y * 0.5 + 0.5, 0.0, 1.0) * clamp(ao, 0.0, 1.0);
-            if (have_sm) eye_sky_vis *= mix(0.35, 1.0, sun_vis);
+            float eye_sky_vis = clamp(N_ws.y * 0.5 + 0.5, 0.0, 1.0) * mix(0.60, 1.0, clamp(ao, 0.0, 1.0));
+            if (have_sm) eye_sky_vis *= mix(0.50, 1.0, sun_vis);
             vec3 amb_eye = have_engine_lights ? max(ubo.engine_amb_col.rgb, vec3(0.0)) : gnd * 0.5;
             vec3 env_local_eye = amb_eye * (0.55 + 0.45 * eye_sky_vis) * mix(0.60, 1.0, day_b)
-                               + max(gi_sample.rgb, vec3(0.0)) * 0.35;
-            // Detail gate: the eye texture already carries the pupil and iris layers, so the reflection must not
-            // lift them. Keep dark pupil pixels dark, and keep the sclera mostly clean -- a white sclera reads as an
-            // eye, a grey flat wash reads as a dead one.
-            float eye_alb_l = max(dot(albedo_lin, luma_w), 0.0);
-            float env_gate = smoothstep(0.015, 0.10, eye_alb_l) * mix(0.40, 1.0, iris_mask);
-            float eye_luma_alb = max(eye_alb_l, 0.02);
+                               + max(gi_sample.rgb, vec3(0.0)) * 0.25;
+            float env_gate = smoothstep(0.18, 0.36, gcol_max) * mix(0.35, 1.0, iris_mask) * (1.0 - pupil_w);
+            float eye_luma_alb = max(eye_alb_l, 0.03);
             float env_local_l = max(dot(env_local_eye, luma_w), 1e-4);
-            env_local_eye *= min(1.0, (eye_luma_alb * 0.22) / env_local_l) * env_gate;
+            env_local_eye *= min(1.0, (eye_luma_alb * 0.26) / env_local_l) * env_gate;
             float env_sky_l = max(dot(env_eye_sky, luma_w), 1e-4);
-            vec3 env_sky_eye = env_eye_sky * (min(1.0, (eye_luma_alb * 0.40) / env_sky_l) * eye_sky_vis) * env_gate;
-            float eye_f5 = 0.08 + 0.92 * pow(1.0 - clamp(NdotV, 0.0, 1.0), 5.0);
+            vec3 env_sky_eye = env_eye_sky * (min(1.0, (eye_luma_alb * 0.52) / env_sky_l) * eye_sky_vis) * env_gate;
+            float eye_f5 = 0.10 + 0.90 * pow(1.0 - clamp(NdotV, 0.0, 1.0), 4.5);
 
-            // 2) Iris refraction: the iris sits under the cornea, so it drifts against the view when seen from the
-            //    side. Sampling the albedo G-buffer along that offset gives an edge estimate for a limbal ring and
-            //    a slight refracted tint on the iris.
+            // 2) Iris refraction & limbal ring + upper-lid depth contrast
             vec2 eye_off = N_vs.xy * (1.0 - clamp(NdotV, 0.0, 1.0)) * 2.5;
             vec2 eye_uv_r = clamp(uv + eye_off * ubo.dims.zw, vec2(0.0), vec2(1.0));
             vec3 iris_shift = pow(max(textureLod(u_gbuf_col, eye_uv_r, 0.0).rgb, vec3(0.0)), vec3(2.2));
             vec3 iris_edge = abs(albedo_lin - iris_shift);
-            float ring_w = clamp(dot(iris_edge, luma_w) * 6.0, 0.0, 1.0) * iris_mask;
-            float lid_w = smoothstep(0.15, 0.75, N_ws.y) * (1.0 - sclera_w);
+            float ring_w = clamp(dot(iris_edge, luma_w) * 6.0, 0.0, 1.0) * iris_mask * (1.0 - baked_dot);
+            float lid_w = smoothstep(0.08, 0.65, N_ws.y) * (1.0 - sclera_w) * (1.0 - baked_dot);
+            // Upper-iris dark band reinforcement (Mio-style upper-dark vs lower-glowing depth contrast)
+            float upper_iris_dark = iris_mask * (1.0 - crescent_grad) * (1.0 - baked_dot) * (1.0 - pupil_w);
 
-            // 3) Sclera warmth in the shade (the SSS stand-in).
-            vec3 sclera_warm = vec3(0.30, 0.14, 0.08) * sclera_w * (1.0 - day_b);
+            // 3) Clean luminous sclera in shade/night (never muddy grey, never glowing flashlight)
+            vec3 sclera_clean = vec3(0.0);
+            if (m3_eye_boost && sclera_w > 0.05) {
+                float sc_sh = (1.0 - smoothstep(0.08, 0.60, est_lit)) * smoothstep(0.005, 0.04, est_lit);
+                sclera_clean = mix(vec3(0.92, 0.96, 1.04), eye_kcol, 0.25) * albedo_lin * sc_sh * sclera_w * 0.26 * eye_light_floor;
+            }
+            vec3 sclera_warm = vec3(0.18, 0.10, 0.08) * sclera_w * (1.0 - day_b);
 
             vec3 eye_layer = env_local_eye * clamp(ubo.eye_cfg2.x, 0.0, 2.0)
                            + env_sky_eye * eye_f5 * clamp(ubo.eye_cfg3.x, 0.0, 2.0)
                            + sclera_warm * clamp(ubo.eye_cfg2.z, 0.0, 2.0)
-                           + iris_shift * iris_mask * 0.10 * clamp(ubo.eye_cfg2.y, 0.0, 2.0);
+                           + sclera_clean
+                           + iris_shift * iris_mask * (1.0 - pupil_w) * 0.12 * clamp(ubo.eye_cfg2.y, 0.0, 2.0);
 
             float dist_fade = 1.0 - smoothstep(4.5, 8.0, center_z);
-            // Stacked-iris contrast: the eye texture carries the pupil/iris art, this only deepens the layers.
             const float eye_layer_w = clamp(ubo.eye_cfg3.y, 0.0, 2.0);
-            float eye_alb_l2 = max(dot(albedo_lin, luma_w), 0.0);
-            float pupil_w = 1.0 - smoothstep(0.015, 0.075, eye_alb_l2);   // dark eye pixels: pupil and limbal core
             catch_col *= clamp(ubo.eye_cfg3.z, 0.0, 2.0);
             vec3 eye_add = max(catch_col + iris_caustic + eye_layer, vec3(0.0)) * dist_fade;
-            out_rgb *= mix(1.0, 0.62, clamp(ring_w * ubo.eye_cfg2.y * eye_layer_w, 0.0, 1.0));
-            out_rgb *= mix(1.0, 0.52, clamp(pupil_w * eye_layer_w, 0.0, 1.0));
-            out_rgb *= mix(1.0, 0.86, clamp(lid_w * ubo.eye_cfg2.z, 0.0, 1.0));
-            // Shoulder curve: 0..knee is 100% untouched (full normal-angle upgrade), >knee smoothly caps below bloom
-            float knee = mix(0.18, 0.35, max(day_b, smoothstep(0.08, 0.35, raw_scene_luma)));
-            float head = mix(0.16, 0.30, max(day_b, smoothstep(0.08, 0.35, raw_scene_luma)));
+            out_rgb *= mix(1.0, 0.58, clamp(ring_w * ubo.eye_cfg2.y * eye_layer_w, 0.0, 1.0));
+            out_rgb *= mix(1.0, 0.35, clamp(pupil_w * eye_layer_w, 0.0, 1.0));
+            out_rgb *= mix(1.0, m3_eye_boost ? 0.72 : 0.86, clamp(lid_w * ubo.eye_cfg2.z, 0.0, 1.0));
+            if (m3_eye_boost) {
+                out_rgb *= mix(1.0, 0.78, clamp(upper_iris_dark * 0.75, 0.0, 0.75));
+            }
+            // HDR10-aware shoulder curve: keeps sclera controlled while giving lower-iris crescent genuine jewel brilliance
+            float knee = m3_eye_boost
+                ? mix(0.42, 0.72, max(day_b, smoothstep(0.06, 0.35, raw_scene_luma)))
+                : mix(0.20, 0.38, max(day_b, smoothstep(0.08, 0.35, raw_scene_luma)));
+            float head = m3_eye_boost
+                ? mix(0.38, 0.65, max(day_b, smoothstep(0.06, 0.35, raw_scene_luma)))
+                : mix(0.18, 0.32, max(day_b, smoothstep(0.08, 0.35, raw_scene_luma)));
             vec3 over = max(eye_add - vec3(knee), vec3(0.0));
             eye_add = min(eye_add, vec3(knee)) + over / (vec3(1.0) + over / max(head, 0.05));
-            // The authored iris and sclera layers have no lighting term. Let them
-            // fade with the base shading at night while retaining small highlights.
-            float eye_light = max(day_b, smoothstep(0.0, 0.18, dot(max(out_rgb, vec3(0.0)), luma_w)));
-            out_rgb += eye_add * eye_str * mix(0.08, 1.0, eye_light);
+            // Preserve crisp eye brilliance even in night / forest shade (prevents the 8% night-crush seen in shot_0029)
+            float eye_light = m3_eye_boost
+                ? mix(0.55, 1.0, max(day_b, smoothstep(0.02, 0.16, dot(max(out_rgb, vec3(0.0)), luma_w))))
+                : mix(0.10, 1.0, max(day_b, smoothstep(0.0, 0.18, dot(max(out_rgb, vec3(0.0)), luma_w))));
+            out_rgb += eye_add * eye_str * eye_light;
+            // HDR10 wet-glass sparkle on baked iris catchlight white dot (feeds 5-Mip Karis Soft Bloom cleanly)
+            if (m3_eye_boost && baked_dot > 0.05) {
+                out_rgb += vec3(0.95, 0.98, 1.05) * baked_dot * dist_fade * clamp(eye_str, 0.0, 1.2) * mix(0.65, 1.0, day_b);
+            }
         }
 
         // 4.5f) Gen-2 M3 Stylized Character Sub-Material Pass (single source for hair/skin/cloth/metal/rim)
@@ -2430,15 +2473,97 @@ void main() {
             float m3_rim_str = clamp(ubo.gen2_char_cfg2.z, 0.0, 1.5);
             float m3_rim_w = clamp(ubo.gen2_char_cfg2.w, 0.5, 2.0);
             float m3_cs_boost = clamp(ubo.gen2_char_cfg3.x, 0.0, 1.0);
+            float m3_skin_ssss = clamp(ubo.gen2_char_cfg3.y, 0.0, 1.5);
+            float m3_hair_aniso = clamp(ubo.gen2_char_cfg3.z, 0.0, 1.5);
+            float m3_face_soft = clamp(ubo.gen2_char_cfg3.w, 0.0, 1.0);
 
-            float m3_nl = dot(N_ws, k_dir);
+            // XC3 CEDEC 2022: 4-tap depth/skin-gated smoothed face normal for clean, sweeping anime shadow terminators
+            vec3 N_face = N_ws;
+            if (m3_skin > 0.05 && m3_eye < 0.5 && m3_face_soft > 0.005 && center_z < 12.0) {
+                float fn_px = clamp(2.2 * (2.6 / max(center_z, 0.7)) * (ubo.dims.y / 1080.0), 1.0, 4.5);
+                const vec2 kFnOff[4] = vec2[4](vec2(1.0, 1.0), vec2(-1.0, 1.0), vec2(1.0, -1.0), vec2(-1.0, -1.0));
+                vec3 n_acc = N_ws * 1.5;
+                float fz_tol = max(center_z * 0.020, 0.022);
+                for (int fi = 0; fi < 4; ++fi) {
+                    vec2 fuv = clamp(uv + kFnOff[fi] * fn_px * ubo.dims.zw, vec2(0.0), vec2(1.0));
+                    float fz = textureLod(u_lin_depth, fuv, 0.0).r;
+                    if (abs(fz - center_z) > fz_tol) continue;
+                    vec4 f_etc = textureLod(u_gbuf_etc, fuv, 0.0);
+                    uint f_fl = uint(f_etc.a * 255.0 + 0.1);
+                    if ((f_fl & 3u) != 2u || uint(f_etc.b * 256.0) == 1u || (f_fl & 0x40u) != 0u) continue;
+                    n_acc += vs_to_ws(unpack_normal(textureLod(u_gbuf_nom, fuv, 0.0).rg));
+                }
+                N_face = normalize(mix(N_ws, normalize(n_acc), m3_face_soft * 0.72 * m3_skin));
+            }
+
+            float m3_nl = dot(N_face, k_dir);
             float m3_lit = smoothstep(-0.18, 0.38, m3_nl) * k_vis;
             float m3_back = 1.0 - m3_lit;
             float m3_energy = max(max(sun_w, pt_w_char * 0.85), 0.22);
 
+            // (a0) Cross-bilateral Screen-Space Skin Subsurface Diffusion (Jimenez-style irradiance-only SSSS)
+            // Softens harsh facial/skin shadow boundaries while keeping hand-painted anime blush/lines razor sharp.
+            // Strictly depth- & skin-gated so eyes (row 1), brows/lashes, hair (0x40), metal, and background never bleed.
+            if (m3_skin > 0.05 && m3_eye < 0.5 && m3_skin_ssss > 0.005 && center_z < 14.0) {
+                float sss_fade = 1.0 - smoothstep(9.0, 14.0, center_z);
+                float sss_px = clamp((1.6 + 2.6 * m3_skin_ssss) * (2.6 / max(center_z, 0.7)) * (ubo.dims.y / 1080.0), 0.75, 7.5);
+                const vec2 kSssOff[8] = vec2[8](
+                    vec2( 0.45,  0.15), vec2(-0.15,  0.45), vec2(-0.45, -0.15), vec2( 0.15, -0.45),
+                    vec2( 0.92, -0.38), vec2( 0.38,  0.92), vec2(-0.92,  0.38), vec2(-0.38, -0.92)
+                );
+                vec3 c_irrad = max(scene.rgb, vec3(0.0)) / max(albedo_lin, vec3(0.04));
+                vec3 irrad_acc = c_irrad * vec3(1.25);
+                vec3 w_acc = vec3(1.25);
+                float z_tol = max(center_z * 0.022, 0.025);
+                float c_luma = dot(gcol.rgb, luma_w);
+                for (int si = 0; si < 8; ++si) {
+                    vec2 suv = clamp(uv + kSssOff[si] * sss_px * ubo.dims.zw, vec2(0.0), vec2(1.0));
+                    float sz = textureLod(u_lin_depth, suv, 0.0).r;
+                    float dz = abs(sz - center_z) / z_tol;
+                    if (dz > 2.5) continue;
+                    vec4 s_etc = textureLod(u_gbuf_etc, suv, 0.0);
+                    uint s_flags = uint(s_etc.a * 255.0 + 0.1);
+                    uint s_mid = s_flags & 3u;
+                    uint s_row = uint(s_etc.b * 256.0);
+                    if (s_mid != 2u || s_row == 1u || (s_flags & 0x40u) != 0u || s_etc.r > 0.12) continue;
+                    vec3 s_gcol = textureLod(u_gbuf_col, suv, 0.0).rgb;
+                    float s_luma = dot(s_gcol, luma_w);
+                    // Reject dark eyebrows/eyelashes/lip lines/collars from bleeding into skin
+                    if (s_gcol.r < 0.30 || (s_gcol.r - s_gcol.g) < -0.01 || abs(s_luma - c_luma) > 0.28) continue;
+                    float z_w = exp(-dz * dz);
+                    vec3 s_alb = pow(max(s_gcol, vec3(0.0)), vec3(2.2));
+                    vec3 s_scn = max(textureLod(u_scene, suv, 0.0).rgb, vec3(0.0));
+                    vec3 s_irrad = min(s_scn / max(s_alb, vec3(0.04)), vec3(4.0));
+                    vec3 prof = (si < 4) ? vec3(0.85, 0.56, 0.36) : vec3(0.65, 0.22, 0.10);
+                    vec3 w_rgb = prof * z_w;
+                    irrad_acc += s_irrad * w_rgb;
+                    w_acc += w_rgb;
+                }
+                vec3 sss_lit = (irrad_acc / max(w_acc, vec3(1e-4))) * albedo_lin;
+                float sss_blend = clamp(m3_skin * m3_skin_ssss * 0.46 * sss_fade, 0.0, 0.68);
+                out_rgb = mix(out_rgb, sss_lit, sss_blend);
+            }
+
+            // (a1) Facial / Skin Shadow Softening + XC3 2-Light Cool Shadow Fill + Skin Bloom + Velvet Peach-Fuzz
+            if (m3_skin > 0.05 && m3_eye < 0.5 && m3_face_soft > 0.005) {
+                float sh_band = (1.0 - smoothstep(0.08, 0.68, est_lit)) * smoothstep(0.01, 0.06, est_lit);
+                vec3 warm_lift = mix(vec3(1.0), vec3(1.22, 1.11, 1.06), clamp(sh_band * m3_face_soft * m3_skin * 0.62, 0.0, 0.62));
+                out_rgb *= warm_lift;
+                // XC3 2-Light Toon Shading: apply clean cool sky/moonlight directional fill onto the shadow side of the primary key light
+                vec3 k_dir2 = normalize(vec3(-k_dir.x, 0.48, -k_dir.z));
+                float fill2 = smoothstep(-0.10, 0.65, dot(N_face, k_dir2)) * m3_back;
+                vec3 fill2_col = mix(cool_hue, mix(hor, zen, 0.35), 0.45) * albedo_lin;
+                out_rgb += fill2_col * fill2 * 0.14 * m3_face_soft * m3_skin * max(m3_energy, 0.30);
+                // XC3 Skin Bloom: gentle sunlit porcelain diffusion on key-lit skin
+                vec3 skin_bloom_col = albedo_lin * mix(vec3(1.05, 0.94, 0.89), k_col, 0.42);
+                out_rgb += skin_bloom_col * m3_lit * 0.13 * m3_face_soft * m3_skin * m3_energy;
+                float peach_fuzz = pow(1.0 - clamp(NdotV, 0.0, 1.0), 4.0);
+                out_rgb += albedo_lin * vec3(1.08, 0.94, 0.88) * peach_fuzz * 0.08 * m3_face_soft * m3_skin * m3_energy * mix(0.45, 1.0, k_vis);
+            }
+
             // (a) Directional anime shadow ramp + skin shadow cleanliness + cloth shadow saturation
             if (m3_ramp_str > 0.001 && m3_eye < 0.5) {
-                float skin_prot = mix(1.0, 1.0 - 0.55 * m3_skin_lift, m3_skin);
+                float skin_prot = mix(1.0, 1.0 - clamp(0.55 * m3_skin_lift + 0.35 * m3_face_soft, 0.0, 0.90), m3_skin);
                 float sh_mul = mix(1.0, 0.76, clamp(m3_back * 0.65 * m3_ramp_str * skin_prot, 0.0, 0.42));
                 vec3 sh_tint = mix(vec3(1.0), mix(cool_hue, vec3(0.84, 0.90, 1.06), 0.45), clamp(m3_back * 0.25 * m3_ramp_str * skin_prot, 0.0, 0.28));
                 out_rgb *= sh_mul * sh_tint;
@@ -2450,7 +2575,7 @@ void main() {
 
             // (b) Character contact shadow grounding (stronger on cloth/armor, gentle on skin/eyes)
             if (m3_cs_boost > 0.001 && ubo.cfg1.z > 0.5 && m3_eye < 0.5) {
-                float cs_w = mix(1.0, 0.30, m3_skin) * m3_cs_boost;
+                float cs_w = mix(1.0, 0.30 * (1.0 - 0.45 * m3_face_soft), m3_skin) * m3_cs_boost;
                 out_rgb *= mix(1.0, cs, clamp(cs_w * 0.65, 0.0, 0.65));
             }
 
@@ -2461,25 +2586,43 @@ void main() {
                 out_rgb += sss_col * term_band * m3_skin * m3_skin_sss * 0.30 * m3_energy * mix(0.35, 1.0, k_vis);
             }
 
-            // (d) Stabilized hair highlight (covers all characters via flags&0x40 + Pyra/Mythra rows)
+            // (d) UV-Locked Anisotropic Strand Kajiya-Kay + Backlit Hair Translucency (horizontal SNN omitted per handover 205 §798)
             if (m3_hair > 0.01 && m3_hair_str > 0.001 && center_z < 22.0) {
                 vec3 N_h = normalize(mix(N_ws, normalize(N_ws * vec3(0.85, 1.0, 0.85) + vec3(0.0, 0.15, 0.0)), m3_hair_stab * 0.55));
                 vec3 T_raw = vec3(0.0, 1.0, 0.0) - N_h * N_h.y;
                 vec3 T_h = (dot(T_raw, T_raw) > 1e-4) ? normalize(T_raw) : normalize(vec3(1.0, 0.0, 0.0) - N_h * N_h.x);
+
+                // UV-locked texture-driven strand shift: extracts hand-painted hair strand detail from gcol with zero swimming
+                float strand_shift = 0.0;
+                float strand_gain = 1.0;
+                if (m3_hair_aniso > 0.005) {
+                    vec2 b_off = vec2(1.5 * ubo.dims.z, 0.0);
+                    float lc = dot(gcol.rgb, luma_w);
+                    float lp = dot(textureLod(u_gbuf_col, clamp(uv + b_off, vec2(0.0), vec2(1.0)), 0.0).rgb, luma_w);
+                    float lm = dot(textureLod(u_gbuf_col, clamp(uv - b_off, vec2(0.0), vec2(1.0)), 0.0).rgb, luma_w);
+                    float s_det = clamp((lc - 0.5 * (lp + lm)) * 6.5, -0.35, 0.35);
+                    strand_shift = clamp((s_det + (lc - 0.35) * 0.18) * m3_hair_aniso, -0.30, 0.30);
+                    strand_gain = mix(1.0, clamp(0.76 + s_det * 1.45, 0.35, 1.50), clamp(m3_hair_aniso, 0.0, 1.0));
+                }
+
                 vec3 H_h = normalize(k_dir + (-V_ray_ws));
-                vec3 T1 = normalize(T_h + N_h * 0.10);
-                vec3 T2 = normalize(T_h - N_h * 0.16);
+                vec3 T1 = normalize(T_h + N_h * (0.08 + strand_shift * 0.65));
+                vec3 T2 = normalize(T_h - N_h * (0.16 - strand_shift * 0.45));
                 float sin1 = sqrt(max(1.0 - pow(dot(T1, H_h), 2.0), 0.0));
                 float sin2 = sqrt(max(1.0 - pow(dot(T2, H_h), 2.0), 0.0));
-                float exp1 = mix(56.0, 24.0, m3_hair_stab);
+                float exp1 = mix(mix(56.0, 24.0, m3_hair_stab), mix(82.0, 36.0, m3_hair_stab), clamp(m3_hair_aniso, 0.0, 1.0));
                 float exp2 = mix(18.0, 10.0, m3_hair_stab);
                 float nl_g = smoothstep(-0.12, 0.42, dot(N_h, k_dir));
-                float sp1 = pow(sin1, exp1) * nl_g;
+                float sp1 = pow(sin1, exp1) * nl_g * strand_gain;
                 float sp2 = pow(sin2, exp2) * smoothstep(-0.18, 0.38, dot(N_h, k_dir));
                 float hf = 1.0 - smoothstep(14.0, 22.0, center_z);
-                vec3 h_col1 = mix(albedo_lin * 1.15, vec3(1.0), 0.30) * mix(vec3(1.0), k_col, 0.50);
-                vec3 h_add = (h_col1 * sp1 * 0.16 + albedo_lin * k_col * sp2 * 0.14) * m3_hair * m3_hair_str * m3_energy * mix(0.30, 1.0, k_vis) * mix(0.30, 1.0, ao) * hf;
-                out_rgb += min(h_add, vec3(0.55));
+                vec3 h_col1 = mix(albedo_lin * 1.15, vec3(1.0), 0.34) * mix(vec3(1.0), k_col, 0.50);
+                vec3 h_col2 = pow(max(albedo_lin, vec3(0.001)), vec3(0.88)) * k_col;
+                // Backlit hair translucency when sun/key is behind character (XC3 CEDEC 2022)
+                float back_h = pow(clamp(dot(V_ray_ws, k_dir), 0.0, 1.0), 3.0) * pow(1.0 - clamp(NdotV, 0.0, 1.0), 2.0);
+                vec3 h_back = albedo_lin * k_col * back_h * 0.34 * clamp(m3_hair_aniso, 0.0, 1.5);
+                vec3 h_add = (h_col1 * sp1 * 0.20 + h_col2 * sp2 * 0.15 + h_back) * m3_hair * m3_hair_str * m3_energy * mix(0.30, 1.0, k_vis) * mix(0.30, 1.0, ao) * hf;
+                out_rgb += min(h_add, vec3(0.65));
             }
 
             // (e) Cloth soft grazing Fresnel sheen
@@ -3020,6 +3163,154 @@ void main() {
 }
 """
 
+BLOOM_DOWN_COMP = r"""#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_src;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D u_dst;
+
+layout(push_constant) uniform Push {
+    vec4 dims;    // x: dst_w, y: dst_h, z: 1/src_w, w: 1/src_h
+    vec4 params;  // x: is_first_mip (1/0), y: threshold, z: knee, w: clamp_max
+} pc;
+
+float karis_w(vec3 c) {
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    return 1.0 / (1.0 + max(l, 0.0));
+}
+
+vec3 prefilter(vec3 c, float thresh, float knee, float cmax) {
+    if (any(isnan(c)) || any(isinf(c))) return vec3(0.0);
+    c = max(c, vec3(0.0));
+    float peak = max(c.r, max(c.g, c.b));
+    if (peak > cmax) c *= (cmax / peak);
+    peak = min(peak, cmax);
+    float rq = clamp(peak - thresh + knee, 0.0, 2.0 * knee);
+    rq = (rq * rq) / max(4.0 * knee, 1e-4);
+    float contrib = max(rq, peak - thresh) / max(peak, 1e-4);
+    return c * contrib;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.dims.x) || p.y >= int(pc.dims.y)) return;
+
+    vec2 uv = (vec2(p) + 0.5) / pc.dims.xy;
+    vec2 ts = pc.dims.zw;
+
+    // 13-tap Jimenez 2014 (CoD:AW) energy-preserving downsample
+    vec3 a = textureLod(u_src, uv + vec2(-2.0,  2.0) * ts, 0.0).rgb;
+    vec3 b = textureLod(u_src, uv + vec2( 0.0,  2.0) * ts, 0.0).rgb;
+    vec3 c = textureLod(u_src, uv + vec2( 2.0,  2.0) * ts, 0.0).rgb;
+    vec3 d = textureLod(u_src, uv + vec2(-2.0,  0.0) * ts, 0.0).rgb;
+    vec3 e = textureLod(u_src, uv,                         0.0).rgb;
+    vec3 f = textureLod(u_src, uv + vec2( 2.0,  0.0) * ts, 0.0).rgb;
+    vec3 g = textureLod(u_src, uv + vec2(-2.0, -2.0) * ts, 0.0).rgb;
+    vec3 h = textureLod(u_src, uv + vec2( 0.0, -2.0) * ts, 0.0).rgb;
+    vec3 i = textureLod(u_src, uv + vec2( 2.0, -2.0) * ts, 0.0).rgb;
+    vec3 j = textureLod(u_src, uv + vec2(-1.0,  1.0) * ts, 0.0).rgb;
+    vec3 k = textureLod(u_src, uv + vec2( 1.0,  1.0) * ts, 0.0).rgb;
+    vec3 l = textureLod(u_src, uv + vec2(-1.0, -1.0) * ts, 0.0).rgb;
+    vec3 m = textureLod(u_src, uv + vec2( 1.0, -1.0) * ts, 0.0).rgb;
+
+    vec3 out_c;
+    if (pc.params.x > 0.5) {
+        float th = max(pc.params.y, 0.05);
+        float kn = max(pc.params.z, 0.05);
+        float cm = max(pc.params.w, 1.0);
+        a = prefilter(a, th, kn, cm); b = prefilter(b, th, kn, cm); c = prefilter(c, th, kn, cm);
+        d = prefilter(d, th, kn, cm); e = prefilter(e, th, kn, cm); f = prefilter(f, th, kn, cm);
+        g = prefilter(g, th, kn, cm); h = prefilter(h, th, kn, cm); i = prefilter(i, th, kn, cm);
+        j = prefilter(j, th, kn, cm); k = prefilter(k, th, kn, cm); l = prefilter(l, th, kn, cm);
+        m = prefilter(m, th, kn, cm);
+        vec3 g0 = (a + b + d + e) * 0.25;
+        vec3 g1 = (b + c + e + f) * 0.25;
+        vec3 g2 = (d + e + g + h) * 0.25;
+        vec3 g3 = (e + f + h + i) * 0.25;
+        vec3 g4 = (j + k + l + m) * 0.25;
+        float w0 = karis_w(g0) * 0.125;
+        float w1 = karis_w(g1) * 0.125;
+        float w2 = karis_w(g2) * 0.125;
+        float w3 = karis_w(g3) * 0.125;
+        float w4 = karis_w(g4) * 0.500;
+        out_c = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-5);
+    } else {
+        out_c = e * 0.125
+              + (a + c + g + i) * 0.03125
+              + (b + d + f + h) * 0.0625
+              + (j + k + l + m) * 0.125;
+    }
+    imageStore(u_dst, p, vec4(max(out_c, vec3(0.0)), 1.0));
+}
+"""
+
+BLOOM_UP_COMP = r"""#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_prev_up;
+layout(set = 0, binding = 1) uniform sampler2D u_curr_down;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D u_dst;
+
+layout(push_constant) uniform Push {
+    vec4 dims;    // x: dst_w, y: dst_h, z: 1/prev_w, w: 1/prev_h
+    vec4 params;  // x: filter_radius, y: scatter_weight, zw: unused
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.dims.x) || p.y >= int(pc.dims.y)) return;
+
+    vec2 uv = (vec2(p) + 0.5) / pc.dims.xy;
+    vec2 ts = pc.dims.zw * max(pc.params.x, 0.25);
+
+    // 9-tap 3x3 tent filter
+    vec3 s = textureLod(u_prev_up, uv + vec2(-ts.x,  ts.y), 0.0).rgb * 1.0
+           + textureLod(u_prev_up, uv + vec2(  0.0,  ts.y), 0.0).rgb * 2.0
+           + textureLod(u_prev_up, uv + vec2( ts.x,  ts.y), 0.0).rgb * 1.0
+           + textureLod(u_prev_up, uv + vec2(-ts.x,   0.0), 0.0).rgb * 2.0
+           + textureLod(u_prev_up, uv,                      0.0).rgb * 4.0
+           + textureLod(u_prev_up, uv + vec2( ts.x,   0.0), 0.0).rgb * 2.0
+           + textureLod(u_prev_up, uv + vec2(-ts.x, -ts.y), 0.0).rgb * 1.0
+           + textureLod(u_prev_up, uv + vec2(  0.0, -ts.y), 0.0).rgb * 2.0
+           + textureLod(u_prev_up, uv + vec2( ts.x, -ts.y), 0.0).rgb * 1.0;
+    s *= (1.0 / 16.0);
+
+    vec3 base = textureLod(u_curr_down, uv, 0.0).rgb;
+    float sc = clamp(pc.params.y, 0.05, 0.95);
+    vec3 out_c = mix(base, s, sc);
+    imageStore(u_dst, p, vec4(max(out_c, vec3(0.0)), 1.0));
+}
+"""
+
+BLOOM_APPLY_COMP = r"""#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_scene;
+layout(set = 0, binding = 1) uniform sampler2D u_bloom;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D u_dst;
+
+layout(push_constant) uniform Push {
+    vec4 dims;    // x: w, y: h, z: 1/w, w: 1/h
+    vec4 params;  // x: strength, y: split_x, zw: unused
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.dims.x) || p.y >= int(pc.dims.y)) return;
+
+    vec4 sc = texelFetch(u_scene, p, 0);
+    vec2 uv = (vec2(p) + 0.5) * pc.dims.zw;
+    if (uv.x > pc.params.y) {
+        imageStore(u_dst, p, sc);
+        return;
+    }
+    vec3 b = max(textureLod(u_bloom, uv, 0.0).rgb, vec3(0.0));
+    // Soft highlight shoulder prevents eye/face blowouts while preserving silky atmospheric halo
+    vec3 b_soft = (b * pc.params.x) / (vec3(1.0) + b * (pc.params.x * 0.25));
+    imageStore(u_dst, p, vec4(max(sc.rgb + b_soft, vec3(0.0)), sc.a));
+}
+"""
+
 SHADERS = [
     ("kPbrDepthLinearizeCs", "pbr_depth_lin.comp", DEPTH_LINEARIZE_COMP),
     ("kPbrPrepHalfCs", "pbr_prep_half.comp", PREP_HALF_COMP),
@@ -3034,6 +3325,9 @@ SHADERS = [
     ("kPbrFroxelIntegrateCs", "pbr_froxel_integrate.comp", FROXEL_INTEGRATE_COMP),
     ("kPbrCompositeCs", "pbr_composite.comp", COMPOSITE_COMP),
     ("kPbrProbeCs", "pbr_probe.comp", PROBE_COMP),
+    ("kPbrBloomDownCs", "pbr_bloom_down.comp", BLOOM_DOWN_COMP),
+    ("kPbrBloomUpCs", "pbr_bloom_up.comp", BLOOM_UP_COMP),
+    ("kPbrBloomApplyCs", "pbr_bloom_apply.comp", BLOOM_APPLY_COMP),
 ]
 
 HEADER = """// GENERATED by scripts/gen_pbr_shaders.py: do not edit

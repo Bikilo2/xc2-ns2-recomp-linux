@@ -219,6 +219,12 @@ struct FroxelIntPush {
 };
 static_assert(sizeof(FroxelIntPush) == 32);
 
+struct BloomPush {
+    float dims[4];
+    float params[4];
+};
+static_assert(sizeof(BloomPush) == 32);
+
 struct CompUbo {
     float dims[4];
     float proj_xy[4];
@@ -359,10 +365,22 @@ struct TargetEntry {
 struct OutEntry {
     uint32_t w = 0, h = 0;
     TrackedTex out_color;
+    // Lazily allocated 5-mip energy-conserving Soft Bloom chain (zero VRAM when soft bloom is off)
+    static constexpr uint32_t kBloomMips = 5;
+    TrackedTex bloom_down[kBloomMips];
+    TrackedTex bloom_up[kBloomMips - 1];
+    TrackedTex bloom_out;
+    uint32_t bloom_w[kBloomMips] = {};
+    uint32_t bloom_h[kBloomMips] = {};
+    bool bloom_ready = false;
     uint64_t last_used = 0;
 
     void destroy(gfx::Device& dev) {
         out_color.destroy(dev);
+        for (auto& t : bloom_down) t.destroy(dev);
+        for (auto& t : bloom_up) t.destroy(dev);
+        bloom_out.destroy(dev);
+        bloom_ready = false;
     }
 };
 
@@ -404,6 +422,9 @@ struct State {
     VkSampler linear = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     PipeObj p_lin, p_prep, p_sky, p_ssgi, p_cs, p_ssr, p_temp, p_shadow_filter, p_csm_copy, p_froxel_inject, p_froxel_integrate, p_comp, p_probe;
+    PipeObj p_bloom_down[OutEntry::kBloomMips];
+    PipeObj p_bloom_up[OutEntry::kBloomMips - 1];
+    PipeObj p_bloom_apply;
     gfx::Buffer comp_ubos[PipeObj::kRing] = {};
 
     // Read-only G-Buffer pixel probe (lazily allocated only when clicked; zero overhead when unused).
@@ -819,13 +840,13 @@ bool ensure_init(gfx::Device* dev) {
     vk_gauge_samplers().add(1);
 
     const VkDescriptorPoolSize ps[] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1600},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 384},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2048},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 640},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 128},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96},
     };
     VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = PipeObj::kRing * 13;
+    dpi.maxSets = PipeObj::kRing * 23;
     dpi.poolSizeCount = 4;
     dpi.pPoolSizes = ps;
     if (vkCreateDescriptorPool(d, &dpi, nullptr, &s.pool) != VK_SUCCESS) { pbr_shutdown(); return false; }
@@ -843,10 +864,25 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 5, 1, 1, sizeof(FroxelPush), kPbrFroxelInjectCs, sizeof(kPbrFroxelInjectCs), s.p_froxel_inject) ||
         !make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(FroxelIntPush), kPbrFroxelIntegrateCs, sizeof(kPbrFroxelIntegrateCs), s.p_froxel_integrate) ||
         !make_pipe_obj(*dev, s.pool, 15, 1, 1, 0, kPbrCompositeCs, sizeof(kPbrCompositeCs), s.p_comp, 1) ||
-        !make_pipe_obj(*dev, s.pool, 10, 0, 1, sizeof(ProbePush), kPbrProbeCs, sizeof(kPbrProbeCs), s.p_probe, 1)) {
+        !make_pipe_obj(*dev, s.pool, 10, 0, 1, sizeof(ProbePush), kPbrProbeCs, sizeof(kPbrProbeCs), s.p_probe, 1) ||
+        !make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(BloomPush), kPbrBloomApplyCs, sizeof(kPbrBloomApplyCs), s.p_bloom_apply)) {
         NXLOG_E(kTag, "pipeline creation failed");
         pbr_shutdown();
         return false;
+    }
+    for (uint32_t i = 0; i < OutEntry::kBloomMips; ++i) {
+        if (!make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(BloomPush), kPbrBloomDownCs, sizeof(kPbrBloomDownCs), s.p_bloom_down[i])) {
+            NXLOG_E(kTag, "bloom down pipeline creation failed");
+            pbr_shutdown();
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < OutEntry::kBloomMips - 1; ++i) {
+        if (!make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(BloomPush), kPbrBloomUpCs, sizeof(kPbrBloomUpCs), s.p_bloom_up[i])) {
+            NXLOG_E(kTag, "bloom up pipeline creation failed");
+            pbr_shutdown();
+            return false;
+        }
     }
 
     for (uint32_t i = 0; i < PipeObj::kRing; ++i) {
@@ -2141,9 +2177,9 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.gen2_char_cfg2[2] = std::clamp(char_live.rim_strength, 0.0f, 1.5f);
     ubo.gen2_char_cfg2[3] = std::clamp(char_live.rim_width, 0.5f, 2.0f);
     ubo.gen2_char_cfg3[0] = std::clamp(char_live.contact_shadow_boost, 0.0f, 1.0f);
-    ubo.gen2_char_cfg3[1] = 0.0f;
-    ubo.gen2_char_cfg3[2] = 0.0f;
-    ubo.gen2_char_cfg3[3] = 0.0f;
+    ubo.gen2_char_cfg3[1] = std::clamp(char_live.skin_ssss_radius, 0.0f, 1.5f);
+    ubo.gen2_char_cfg3[2] = std::clamp(char_live.hair_aniso_strand, 0.0f, 1.5f);
+    ubo.gen2_char_cfg3[3] = std::clamp(char_live.face_shadow_softness, 0.0f, 1.0f);
 
     // Gen-2 M4 World Atmosphere & live weather-driven wetness smoothing
     float target_wet = 0.0f;
@@ -2694,9 +2730,145 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
 
+    // Pass 7 (optional): Modern 5-Mip Karis-Averaged Soft Bloom (lazily allocates mips only when enabled; skipped in debug views)
+    TrackedTex* final_out = &oe->out_color;
+    const bool want_soft_bloom = light_live.enabled && light_live.soft_bloom_enable &&
+                                 light_live.soft_bloom_strength > 0.001f &&
+                                 dbg.debug_view == 0 && !char_live.show_submat_mask && !mat_live.show_hit_mask;
+    if (want_soft_bloom && scene_extent.width >= 64 && scene_extent.height >= 64) {
+        if (!oe->bloom_ready) {
+            bool ok = true;
+            uint32_t mw = scene_extent.width, mh = scene_extent.height;
+            for (uint32_t i = 0; i < OutEntry::kBloomMips && ok; ++i) {
+                mw = std::max(mw / 2u, 1u);
+                mh = std::max(mh / 2u, 1u);
+                oe->bloom_w[i] = mw;
+                oe->bloom_h[i] = mh;
+                gfx::ImageDesc bd;
+                bd.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+                bd.width = mw;
+                bd.height = mh;
+                bd.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+                bd.name = "pbr_bloom_down";
+                if (dev->create_image(bd, &oe->bloom_down[i].img) != VK_SUCCESS) ok = false;
+                if (ok && i < OutEntry::kBloomMips - 1) {
+                    bd.name = "pbr_bloom_up";
+                    if (dev->create_image(bd, &oe->bloom_up[i].img) != VK_SUCCESS) ok = false;
+                }
+            }
+            if (ok) {
+                gfx::ImageDesc bo;
+                bo.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+                bo.width = scene_extent.width;
+                bo.height = scene_extent.height;
+                bo.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                bo.name = "pbr_bloom_out";
+                if (dev->create_image(bo, &oe->bloom_out.img) != VK_SUCCESS) ok = false;
+            }
+            if (ok) {
+                oe->bloom_ready = true;
+            } else {
+                for (auto& t : oe->bloom_down) t.destroy(*dev);
+                for (auto& t : oe->bloom_up) t.destroy(*dev);
+                oe->bloom_out.destroy(*dev);
+            }
+        }
+        if (oe->bloom_ready) {
+            const float b_thresh = std::clamp(light_live.soft_bloom_threshold, 0.2f, 3.0f);
+            const float b_knee = b_thresh * 0.55f;
+            const float b_radius = std::clamp(light_live.soft_bloom_radius, 0.2f, 1.2f);
+            const float b_str = std::clamp(light_live.soft_bloom_strength, 0.0f, 1.5f);
+
+            // 5-mip Jimenez downsample chain (mip 0 uses Karis average + soft knee prefilter)
+            for (uint32_t i = 0; i < OutEntry::kBloomMips; ++i) {
+                TrackedTex& dst = oe->bloom_down[i];
+                const VkImageView src_view = (i == 0) ? oe->out_color.img.view : oe->bloom_down[i - 1].img.view;
+                const VkImageLayout src_lay = (i == 0) ? oe->out_color.layout : oe->bloom_down[i - 1].layout;
+                const uint32_t sw = (i == 0) ? scene_extent.width : oe->bloom_w[i - 1];
+                const uint32_t sh = (i == 0) ? scene_extent.height : oe->bloom_h[i - 1];
+                transition_tex(cb, dst, VK_IMAGE_LAYOUT_GENERAL,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+                VkDescriptorSet dset = s.p_bloom_down[i].sets[cslot];
+                write_desc_compute(dev->device(), dset, {{s.linear, {src_view, src_lay}}}, {dst.img.view});
+                BloomPush bp = {};
+                bp.dims[0] = static_cast<float>(oe->bloom_w[i]);
+                bp.dims[1] = static_cast<float>(oe->bloom_h[i]);
+                bp.dims[2] = 1.0f / static_cast<float>(std::max(sw, 1u));
+                bp.dims[3] = 1.0f / static_cast<float>(std::max(sh, 1u));
+                bp.params[0] = (i == 0) ? 1.0f : 0.0f;
+                bp.params[1] = b_thresh;
+                bp.params[2] = b_knee;
+                bp.params[3] = 8.0f;
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_down[i].pipe);
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_down[i].pl, 0, 1, &dset, 0, nullptr);
+                vkCmdPushConstants(cb, s.p_bloom_down[i].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof bp, &bp);
+                vkCmdDispatch(cb, (oe->bloom_w[i] + 7) / 8, (oe->bloom_h[i] + 7) / 8, 1);
+                transition_tex(cb, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            }
+
+            // 4-mip progressive 9-tap tent upsample chain
+            for (int i = static_cast<int>(OutEntry::kBloomMips) - 2; i >= 0; --i) {
+                TrackedTex& prev_up = (i == static_cast<int>(OutEntry::kBloomMips) - 2) ? oe->bloom_down[i + 1] : oe->bloom_up[i + 1];
+                TrackedTex& curr_dn = oe->bloom_down[i];
+                TrackedTex& dst = oe->bloom_up[i];
+                transition_tex(cb, dst, VK_IMAGE_LAYOUT_GENERAL,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+                VkDescriptorSet uset = s.p_bloom_up[i].sets[cslot];
+                write_desc_compute(dev->device(), uset,
+                                   {{s.linear, {prev_up.img.view, prev_up.layout}},
+                                    {s.linear, {curr_dn.img.view, curr_dn.layout}}},
+                                   {dst.img.view});
+                BloomPush bp = {};
+                bp.dims[0] = static_cast<float>(oe->bloom_w[i]);
+                bp.dims[1] = static_cast<float>(oe->bloom_h[i]);
+                bp.dims[2] = 1.0f / static_cast<float>(std::max(oe->bloom_w[i + 1], 1u));
+                bp.dims[3] = 1.0f / static_cast<float>(std::max(oe->bloom_h[i + 1], 1u));
+                bp.params[0] = b_radius;
+                bp.params[1] = std::clamp(0.45f + 0.30f * b_radius, 0.25f, 0.85f);
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_up[i].pipe);
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_up[i].pl, 0, 1, &uset, 0, nullptr);
+                vkCmdPushConstants(cb, s.p_bloom_up[i].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof bp, &bp);
+                vkCmdDispatch(cb, (oe->bloom_w[i] + 7) / 8, (oe->bloom_h[i] + 7) / 8, 1);
+                transition_tex(cb, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            }
+
+            // Full-res energy-conserving soft bloom apply
+            transition_tex(cb, oe->bloom_out, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            VkDescriptorSet aset = s.p_bloom_apply.sets[cslot];
+            write_desc_compute(dev->device(), aset,
+                               {{s.nearest, {oe->out_color.img.view, oe->out_color.layout}},
+                                {s.linear, {oe->bloom_up[0].img.view, oe->bloom_up[0].layout}}},
+                               {oe->bloom_out.img.view});
+            BloomPush ap = {};
+            ap.dims[0] = static_cast<float>(scene_extent.width);
+            ap.dims[1] = static_cast<float>(scene_extent.height);
+            ap.dims[2] = 1.0f / static_cast<float>(scene_extent.width);
+            ap.dims[3] = 1.0f / static_cast<float>(scene_extent.height);
+            ap.params[0] = b_str;
+            ap.params[1] = ubo.cfg0[3]; // split_x
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_apply.pipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_apply.pl, 0, 1, &aset, 0, nullptr);
+            vkCmdPushConstants(cb, s.p_bloom_apply.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ap, &ap);
+            vkCmdDispatch(cb, (scene_extent.width + 7) / 8, (scene_extent.height + 7) / 8, 1);
+            img_barrier(cb, oe->bloom_out.img.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
+            final_out = &oe->bloom_out;
+        }
+    }
+
     // Read-only single-pixel G-Buffer + 4-item energy breakdown probe (zero GPU work unless user clicked to pick).
     probe_tick(*dev, cb, e, scene_color, scene_layout,
-               e->gi_hist[curr_idx], cs_dst, e->ssr_hist[curr_idx], e->sky_probe[curr_idx], oe->out_color,
+               e->gi_hist[curr_idx], cs_dst, e->ssr_hist[curr_idx], e->sky_probe[curr_idx], *final_out,
                scene_extent, cslot, serial, completed);
 
     e->prev_cam = cam;
@@ -2715,8 +2887,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     }
     maybe_write_diag_json();
 
-    if (out_image) *out_image = oe->out_color.img.image;
-    return oe->out_color.img.view;
+    if (out_image) *out_image = final_out->img.image;
+    return final_out->img.view;
 }
 
 void pbr_shutdown() {
@@ -2742,6 +2914,9 @@ void pbr_shutdown() {
     destroy_pipe_obj(d, s.p_froxel_integrate);
     destroy_pipe_obj(d, s.p_comp);
     destroy_pipe_obj(d, s.p_probe);
+    for (auto& p : s.p_bloom_down) destroy_pipe_obj(d, p);
+    for (auto& p : s.p_bloom_up) destroy_pipe_obj(d, p);
+    destroy_pipe_obj(d, s.p_bloom_apply);
     for (auto& b : s.comp_ubos) {
         if (b) { s.dev->destroy_buffer(b); b = gfx::Buffer{}; }
     }

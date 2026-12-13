@@ -385,6 +385,10 @@ void apply_gen2_recommended_defaults(PbrGen2MaterialLive& mat, PbrGen2LightingLi
     lt.native_light_dedup_strength = 0.65f;
     lt.night_ambient_floor = 0.25f;
     lt.indoor_outdoor_blend = -1.0f;
+    lt.soft_bloom_enable = true;
+    lt.soft_bloom_strength = 0.26f;
+    lt.soft_bloom_threshold = 0.90f;
+    lt.soft_bloom_radius = 0.70f;
 
     ch = PbrGen2CharacterLive{};
     ch.enabled = true;
@@ -698,6 +702,77 @@ void pbr_deep_pick_publish(const PbrDeepPickResult& res) {
     if (g_dpick_res.request_id != 0 && res.request_id != g_dpick_res.request_id) return;
     g_dpick_res = res;
     g_dpick_res.pending = false;
+}
+
+namespace {
+std::mutex g_tex_exp_mu;
+std::atomic<bool> g_tex_exp_has_req{false};
+uint32_t g_tex_exp_req_id = 0;
+uint64_t g_tex_exp_req_hash = 0;
+TexExportStatus g_tex_exp_status{};
+
+std::mutex g_tex_ovr_mu;
+std::atomic<bool> g_tex_ovr_en{true};
+std::atomic<uint32_t> g_tex_ovr_reload_seq{1};
+TexOverrideStats g_tex_ovr_stats{};
+}  // namespace
+
+void pbr_request_tex_export(uint32_t tex_id, uint64_t content_hash) {
+    std::lock_guard lock(g_tex_exp_mu);
+    g_tex_exp_req_id = tex_id;
+    g_tex_exp_req_hash = content_hash;
+    g_tex_exp_status = {};
+    g_tex_exp_status.pending = true;
+    g_tex_exp_status.tex_id = tex_id;
+    g_tex_exp_status.content_hash = content_hash;
+    std::snprintf(g_tex_exp_status.message, sizeof g_tex_exp_status.message, "export queued...");
+    g_tex_exp_has_req.store(true, std::memory_order_release);
+}
+
+bool pbr_take_tex_export_request(uint32_t* tex_id, uint64_t* content_hash) {
+    if (!g_tex_exp_has_req.load(std::memory_order_acquire)) return false;
+    std::lock_guard lock(g_tex_exp_mu);
+    if (!g_tex_exp_has_req.load(std::memory_order_relaxed)) return false;
+    g_tex_exp_has_req.store(false, std::memory_order_release);
+    if (tex_id) *tex_id = g_tex_exp_req_id;
+    if (content_hash) *content_hash = g_tex_exp_req_hash;
+    return true;
+}
+
+void pbr_publish_tex_export_status(const TexExportStatus& st) {
+    std::lock_guard lock(g_tex_exp_mu);
+    g_tex_exp_status = st;
+}
+
+TexExportStatus pbr_tex_export_status() {
+    std::lock_guard lock(g_tex_exp_mu);
+    return g_tex_exp_status;
+}
+
+void pbr_tex_override_set_enabled(bool en) {
+    g_tex_ovr_en.store(en, std::memory_order_release);
+}
+
+bool pbr_tex_override_enabled() {
+    return g_tex_ovr_en.load(std::memory_order_acquire);
+}
+
+void pbr_tex_override_request_reload() {
+    g_tex_ovr_reload_seq.fetch_add(1, std::memory_order_release);
+}
+
+uint32_t pbr_tex_override_reload_seq() {
+    return g_tex_ovr_reload_seq.load(std::memory_order_acquire);
+}
+
+void pbr_publish_tex_override_stats(const TexOverrideStats& st) {
+    std::lock_guard lock(g_tex_ovr_mu);
+    g_tex_ovr_stats = st;
+}
+
+TexOverrideStats pbr_tex_override_stats() {
+    std::lock_guard lock(g_tex_ovr_mu);
+    return g_tex_ovr_stats;
 }
 
 }  // namespace nxrt::extras

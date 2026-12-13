@@ -359,6 +359,11 @@ struct PbrGen2LightingLive {
     float native_light_dedup_strength = 0.0f; // 0.0 = off; M2 suppresses duplicate native+PBR local light energy
     float night_ambient_floor = 0.0f;         // 0.0 = off; M2 dark-level anchor
     float indoor_outdoor_blend = -1.0f;       // <0 = auto; 0..1 manual override
+    // Modern Soft Bloom (5-mip Karis-averaged Jimenez downsample + 9-tap tent upsample; off = zero VRAM/GPU cost)
+    bool soft_bloom_enable = false;
+    float soft_bloom_strength = 0.26f;        // 0..1.5
+    float soft_bloom_threshold = 0.90f;       // 0.2..3.0 linear HDR knee threshold
+    float soft_bloom_radius = 0.70f;          // 0.2..1.2 mip scatter weight
 };
 PbrGen2LightingLive pbr_gen2_lighting_live();
 void set_pbr_gen2_lighting_live(const PbrGen2LightingLive& s);
@@ -378,6 +383,9 @@ struct PbrGen2CharacterLive {
     float rim_strength = 0.45f;           // 0..1.5
     float rim_width = 0.90f;              // 0.5..2.0
     float contact_shadow_boost = 0.35f;   // 0..1.0
+    float skin_ssss_radius = 0.65f;       // 0..1.5: cross-bilateral screen-space skin subsurface diffusion
+    float hair_aniso_strand = 0.75f;      // 0..1.5: XC3 horizontal SNN calm base + UV-locked strand shift + backlit glow
+    float face_shadow_softness = 0.45f;   // 0..1.0: facial shadow crease softening + warm peach bounce + velvet fuzz
 };
 PbrGen2CharacterLive pbr_gen2_character_live();
 void set_pbr_gen2_character_live(const PbrGen2CharacterLive& s);
@@ -642,5 +650,35 @@ void world_env_debug_push_cmd(const WorldEnvDebugCmd& cmd);
 bool world_env_debug_pop_cmd(WorldEnvDebugCmd* out);
 void world_env_debug_set_snapshot(const WorldEnvDebugSnapshot& snap);
 WorldEnvDebugSnapshot world_env_debug_snapshot();
+
+// ---- T2 One-Click Texture Export (PNG) & T3 Hash Texture Hot-Replace Loader ------------------------------------------------------
+struct TexExportStatus {
+    bool ok = false;
+    bool pending = false;
+    uint32_t tex_id = 0;
+    uint64_t content_hash = 0;
+    char path[260] = {};
+    char message[160] = {};
+};
+void pbr_request_tex_export(uint32_t tex_id, uint64_t content_hash);
+bool pbr_take_tex_export_request(uint32_t* tex_id, uint64_t* content_hash);
+void pbr_publish_tex_export_status(const TexExportStatus& st);
+TexExportStatus pbr_tex_export_status();
+
+struct TexOverrideStats {
+    bool enabled = true;
+    uint32_t scanned_files = 0;
+    uint32_t loaded_gpu = 0;
+    uint32_t active_hits = 0;
+    uint32_t generation = 0;
+    char dir[260] = {};
+    char last_msg[160] = {};
+};
+void pbr_tex_override_set_enabled(bool en);
+bool pbr_tex_override_enabled();
+void pbr_tex_override_request_reload();
+uint32_t pbr_tex_override_reload_seq();
+void pbr_publish_tex_override_stats(const TexOverrideStats& st);
+TexOverrideStats pbr_tex_override_stats();
 
 }  // namespace nxrt::extras

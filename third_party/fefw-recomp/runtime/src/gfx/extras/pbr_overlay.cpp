@@ -264,11 +264,18 @@ bool write_gen2_preset_file(const std::filesystem::path& p,
     wf("m2_dedup", m2.native_light_dedup_strength);
     wf("m2_night_floor", m2.night_ambient_floor);
     wf("m2_indoor_blend", m2.indoor_outdoor_blend);
+    wb("m2_soft_bloom_en", m2.soft_bloom_enable);
+    wf("m2_soft_bloom_str", m2.soft_bloom_strength);
+    wf("m2_soft_bloom_thresh", m2.soft_bloom_threshold);
+    wf("m2_soft_bloom_radius", m2.soft_bloom_radius);
 
     wb("m3_enabled", m3.enabled);
     wf("m3_skin_sss", m3.skin_sss_strength);
+    wf("m3_skin_ssss", m3.skin_ssss_radius);
+    wf("m3_face_soft", m3.face_shadow_softness);
     wf("m3_skin_lift", m3.skin_shadow_lift);
     wf("m3_hair_spec", m3.hair_spec_strength);
+    wf("m3_hair_aniso", m3.hair_aniso_strand);
     wf("m3_hair_stab", m3.hair_stability);
     wf("m3_cloth_sheen", m3.cloth_sheen_strength);
     wf("m3_cloth_sat", m3.cloth_shadow_sat);
@@ -355,11 +362,18 @@ bool read_gen2_preset_file(const std::filesystem::path& p,
     rf("m2_dedup", m2.native_light_dedup_strength, 0.0f, 1.0f);
     rf("m2_night_floor", m2.night_ambient_floor, 0.0f, 0.5f);
     rf("m2_indoor_blend", m2.indoor_outdoor_blend, -1.0f, 1.0f);
+    rb("m2_soft_bloom_en", m2.soft_bloom_enable);
+    rf("m2_soft_bloom_str", m2.soft_bloom_strength, 0.0f, 1.5f);
+    rf("m2_soft_bloom_thresh", m2.soft_bloom_threshold, 0.2f, 3.0f);
+    rf("m2_soft_bloom_radius", m2.soft_bloom_radius, 0.2f, 1.2f);
 
     rb("m3_enabled", m3.enabled);
     rf("m3_skin_sss", m3.skin_sss_strength, 0.0f, 1.5f);
+    rf("m3_skin_ssss", m3.skin_ssss_radius, 0.0f, 1.5f);
+    rf("m3_face_soft", m3.face_shadow_softness, 0.0f, 1.0f);
     rf("m3_skin_lift", m3.skin_shadow_lift, 0.0f, 1.0f);
     rf("m3_hair_spec", m3.hair_spec_strength, 0.0f, 1.5f);
+    rf("m3_hair_aniso", m3.hair_aniso_strand, 0.0f, 1.5f);
     rf("m3_hair_stab", m3.hair_stability, 0.0f, 1.0f);
     rf("m3_cloth_sheen", m3.cloth_sheen_strength, 0.0f, 1.5f);
     rf("m3_cloth_sat", m3.cloth_shadow_sat, 0.8f, 1.5f);
@@ -871,6 +885,10 @@ void draw_tab_overview(PbrLookDevLive& look, bool& look_chg,
             g2lt.native_light_dedup_strength = 0.65f;
             g2lt.night_ambient_floor = 0.25f;
             g2lt.indoor_outdoor_blend = -1.0f;
+            g2lt.soft_bloom_enable = true;
+            g2lt.soft_bloom_strength = 0.26f;
+            g2lt.soft_bloom_threshold = 0.90f;
+            g2lt.soft_bloom_radius = 0.70f;
             g2lt_chg = true;
             const bool prev_m3_mask = g2ch.show_submat_mask;
             g2ch = PbrGen2CharacterLive{};
@@ -1182,6 +1200,10 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
             g2lt.native_light_dedup_strength = 0.65f;
             g2lt.night_ambient_floor = 0.22f;
             g2lt.indoor_outdoor_blend = -1.0f;
+            g2lt.soft_bloom_enable = true;
+            g2lt.soft_bloom_strength = 0.26f;
+            g2lt.soft_bloom_threshold = 0.90f;
+            g2lt.soft_bloom_radius = 0.70f;
             g2lt_chg = true;
         }
         ImGui::SameLine();
@@ -1193,6 +1215,13 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
         if (ue_slider("g2lt_ded", tr("原生光照去重抑制", "Native Light Dedup"), &g2lt.native_light_dedup_strength, 0.0f, 1.0f, 0.0f, "%.2f")) g2lt_chg = true;
         if (ue_slider("g2lt_nfl", tr("夜景暗部层次加深", "Night Dark-Level Anchor"), &g2lt.night_ambient_floor, 0.0f, 0.50f, 0.0f, "%.2f")) g2lt_chg = true;
         if (ue_slider("g2lt_ind", tr("室内外过渡 (-1=自动, 0=室外, 1=室内)", "Indoor/Outdoor Blend (-1=Auto, 0=Out, 1=In)"), &g2lt.indoor_outdoor_blend, -1.0f, 1.0f, -1.0f, "%.2f")) g2lt_chg = true;
+        ImGui::Separator();
+        if (ue_toggle("g2lt_blm", tr("现代柔和 Bloom (5-Mip Karis)", "Modern Soft Bloom (5-Mip Karis)"), &g2lt.soft_bloom_enable)) g2lt_chg = true;
+        if (g2lt.soft_bloom_enable) {
+            if (ue_slider("g2lt_blm_str", tr("柔和 Bloom 强度", "Soft Bloom Strength"), &g2lt.soft_bloom_strength, 0.0f, 1.50f, 0.26f, "%.2f")) g2lt_chg = true;
+            if (ue_slider("g2lt_blm_thr", tr("高光提取阈值 (HDR)", "Bloom Threshold (HDR)"), &g2lt.soft_bloom_threshold, 0.20f, 3.00f, 0.90f, "%.2f")) g2lt_chg = true;
+            if (ue_slider("g2lt_blm_rad", tr("辉光扩散半径", "Bloom Scatter Radius"), &g2lt.soft_bloom_radius, 0.20f, 1.20f, 0.70f, "%.2f")) g2lt_chg = true;
+        }
     }
     ue_card_end();
 
@@ -1341,8 +1370,11 @@ void draw_tab_character(PbrLookDevLive& look, bool& look_chg,
         }
         ImGui::Separator();
         if (ue_slider("g2ch_sss", tr("皮肤明暗交界透光 (SSS)", "Skin Terminator SSS"), &g2ch.skin_sss_strength, 0.0f, 1.5f, 0.45f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_ssss", tr("皮肤屏幕空间次表面散射 (SSSS)", "Skin Screen-Space SSS (SSSS)"), &g2ch.skin_ssss_radius, 0.0f, 1.5f, 0.65f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_fsoft", tr("面部阴影柔化 / 2灯冷影 / Skin Bloom", "Face Softness / 2-Light / Skin Bloom"), &g2ch.face_shadow_softness, 0.0f, 1.0f, 0.45f, "%.2f")) g2ch_chg = true;
         if (ue_slider("g2ch_slift", tr("皮肤暗部清透保护", "Skin Shadow Cleanliness"), &g2ch.skin_shadow_lift, 0.0f, 1.0f, 0.20f, "%.2f")) g2ch_chg = true;
         if (ue_slider("g2ch_hsp", tr("发丝高光强度 (全角色)", "Hair Specular Strength"), &g2ch.hair_spec_strength, 0.0f, 1.5f, 0.55f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_haniso", tr("各向异性发丝丝缕 + 逆光透发", "Anisotropic Hair Strands + Backlight"), &g2ch.hair_aniso_strand, 0.0f, 1.5f, 0.75f, "%.2f")) g2ch_chg = true;
         if (ue_slider("g2ch_hstb", tr("发丝高光时域/角度稳定", "Hair Specular Stability"), &g2ch.hair_stability, 0.0f, 1.0f, 0.70f, "%.2f")) g2ch_chg = true;
         if (ue_slider("g2ch_csh", tr("布料边缘柔光 (Velvet)", "Cloth Grazing Sheen (Velvet)"), &g2ch.cloth_sheen_strength, 0.0f, 1.5f, 0.35f, "%.2f")) g2ch_chg = true;
         if (ue_slider("g2ch_csat", tr("布料暗部色彩饱和", "Cloth Shadow Saturation"), &g2ch.cloth_shadow_sat, 0.80f, 1.50f, 1.12f, "%.2f")) g2ch_chg = true;
@@ -1948,11 +1980,25 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
                             ImGui::TextDisabled("  s%ub%u | t%-5u | %ux%u | %-14s | [RT] | %s %u",
                                                 t.set, t.binding, t.tex_id, t.width, t.height, t.fmt, tr("波及", "uses"), t.frame_uses);
                         } else {
-                            ImGui::Text("  s%ub%u | t%-5u | %ux%u | %-14s | %016llx | %s %u",
+                            ImGui::PushID(static_cast<int>(ti));
+                            if (ImGui::SmallButton(tr("导出PNG", "Export"))) {
+                                pbr_request_tex_export(t.tex_id, t.content_hash);
+                            }
+                            ImGui::SameLine();
+                            ImGui::Text("s%ub%u | t%-5u | %ux%u | %-12s | %016llx | %s %u",
                                         t.set, t.binding, t.tex_id, t.width, t.height, t.fmt,
                                         static_cast<unsigned long long>(t.content_hash), tr("波及", "uses"), t.frame_uses);
+                            ImGui::PopID();
                         }
                     }
+                }
+                const TexExportStatus exp_st = pbr_tex_export_status();
+                if (exp_st.pending) {
+                    ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.35f, 1.0f), "%s: t%u ...", tr("正在导出贴图", "Exporting texture"), exp_st.tex_id);
+                } else if (exp_st.message[0]) {
+                    ImGui::TextColored(exp_st.ok ? ImVec4(0.42f, 0.92f, 0.56f, 1.0f) : ImVec4(1.0f, 0.45f, 0.35f, 1.0f),
+                                       "%s: %s%s%s", tr("导出状态", "Export"), exp_st.message,
+                                       exp_st.path[0] ? " -> " : "", exp_st.path);
                 }
                 if (ImGui::Button(tr("复制此层详情", "Copy Layer Info"))) {
                     std::ostringstream oss;
@@ -1976,6 +2022,24 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
             }
         } else if (!dp.pending && dp.status[0]) {
             ImGui::TextColored(ImVec4(1.0f, 0.58f, 0.25f, 1.0f), "Deep Pick %s: %s", tr("状态", "status"), dp.status);
+        }
+
+        // T3 Hash Texture Hot-Replace Control Bar (work/tex_override/<16-hex-hash>*.png)
+        ImGui::Separator();
+        {
+            const TexOverrideStats ost = pbr_tex_override_stats();
+            bool ovr_en = pbr_tex_override_enabled();
+            if (ImGui::Checkbox(tr("启用贴图热替换 (T3)", "Enable Texture Hot-Replace (T3)"), &ovr_en)) {
+                pbr_tex_override_set_enabled(ovr_en);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(tr("热重载 PNG", "Hot Reload PNGs"))) {
+                pbr_tex_override_request_reload();
+            }
+            ImGui::TextDisabled("%s: %u | GPU: %u | %s: %u  (%s)",
+                                tr("已索引PNG", "Indexed PNGs"), ost.scanned_files,
+                                ost.loaded_gpu, tr("当前命中", "Active hits"), ost.active_hits,
+                                ost.dir[0] ? ost.dir : "work/tex_override");
         }
 
         // Visual Multi-Pin Sampling Board

@@ -3017,6 +3017,7 @@ VkImageView earlyz_scratch_view(VkFormat fmt, uint32_t w, uint32_t h) {
 
 Texture* g_su_tex = nullptr;                 // scene upscaler override (S14), see scene_upscale_for_draw
 VkImageView g_su_view = VK_NULL_HANDLE;
+VkImageView tex_override_lookup(Texture* t); // T3 hash texture hot-replace loader (zero overhead when no PNGs)
 Ref<Texture> g_tsr_depth;                   // temporal upscaling: the depth target of the G-buffer draw that gave this frame's camera
 Ref<Texture> g_scene_depth;                 // latest 3D G-buffer depth target for read-only overlay occlusion (nav ribbon)
 int g_scene_depth_mode = 0;                 // 0=fwd [0,1], 1=rev [0,1], 2=fwd [-1,1], 3=rev [-1,1]
@@ -3504,6 +3505,9 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                     if (r.tex == g_su_tex && g_su_view) {            // the upscaled scene replaces the small one for this draw (S14)
                         ii.imageView = g_su_view;
                         ii.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    } else if (VkImageView ovr = tex_override_lookup(r.tex); ovr != VK_NULL_HANDLE) {
+                        ii.imageView = ovr;
+                        ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                     }
                 } else if (first_time_key("dummy-view " + d.shader->hash + " " + b.name + " " + std::to_string(r.tex->id))) {
                     NXLOG_W(kTag, "sampled texture %u (%s, target %d, %dx%dx%d) has no view of the shader's type %d: shader %s binding %s (NVN slot %d, set %u binding %u) gets the dummy view",
@@ -6499,11 +6503,10 @@ std::vector<DeepPickRec> g_dpick_recs;
 std::unordered_map<std::string, uint32_t> g_dpick_fs_uses;
 std::unordered_map<uint32_t, uint32_t> g_dpick_tex_uses;
 std::unordered_map<uint32_t, uint64_t> g_dpick_tex_hashes;
+std::unordered_map<uint32_t, Ref<Texture>> g_dpick_tex_refs;
 
-uint64_t deep_pick_tex_content_hash(const Texture* t) {
+uint64_t compute_tex_content_hash_raw(const Texture* t) {
     if (!t || !t->mem || t->storage_size == 0) return 0;
-    auto it = g_dpick_tex_hashes.find(t->id);
-    if (it != g_dpick_tex_hashes.end()) return it->second;
     uint64_t h = 14695981039346656037ull;
     auto mix_u64 = [&](uint64_t v) {
         for (int i = 0; i < 8; ++i) {
@@ -6528,6 +6531,14 @@ uint64_t deep_pick_tex_content_hash(const Texture* t) {
             h *= 1099511628211ull;
         }
     }
+    return h;
+}
+
+uint64_t deep_pick_tex_content_hash(const Texture* t) {
+    if (!t || !t->mem || t->storage_size == 0) return 0;
+    auto it = g_dpick_tex_hashes.find(t->id);
+    if (it != g_dpick_tex_hashes.end()) return it->second;
+    const uint64_t h = compute_tex_content_hash_raw(t);
     g_dpick_tex_hashes.emplace(t->id, h);
     return h;
 }
@@ -6665,6 +6676,7 @@ void deep_pick_frame_begin(Frame& f) {
     uint32_t req_id = 0;
     float qx = 0.0f, qy = 0.0f;
     if (!extras::pbr_deep_pick_consume(&req_id, &qx, &qy)) return;
+    g_dpick_tex_refs.clear();
 
     if (g_dpick_pool == VK_NULL_HANDLE) {
         VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -6788,6 +6800,9 @@ bool deep_pick_begin(DeepPickSavedScissor* out) {
             dt.is_rt = (r.tex->mem == nullptr || r.tex->storage_size == 0);
             dt.content_hash = dt.is_rt ? 0ull : deep_pick_tex_content_hash(r.tex);
             std::snprintf(dt.fmt, sizeof dt.fmt, "%s", (r.tex->fmt && r.tex->fmt->name) ? r.tex->fmt->name : "?");
+            if (!dt.is_rt && r.tex->b.target == NVN_TEXTURE_TARGET_2D) {
+                g_dpick_tex_refs[r.tex->id] = Ref<Texture>::share(r.tex);
+            }
         }
     }
     g_dpick_recs.push_back(std::move(rec));
@@ -6824,6 +6839,7 @@ void deep_pick_end_submit(Frame& f) {
 
 void deep_pick_shutdown() {
     deep_pick_reset_scratch();
+    g_dpick_tex_refs.clear();
     if (g_dpick_buf) {
         device().destroy_buffer(g_dpick_buf);
         g_dpick_buf = gfx::Buffer();
@@ -6832,6 +6848,519 @@ void deep_pick_shutdown() {
         vkDestroyQueryPool(vkdev(), g_dpick_pool, nullptr);
     }
     g_dpick_pool = VK_NULL_HANDLE;
+}
+
+// ---- T2 One-Click GPU-Blit Texture Export (PNG) & T3 Hash Texture Hot-Replace Loader ------------------------------------------
+bool tex_is_srgb_vk(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_R8_SRGB:
+        case VK_FORMAT_R8G8_SRGB:
+        case VK_FORMAT_R8G8B8_SRGB:
+        case VK_FORMAT_B8G8R8_SRGB:
+        case VK_FORMAT_R8G8B8A8_SRGB:
+        case VK_FORMAT_B8G8R8A8_SRGB:
+        case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+        case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+        case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+        case VK_FORMAT_BC2_SRGB_BLOCK:
+        case VK_FORMAT_BC3_SRGB_BLOCK:
+        case VK_FORMAT_BC7_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_5x4_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_5x5_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_6x5_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_6x6_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_8x5_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_8x6_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_8x8_SRGB_BLOCK:
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::filesystem::path tex_work_subdir(const char* sub) {
+    const std::string save_dir = config_get_str("fs", "save_dir", "");
+    std::filesystem::path base;
+    if (!save_dir.empty()) {
+        std::filesystem::path p(save_dir);
+        if (p.has_parent_path()) base = p.parent_path();
+    }
+    if (base.empty()) base = "work";
+    return base / sub;
+}
+
+struct TexExportJob {
+    bool active = false;
+    uint64_t serial = 0;
+    uint32_t tex_id = 0;
+    uint64_t hash = 0;
+    uint32_t w = 0, h = 0;
+    bool srgb = false;
+    std::string out_path;
+    gfx::Image tmp_img;
+    gfx::Buffer rb_buf;
+};
+TexExportJob g_tex_exp;
+
+void tex_export_cleanup() {
+    if (g_tex_exp.tmp_img) {
+        device().destroy_image(g_tex_exp.tmp_img);
+        g_tex_exp.tmp_img = gfx::Image{};
+    }
+    if (g_tex_exp.rb_buf) {
+        device().destroy_buffer(g_tex_exp.rb_buf);
+        g_tex_exp.rb_buf = gfx::Buffer{};
+    }
+    g_tex_exp.active = false;
+}
+
+void tex_export_tick(Frame& f) {
+    if (g_tex_exp.active) {
+        if (poll_completed() < g_tex_exp.serial) return;
+        device().invalidate_buffer(g_tex_exp.rb_buf);
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(g_tex_exp.out_path).parent_path(), ec);
+        const bool ok = g_tex_exp.rb_buf.mapped &&
+                        gfx::save_png_rgba(g_tex_exp.out_path, static_cast<const uint8_t*>(g_tex_exp.rb_buf.mapped),
+                                           g_tex_exp.w, g_tex_exp.h);
+        extras::TexExportStatus st{};
+        st.ok = ok;
+        st.pending = false;
+        st.tex_id = g_tex_exp.tex_id;
+        st.content_hash = g_tex_exp.hash;
+        std::snprintf(st.path, sizeof st.path, "%s", g_tex_exp.out_path.c_str());
+        if (ok) {
+            std::snprintf(st.message, sizeof st.message, "exported %ux%u (%s)", g_tex_exp.w, g_tex_exp.h,
+                          g_tex_exp.srgb ? "sRGB" : "UNORM");
+            NXLOG_I("nvn.tex", "T2 exported t%u (%016llx) %ux%u %s -> %s", g_tex_exp.tex_id,
+                    static_cast<unsigned long long>(g_tex_exp.hash), g_tex_exp.w, g_tex_exp.h,
+                    g_tex_exp.srgb ? "sRGB" : "UNORM", g_tex_exp.out_path.c_str());
+        } else {
+            std::snprintf(st.message, sizeof st.message, "save_png_rgba failed");
+        }
+        extras::pbr_publish_tex_export_status(st);
+        tex_export_cleanup();
+        return;
+    }
+
+    uint32_t req_id = 0;
+    uint64_t req_hash = 0;
+    if (!extras::pbr_take_tex_export_request(&req_id, &req_hash)) return;
+
+    auto fail = [&](const char* msg) {
+        extras::TexExportStatus st{};
+        st.ok = false;
+        st.pending = false;
+        st.tex_id = req_id;
+        st.content_hash = req_hash;
+        std::snprintf(st.message, sizeof st.message, "%s", msg);
+        extras::pbr_publish_tex_export_status(st);
+    };
+
+    auto it = g_dpick_tex_refs.find(req_id);
+    if (it == g_dpick_tex_refs.end() || !it->second) { fail("texture handle expired (re-pick first)"); return; }
+    Texture* t = it->second.get();
+    if (!tex_gpu(t)) { fail("texture has no GPU image"); return; }
+    const VkImage src_img = tex_image(t);
+    if (src_img == VK_NULL_HANDLE) { fail("texture has null VkImage"); return; }
+    tex_ensure_current(t, f);
+    const VkExtent3D e = tex_image_extent(t, 0);
+    if (e.width == 0 || e.height == 0) { fail("zero texture extent"); return; }
+
+    // Same-space alignment prevents double-gamma: *_SRGB -> R8G8B8A8_SRGB, *_UNORM -> R8G8B8A8_UNORM.
+    const bool is_srgb = tex_is_srgb_vk(t->fmt ? t->fmt->vk : VK_FORMAT_UNDEFINED);
+    gfx::ImageDesc id;
+    id.format = is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    id.width = e.width;
+    id.height = e.height;
+    id.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    id.create_view = false;
+    id.name = "tex_export_tmp";
+    if (device().create_image(id, &g_tex_exp.tmp_img) != VK_SUCCESS) { fail("create tmp image failed"); return; }
+
+    const VkDeviceSize rb_bytes = static_cast<VkDeviceSize>(e.width) * e.height * 4u;
+    if (device().create_buffer(rb_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback,
+                               &g_tex_exp.rb_buf, "tex_export_rb") != VK_SUCCESS) {
+        tex_export_cleanup();
+        fail("create readback buffer failed");
+        return;
+    }
+
+    const VkImageLayout prev_lay = tex_layout(t);
+    tex_transition(t, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+    VkImageMemoryBarrier2 b0{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    b0.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    b0.dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+    b0.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    b0.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b0.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b0.image = g_tex_exp.tmp_img.image;
+    b0.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkDependencyInfo di0{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di0.imageMemoryBarrierCount = 1;
+    di0.pImageMemoryBarriers = &b0;
+    vkCmdPipelineBarrier2(f.cb, &di0);
+
+    VkImageBlit blit{};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = {static_cast<int32_t>(e.width), static_cast<int32_t>(e.height), 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstOffsets[1] = {static_cast<int32_t>(e.width), static_cast<int32_t>(e.height), 1};
+    vkCmdBlitImage(f.cb, src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   g_tex_exp.tmp_img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+
+    tex_transition(t, f, prev_lay == VK_IMAGE_LAYOUT_UNDEFINED ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : prev_lay);
+
+    VkImageMemoryBarrier2 b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    b1.srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+    b1.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    b1.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    b1.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    b1.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    b1.image = g_tex_exp.tmp_img.image;
+    b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkDependencyInfo di1{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di1.imageMemoryBarrierCount = 1;
+    di1.pImageMemoryBarriers = &b1;
+    vkCmdPipelineBarrier2(f.cb, &di1);
+
+    VkBufferImageCopy cp{};
+    cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    cp.imageExtent = {e.width, e.height, 1};
+    vkCmdCopyImageToBuffer(f.cb, g_tex_exp.tmp_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           g_tex_exp.rb_buf.buffer, 1, &cp);
+
+    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo di2{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di2.memoryBarrierCount = 1;
+    di2.pMemoryBarriers = &mb;
+    vkCmdPipelineBarrier2(f.cb, &di2);
+
+    char fname[96];
+    std::snprintf(fname, sizeof fname, "%016llx_t%u.png", static_cast<unsigned long long>(req_hash), req_id);
+    g_tex_exp.active = true;
+    g_tex_exp.serial = f.serial;
+    g_tex_exp.tex_id = req_id;
+    g_tex_exp.hash = req_hash;
+    g_tex_exp.w = e.width;
+    g_tex_exp.h = e.height;
+    g_tex_exp.srgb = is_srgb;
+    g_tex_exp.out_path = (tex_work_subdir("tex_export") / fname).string();
+}
+
+struct TexOvrKey {
+    uint64_t hash = 0;
+    bool srgb = false;
+    bool operator==(const TexOvrKey& o) const { return hash == o.hash && srgb == o.srgb; }
+};
+struct TexOvrKeyHash {
+    size_t operator()(const TexOvrKey& k) const {
+        return static_cast<size_t>(k.hash ^ (k.srgb ? 0x9e3779b97f4a7c15ull : 0ull));
+    }
+};
+struct TexOvrEntry {
+    gfx::Image img;
+    uint32_t w = 0, h = 0, mips = 1;
+    bool failed = false;
+};
+struct RetiredImg { uint64_t serial = 0; gfx::Image img; };
+struct RetiredBuf { uint64_t serial = 0; gfx::Buffer buf; };
+
+bool g_tex_ovr_active = false;
+uint32_t g_tex_ovr_last_seq = 0;
+std::string g_tex_ovr_dir;
+std::unordered_map<uint64_t, std::string> g_tex_ovr_files;
+std::unordered_map<uint32_t, uint64_t> g_tex_ovr_id_hash;
+std::unordered_map<TexOvrKey, TexOvrEntry, TexOvrKeyHash> g_tex_ovr_gpu;
+std::unordered_set<TexOvrKey, TexOvrKeyHash> g_tex_ovr_queued;
+std::vector<TexOvrKey> g_tex_ovr_pending;
+std::unordered_set<uint64_t> g_tex_ovr_hit_hashes;
+std::vector<RetiredImg> g_tex_ovr_retire_imgs;
+std::vector<RetiredBuf> g_tex_ovr_retire_bufs;
+
+bool parse_hex16_prefix(const std::string& stem, uint64_t* out) {
+    if (stem.size() < 16) return false;
+    uint64_t v = 0;
+    for (int i = 0; i < 16; ++i) {
+        const unsigned char c = static_cast<unsigned char>(stem[i]);
+        uint64_t d = 0;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
+        else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+        else return false;
+        v = (v << 4) | d;
+    }
+    if (stem.size() > 16 && stem[16] != '_' && stem[16] != '-' && stem[16] != '.') return false;
+    *out = v;
+    return true;
+}
+
+void tex_override_publish_stats(const char* msg = nullptr) {
+    extras::TexOverrideStats st{};
+    st.enabled = extras::pbr_tex_override_enabled();
+    st.scanned_files = static_cast<uint32_t>(g_tex_ovr_files.size());
+    uint32_t ok_gpu = 0;
+    for (const auto& kv : g_tex_ovr_gpu) {
+        if (!kv.second.failed && kv.second.img) ++ok_gpu;
+    }
+    st.loaded_gpu = ok_gpu;
+    st.active_hits = static_cast<uint32_t>(g_tex_ovr_hit_hashes.size());
+    st.generation = g_tex_ovr_last_seq;
+    std::snprintf(st.dir, sizeof st.dir, "%s", g_tex_ovr_dir.c_str());
+    if (msg) std::snprintf(st.last_msg, sizeof st.last_msg, "%s", msg);
+    extras::pbr_publish_tex_override_stats(st);
+}
+
+void tex_override_reclaim_retired() {
+    const uint64_t done = poll_completed();
+    for (auto it = g_tex_ovr_retire_bufs.begin(); it != g_tex_ovr_retire_bufs.end();) {
+        if (done >= it->serial) {
+            device().destroy_buffer(it->buf);
+            it = g_tex_ovr_retire_bufs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = g_tex_ovr_retire_imgs.begin(); it != g_tex_ovr_retire_imgs.end();) {
+        if (done >= it->serial) {
+            device().destroy_image(it->img);
+            it = g_tex_ovr_retire_imgs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void tex_override_scan(uint64_t retire_serial) {
+    for (auto& kv : g_tex_ovr_gpu) {
+        if (kv.second.img) g_tex_ovr_retire_imgs.push_back({retire_serial, kv.second.img});
+    }
+    g_tex_ovr_gpu.clear();
+    g_tex_ovr_queued.clear();
+    g_tex_ovr_pending.clear();
+    g_tex_ovr_files.clear();
+    g_tex_ovr_id_hash.clear();
+    g_tex_ovr_hit_hashes.clear();
+
+    const std::filesystem::path dir = tex_work_subdir("tex_override");
+    g_tex_ovr_dir = dir.string();
+    std::error_code ec;
+    if (std::filesystem::exists(dir, ec) && std::filesystem::is_directory(dir, ec)) {
+        for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
+            if (!ent.is_regular_file(ec)) continue;
+            const std::filesystem::path p = ent.path();
+            std::string ext = p.extension().string();
+            for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (ext != ".png") continue;
+            uint64_t h = 0;
+            if (!parse_hex16_prefix(p.stem().string(), &h)) continue;
+            g_tex_ovr_files[h] = p.string();
+        }
+    }
+    g_tex_ovr_active = extras::pbr_tex_override_enabled() && !g_tex_ovr_files.empty();
+    char msg[128];
+    std::snprintf(msg, sizeof msg, "scanned %zu PNG(s)", g_tex_ovr_files.size());
+    tex_override_publish_stats(msg);
+    if (!g_tex_ovr_files.empty()) {
+        NXLOG_I("nvn.tex", "T3 tex_override: indexed %zu PNG override(s) in %s", g_tex_ovr_files.size(), g_tex_ovr_dir.c_str());
+    }
+}
+
+void tex_override_upload_one(Frame& f, const TexOvrKey& key) {
+    TexOvrEntry& ent = g_tex_ovr_gpu[key];
+    auto fit = g_tex_ovr_files.find(key.hash);
+    if (fit == g_tex_ovr_files.end()) { ent.failed = true; return; }
+
+    std::vector<uint8_t> rgba;
+    uint32_t w = 0, h = 0;
+    if (!gfx::load_png_rgba(fit->second, &rgba, &w, &h) || w == 0 || h == 0 || rgba.size() < static_cast<size_t>(w) * h * 4u) {
+        ent.failed = true;
+        NXLOG_W("nvn.tex", "T3 tex_override: failed to decode %s", fit->second.c_str());
+        return;
+    }
+
+    // Build full CPU mipmap chain (box filter) so 2048/4096 overrides never shimmer and need no mid-pass blits.
+    uint32_t levels = 1;
+    for (uint32_t m = std::max(w, h); m > 1; m >>= 1) ++levels;
+    struct MipInfo { uint32_t w, h; VkDeviceSize off; };
+    std::vector<MipInfo> mips;
+    mips.reserve(levels);
+    std::vector<std::vector<uint8_t>> mip_data;
+    mip_data.reserve(levels);
+    mip_data.push_back(std::move(rgba));
+    VkDeviceSize total_bytes = static_cast<VkDeviceSize>(w) * h * 4u;
+    mips.push_back({w, h, 0});
+    uint32_t cw = w, ch = h;
+    for (uint32_t l = 1; l < levels; ++l) {
+        const uint32_t nw = std::max(1u, cw >> 1);
+        const uint32_t nh = std::max(1u, ch >> 1);
+        const std::vector<uint8_t>& prev = mip_data.back();
+        std::vector<uint8_t> cur(static_cast<size_t>(nw) * nh * 4u);
+        for (uint32_t y = 0; y < nh; ++y) {
+            const uint32_t y0 = std::min(y * 2u, ch - 1u);
+            const uint32_t y1 = std::min(y * 2u + 1u, ch - 1u);
+            for (uint32_t x = 0; x < nw; ++x) {
+                const uint32_t x0 = std::min(x * 2u, cw - 1u);
+                const uint32_t x1 = std::min(x * 2u + 1u, cw - 1u);
+                const uint8_t* p00 = &prev[(static_cast<size_t>(y0) * cw + x0) * 4u];
+                const uint8_t* p10 = &prev[(static_cast<size_t>(y0) * cw + x1) * 4u];
+                const uint8_t* p01 = &prev[(static_cast<size_t>(y1) * cw + x0) * 4u];
+                const uint8_t* p11 = &prev[(static_cast<size_t>(y1) * cw + x1) * 4u];
+                uint8_t* dst = &cur[(static_cast<size_t>(y) * nw + x) * 4u];
+                for (int c = 0; c < 4; ++c) {
+                    dst[c] = static_cast<uint8_t>((uint32_t(p00[c]) + p10[c] + p01[c] + p11[c] + 2u) >> 2);
+                }
+            }
+        }
+        mips.push_back({nw, nh, total_bytes});
+        total_bytes += static_cast<VkDeviceSize>(nw) * nh * 4u;
+        mip_data.push_back(std::move(cur));
+        cw = nw;
+        ch = nh;
+    }
+
+    gfx::Buffer stg;
+    if (device().create_buffer(total_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload, &stg, "tex_ovr_stg") != VK_SUCCESS) {
+        ent.failed = true;
+        return;
+    }
+    uint8_t* dst_ptr = static_cast<uint8_t*>(stg.mapped);
+    for (uint32_t l = 0; l < levels; ++l) {
+        std::memcpy(dst_ptr + mips[l].off, mip_data[l].data(), mip_data[l].size());
+    }
+    device().flush_buffer(stg);
+
+    gfx::ImageDesc id;
+    id.format = key.srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+    id.width = w;
+    id.height = h;
+    id.mip_levels = levels;
+    id.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    id.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    id.create_view = true;
+    id.name = "tex_override";
+    if (device().create_image(id, &ent.img) != VK_SUCCESS) {
+        device().destroy_buffer(stg);
+        ent.failed = true;
+        return;
+    }
+
+    VkImageMemoryBarrier2 b0{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    b0.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    b0.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    b0.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    b0.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b0.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b0.image = ent.img.image;
+    b0.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
+    VkDependencyInfo di0{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di0.imageMemoryBarrierCount = 1;
+    di0.pImageMemoryBarriers = &b0;
+    vkCmdPipelineBarrier2(f.cb, &di0);
+
+    std::vector<VkBufferImageCopy> copies(levels);
+    for (uint32_t l = 0; l < levels; ++l) {
+        copies[l].bufferOffset = mips[l].off;
+        copies[l].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
+        copies[l].imageExtent = {mips[l].w, mips[l].h, 1};
+    }
+    vkCmdCopyBufferToImage(f.cb, stg.buffer, ent.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           levels, copies.data());
+
+    VkImageMemoryBarrier2 b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    b1.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    b1.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    b1.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    b1.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+    b1.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b1.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b1.image = ent.img.image;
+    b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
+    VkDependencyInfo di1{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di1.imageMemoryBarrierCount = 1;
+    di1.pImageMemoryBarriers = &b1;
+    vkCmdPipelineBarrier2(f.cb, &di1);
+
+    g_tex_ovr_retire_bufs.push_back({f.serial, stg});
+    ent.w = w;
+    ent.h = h;
+    ent.mips = levels;
+    ent.failed = false;
+    NXLOG_I("nvn.tex", "T3 tex_override: loaded %016llx (%ux%u, %u mips, %s) from %s",
+            static_cast<unsigned long long>(key.hash), w, h, levels, key.srgb ? "sRGB" : "UNORM", fit->second.c_str());
+}
+
+void tex_override_tick(Frame& f) {
+    tex_override_reclaim_retired();
+    const uint32_t seq = extras::pbr_tex_override_reload_seq();
+    if (seq != g_tex_ovr_last_seq) {
+        g_tex_ovr_last_seq = seq;
+        tex_override_scan(f.serial);
+    }
+    g_tex_ovr_active = extras::pbr_tex_override_enabled() && !g_tex_ovr_files.empty();
+    if (!g_tex_ovr_pending.empty()) {
+        std::vector<TexOvrKey> batch;
+        batch.swap(g_tex_ovr_pending);
+        for (const TexOvrKey& k : batch) {
+            tex_override_upload_one(f, k);
+        }
+        tex_override_publish_stats("override uploaded");
+    }
+}
+
+VkImageView tex_override_lookup(Texture* t) {
+    if (!g_tex_ovr_active || !t || !t->mem || t->storage_size == 0 || t->b.target != NVN_TEXTURE_TARGET_2D) {
+        return VK_NULL_HANDLE;
+    }
+    uint64_t h = 0;
+    auto hit = g_tex_ovr_id_hash.find(t->id);
+    if (hit != g_tex_ovr_id_hash.end()) {
+        h = hit->second;
+    } else {
+        h = compute_tex_content_hash_raw(t);
+        g_tex_ovr_id_hash.emplace(t->id, h);
+    }
+    if (h == 0 || g_tex_ovr_files.find(h) == g_tex_ovr_files.end()) return VK_NULL_HANDLE;
+    const bool srgb = tex_is_srgb_vk(t->fmt ? t->fmt->vk : VK_FORMAT_UNDEFINED);
+    const TexOvrKey key{h, srgb};
+    auto git = g_tex_ovr_gpu.find(key);
+    if (git != g_tex_ovr_gpu.end()) {
+        if (git->second.failed || !git->second.img) return VK_NULL_HANDLE;
+        if (g_tex_ovr_hit_hashes.insert(h).second) {
+            tex_override_publish_stats("active");
+        }
+        return git->second.img.view;
+    }
+    if (g_tex_ovr_queued.insert(key).second) {
+        g_tex_ovr_pending.push_back(key);
+    }
+    return VK_NULL_HANDLE;
+}
+
+void tex_override_shutdown() {
+    tex_export_cleanup();
+    for (auto& kv : g_tex_ovr_gpu) {
+        if (kv.second.img) device().destroy_image(kv.second.img);
+    }
+    g_tex_ovr_gpu.clear();
+    for (auto& r : g_tex_ovr_retire_imgs) device().destroy_image(r.img);
+    g_tex_ovr_retire_imgs.clear();
+    for (auto& r : g_tex_ovr_retire_bufs) device().destroy_buffer(r.buf);
+    g_tex_ovr_retire_bufs.clear();
+    g_tex_ovr_files.clear();
+    g_tex_ovr_id_hash.clear();
+    g_tex_ovr_queued.clear();
+    g_tex_ovr_pending.clear();
+    g_tex_ovr_hit_hashes.clear();
+    g_tex_ovr_active = false;
+    g_tex_ovr_last_seq = 0;
 }
 
 void do_draw_arrays(const P_DrawArrays& p) {
@@ -9276,6 +9805,8 @@ void replay_begin_submit(Frame& f) {
             draw_occ_frame_begin(f.cb);
         }
         deep_pick_frame_begin(f);
+        tex_override_tick(f);
+        tex_export_tick(f);
     }
     {   // S38: device-local pool copies and tracked barriers. [nvn] gpuperf_ab = N: both are off in even windows of N presents and on in odd
         // ones (the paired-window measurement of S29); without it they follow their own settings.
@@ -9639,6 +10170,7 @@ void replay_shutdown() {
     g_pbr_gbuf_draws = 0;
     g_pbr_gbuf_draws_after = 0;
     deep_pick_shutdown();
+    tex_override_shutdown();
     extras::pbr_shutdown();
     g_fb_clone_n.store(0, std::memory_order_relaxed);
 }
