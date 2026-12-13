@@ -333,9 +333,75 @@ void apply_world_master(WorldOverrideLive& w, bool on) {
     w.cloud_shadow_override = on;
 }
 
+void apply_gen2_recommended_defaults(PbrGen2MaterialLive& mat, PbrGen2LightingLive& lt,
+                                     PbrGen2CharacterLive& ch, PbrGen2WorldLive& wd) {
+    mat = PbrGen2MaterialLive{};
+    mat.enabled = true;
+    mat.highlight_rule = -1;
+    // Rule 0: Metal (e.g. Port railings: flags=1, B=0, r0~0.435, m0~0.094)
+    mat.rules[0].enabled = true;
+    mat.rules[0].flags = 1;
+    mat.rules[0].match_etc_b = true;
+    mat.rules[0].etc_b = 0;
+    mat.rules[0].r0_min = 0.20f;
+    mat.rules[0].r0_max = 0.56f;
+    mat.rules[0].m0_min = 0.04f;
+    mat.rules[0].m0_max = 1.00f;
+    mat.rules[0].roughness_scale = 0.65f;
+    mat.rules[0].roughness_bias = -0.04f;
+    mat.rules[0].metal_bias = 0.65f;
+    mat.rules[0].spec_scale = 1.35f;
+    // Rule 1: Wood (e.g. Torigoth bridge: flags=1, B=0, r0~0.702, m0~0.000)
+    mat.rules[1].enabled = true;
+    mat.rules[1].flags = 1;
+    mat.rules[1].match_etc_b = true;
+    mat.rules[1].etc_b = 0;
+    mat.rules[1].r0_min = 0.58f;
+    mat.rules[1].r0_max = 0.78f;
+    mat.rules[1].m0_min = 0.00f;
+    mat.rules[1].m0_max = 0.04f;
+    mat.rules[1].roughness_scale = 1.00f;
+    mat.rules[1].roughness_bias = -0.24f;
+    mat.rules[1].metal_bias = 0.00f;
+    mat.rules[1].spec_scale = 1.35f;
+    // Rule 2: Stone (e.g. Torigoth walls: flags=1, B=0, r0~0.878, m0~0.000)
+    mat.rules[2].enabled = true;
+    mat.rules[2].flags = 1;
+    mat.rules[2].match_etc_b = true;
+    mat.rules[2].etc_b = 0;
+    mat.rules[2].r0_min = 0.80f;
+    mat.rules[2].r0_max = 1.00f;
+    mat.rules[2].m0_min = 0.00f;
+    mat.rules[2].m0_max = 0.04f;
+    mat.rules[2].roughness_scale = 1.00f;
+    mat.rules[2].roughness_bias = 0.05f;
+    mat.rules[2].metal_bias = 0.00f;
+    mat.rules[2].spec_scale = 0.60f;
+
+    lt = PbrGen2LightingLive{};
+    lt.enabled = true;
+    lt.pt_diffuse_scale = 0.0f;
+    lt.pt_spec_scale = 1.20f;
+    lt.native_light_dedup_strength = 0.65f;
+    lt.night_ambient_floor = 0.25f;
+    lt.indoor_outdoor_blend = -1.0f;
+
+    ch = PbrGen2CharacterLive{};
+    ch.enabled = true;
+
+    wd = PbrGen2WorldLive{};
+    wd.enabled = true;
+}
+
 void init_pbr_live_once() {
     const char* pbr_env = std::getenv("NXRT_PBR_FORCE_ENABLE");
     const bool force_on = config_get_bool("pbr", "force_enable", false);
+    const char* gen2_env = std::getenv("NXRT_PBR_GEN2");
+    bool want_gen2 = config_get_bool("pbr", "gen2", false);
+    if (gen2_env && gen2_env[0]) {
+        const std::string v = lower(gen2_env);
+        want_gen2 = !(v == "0" || v == "false" || v == "off");
+    }
     const char* csm_env = std::getenv("NXRT_CSM_FORCE_ENABLE");
     const bool force_csm = csm_env && csm_env[0] && csm_env[0] != '0';
     const char* csm_res_env = std::getenv("NXRT_CSM_FORCE_RES");
@@ -376,6 +442,34 @@ void init_pbr_live_once() {
         if (force_hist) g_pbr_debug_live.flags_hist = true;
         if (view_env && view_env[0]) {
             g_pbr_debug_live.debug_view = std::clamp(static_cast<int>(std::atoi(view_env)), 0, 21);
+        }
+    }
+    if (want_gen2) {
+        PbrGen2MaterialLive mat;
+        PbrGen2LightingLive lt;
+        PbrGen2CharacterLive ch;
+        PbrGen2WorldLive wd;
+        apply_gen2_recommended_defaults(mat, lt, ch, wd);
+        {
+            std::lock_guard<std::mutex> lk(g_pbr_gen2_mat_mu);
+            mat.version = g_pbr_gen2_mat_live.version + 1u;
+            g_pbr_gen2_mat_live = mat;
+            g_pbr_gen2_mat_seq.fetch_add(1, std::memory_order_release);
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_pbr_gen2_light_mu);
+            g_pbr_gen2_light_live = lt;
+            g_pbr_gen2_light_seq.fetch_add(1, std::memory_order_release);
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_pbr_gen2_char_mu);
+            g_pbr_gen2_char_live = ch;
+            g_pbr_gen2_char_seq.fetch_add(1, std::memory_order_release);
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_pbr_gen2_world_mu);
+            g_pbr_gen2_world_live = wd;
+            g_pbr_gen2_world_seq.fetch_add(1, std::memory_order_release);
         }
     }
     // A headless run sets these through the environment; then the F1 switches must not fight them.

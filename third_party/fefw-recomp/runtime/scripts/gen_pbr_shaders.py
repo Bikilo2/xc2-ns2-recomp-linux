@@ -756,7 +756,7 @@ Gen2CharSubmat pbr_eval_char_submat(uint mat_id, uint flags, uint toon_row, floa
     // Real hair has m0 ~ 0.00; tightening metalness < 0.08 excludes Blade Nia DLC dress (m0=0.271), Mythra boots (0x52, m0=0.125), and NS2 Mythra dress (0x42, B=234, m0=0.157).
     bool hair_row = (toon_row == 4u || toon_row == 6u || toon_row == 7u || toon_row == 123u || toon_row == 181u ||
                      (toon_row == 122u && (flags & 0x10u) == 0u));
-    bool hair_flag = ((flags & 0x40u) != 0u && (flags & 0x10u) == 0u);
+    bool hair_flag = ((flags & 0x40u) != 0u && (flags & 0x10u) == 0u && toon_row != 234u);
     s.hair = (!is_acc_metal && (hair_flag || hair_row) && metalness < 0.08 && s.eye < 0.5) ? 1.0 : 0.0;
     // High-roughness fabric (e.g. Nia dress r0=0.902, m0=0.443) is cloth, not shiny metal armor.
     s.metal = is_acc_metal ? 1.0 : ((s.eye < 0.5 && s.hair < 0.5) ? char_metal * (1.0 - smoothstep(0.76, 0.86, roughness)) : 0.0);
