@@ -423,6 +423,14 @@ struct PbrProbeResult {
     float lin_depth = 0.0f;
     float col_rgb[3] = {};
     float nom_xyz[3] = {};
+    // R1 4-item linear luminance (Y) energy breakdown: energy_base + indirect + spec + atmo == energy_final
+    float energy_base = 0.0f;      // Native deferred scene luminance Y(scene)
+    float energy_indirect = 0.0f;  // Occlusion + indirect delta dY (De-light / GTAO / CS / Skylight / SSGI)
+    float energy_spec = 0.0f;      // Specular + local light delta dY (IBL / SSR / PointLight / Moon / M2 night)
+    float energy_atmo = 0.0f;      // Atmosphere + character stylization delta dY (M4 / Volume / M3 / Eye)
+    float energy_final = 0.0f;     // Measured final PBR composite luminance Y(out_color)
+    float probe_ao = 1.0f;         // Sampled GTAO factor at probed pixel
+    float probe_wet = 0.0f;        // Sampled M4 effective wetness mask at probed pixel
     char status[64] = {};
 };
 uint32_t pbr_probe_request(float qx, float qy);

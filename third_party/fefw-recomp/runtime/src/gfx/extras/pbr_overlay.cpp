@@ -995,19 +995,11 @@ void draw_tab_character(PbrLookDevLive& look, bool& look_chg, float s, float alp
     CardGrid grid;
     grid.begin(s);
 
-    // Card 1: Relink Stylization
+    // Card 1: Retired Relink Stylization (superseded by Gen-2 M3 single-source character pipeline in R1)
     grid.next();
-    if (ue_card_begin("##c_relink", "Relink 二次元风格化", "厚涂冷阴影、暖交界线 SSS 与脆金属合成", &look.relink_mode, &look_chg, alpha)) {
-        if (ue_slider("rl_ao_tint", "Tinted GTAO 冷色偏", &look.relink_ao_tint, 0.0f, 1.0f, 0.65f, "%.2f")) look_chg = true;
-        if (ue_slider("rl_sh_tint", "暗部天光色相偏移", &look.relink_shadow_tint, 0.0f, 1.0f, 0.45f, "%.2f")) look_chg = true;
-        if (ue_slider("rl_sh_sat", "暗部饱和度补偿", &look.relink_shadow_sat, 0.80f, 1.60f, 1.18f, "%.2f")) look_chg = true;
-        if (ue_slider("rl_term_sss", "角色交界线暖 SSS", &look.relink_terminator_sss, 0.0f, 1.50f, 0.55f, "%.2f")) look_chg = true;
-        if (ue_slider("rl_rim_str", "角色深度边缘光强度", &look.relink_rim_strength, 0.0f, 1.50f, 0.60f, "%.2f")) look_chg = true;
-        if (ue_slider("rl_rim_w", "边缘光基准宽度", &look.relink_rim_width, 0.5f, 4.0f, PbrLookDevLive{}.relink_rim_width, "%.1f px")) look_chg = true;
-        if (ue_slider("rl_rough_fl", "非金属粗糙度下限", &look.relink_rough_floor, 0.04f, 0.75f, 0.38f, "%.2f")) look_chg = true;
-        if (ue_slider("rl_metal", "脆金属镜面/IBL 增益", &look.relink_metal_boost, 0.50f, 2.50f, 1.40f, "%.2f")) look_chg = true;
-        if (ue_slider("rl_black", "插画空气感黑位抬升", &look.relink_black_lift, 0.0f, 0.010f, 0.0f, "%.4f")) look_chg = true;
-        if (ue_slider("rl_char_cpl", "角色光影环境融入", &look.relink_char_light_couple, 0.0f, 1.50f, 0.75f, "%.2f")) look_chg = true;
+    if (ue_card_begin("##c_relink", "Relink 二次元风格化 (R1 已退役)", "已由 Gen-2 M3 角色 5 路子材质单源管线接管，保留字段仅兼容旧 JSON 导入", nullptr, nullptr, alpha)) {
+        ImGui::TextDisabled("着色器中 Relink 分支已移除；请使用「诊断与实验 → Gen-2 M3 角色渲染」进行调节。");
+        ImGui::TextDisabled("（R4 阶段将把 M1–M4 正式迁入各业务 Tab 并收口旧滑杆）");
     }
     ue_card_end();
 
@@ -1593,6 +1585,10 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
                         pr.flags, pr.flags, pr.etc_b, pr.mat_id, mat_id_label(pr.mat_id, pr.flags));
             ImGui::Text("粗糙度 r0 %.3f -> r1 %.3f | 金属度 m0 %.3f -> m1 %.3f",
                         pr.r0, pr.r1, pr.m0, pr.m1);
+            ImGui::TextColored(ImVec4(0.65f, 0.92f, 1.0f, 1.0f),
+                               "能量拆账(Y): 基底 %.3f | 间接 %+.3f | 镜面 %+.3f | 氛围 %+.3f => 终值 %.3f",
+                               pr.energy_base, pr.energy_indirect, pr.energy_spec, pr.energy_atmo, pr.energy_final);
+            ImGui::TextDisabled("辅助状态: AO %.2f | M4湿润 %.2f", pr.probe_ao, pr.probe_wet);
             if (pr.matched_rule >= 0) {
                 ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.88f, 1.0f), "命中规则: 规则 %d", pr.matched_rule);
             } else {
@@ -1626,13 +1622,15 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
             }
             ImGui::SameLine();
             if (ImGui::Button("复制读数")) {
-                char buf[384];
+                char buf[512];
                 std::snprintf(buf, sizeof buf,
-                              "scene=(%u,%u)/%ux%u gbuf=(%u,%u)/%ux%u flags=0x%02X(%u) B=%u mat_id=%u r0=%.3f r1=%.3f m0=%.3f m1=%.3f depth=%.2f rule=%d",
+                              "scene=(%u,%u)/%ux%u gbuf=(%u,%u)/%ux%u flags=0x%02X(%u) B=%u mat_id=%u r0=%.3f r1=%.3f m0=%.3f m1=%.3f depth=%.2f rule=%d Y_base=%.3f Y_ind=%+.3f Y_spec=%+.3f Y_atmo=%+.3f Y_final=%.3f ao=%.2f wet=%.2f",
                               pr.scene_x, pr.scene_y, pr.scene_w, pr.scene_h,
                               pr.gbuf_x, pr.gbuf_y, pr.gbuf_w, pr.gbuf_h,
                               pr.flags, pr.flags, pr.etc_b, pr.mat_id,
-                              pr.r0, pr.r1, pr.m0, pr.m1, pr.lin_depth, pr.matched_rule);
+                              pr.r0, pr.r1, pr.m0, pr.m1, pr.lin_depth, pr.matched_rule,
+                              pr.energy_base, pr.energy_indirect, pr.energy_spec, pr.energy_atmo, pr.energy_final,
+                              pr.probe_ao, pr.probe_wet);
                 ImGui::SetClipboardText(buf);
             }
             ImGui::SameLine();

@@ -843,7 +843,7 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 5, 1, 1, sizeof(FroxelPush), kPbrFroxelInjectCs, sizeof(kPbrFroxelInjectCs), s.p_froxel_inject) ||
         !make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(FroxelIntPush), kPbrFroxelIntegrateCs, sizeof(kPbrFroxelIntegrateCs), s.p_froxel_integrate) ||
         !make_pipe_obj(*dev, s.pool, 15, 1, 1, 0, kPbrCompositeCs, sizeof(kPbrCompositeCs), s.p_comp, 1) ||
-        !make_pipe_obj(*dev, s.pool, 4, 0, 1, sizeof(ProbePush), kPbrProbeCs, sizeof(kPbrProbeCs), s.p_probe, 1)) {
+        !make_pipe_obj(*dev, s.pool, 10, 0, 1, sizeof(ProbePush), kPbrProbeCs, sizeof(kPbrProbeCs), s.p_probe, 1)) {
         NXLOG_E(kTag, "pipeline creation failed");
         pbr_shutdown();
         return false;
@@ -1719,8 +1719,12 @@ void flags_hist_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e, const
     s.has_flags_hist_req = true;
 }
 
-void probe_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e, VkExtent2D scene_extent,
-                uint32_t cslot, uint64_t serial, uint64_t completed) {
+void probe_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e,
+                VkImageView scene_color, VkImageLayout scene_layout,
+                const TrackedTex& gi_ao, const TrackedTex& cs_tex,
+                const TrackedTex& ssr_tex, const TrackedTex& sky_probe_tex,
+                const TrackedTex& out_color_tex,
+                VkExtent2D scene_extent, uint32_t cslot, uint64_t serial, uint64_t completed) {
     State& s = st();
     if (!e || !cb || dev.device_lost()) return;
 
@@ -1761,6 +1765,13 @@ void probe_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e, VkExtent2D
                 s.probe_res.gbuf_y = static_cast<uint32_t>(std::max(0.0f, out[21] + 0.5f));
                 s.probe_res.scene_x = static_cast<uint32_t>(std::max(0.0f, out[22] + 0.5f));
                 s.probe_res.scene_y = static_cast<uint32_t>(std::max(0.0f, out[23] + 0.5f));
+                s.probe_res.probe_ao = out[25];
+                s.probe_res.probe_wet = out[26];
+                s.probe_res.energy_final = out[27];
+                s.probe_res.energy_base = out[28];
+                s.probe_res.energy_indirect = out[29];
+                s.probe_res.energy_spec = out[30];
+                s.probe_res.energy_atmo = out[31];
                 copy_str(s.probe_res.status, sizeof s.probe_res.status, "ok");
             }
         }
@@ -1819,6 +1830,12 @@ void probe_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e, VkExtent2D
         {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
         {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
         {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
+        {s.nearest, {scene_color, scene_layout}},
+        {s.linear, {gi_ao.img.view, gi_ao.layout}},
+        {s.linear, {cs_tex.img.view, cs_tex.layout}},
+        {s.linear, {ssr_tex.img.view, ssr_tex.layout}},
+        {s.nearest, {sky_probe_tex.img.view, sky_probe_tex.layout}},
+        {s.nearest, {out_color_tex.img.view, out_color_tex.layout}},
     }, {}, s.comp_ubos[cslot].buffer, sizeof(CompUbo), s.probe_buf.buffer, s.probe_buf.size);
 
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_probe.pipe);
@@ -1980,7 +1997,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg5[0] = std::clamp(cfg.atmo_density, 0.05f, 3.0f);
     ubo.cfg5[1] = std::clamp(cfg.atmo_sun_halo, 0.0f, 2.5f);
     ubo.cfg5[2] = std::clamp(cfg.atmo_start_dist, 10.0f, 200.0f);
-    ubo.cfg5[3] = cfg.relink_mode ? 1.0f : 0.0f;
+    ubo.cfg5[3] = 0.0f;  // R1 retired relink_mode (single-source Gen-2 M3/M4 pipeline)
     ubo.cfg6[0] = std::clamp(cfg.relink_ao_tint, 0.0f, 1.0f);
     ubo.cfg6[1] = std::clamp(cfg.relink_shadow_tint, 0.0f, 1.0f);
     ubo.cfg6[2] = std::clamp(cfg.relink_shadow_sat, 0.8f, 1.6f);
@@ -2168,9 +2185,6 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         std::memcpy(s.comp_ubos[cslot].mapped, &ubo, sizeof ubo);
         dev->flush_buffer(s.comp_ubos[cslot]);
     }
-
-    // Read-only single-pixel G-Buffer probe (zero GPU work unless user clicked to pick).
-    probe_tick(*dev, cb, e, scene_extent, cslot, serial, completed);
 
     // Pass 1: Prepare half-res HDR radiance (with firefly clamping) & current half-res linear depth
     {
@@ -2670,6 +2684,11 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
+
+    // Read-only single-pixel G-Buffer + 4-item energy breakdown probe (zero GPU work unless user clicked to pick).
+    probe_tick(*dev, cb, e, scene_color, scene_layout,
+               e->gi_hist[curr_idx], cs_dst, e->ssr_hist[curr_idx], e->sky_probe[curr_idx], oe->out_color,
+               scene_extent, cslot, serial, completed);
 
     e->prev_cam = cam;
     e->hist_valid = true;

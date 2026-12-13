@@ -647,7 +647,7 @@ COMP_UBO_BODY = r"""    vec4 dims;             // x: w, y: h, z: 1/w, w: 1/h
     vec4 cfg2;             // x: ssgi_strength, y: ssgi_saturation, z: ssr_enable, w: ssr_strength
     vec4 cfg3;             // x: ibl_enable, y: ibl_strength, z: wetness, w: skylight_enable
     vec4 cfg4;             // x: skylight_strength, y: shadow_contrast, z: atmo_enable, w: atmo_strength
-    vec4 cfg5;             // x: atmo_density, y: atmo_sun_halo, z: atmo_start_dist, w: relink_mode
+    vec4 cfg5;             // x: (retired atmo_density), y: (retired atmo_sun_halo), z: (retired atmo_start_dist), w: (retired relink_mode)
     vec4 cfg6;             // x: relink_ao_tint, y: relink_shadow_tint, z: relink_shadow_sat, w: relink_terminator_sss
     vec4 cfg7;             // x: relink_rim_strength, y: relink_rim_width, z: relink_rough_floor, w: relink_metal_boost
     vec4 cfg8;             // x: (unused - was the Mat=3 foliage SSS strength), y: relink_black_lift, z: shadow_mask_valid, w: point_light_pbr_strength
@@ -737,6 +737,28 @@ Gen2MatResult pbr_eval_material(vec4 getc) {
         break;
     }
     return res;
+}
+
+struct Gen2CharSubmat {
+    float eye;
+    float hair;
+    float metal;
+    float skin;
+    float cloth;
+};
+
+Gen2CharSubmat pbr_eval_char_submat(uint mat_id, uint flags, uint toon_row, float roughness, float metalness,
+                                    float center_z, float raw_albedo_luma, float char_metal, float char_skin) {
+    Gen2CharSubmat s;
+    bool is_acc_metal = (mat_id == 3u);
+    s.eye = (!is_acc_metal && toon_row == 1u && metalness < 0.15 && center_z < 8.0 && raw_albedo_luma > 0.015) ? 1.0 : 0.0;
+    s.hair = (!is_acc_metal && ((flags & 0x40u) != 0u || toon_row == 6u || toon_row == 122u || toon_row == 123u || toon_row == 4u) && metalness < 0.30 && s.eye < 0.5) ? 1.0 : 0.0;
+    // High-roughness fabric (e.g. Nia dress r0=0.902, m0=0.443) is cloth, not shiny metal armor.
+    s.metal = is_acc_metal ? 1.0 : ((s.eye < 0.5 && s.hair < 0.5) ? char_metal * (1.0 - smoothstep(0.76, 0.86, roughness)) : 0.0);
+    float skin_row = (!is_acc_metal && (toon_row == 2u || toon_row == 5u) && metalness < 0.05 && roughness > 0.85) ? 1.0 : 0.0;
+    s.skin = (!is_acc_metal && s.eye < 0.5 && s.hair < 0.5) ? max(char_skin, skin_row) * (1.0 - s.metal) : 0.0;
+    s.cloth = clamp(1.0 - s.eye - s.hair - s.metal - s.skin, 0.0, 1.0);
+    return s;
 }
 """
 
@@ -1884,7 +1906,6 @@ void main() {
         imageStore(u_out, p, vec4(hdr_debug_map(eye_dbg), 1.0));
         return;
     }
-    bool is_relink = (ubo.cfg5.w > 0.5) && !is_clay;
     float char_scale = (mat_id == 2u) ? clamp(1.0 - ubo.cfg0.z, 0.0, 1.0) : 1.0;
 
     vec3 view_pos = uv_to_view(uv, center_z);
@@ -1933,18 +1954,11 @@ void main() {
         albedo_lin *= mix(vec3(1.0), tg_grad, clamp(ubo.toon_cfg.y, 0.0, 1.0));
     }
 
-    float wet_mask = 0.0;
-    if (!is_clay && mat_id != 2u && ubo.cfg3.z > 0.001 && ubo.gen2_world_cfg0.x < 0.5) {
-        wet_mask = clamp(ubo.cfg3.z, 0.0, 1.0) * smoothstep(0.15, 0.75, N_ws.y) * (1.0 - smoothstep(120.0, 400.0, center_z));
-    }
-    float eff_rough = mix(roughness, 0.08, wet_mask);
-    bool gen2_rule_active = (ubo.gen2_mat_cfg.x > 0.5 && gm.hit_rule >= 0);
-    if (is_relink && mat_id != 2u && metalness < 0.30 && !gen2_rule_active) {
-        eff_rough = max(eff_rough, clamp(ubo.cfg7.z, 0.04, 0.75));
-    }
-    vec3 albedo_wet = albedo_lin * mix(1.0, 0.72, wet_mask * (1.0 - metalness));
+    // Single-source material roughness & albedo (owned by pbr_eval_material + Gen-2 M4 world wetness/foliage).
+    float eff_rough = roughness;
+    vec3 albedo_wet = albedo_lin;
 
-    // Gen-2 M4 World Wetness & Foliage Softness (off = bit-identical to M3)
+    // Gen-2 M4 World Wetness & Foliage Softness (single source; retired Gen-1 cfg3.z wetness & relink_rough_floor)
     float m4_wet_mask = 0.0;
     bool m4_is_foliage = (mat_id == 0u && (flags & 0x04u) != 0u);
     if (!is_clay && ubo.gen2_world_cfg0.x > 0.5) {
@@ -2044,7 +2058,7 @@ void main() {
         ? mix(mix(ubo.cfg9.x, char_scale * 0.35, char_skin), max(ubo.cfg9.x, 0.85), char_metal)
         : 1.0;
     float char_ao_scale = (mat_id == 2u)
-        ? mix(mix(is_relink ? char_scale * 0.40 : char_scale, char_scale * (is_relink ? 0.15 : 0.45), char_skin),
+        ? mix(mix(char_scale, char_scale * 0.45, char_skin),
               max(char_scale, 0.85), char_metal)
         : 1.0;
     float char_sky_scale = (mat_id == 2u)
@@ -2068,23 +2082,17 @@ void main() {
     vec3 cool_hue = sky_tint_src / max(dot(sky_tint_src, luma_w), 1e-4);
     cool_hue = clamp(cool_hue, vec3(0.72), vec3(1.28));
 
-    // 1) Multi-bounce XeGTAO & Screen-Space Contact Shadows
+    // 1) Multi-bounce XeGTAO & Screen-Space Contact Shadows (single source)
     if (ubo.cfg1.y > 0.5 && ubo.cfg0.x > 0.001) {
         float eff_ao = mix(1.0, ao, clamp(ubo.cfg0.x * char_ao_scale, 0.0, 1.0));
-        vec3 mb_ao = multi_bounce_ao(is_clay ? vec3(0.5) : gcol.rgb, eff_ao);
-        if (is_relink && ubo.cfg6.x > 0.001) {
-            vec3 tinted_ao = mix(mb_ao, mb_ao * cool_hue, clamp((1.0 - eff_ao) * ubo.cfg6.x, 0.0, 1.0));
-            out_rgb *= tinted_ao;
-        } else {
-            out_rgb *= mb_ao;
-        }
+        out_rgb *= multi_bounce_ao(is_clay ? vec3(0.5) : gcol.rgb, eff_ao);
     }
     if (ubo.cfg1.z > 0.5 && ubo.cfg0.y > 0.001) {
         float eff_cs = mix(1.0, cs, clamp(ubo.cfg0.y * char_cs_scale, 0.0, 1.0));
         out_rgb *= eff_cs;
     }
 
-    // 2) Skylighting directional sky tint, Relink Shadow Hue-Shift & Shadow Micro-Contrast
+    // 2) Skylighting directional sky tint & Shadow Micro-Contrast (retired relink hue-shift & Gen-1 wet_mask)
     if (ubo.cfg3.w > 0.5 && ubo.cfg4.x > 0.001) {
         float sky_str = ubo.cfg4.x;
         float sky_vis = clamp(N_ws.y * 0.5 + 0.5, 0.0, 1.0) * ao;
@@ -2092,17 +2100,6 @@ void main() {
         vec3 cool_zen = normalize(zen) * 1.35;
         vec3 shadow_tint = mix(vec3(1.0), cool_zen, clamp((1.0 - sky_vis) * 0.18 * sky_str * char_sky_scale, 0.0, 0.45));
         out_rgb = out_rgb * sky_mod * shadow_tint;
-    }
-    if (is_relink && (ubo.cfg6.y > 0.001 || abs(ubo.cfg6.z - 1.0) > 0.005)) {
-        float est_cs = est_lit * mix(1.0, cs, 0.5);
-        float lit_cs = have_sm ? mix(est_cs, mix(sun_vis * mix(1.0, cs, 0.5), est_cs, 0.20), sun_w) : est_cs;
-        float shadow_w = (1.0 - smoothstep(0.18, 0.78, lit_cs)) * ((mat_id == 2u) ? 0.65 : 1.0);
-        out_rgb *= mix(vec3(1.0), cool_hue, clamp(shadow_w * ubo.cfg6.y * 0.45, 0.0, 0.50));
-        float sh_luma = dot(max(out_rgb, vec3(0.0)), luma_w);
-        out_rgb = max(mix(vec3(sh_luma), out_rgb, mix(1.0, ubo.cfg6.z, shadow_w)), vec3(0.0));
-    }
-    if (wet_mask > 0.001) {
-        out_rgb *= mix(1.0, 0.76, wet_mask * (1.0 - metalness));
     }
     if (ubo.cfg3.w > 0.5 && ubo.cfg4.y > 0.001) {
         float char_sc_w = (mat_id == 2u) ? mix(char_scale * 0.25 * (1.0 - 0.6 * char_skin), 0.70, char_metal) : 1.0;
@@ -2117,7 +2114,7 @@ void main() {
         vec3 gi_rgb = max(gi_sample.rgb, vec3(0.0));
         float luma = dot(gi_rgb, luma_w);
         vec3 gi_sat = max(mix(vec3(luma), gi_rgb, ubo.cfg2.y), vec3(0.0));
-        float gi_char = (mat_id == 2u) ? mix(is_relink ? 0.0 : 0.20, 1.0, char_scale) : 1.0;
+        float gi_char = (mat_id == 2u) ? mix(0.20, 1.0, char_scale) : 1.0;
         out_rgb += gi_sat * albedo_wet * (1.0 - metalness * 0.85) * ubo.cfg2.x * gi_char;
     }
 
@@ -2171,12 +2168,11 @@ void main() {
     vec3 final_refl = (ubo.cfg3.x > 0.5)
         ? mix(ibl_refl, max(ssr_sample.rgb, vec3(0.0)), ssr_a)
         : (max(ssr_sample.rgb, vec3(0.0)) * ssr_a);
-    float nonmetal_refl = is_relink ? 0.0 : (char_scale * 0.18 * (1.0 - 0.75 * char_skin));
+    float nonmetal_refl = char_scale * 0.18 * (1.0 - 0.75 * char_skin);
     float refl_char = (mat_id == 2u)
         ? mix(nonmetal_refl, clamp(0.90 * char_armor_spec, 0.0, 1.5), smoothstep(0.30, 0.60, metalness))
         : 1.0;
-    float metal_gain = (is_relink && metalness > 0.45) ? ubo.cfg7.w : 1.0;
-    vec3 refl_w = clamp(F * refl_char * metal_gain * gm.spec_scale, vec3(0.0), vec3(0.95));
+    vec3 refl_w = clamp(F * refl_char * gm.spec_scale, vec3(0.0), vec3(0.95));
 
     if (dbg == 11) {
         if (p.y >= 16 && p.y < 52 && p.x >= 16 && p.x < 160) {
@@ -2296,100 +2292,8 @@ void main() {
         }
     }
 
-    // 4.5) Relink Stylized Material Passes: World-Coupled Character Lighting, Terminator SSS, Depth Rim, Foliage SSS
-    if (is_relink) {
-        float NdotL = dot(N_ws, sun_dir_ws);
-        if (mat_id == 2u) {
-            float pt_key_w = clamp(best_pt_score * 3.5, 0.0, 1.0) * (1.0 - smoothstep(0.05, 0.30, sun_w));
-            vec3 day_key_col = mix(vec3(1.0), clamp(sun_tint, vec3(0.75), vec3(1.35)), 0.75);
-            vec3 moon_key_dir = (ubo.cfg9.w > 0.001 && ubo.engine_sun_dir.y > 0.08) ? eng_sun_d : vec3(0.0, 1.0, 0.0);
-            vec3 moon_key_col = max(ubo.engine_sun_col.rgb, vec3(0.28, 0.44, 0.72));
-            vec3 night_key_dir = normalize(mix(moon_key_dir, best_pt_dir_ws, pt_key_w));
-            vec3 night_key_col = mix(moon_key_col, best_pt_col, pt_key_w);
-
-            float day_blend = smoothstep(0.08, 0.30, sun_w);
-            vec3 char_key_dir_ws = normalize(mix(night_key_dir, eng_sun_d, day_blend));
-            vec3 char_key_col = mix(night_key_col, day_key_col, day_blend);
-            float char_key_warmth = mix(pt_key_w, sun_w, day_blend);
-            float day_vis = have_sm ? (sun_vis * mix(1.0, cs, 0.35)) : mix(1.0, cs, 0.35);
-            float night_vis = mix(mix(0.55, 1.0, cs), mix(0.25, 1.0, cs), pt_key_w);
-            float char_key_vis = mix(night_vis, day_vis, day_blend);
-
-            float couple = clamp(ubo.cfg10.x, 0.0, 1.5);
-            float skin_gentle = mix(1.0, 0.42, char_skin);
-
-            // 4.5a) World-Coupled Shadow & Night Grounding + Directional Key/Fill Ramp
-            if (couple > 0.001 && have_engine_lights) {
-                float night_f = 1.0 - smoothstep(0.05, 0.35, sun_w);
-                float night_ground = night_f * (1.0 - smoothstep(0.05, 0.55, pt_key_w));
-                float ng_dark = mix(1.0, mix(0.56, 0.72, char_skin), clamp(night_ground * couple, 0.0, 1.0));
-                vec3 ng_tint = mix(vec3(1.0), mix(cool_hue, vec3(0.76, 0.86, 1.08), 0.5), clamp(night_ground * couple * 0.45, 0.0, 0.50));
-                out_rgb *= ng_dark * ng_tint;
-
-                if (sun_w > 0.05 && have_sm) {
-                    float in_shadow = (1.0 - sun_vis) * sun_w;
-                    float sh_dark = mix(1.0, mix(0.68, 0.84, char_skin), clamp(in_shadow * couple, 0.0, 1.0));
-                    vec3 sh_tint = mix(vec3(1.0), cool_hue, clamp(in_shadow * couple * 0.38 * skin_gentle, 0.0, 0.40));
-                    out_rgb *= sh_dark * sh_tint;
-                }
-
-                float key_nl = dot(N_ws, char_key_dir_ws);
-                float lit_side = smoothstep(-0.18, 0.42, key_nl) * char_key_vis;
-                float back_side = 1.0 - lit_side;
-                // The analytic back/lit ramp yields to the official gradient below when that is enabled.
-                if (ubo.toon_cfg.x < 0.5) {
-                    out_rgb *= mix(1.0, 0.78, clamp(back_side * 0.65 * couple * skin_gentle, 0.0, 0.45));
-                    out_rgb *= mix(vec3(1.0), cool_hue, clamp(back_side * 0.25 * couple * skin_gentle, 0.0, 0.30));
-                    out_rgb *= mix(vec3(1.0), mix(vec3(1.0), char_key_col, 0.35) * 1.12, clamp(lit_side * 0.55 * couple * skin_gentle, 0.0, 0.65));
-                }
-            }
-
-            // 4.5a-2) Official XC2 toon gradient: row = toon id from the Etc G-Buffer, u = the engine's lighting term
-            // mapped to 0..1 (day/night tables pick by sun weight). This is the game's own ramp multiply, so the
-            // character's terminator comes from Monolith's table instead of the analytic back/lit curve. Mode 2 already
-            // applied the ramp to albedo_lin (4.5a-2b), so this finished-rgb multiply runs in mode 1 only.
-            if (ubo.toon_cfg.x > 0.5 && ubo.toon_cfg.x < 1.5) {
-                uint trow = uint(clamp(floor(getc.b * 255.0 + 0.5), 0.0, 255.0));
-                float tu = clamp(dot(N_ws, char_key_dir_ws) * 0.5 + 0.5, 0.0, 1.0);
-                float tg_day = toon_grad_day_w(day_blend);
-                vec3 grad_lin = pow(max(toon_grad_color(trow, tu, tg_day, ubo.toon_cfg.z > 0.5), vec3(0.0)), vec3(2.2));
-                out_rgb *= mix(vec3(1.0), grad_lin, clamp(ubo.toon_cfg.y, 0.0, 1.0));
-            }
-
-            // 4.5b) Light-Color-Gated Terminator SSS
-            if (metalness < 0.45 && ubo.cfg6.w > 0.001) {
-                float sss_nl = dot(N_ws, char_key_dir_ws);
-                float key_nl = mix(sss_nl, dot(N_vs, normalize(vec3(0.35, 0.45, 0.82))), 0.25);
-                float geom_band = exp(-pow((key_nl - 0.06) / 0.24, 2.0));
-                float lit_band = smoothstep(0.08, 0.45, est_lit) * (1.0 - smoothstep(0.55, 1.15, est_lit));
-                float band = clamp(geom_band * 0.70 + lit_band * 0.55, 0.0, 1.2);
-                vec3 warm_tint = albedo_lin * vec3(1.0, 0.35, 0.15);
-                float sss_gate = have_engine_lights ? (clamp(char_key_warmth, 0.0, 1.0) * mix(0.25, 1.0, char_key_vis)) : 1.0;
-                out_rgb += warm_tint * band * ubo.cfg6.w * 0.32 * sss_gate;
-            }
-
-            // 4.5c) Directional Light-Driven Depth Rim Light
-            if (ubo.cfg7.x > 0.001) {
-                vec2 rim_dir = normalize(vec2(N_vs.x, -N_vs.y) + vec2(1e-4, 0.0));
-                float res_scale = max(ubo.dims.y / 720.0, 1.0);
-                float offset_px = clamp(ubo.cfg7.y * res_scale * (4.0 / max(center_z, 1.5)), 1.0, ubo.cfg7.y * res_scale * 1.5);
-                vec2 rim_uv = clamp(uv + rim_dir * ubo.dims.zw * offset_px, vec2(0.0), vec2(1.0));
-                float sample_z = textureLod(u_lin_depth, rim_uv, 0.0).r;
-                float sil = smoothstep(0.06, 0.30, (sample_z - center_z) / max(center_z, 0.5));
-                float rim_mask = pow(1.0 - NdotV, 3.0) * 0.40 + sil * pow(1.0 - NdotV, 1.3) * 1.15;
-                float key_align = smoothstep(-0.25, 0.55, dot(N_ws, char_key_dir_ws));
-                float dir_gate = mix(1.0, mix(0.18, 1.0, key_align) * mix(0.22, 1.0, char_key_vis), clamp(couple, 0.0, 1.0));
-                vec3 sky_rim = mix(hor, zen, 0.25) * 0.70;
-                vec3 rim_col = mix(sky_rim * mix(vec3(0.75, 0.88, 1.15), char_key_col, max(sun_w, pt_key_w)),
-                                   char_key_col * 0.85 + sky_rim * 0.35,
-                                   clamp(max(sun_w, pt_key_w) * 0.75, 0.0, 1.0));
-                float night_rim_scale = mix(0.42, 1.0, max(sun_w, pt_key_w));
-                out_rgb += rim_col * clamp(rim_mask, 0.0, 1.4) * dir_gate * night_rim_scale * ubo.cfg7.x * 0.60;
-            }
-        }
-    }
-
-    // 4.5d & 4.5e) Character Next-Gen Eye & Hair Shading (active whenever PBR is enabled)
+    // 4.5) Single-Source Character Shading: Official XC2 ToonGrad (mode 1), Layered Eye, and Gen-2 M3 Sub-Materials
+    // (Retired Gen-1 relink_mode block and Gen-1 4.5e Pyra/Mythra-only angel ring.)
     if (!is_clay && mat_id == 2u) {
         uint toon_row = uint(getc.b * 256.0);
         float pt_w_char = clamp(best_pt_score * 3.5, 0.0, 1.0) * (1.0 - smoothstep(0.05, 0.30, sun_w));
@@ -2403,6 +2307,15 @@ void main() {
         float n_vis = mix(mix(0.55, 1.0, cs), mix(0.30, 1.0, cs), pt_w_char);
         float k_vis = mix(n_vis, d_vis, day_b);
         float eye_light_floor = max(max(sun_w, pt_w_char), 0.25);
+
+        // 4.5a) Official XC2 toon gradient (mode 1 finished-rgb multiply; mode 2 already applied to albedo_lin above)
+        if (ubo.toon_cfg.x > 0.5 && ubo.toon_cfg.x < 1.5) {
+            uint trow = uint(clamp(floor(getc.b * 255.0 + 0.5), 0.0, 255.0));
+            float tu = clamp(dot(N_ws, k_dir) * 0.5 + 0.5, 0.0, 1.0);
+            float tg_day = toon_grad_day_w(day_b);
+            vec3 grad_lin = pow(max(toon_grad_color(trow, tu, tg_day, ubo.toon_cfg.z > 0.5), vec3(0.0)), vec3(2.2));
+            out_rgb *= mix(vec3(1.0), grad_lin, clamp(ubo.toon_cfg.y, 0.0, 1.0));
+        }
 
         // 4.5d) Multi-Layer Translucent Eye (Cornea IBL + Dual Catchlight + Iris Caustic). cfg8.x is the strength
         // (0 = off); this is our analytic stand-in for XC3's layered eye stack (eye5 / eye2_subs2 / add_eye2 / eye_hi6).
@@ -2500,39 +2413,14 @@ void main() {
             out_rgb += eye_add * eye_str * mix(0.08, 1.0, eye_light);
         }
 
-        // 4.5e) Anisotropic Hair Specular ("Angel Ring": Mythra=123, Pyra=4) — yielded to M3 when M3 is active
-        if (ubo.gen2_char_cfg0.x < 0.5 && (toon_row == 123u || toon_row == 4u) && metalness < 0.15 && center_z < 18.0) {
-            vec3 T_raw = vec3(0.0, 1.0, 0.0) - N_ws * N_ws.y;
-            vec3 T_hair = (dot(T_raw, T_raw) > 1e-4)
-                ? normalize(T_raw)
-                : normalize(vec3(1.0, 0.0, 0.0) - N_ws * N_ws.x);
-            vec3 H_hair = normalize(k_dir + (-V_ray_ws));
-            vec3 T1 = normalize(T_hair + N_ws * 0.12);
-            vec3 T2 = normalize(T_hair - N_ws * 0.18);
-            float sinTH1 = sqrt(max(1.0 - pow(dot(T1, H_hair), 2.0), 0.0));
-            float sinTH2 = sqrt(max(1.0 - pow(dot(T2, H_hair), 2.0), 0.0));
-            float nl_gate = smoothstep(-0.10, 0.45, dot(N_ws, k_dir));
-            float spec1 = pow(sinTH1, 48.0) * nl_gate;
-            float spec2 = pow(sinTH2, 16.0) * smoothstep(-0.15, 0.40, dot(N_ws, k_dir));
-            float h_fade = 1.0 - smoothstep(10.0, 18.0, center_z);
-            float hair_light_w = max(sun_w, pt_w_char * 0.85);
-            float hair_night_moon = (1.0 - smoothstep(0.05, 0.30, sun_w)) * 0.14 * max(ubo.cfg9.w, 0.25);
-            float hair_energy = max(hair_light_w, hair_night_moon);
-            vec3 spec1_col = mix(albedo_lin * 1.15, vec3(1.0), 0.32) * mix(vec3(1.0), k_col, 0.55);
-            vec3 hair_spec = (spec1_col * spec1 * 0.13 + albedo_lin * k_col * spec2 * 0.14)
-                            * mix(0.25, 1.0, k_vis) * mix(0.25, 1.0, ao) * hair_energy * h_fade;
-            out_rgb += hair_spec;
-        }
-
-        // 4.5f) Gen-2 M3 Stylized Character Sub-Material Pass (decoupled from relink_mode; off = bit-identical to M2)
+        // 4.5f) Gen-2 M3 Stylized Character Sub-Material Pass (single source for hair/skin/cloth/metal/rim)
         if (ubo.gen2_char_cfg0.x > 0.5) {
-            float m3_eye = (toon_row == 1u && metalness < 0.15 && center_z < 8.0 && raw_albedo_luma > 0.015) ? 1.0 : 0.0;
-            float m3_hair = (((flags & 0x40u) != 0u || toon_row == 6u || toon_row == 122u || toon_row == 123u || toon_row == 4u) && metalness < 0.30 && m3_eye < 0.5) ? 1.0 : 0.0;
-            // High-roughness fabric (e.g. Nia dress r0=0.902, m0=0.443) is cloth, not shiny metal armor.
-            float m3_metal = (m3_eye < 0.5 && m3_hair < 0.5) ? char_metal * (1.0 - smoothstep(0.76, 0.86, roughness)) : 0.0;
-            float m3_skin_row = ((toon_row == 2u || toon_row == 5u) && metalness < 0.05 && roughness > 0.85) ? 1.0 : 0.0;
-            float m3_skin = (m3_eye < 0.5 && m3_hair < 0.5) ? max(char_skin, m3_skin_row) * (1.0 - m3_metal) : 0.0;
-            float m3_cloth = clamp(1.0 - m3_eye - m3_hair - m3_metal - m3_skin, 0.0, 1.0);
+            Gen2CharSubmat sm = pbr_eval_char_submat(mat_id, flags, toon_row, roughness, metalness, center_z, raw_albedo_luma, char_metal, char_skin);
+            float m3_eye = sm.eye;
+            float m3_hair = sm.hair;
+            float m3_metal = sm.metal;
+            float m3_skin = sm.skin;
+            float m3_cloth = sm.cloth;
 
             float m3_skin_sss = clamp(ubo.gen2_char_cfg0.z, 0.0, 1.5);
             float m3_skin_lift = clamp(ubo.gen2_char_cfg0.w, 0.0, 1.0);
@@ -2643,19 +2531,17 @@ void main() {
         }
     }
 
-    // 4.6) World Detail Item 5b: Core Crystal / Ether Crystal Fresnel Micro-Refraction
-    if (!is_clay && ubo.cfg11.y > 0.001 && center_z < 35.0 && (mat_id == 1u || mat_id == 2u)) {
+    // 4.6) Character Core Crystal Micro-Refraction (mat_id == 2 only; world water/crystal owned solely by M4 4.7c)
+    if (!is_clay && ubo.cfg11.y > 0.001 && center_z < 35.0 && mat_id == 2u) {
         uint toon_row_c = uint(getc.b * 256.0);
         float c_max = max(gcol.r, max(gcol.g, gcol.b));
         float c_min = min(gcol.r, min(gcol.g, gcol.b));
         float c_sat = (c_max - c_min) / max(c_max, 1e-4);
-        bool is_char_crystal = (mat_id == 2u) && char_skin < 0.15
+        bool is_char_crystal = char_skin < 0.15
                             && toon_row_c != 1u && toon_row_c != 122u && toon_row_c != 123u && toon_row_c != 4u
                             && roughness < 0.45 && metalness < 0.35
                             && c_sat > 0.28 && raw_scene_luma > 0.18 && est_lit > 1.15;
-        bool is_world_crystal = (mat_id == 1u) && roughness < 0.38 && metalness < 0.35
-                             && c_sat > 0.35 && raw_scene_luma > 0.45 && est_lit > 1.65;
-        if (is_char_crystal || is_world_crystal) {
+        if (is_char_crystal) {
             float cry_str = clamp(ubo.cfg11.y, 0.0, 1.5) * (1.0 - smoothstep(20.0, 35.0, center_z));
             float cry_fres = pow(1.0 - NdotV, 3.0);
             float refr_px = clamp((1.5 + 2.5 * cry_fres) * (8.0 / max(center_z, 2.5)), 0.5, 4.0);
@@ -2677,6 +2563,7 @@ void main() {
     }
 
     // 4.7) Gen-2 M4 World Atmosphere & Environmental Response (Wet sheen, Foliage SSS, Water/Crystal Fresnel, Aerial Perspective)
+    vec3 atmo_vis = vec3(0.0);
     if (!is_clay && ubo.gen2_world_cfg0.x > 0.5) {
         // 4.7a) Rain puddle / wet-surface Fresnel glaze on upward-facing world geometry (mat_id == 1)
         float m4_puddle = clamp(ubo.gen2_world_cfg1.x, 0.0, 1.5);
@@ -2710,7 +2597,7 @@ void main() {
             out_rgb += min((wc_sky * wc_fres * 0.38 + sun_tint * wc_glint) * m4_wc * wc_dist, vec3(0.95));
         }
 
-        // 4.7d) Distant aerial perspective (horizon-tinted depth haze, night-aware, character-safe)
+        // 4.7d) Single-Source Distant Aerial Perspective (horizon-tinted depth haze, night/rain-aware, character-safe)
         float m4_aer = clamp(ubo.gen2_world_cfg1.y, 0.0, 1.5);
         float m4_aer_start = clamp(ubo.gen2_world_cfg1.z, 10.0, 200.0);
         float m4_aer_hf = clamp(ubo.gen2_world_cfg1.w, 0.0, 1.0);
@@ -2719,63 +2606,12 @@ void main() {
             float h_att = exp(-max(V_ray_ws.y, 0.0) * (1.0 + 4.0 * m4_aer_hf));
             float aer_w = (1.0 - exp(-d_aer * 0.0020 * m4_aer)) * h_att;
             aer_w = clamp(aer_w, 0.0, 0.52);
-            float hor_l = dot(hor, vec3(0.2126, 0.7152, 0.0722));
+            float hor_l = dot(hor, luma_w);
             vec3 aer_col = mix(vec3(hor_l), hor, 0.72) * mix(0.28, 0.92, sun_w);
             // Slightly deeper mist during rain/fog
             aer_col = mix(aer_col, vec3(hor_l * 0.82), clamp(ubo.gen2_world_cfg0.y, 0.0, 1.0) * 0.35);
+            atmo_vis = aer_col * aer_w;
             out_rgb = mix(out_rgb, aer_col, aer_w);
-        }
-    }
-
-    // 5) Atmospheric Scattering & Aerial Perspective (yields to M4 aerial perspective when M4 aerial is active, except dbg==12)
-    vec3 atmo_vis = vec3(0.0);
-    bool m4_owns_aerial = (ubo.gen2_world_cfg0.x > 0.5 && ubo.gen2_world_cfg1.y > 0.005);
-    if ((!m4_owns_aerial && ubo.cfg4.z > 0.5 && (ubo.cfg4.w > 0.001 || ubo.cfg5.y > 0.001) && center_z < 1800.0) || dbg == 12) {
-        float start_z = max(ubo.cfg5.z, 10.0);
-        float near_mask = smoothstep(start_z, start_z + 45.0, center_z);
-        float dist_after = max(center_z - start_z, 0.0);
-        float h_rel = max(V_ray_ws.y * center_z, 0.0);
-        float hf_str = clamp(ubo.cfg11.x, 0.0, 2.0);
-        float valley_boost = 1.0;
-        float hf_extra = 0.0;
-        if (hf_str > 0.001 && have_world_pos) {
-            float dy = world_pos.y - ubo.inv_v_trans.y;
-            valley_boost = mix(1.0, clamp(exp(-dy * 0.016), 0.35, 2.35), clamp(hf_str * 0.65, 0.0, 1.0));
-            float hf_dist = 1.0 - exp(-max(center_z - 18.0, 0.0) * max(ubo.cfg5.x, 0.05) * 0.00085);
-            float hf_near = smoothstep(18.0, 65.0, center_z);
-            float hf_low = clamp(exp(-max(dy + 8.0, 0.0) * 0.022), 0.0, 1.0);
-            hf_extra = hf_dist * hf_low * hf_near * hf_str * 0.28;
-        }
-        float fog_t = (1.0 - exp(-dist_after * max(ubo.cfg5.x, 0.05) * 0.00045 * valley_boost))
-                    * exp(-h_rel * 0.0030) * near_mask;
-        float cos_t = dot(V_ray_ws, sun_dir_ws);
-        float g = 0.86;
-        float mie = (1.0 - g * g) / (12.56637 * pow(max(1.0 + g * g - 2.0 * g * cos_t, 0.02), 1.5));
-
-        vec3 base_sky = mix(zen, hor, 0.28);
-        float sky_luma = dot(base_sky, vec3(0.2126, 0.7152, 0.0722));
-        vec3 rich_sky = max(mix(vec3(sky_luma), base_sky, 1.35), vec3(0.0));
-        rich_sky = rich_sky / (1.0 + max(sky_luma, 0.0) * 0.45);
-        vec3 atmo_col = min(rich_sky * 0.16, vec3(0.18));
-        atmo_col = mix(atmo_col, min(hor * 0.28, vec3(0.26)), clamp(hf_str * 0.45, 0.0, 0.75));
-
-        float max_blend_a = mix(0.22, 0.42, clamp(hf_str * 0.5, 0.0, 1.0));
-        float blend_a = clamp(fog_t * ubo.cfg4.w + hf_extra, 0.0, max_blend_a);
-        float halo_mask = smoothstep(start_z * 0.55, start_z + 75.0, center_z) * exp(-h_rel * 0.0025);
-        float fwd_gate = pow(max(cos_t, 0.0), 4.0);
-        vec3 sun_col = clamp(max(hor, vec3(0.55)) * sun_tint, vec3(0.0), vec3(1.6));
-        float g2 = 0.70;
-        float mie_wide = (1.0 - g2 * g2) / (12.56637 * pow(max(1.0 + g2 * g2 - 2.0 * g2 * cos_t, 0.04), 1.5));
-        float wide_gate = pow(max(cos_t, 0.0), 2.0);
-        vec3 halo_add = sun_col * (min(mie * 1.4, 2.0) * fwd_gate * 0.04 + min(mie_wide * 0.85, 1.2) * wide_gate * hf_str * 0.065)
-                      * halo_mask * ubo.cfg5.y;
-        halo_add = min(halo_add, vec3(0.45));
-        if (have_engine_lights) {
-            halo_add *= mix(0.15, 1.0, sun_w);
-        }
-        atmo_vis = atmo_col * blend_a + halo_add;
-        if (ubo.cfg4.z > 0.5 && (ubo.cfg4.w > 0.001 || ubo.cfg5.y > 0.001)) {
-            out_rgb = mix(out_rgb, atmo_col, blend_a) + halo_add;
         }
     }
 
@@ -2785,11 +2621,6 @@ void main() {
     }
 
     out_rgb = composite_volume(out_rgb, uv, center_z);
-
-    if (is_relink && ubo.cfg8.y > 0.0001) {
-        float out_luma = dot(max(out_rgb, vec3(0.0)), luma_w);
-        out_rgb = max(out_rgb, vec3(0.0)) + vec3(ubo.cfg8.y) * vec3(0.92, 0.95, 1.08) * (1.0 - smoothstep(0.0, 0.04, out_luma));
-    }
 
     // M0/M1 Rule Hit Mask diagnostic overlay (preserves scene luminance underneath; does not modify history)
     if (dbg == 0 && ubo.gen2_mat_cfg.y > 0.5 && gm.hit_rule >= 0) {
@@ -2807,18 +2638,12 @@ void main() {
     // Pure linear-safe color shaded only by normal (no out_rgb bleed) so bright armor/skin never clips to white in HDR.
     if (dbg == 0 && ubo.gen2_char_cfg0.y > 0.5 && (mat_id == 2u || (mat_id == 3u && metalness > 0.45))) {
         uint tr_m = uint(getc.b * 256.0);
-        float is_acc_metal = (mat_id == 3u) ? 1.0 : 0.0;
-        float m3_eye = (is_acc_metal < 0.5 && tr_m == 1u && metalness < 0.15 && center_z < 8.0 && raw_albedo_luma > 0.015) ? 1.0 : 0.0;
-        float m3_hair = (is_acc_metal < 0.5 && ((flags & 0x40u) != 0u || tr_m == 6u || tr_m == 122u || tr_m == 123u || tr_m == 4u) && metalness < 0.30 && m3_eye < 0.5) ? 1.0 : 0.0;
-        float m3_metal = (is_acc_metal > 0.5) ? 1.0 : ((m3_eye < 0.5 && m3_hair < 0.5) ? char_metal * (1.0 - smoothstep(0.76, 0.86, roughness)) : 0.0);
-        float m3_skin_row = (is_acc_metal < 0.5 && (tr_m == 2u || tr_m == 5u) && metalness < 0.05 && roughness > 0.85) ? 1.0 : 0.0;
-        float m3_skin = (is_acc_metal < 0.5 && m3_eye < 0.5 && m3_hair < 0.5) ? max(char_skin, m3_skin_row) * (1.0 - m3_metal) : 0.0;
-        float m3_cloth = clamp(1.0 - m3_eye - m3_hair - m3_metal - m3_skin, 0.0, 1.0);
-        vec3 cmask = vec3(0.95, 0.95, 0.95) * m3_eye
-                   + vec3(0.05, 0.30, 0.95) * m3_hair
-                   + vec3(0.95, 0.65, 0.03) * m3_metal
-                   + vec3(0.95, 0.28, 0.22) * m3_skin
-                   + vec3(0.05, 0.78, 0.22) * m3_cloth;
+        Gen2CharSubmat sm = pbr_eval_char_submat(mat_id, flags, tr_m, roughness, metalness, center_z, raw_albedo_luma, char_metal, char_skin);
+        vec3 cmask = vec3(0.95, 0.95, 0.95) * sm.eye
+                   + vec3(0.05, 0.30, 0.95) * sm.hair
+                   + vec3(0.95, 0.65, 0.03) * sm.metal
+                   + vec3(0.95, 0.28, 0.22) * sm.skin
+                   + vec3(0.05, 0.78, 0.22) * sm.cloth;
         float shade = mix(0.06, 0.16, clamp(dot(N_ws, normalize(vec3(0.25, 0.85, 0.45))) * 0.5 + 0.5, 0.0, 1.0));
         out_rgb = cmask * shade;
     }
@@ -2898,10 +2723,16 @@ layout(set = 0, binding = 0) uniform sampler2D u_gbuf_col;
 layout(set = 0, binding = 1) uniform sampler2D u_gbuf_etc;
 layout(set = 0, binding = 2) uniform sampler2D u_gbuf_nom;
 layout(set = 0, binding = 3) uniform sampler2D u_lin_depth;
-layout(set = 0, binding = 4, std140) uniform CompUbo {
+layout(set = 0, binding = 4) uniform sampler2D u_scene;
+layout(set = 0, binding = 5) uniform sampler2D u_gi_ao;
+layout(set = 0, binding = 6) uniform sampler2D u_cs;
+layout(set = 0, binding = 7) uniform sampler2D u_ssr;
+layout(set = 0, binding = 8) uniform sampler2D u_sky_probe;
+layout(set = 0, binding = 9) uniform sampler2D u_out_color;
+layout(set = 0, binding = 10, std140) uniform CompUbo {
 """ + COMP_UBO_BODY + r"""} ubo;
-layout(set = 0, binding = 5, std430) writeonly buffer ProbeOut {
-    vec4 data[8];
+layout(set = 0, binding = 11, std430) writeonly buffer ProbeOut {
+    vec4 data[12];
 } probe_out;
 """ + GEN2_MATERIAL_GLSL + r"""
 layout(push_constant) uniform ProbePush {
@@ -2909,31 +2740,292 @@ layout(push_constant) uniform ProbePush {
     vec4 scene_info;  // x: scene_w, y: scene_h, z: flip_nom_y, w: 0
 } pc;
 
+vec3 probe_uv_to_view(vec2 uv, float dist) {
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    return vec3((ndc.x - ubo.proj_xy.z) * dist * ubo.proj_xy.x,
+                (ndc.y - ubo.proj_xy.w) * dist * ubo.proj_xy.y,
+                -dist);
+}
+
+vec3 probe_vs_to_ws(vec3 v) {
+    if (ubo.inv_v_row0.w < 0.5) return v;
+    return normalize(vec3(dot(ubo.inv_v_row0.xyz, v),
+                          dot(ubo.inv_v_row1.xyz, v),
+                          dot(ubo.inv_v_row2.xyz, v)));
+}
+
+vec3 probe_vs_to_ws_vec(vec3 v) {
+    if (ubo.inv_v_row0.w < 0.5) return v;
+    return vec3(dot(ubo.inv_v_row0.xyz, v),
+                dot(ubo.inv_v_row1.xyz, v),
+                dot(ubo.inv_v_row2.xyz, v));
+}
+
+vec3 probe_mb_ao(vec3 alb, float ao) {
+    vec3 a = 2.0404 * alb - 0.3324;
+    vec3 b = -4.7951 * alb + 0.6417;
+    vec3 c = 2.7552 * alb + 0.6903;
+    return max(vec3(ao), ((ao * a + b) * ao + c) * ao);
+}
+
 void main() {
     vec2 uv = clamp(pc.uv_dims.xy, vec2(0.0), vec2(0.999999));
     vec4 gcol = textureLod(u_gbuf_col, uv, 0.0);
     vec4 getc = textureLod(u_gbuf_etc, uv, 0.0);
     vec4 gnom = textureLod(u_gbuf_nom, uv, 0.0);
     float lin_z = textureLod(u_lin_depth, uv, 0.0).r;
+    vec4 scene = textureLod(u_scene, uv, 0.0);
+    vec4 gi_sample = textureLod(u_gi_ao, uv, 0.0);
+    float cs = clamp(textureLod(u_cs, uv, 0.0).r, 0.0, 1.0);
+    vec4 ssr_sample = textureLod(u_ssr, uv, 0.0);
+    vec4 out_final = textureLod(u_out_color, uv, 0.0);
 
     Gen2MatResult gm = pbr_eval_material(getc);
     float nx = gnom.x * 2.0 - 1.0;
     float ny = gnom.y * 2.0 - 1.0;
     if (pc.scene_info.z > 0.5) ny = -ny;
     float nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.0));
-    vec3 N = normalize(vec3(nx, ny, nz));
+    vec3 N_vs = normalize(vec3(nx, ny, nz));
+    vec3 N_ws = probe_vs_to_ws(N_vs);
+
+    const vec3 luma_w = vec3(0.2126, 0.7152, 0.0722);
+    float ao = clamp(gi_sample.a, 0.0, 1.0);
+    float y_base = dot(max(scene.rgb, vec3(0.0)), luma_w);
+    float y_final = dot(max(out_final.rgb, vec3(0.0)), luma_w);
+    float e_ind = 0.0;
+    float e_spec = 0.0;
+    float e_atmo = y_final - y_base;
+    float m4_wet_mask = 0.0;
+
+    if (lin_z > 0.01 && lin_z <= 800.0 && gm.flags != 0u && !(gm.mat_id == 0u && lin_z > 120.0)) {
+        vec3 zen = max(texelFetch(u_sky_probe, ivec2(0, 0), 0).rgb, vec3(0.02));
+        vec3 hor = max(texelFetch(u_sky_probe, ivec2(1, 0), 0).rgb, vec3(0.02));
+        vec3 gnd = max(texelFetch(u_sky_probe, ivec2(2, 0), 0).rgb, vec3(0.01));
+        vec3 probe_sun_ws = normalize(texelFetch(u_sky_probe, ivec2(3, 0), 0).xyz + vec3(0.0, 1e-4, 0.0));
+        bool have_eng = (ubo.engine_amb_col.w > 0.5);
+        float sun_w = have_eng ? clamp(ubo.engine_sun_dir.w, 0.0, 1.0) : 1.0;
+        vec3 eng_sun_d = normalize(ubo.engine_sun_dir.xyz + vec3(0.0, 1e-4, 0.0));
+        vec3 sun_dir_ws = have_eng ? eng_sun_d : ((ubo.manual_sun_ws.w > 0.5) ? probe_sun_ws : normalize(ubo.manual_sun_ws.xyz));
+        vec3 sun_tint = vec3(1.0);
+        if (sun_w > 0.001) {
+            vec3 sc = max(ubo.engine_sun_col.rgb, vec3(0.0));
+            float sl = max(dot(sc, luma_w), 1e-4);
+            sun_tint = mix(vec3(1.0), clamp(sc / sl, vec3(0.65), vec3(1.45)), sun_w);
+        }
+
+        vec3 view_pos = probe_uv_to_view(uv, lin_z);
+        vec3 V_vs = normalize(-view_pos);
+        vec3 R_vs = reflect(-V_vs, N_vs);
+        vec3 R_ws = probe_vs_to_ws(R_vs);
+        vec3 V_ray_ws = probe_vs_to_ws(normalize(view_pos));
+        bool have_wp = (ubo.inv_v_trans.w > 0.5 && ubo.inv_v_row0.w > 0.5);
+        vec3 world_pos = have_wp ? (ubo.inv_v_trans.xyz + probe_vs_to_ws_vec(view_pos)) : vec3(0.0);
+
+        vec3 albedo_lin = pow(max(gcol.rgb, vec3(0.0)), vec3(2.2));
+        float roughness = gm.r1;
+        float metalness = gm.m1;
+        float eff_rough = roughness;
+        vec3 albedo_wet = albedo_lin;
+        bool m4_is_foliage = (gm.mat_id == 0u && (gm.flags & 0x04u) != 0u);
+        if (ubo.gen2_world_cfg0.x > 0.5) {
+            float m4_w = clamp(ubo.gen2_world_cfg0.y, 0.0, 1.0);
+            if (m4_w > 0.005 && gm.mat_id != 2u && gm.mat_id != 3u) {
+                float up_w = smoothstep(0.20, 0.80, N_ws.y);
+                float dist_w = 1.0 - smoothstep(140.0, 420.0, lin_z);
+                m4_wet_mask = m4_w * up_w * dist_w * (m4_is_foliage ? 0.30 : 1.0);
+                eff_rough = mix(eff_rough, 0.06, m4_wet_mask * clamp(ubo.gen2_world_cfg0.z, 0.0, 1.0));
+                albedo_wet *= mix(1.0, 1.0 - clamp(ubo.gen2_world_cfg0.w, 0.0, 0.6), m4_wet_mask * (1.0 - metalness));
+            }
+            if (m4_is_foliage && ubo.gen2_world_cfg2.y > 0.005) {
+                eff_rough = max(eff_rough, mix(0.48, 0.84, clamp(ubo.gen2_world_cfg2.y, 0.0, 1.0)));
+            }
+        }
+
+        float char_scale = (gm.mat_id == 2u) ? clamp(1.0 - ubo.cfg0.z, 0.0, 1.0) : 1.0;
+        float char_metal = (gm.mat_id == 2u) ? smoothstep(0.20, 0.55, metalness) : 0.0;
+        float char_skin = 0.0;
+        if (gm.mat_id == 2u) {
+            float nonmetal = 1.0 - smoothstep(0.02, 0.15, metalness);
+            char_skin = nonmetal * smoothstep(0.02, 0.08, gcol.r - gcol.g) * smoothstep(-0.01, 0.05, gcol.g - gcol.b)
+                      * smoothstep(0.38, 0.58, gcol.r) * (1.0 - smoothstep(0.42, 0.65, gcol.r - gcol.b));
+        }
+        float char_armor_spec = max(ubo.cfg9.y, 0.5);
+        float char_cs_scale = (gm.mat_id == 2u) ? mix(mix(ubo.cfg9.x, char_scale * 0.35, char_skin), max(ubo.cfg9.x, 0.85), char_metal) : 1.0;
+        float char_ao_scale = (gm.mat_id == 2u) ? mix(mix(char_scale, char_scale * 0.45, char_skin), max(char_scale, 0.85), char_metal) : 1.0;
+        float char_sky_scale = (gm.mat_id == 2u) ? mix(mix(char_scale, char_scale * 0.65, char_skin), max(char_scale, 0.85), char_metal) : 1.0;
+
+        float raw_alb_luma = max(dot(albedo_lin, luma_w), 0.04);
+        float est_lit = clamp(y_base / raw_alb_luma, 0.0, 2.0);
+        vec3 cur = max(scene.rgb, vec3(0.0));
+
+        // Stage 1-3: Occlusion & Indirect (De-light, GTAO, CS, Skylight, Shadow Contrast, SSGI)
+        if (ubo.cfg10.w > 0.001) {
+            float dark_band = smoothstep(0.01, 0.08, est_lit) * (1.0 - smoothstep(0.28, 0.72, est_lit));
+            float dl_char = (gm.mat_id == 2u) ? (0.35 * (1.0 - 0.50 * char_skin)) : 1.0;
+            float dl_day = have_eng ? mix(0.75, 1.0, sun_w) : 1.0;
+            cur *= 1.0 + dark_band * clamp(ubo.cfg10.w, 0.0, 1.0) * 0.75 * dl_char * dl_day;
+        }
+        if (ubo.cfg1.y > 0.5 && ubo.cfg0.x > 0.001) {
+            float eff_ao = mix(1.0, ao, clamp(ubo.cfg0.x * char_ao_scale, 0.0, 1.0));
+            cur *= probe_mb_ao(gcol.rgb, eff_ao);
+        }
+        if (ubo.cfg1.z > 0.5 && ubo.cfg0.y > 0.001) {
+            cur *= mix(1.0, cs, clamp(ubo.cfg0.y * char_cs_scale, 0.0, 1.0));
+        }
+        if (ubo.cfg3.w > 0.5 && ubo.cfg4.x > 0.001) {
+            float sky_str = ubo.cfg4.x;
+            float sky_vis = clamp(N_ws.y * 0.5 + 0.5, 0.0, 1.0) * ao;
+            float sky_mod = mix(1.0 - 0.30 * sky_str * char_sky_scale, 1.0 + 0.16 * sky_str * char_sky_scale, sky_vis);
+            vec3 shadow_tint = mix(vec3(1.0), normalize(zen) * 1.35, clamp((1.0 - sky_vis) * 0.18 * sky_str * char_sky_scale, 0.0, 0.45));
+            cur = cur * sky_mod * shadow_tint;
+        }
+        if (ubo.cfg3.w > 0.5 && ubo.cfg4.y > 0.001) {
+            float char_sc_w = (gm.mat_id == 2u) ? mix(char_scale * 0.25 * (1.0 - 0.6 * char_skin), 0.70, char_metal) : 1.0;
+            float sc = clamp(ubo.cfg4.y, 0.0, 1.0) * char_sc_w;
+            float lum = max(dot(cur, luma_w), 1e-4);
+            float target_lum = pow(lum / 0.18, 1.0 + sc * 0.42) * 0.18;
+            cur *= mix(1.0, clamp(target_lum / lum, 0.45, 1.85), sc);
+        }
+        if (ubo.cfg1.w > 0.5 && ubo.cfg2.x > 0.001) {
+            vec3 gi_rgb = max(gi_sample.rgb, vec3(0.0));
+            vec3 gi_sat = max(mix(vec3(dot(gi_rgb, luma_w)), gi_rgb, ubo.cfg2.y), vec3(0.0));
+            float gi_char = (gm.mat_id == 2u) ? mix(0.20, 1.0, char_scale) : 1.0;
+            cur += gi_sat * albedo_wet * (1.0 - metalness * 0.85) * ubo.cfg2.x * gi_char;
+        }
+        float y_after_ind = dot(max(cur, vec3(0.0)), luma_w);
+        e_ind = y_after_ind - y_base;
+
+        // Stage 4: Specular & Local Lights (Sky IBL + SSR + Top-8 Point Lights + Moonlight + M2 Night Contrast)
+        vec3 F0 = mix(vec3(0.04), albedo_wet, metalness);
+        float NdotV = clamp(dot(N_vs, V_vs), 0.0, 1.0);
+        vec3 F = F0 + (max(vec3(1.0 - eff_rough), F0) - F0) * pow(1.0 - NdotV, 5.0);
+        float smooth_f = clamp(1.0 - eff_rough, 0.0, 1.0);
+        vec3 hemi_sky = (R_ws.y >= 0.0)
+            ? mix(hor, zen, pow(clamp(R_ws.y, 0.0, 1.0), 0.65))
+            : mix(hor, gnd, pow(clamp(-R_ws.y, 0.0, 1.0), 0.55));
+        float sun_glint = pow(max(dot(R_ws, sun_dir_ws), 0.0), mix(128.0, 8.0, eff_rough)) * (smooth_f * smooth_f);
+        if (have_eng) sun_glint *= mix(0.20, 1.0, sun_w);
+        vec3 sky_ibl_col = min(hemi_sky, vec3(0.55)) + min(max(hor, vec3(0.35)) * sun_tint, vec3(0.75)) * (sun_glint * 0.90);
+        float refl_dist = mix(1.0 - smoothstep(30.0, 110.0, lin_z), 1.0 - smoothstep(80.0, 260.0, lin_z), smoothstep(0.25, 0.55, metalness));
+
+        bool g2_light_en = (ubo.gen2_light_cfg0.x > 0.5);
+        float g2_pt_diff = g2_light_en ? clamp(ubo.gen2_light_cfg0.y, 0.0, 2.0) : 1.0;
+        float g2_pt_spec = g2_light_en ? clamp(ubo.gen2_light_cfg0.z, 0.0, 2.0) : 1.0;
+        float g2_dedup = g2_light_en ? clamp(ubo.gen2_light_cfg0.w, 0.0, 1.0) : 0.0;
+        float g2_night_floor = g2_light_en ? clamp(ubo.gen2_light_cfg1.x, 0.0, 0.50) : 0.0;
+        float g2_indoor_w = 0.0;
+        if (g2_light_en) {
+            if (ubo.gen2_light_cfg1.y >= -0.001) {
+                g2_indoor_w = clamp(ubo.gen2_light_cfg1.y, 0.0, 1.0);
+            } else {
+                float sky_open = clamp(N_ws.y * 0.5 + 0.5, 0.0, 1.0) * ao;
+                g2_indoor_w = clamp((1.0 - smoothstep(0.15, 0.65, sky_open)) * (1.0 - sun_w) * 0.75, 0.0, 0.85);
+            }
+        }
+        float spec_occ = mix(0.25, 1.0, ao) * (smooth_f * smooth_f) * refl_dist;
+        float night_ibl = have_eng ? mix(mix(0.55, 1.0, smoothstep(0.25, 0.55, metalness)), 1.0, sun_w) : 1.0;
+        vec3 ibl_refl = (ubo.cfg3.x > 0.5) ? (sky_ibl_col * spec_occ * ubo.cfg3.y * night_ibl * (g2_light_en ? mix(1.0, 0.30, g2_indoor_w) : 1.0)) : vec3(0.0);
+        float ssr_a = (ubo.cfg2.z > 0.5) ? clamp(ssr_sample.a * ubo.cfg2.w * refl_dist * smooth_f, 0.0, 1.0) : 0.0;
+        vec3 final_refl = (ubo.cfg3.x > 0.5) ? mix(ibl_refl, max(ssr_sample.rgb, vec3(0.0)), ssr_a) : (max(ssr_sample.rgb, vec3(0.0)) * ssr_a);
+        float refl_char = (gm.mat_id == 2u)
+            ? mix(char_scale * 0.18 * (1.0 - 0.75 * char_skin), clamp(0.90 * char_armor_spec, 0.0, 1.5), smoothstep(0.30, 0.60, metalness))
+            : 1.0;
+        vec3 refl_w = clamp(F * refl_char * gm.spec_scale, vec3(0.0), vec3(0.95));
+        if ((ubo.cfg3.x > 0.5 && ubo.cfg3.y > 0.001) || ssr_a > 0.001) {
+            cur = mix(cur, final_refl, refl_w * 0.65);
+        }
+
+        vec3 pt_pbr_out = vec3(0.0);
+        if (ubo.cfg8.w > 0.001 && ubo.inv_v_trans.w > 0.5) {
+            int n_pts = clamp(int(ubo.engine_char_dir.w + 0.5), 0, 8);
+            if (n_pts > 0) {
+                vec3 V_ws = -V_ray_ws;
+                float pt_rough = clamp(max(eff_rough, 0.16), 0.16, 0.995);
+                float a = pt_rough * pt_rough;
+                float a2 = a * a;
+                float k = ((pt_rough + 1.0) * (pt_rough + 1.0)) * 0.125;
+                float Gv = NdotV / (NdotV * (1.0 - k) + k);
+                float pt_spec_char = (gm.mat_id == 2u) ? mix(char_scale * 0.20 * (1.0 - 0.65 * char_skin), char_armor_spec, char_metal) : gm.spec_scale;
+                float pt_diff_char = (gm.mat_id == 2u) ? mix(mix(0.35, 0.75, char_scale), 0.85, char_metal) * mix(1.0, 0.85, char_skin) : 1.0;
+                float metal_pt_boost = mix(0.55, 1.85, smoothstep(0.25, 0.70, metalness));
+                vec3 pt_accum = vec3(0.0);
+                for (int i = 0; i < n_pts; ++i) {
+                    vec3 to_l = ubo.pt_pos_rad[i].xyz - world_pos;
+                    float dist2 = dot(to_l, to_l);
+                    float rad = max(ubo.pt_pos_rad[i].w, 0.25);
+                    if (dist2 >= rad * rad || dist2 <= 1e-5) continue;
+                    float ratio = sqrt(dist2) / rad;
+                    float win = clamp(1.0 - ratio * ratio * ratio * ratio, 0.0, 1.0);
+                    float att = (win * win) / (1.0 + dist2 / max(rad * rad * 0.22, 1.0));
+                    vec3 L_ws = to_l * inversesqrt(dist2);
+                    float raw_nl = dot(N_ws, L_ws);
+                    float NdotL = max(raw_nl, 0.0);
+                    vec3 spec = vec3(0.0);
+                    if (NdotL > 0.0) {
+                        vec3 H = normalize(V_ws + L_ws);
+                        float NdotH = max(dot(N_ws, H), 0.0);
+                        float VdotH = max(dot(V_ws, H), 0.0);
+                        float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+                        float D = a2 / max(3.14159265 * denom * denom, 1e-5);
+                        float Gl = NdotL / (NdotL * (1.0 - k) + k);
+                        vec3 F_pt = F0 + (1.0 - F0) * pow(1.0 - VdotH, 5.0);
+                        spec = min((D * Gv * Gl * F_pt) / max(4.0 * NdotV * NdotL, 1e-4), vec3(4.5));
+                    }
+                    float wrap_nl = clamp((raw_nl + 0.35) / 1.35, 0.0, 1.0);
+                    float dedup_g = g2_light_en ? mix(1.0, 1.0 - smoothstep(0.18, 0.85, est_lit), g2_dedup) : 1.0;
+                    vec3 diff_fill = albedo_wet * (1.0 - metalness * 0.85) * wrap_nl * 0.045 * pt_diff_char * g2_pt_diff * dedup_g;
+                    vec3 raw_lcol = max(ubo.pt_col_int[i].rgb, vec3(0.0));
+                    float lmax = max(raw_lcol.r, max(raw_lcol.g, raw_lcol.b));
+                    vec3 lcol = raw_lcol / (1.0 + lmax * 0.15);
+                    pt_accum += lcol * att * (spec * NdotL * pt_spec_char * metal_pt_boost * g2_pt_spec + diff_fill) * mix(0.35, 1.0, ao);
+                }
+                float pt_cs_vis = (ubo.cfg1.z > 0.5 && sun_w < 0.15) ? mix(0.25, 1.0, cs) : 1.0;
+                pt_pbr_out = min(pt_accum * ubo.cfg8.w * pt_cs_vis, vec3(3.0));
+                cur += pt_pbr_out;
+            }
+        }
+        if (ubo.cfg9.w > 0.001 && sun_w < 0.25 && have_eng && ubo.engine_sun_dir.y > 0.08) {
+            float night_w = (1.0 - smoothstep(0.0, 0.25, sun_w)) * smoothstep(0.08, 0.22, ubo.engine_sun_dir.y);
+            float moon_yield = 1.0 - smoothstep(0.02, 0.14, dot(pt_pbr_out, luma_w));
+            vec3 moon_dir_ws = normalize(ubo.engine_sun_dir.xyz);
+            vec3 moon_col = max(ubo.engine_sun_col.rgb, vec3(0.14, 0.24, 0.42));
+            float m_spec = pow(max(dot(R_ws, moon_dir_ws), 0.0), mix(96.0, 12.0, eff_rough)) * (smooth_f * smooth_f);
+            float m_char_spec = (gm.mat_id == 2u) ? mix(0.25 * (1.0 - 0.6 * char_skin), char_armor_spec, char_metal) : 1.0;
+            vec3 moon_diff = albedo_wet * (1.0 - metalness * 0.85) * max(dot(N_ws, moon_dir_ws), 0.0) * 0.065 * ((gm.mat_id == 2u) ? 0.55 : 1.0);
+            vec3 moon_spec_c = F * m_spec * 0.35 * m_char_spec * refl_dist;
+            float moon_vis = mix(0.30, 1.0, ao) * ((ubo.cfg1.z > 0.5) ? mix(0.35, 1.0, cs) : 1.0);
+            cur += moon_col * (moon_diff + moon_spec_c) * moon_vis * night_w * moon_yield * ubo.cfg9.w * (g2_light_en ? mix(1.0, 0.15, g2_indoor_w) : 1.0);
+        }
+        if (g2_light_en && gm.mat_id != 2u && sun_w < 0.25) {
+            float g2_night_w = 1.0 - smoothstep(0.0, 0.25, sun_w);
+            if (g2_night_floor > 0.001) {
+                cur *= mix(1.0, 1.0 - g2_night_floor, (1.0 - smoothstep(0.06, 0.55, est_lit)) * g2_night_w);
+            }
+            if (g2_dedup > 0.001) {
+                float lit_band = smoothstep(0.22, 0.65, est_lit) * (1.0 - smoothstep(1.10, 1.85, est_lit)) * g2_night_w * (1.0 - metalness * 0.70);
+                cur *= mix(1.0, 1.0 - 0.28 * g2_dedup, lit_band);
+            }
+        }
+        float y_after_spec = dot(max(cur, vec3(0.0)), luma_w);
+        e_spec = y_after_spec - y_after_ind;
+        e_atmo = y_final - y_after_spec;
+    }
 
     vec2 gpx = floor(uv * max(pc.uv_dims.zw, vec2(1.0)));
     vec2 spx = floor(uv * max(pc.scene_info.xy, vec2(1.0)));
 
     probe_out.data[0] = gcol;
     probe_out.data[1] = getc;
-    probe_out.data[2] = vec4(N, lin_z);
+    probe_out.data[2] = vec4(N_vs, lin_z);
     probe_out.data[3] = vec4(gm.r0, gm.m0, gm.r1, gm.m1);
     probe_out.data[4] = vec4(float(gm.flags), float(gm.etc_b), float(gm.mat_id), float(gm.hit_rule));
     probe_out.data[5] = vec4(gpx.x, gpx.y, spx.x, spx.y);
-    probe_out.data[6] = vec4(gm.spec_scale, 0.0, 0.0, 0.0);
-    probe_out.data[7] = vec4(0.0);
+    probe_out.data[6] = vec4(gm.spec_scale, ao, m4_wet_mask, y_final);
+    probe_out.data[7] = vec4(y_base, e_ind, e_spec, e_atmo);
+    probe_out.data[8] = vec4(0.0);
+    probe_out.data[9] = vec4(0.0);
+    probe_out.data[10] = vec4(0.0);
+    probe_out.data[11] = vec4(0.0);
 }
 """
 
