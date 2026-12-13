@@ -578,3 +578,7 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 
 - `runtime/scripts/gen_pbr_shaders.py` and generated `runtime/src/gfx/extras/pbr_shaders.inc`: retire point-light `diff_fill` double-lighting in `COMPOSITE_COMP` and `PROBE_COMP` so point-light PBR computes pure physical GGX specular while native deferred owns diffuse; merge `Skylighting` directional sky tint & shadow micro-contrast into unified `Sky IBL` (`cfg3.x`) with indoor attenuation (`g2_indoor_w`).
 - `runtime/include/nxrt/extras.h`, `runtime/src/gfx/extras/pbr_lighting.cpp`, `runtime/src/gfx/extras/pbr_overlay.cpp`: zero retired `CompUbo.cfg3[2]`/`cfg3[3]`, default `pt_diffuse_scale` to `0.0f` (kept for JSON compat), move `skylight_strength` & `shadow_contrast` into the unified `Sky IBL` card, and mark the legacy `Skylighting & 大气散射` card and `pt_diffuse_scale` slider as retired.
+
+## 2026-12-13 - PBR Gen-2 R3 character sub-material & outfit classifier fixes
+
+- `runtime/scripts/gen_pbr_shaders.py` and generated `runtime/src/gfx/extras/pbr_shaders.inc`: tighten hair metalness gate to `< 0.08` and exclude `0x10`-bit flags (`0x52` Mythra boots, `0x12` Blade Nia DLC dress `m0=0.271`, `0x42` NS2 Mythra dress `m0=0.157`), add `B=181` (DLC Blade Nia hair) and `B=7` (Driver Nia hair), exclude `B=15` (Driver Nia yellow jumpsuit) and `B=228` (Nopon fur / Pyra plush cloak) from the RGB skin heuristic, and gate `mat_id == 3` metallic accessories by `center_z < 20.0` so distant world crystals never enter M3.
