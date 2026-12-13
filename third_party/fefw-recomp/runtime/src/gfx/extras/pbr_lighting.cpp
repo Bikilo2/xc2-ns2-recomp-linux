@@ -267,8 +267,12 @@ struct CompUbo {
     float gen2_char_cfg1[4];
     float gen2_char_cfg2[4];
     float gen2_char_cfg3[4];
+    // ---- Gen-2 M4 World Atmosphere & Environmental Response ----
+    float gen2_world_cfg0[4];  // x: enabled, y: eff_wetness, z: rain_roughness_drop, w: rain_albedo_darken
+    float gen2_world_cfg1[4];  // x: rain_puddle_strength, y: aerial_strength, z: aerial_start_dist, w: aerial_height_falloff
+    float gen2_world_cfg2[4];  // x: foliage_translucency, y: foliage_softness, z: water_crystal_boost, w: 0
 };
-static_assert(sizeof(CompUbo) == 1536);
+static_assert(sizeof(CompUbo) == 1584);
 
 // ---- Vulkan resource management ----------------------------------------------------------------------------------------------------
 struct TrackedTex {
@@ -1859,6 +1863,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     const PbrGen2MaterialLive mat_live = pbr_gen2_material_live();
     const PbrGen2LightingLive light_live = pbr_gen2_lighting_live();
     const PbrGen2CharacterLive char_live = pbr_gen2_character_live();
+    const PbrGen2WorldLive world_live = pbr_gen2_world_live();
     if (!cfg.enabled) return VK_NULL_HANDLE;
 
     // Debug observation only: copy the Etc target back now and then so the flags byte can be counted for real.
@@ -2113,6 +2118,49 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.gen2_char_cfg3[1] = 0.0f;
     ubo.gen2_char_cfg3[2] = 0.0f;
     ubo.gen2_char_cfg3[3] = 0.0f;
+
+    // Gen-2 M4 World Atmosphere & live weather-driven wetness smoothing
+    float target_wet = 0.0f;
+    if (world_live.enabled) {
+        if (world_live.wetness_override >= 0.0f) {
+            target_wet = std::clamp(world_live.wetness_override, 0.0f, 1.0f);
+        } else {
+            const WorldEnvDebugSnapshot env = world_env_debug_snapshot();
+            if (env.valid && env.current_slot != 5u) {
+                switch (env.current_weather_id) {
+                    case 3u: target_wet = 0.75f; break;   // 雨
+                    case 4u: target_wet = 0.95f; break;   // 雷雨
+                    case 5u: target_wet = 1.00f; break;   // 暴风雨
+                    case 6u:
+                    case 14u: target_wet = 0.22f; break;  // 雾 / 云海雾
+                    case 1u:
+                    case 12u: target_wet = 0.08f; break;  // 阴天
+                    default: target_wet = 0.0f; break;
+                }
+            }
+        }
+    }
+    static float s_gen2_wet_smooth = 0.0f;
+    if (!world_live.enabled) {
+        s_gen2_wet_smooth = 0.0f;
+    } else if (world_live.wetness_override >= 0.0f) {
+        s_gen2_wet_smooth = target_wet;  // immediate feedback when dragging manual override slider
+    } else {
+        s_gen2_wet_smooth += (target_wet - s_gen2_wet_smooth) * 0.04f;
+        if (std::fabs(target_wet - s_gen2_wet_smooth) < 0.002f) s_gen2_wet_smooth = target_wet;
+    }
+    ubo.gen2_world_cfg0[0] = world_live.enabled ? 1.0f : 0.0f;
+    ubo.gen2_world_cfg0[1] = std::clamp(s_gen2_wet_smooth, 0.0f, 1.0f);
+    ubo.gen2_world_cfg0[2] = std::clamp(world_live.rain_roughness_drop, 0.0f, 1.0f);
+    ubo.gen2_world_cfg0[3] = std::clamp(world_live.rain_albedo_darken, 0.0f, 0.6f);
+    ubo.gen2_world_cfg1[0] = std::clamp(world_live.rain_puddle_strength, 0.0f, 1.5f);
+    ubo.gen2_world_cfg1[1] = std::clamp(world_live.aerial_strength, 0.0f, 1.5f);
+    ubo.gen2_world_cfg1[2] = std::clamp(world_live.aerial_start_dist, 10.0f, 200.0f);
+    ubo.gen2_world_cfg1[3] = std::clamp(world_live.aerial_height_falloff, 0.0f, 1.0f);
+    ubo.gen2_world_cfg2[0] = std::clamp(world_live.foliage_translucency, 0.0f, 1.5f);
+    ubo.gen2_world_cfg2[1] = std::clamp(world_live.foliage_softness, 0.0f, 1.0f);
+    ubo.gen2_world_cfg2[2] = std::clamp(world_live.water_crystal_boost, 0.0f, 1.5f);
+    ubo.gen2_world_cfg2[3] = 0.0f;
 
     const uint32_t cslot = s.p_comp.next;
     s.p_comp.next = (s.p_comp.next + 1) % PipeObj::kRing;

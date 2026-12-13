@@ -311,6 +311,9 @@ PbrGen2LightingLive g_pbr_gen2_light_live;
 std::mutex g_pbr_gen2_char_mu;
 std::atomic<uint64_t> g_pbr_gen2_char_seq{0};
 PbrGen2CharacterLive g_pbr_gen2_char_live;
+std::mutex g_pbr_gen2_world_mu;
+std::atomic<uint64_t> g_pbr_gen2_world_seq{0};
+PbrGen2WorldLive g_pbr_gen2_world_live;
 
 // Master-switch sync for the F1 > Graphics toggles (`[pbr] lighting`, `[pbr] world`). -1 = not applied yet, so the
 // first frame always applies the value read from nxrt.ini. Edge-triggered: a value change from the panel is kept until
@@ -467,6 +470,18 @@ void set_pbr_gen2_character_live(const PbrGen2CharacterLive& s) {
     std::lock_guard lock(g_pbr_gen2_char_mu);
     g_pbr_gen2_char_live = s;
     g_pbr_gen2_char_seq.fetch_add(1, std::memory_order_release);
+}
+
+PbrGen2WorldLive pbr_gen2_world_live() {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    return live_snapshot<g_pbr_gen2_world_live, g_pbr_gen2_world_mu, g_pbr_gen2_world_seq>();
+}
+
+void set_pbr_gen2_world_live(const PbrGen2WorldLive& s) {
+    std::call_once(g_pbr_init_once, init_pbr_live_once);
+    std::lock_guard lock(g_pbr_gen2_world_mu);
+    g_pbr_gen2_world_live = s;
+    g_pbr_gen2_world_seq.fetch_add(1, std::memory_order_release);
 }
 
 void pbr_sync_toggles() {

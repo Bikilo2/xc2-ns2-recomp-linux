@@ -676,6 +676,10 @@ COMP_UBO_BODY = r"""    vec4 dims;             // x: w, y: h, z: 1/w, w: 1/h
     vec4 gen2_char_cfg1;       // x: hair_spec_strength, y: hair_stability, z: cloth_sheen_strength, w: cloth_shadow_sat
     vec4 gen2_char_cfg2;       // x: armor_spec_boost, y: shadow_ramp_strength, z: rim_strength, w: rim_width
     vec4 gen2_char_cfg3;       // x: contact_shadow_boost, y: 0, z: 0, w: 0
+    // ---- Gen-2 M4 World Atmosphere & Environmental Response ----
+    vec4 gen2_world_cfg0;      // x: enabled, y: eff_wetness, z: rain_roughness_drop, w: rain_albedo_darken
+    vec4 gen2_world_cfg1;      // x: rain_puddle_strength, y: aerial_strength, z: aerial_start_dist, w: aerial_height_falloff
+    vec4 gen2_world_cfg2;      // x: foliage_translucency, y: foliage_softness, z: water_crystal_boost, w: 0
 """
 
 GEN2_MATERIAL_GLSL = r"""
@@ -798,10 +802,6 @@ void main() {
     float roughness = gm.r1;
     uint flags = gm.flags;
     uint mat_id = gm.mat_id;
-    if (roughness > pc.params0.x) {
-        imageStore(u_ssr_raw, hp, vec4(0.0));
-        return;
-    }
     if (mat_id == 2u && metalness < 0.45 && pc.params0.w > 0.2) {
         imageStore(u_ssr_raw, hp, vec4(0.0));
         return;
@@ -810,6 +810,15 @@ void main() {
     vec3 view_pos = uv_to_view(uv, center_z);
     vec3 V = normalize(-view_pos);
     vec3 N = unpack_normal(textureLod(u_gbuf_nom, uv, 0.0).rg);
+    if (ubo.gen2_world_cfg0.x > 0.5 && ubo.gen2_world_cfg0.y > 0.005 && mat_id == 1u) {
+        float n_ws_y = dot(ubo.inv_v_row1.xyz, N);
+        float m4_wet = ubo.gen2_world_cfg0.y * smoothstep(0.25, 0.80, n_ws_y) * (1.0 - smoothstep(120.0, 350.0, center_z));
+        roughness = mix(roughness, 0.06, m4_wet * clamp(ubo.gen2_world_cfg0.z, 0.0, 1.0));
+    }
+    if (roughness > pc.params0.x) {
+        imageStore(u_ssr_raw, hp, vec4(0.0));
+        return;
+    }
     vec3 R = reflect(-V, N);
     if (R.z > 0.85) {
         imageStore(u_ssr_raw, hp, vec4(0.0));
@@ -1925,7 +1934,7 @@ void main() {
     }
 
     float wet_mask = 0.0;
-    if (!is_clay && mat_id != 2u && ubo.cfg3.z > 0.001) {
+    if (!is_clay && mat_id != 2u && ubo.cfg3.z > 0.001 && ubo.gen2_world_cfg0.x < 0.5) {
         wet_mask = clamp(ubo.cfg3.z, 0.0, 1.0) * smoothstep(0.15, 0.75, N_ws.y) * (1.0 - smoothstep(120.0, 400.0, center_z));
     }
     float eff_rough = mix(roughness, 0.08, wet_mask);
@@ -1934,6 +1943,24 @@ void main() {
         eff_rough = max(eff_rough, clamp(ubo.cfg7.z, 0.04, 0.75));
     }
     vec3 albedo_wet = albedo_lin * mix(1.0, 0.72, wet_mask * (1.0 - metalness));
+
+    // Gen-2 M4 World Wetness & Foliage Softness (off = bit-identical to M3)
+    float m4_wet_mask = 0.0;
+    bool m4_is_foliage = (mat_id == 0u && (flags & 0x04u) != 0u);
+    if (!is_clay && ubo.gen2_world_cfg0.x > 0.5) {
+        float m4_w = clamp(ubo.gen2_world_cfg0.y, 0.0, 1.0);
+        if (m4_w > 0.005 && mat_id != 2u && mat_id != 3u) {
+            float up_w = smoothstep(0.20, 0.80, N_ws.y);
+            float dist_w = 1.0 - smoothstep(140.0, 420.0, center_z);
+            m4_wet_mask = m4_w * up_w * dist_w * (m4_is_foliage ? 0.30 : 1.0);
+            eff_rough = mix(eff_rough, 0.06, m4_wet_mask * clamp(ubo.gen2_world_cfg0.z, 0.0, 1.0));
+            albedo_wet *= mix(1.0, 1.0 - clamp(ubo.gen2_world_cfg0.w, 0.0, 0.6), m4_wet_mask * (1.0 - metalness));
+        }
+        if (m4_is_foliage && ubo.gen2_world_cfg2.y > 0.005) {
+            float f_soft = clamp(ubo.gen2_world_cfg2.y, 0.0, 1.0);
+            eff_rough = max(eff_rough, mix(0.48, 0.84, f_soft));
+        }
+    }
 
     // World Detail Item 1: Terrain Macro Variation (break grass/rock tiling via world_pos.xz)
     vec3 macro_col_mul = vec3(1.0);
@@ -2473,8 +2500,8 @@ void main() {
             out_rgb += eye_add * eye_str * mix(0.08, 1.0, eye_light);
         }
 
-        // 4.5e) Anisotropic Hair Specular ("Angel Ring": Mythra=123, Pyra=4)
-        if ((toon_row == 123u || toon_row == 4u) && metalness < 0.15 && center_z < 18.0) {
+        // 4.5e) Anisotropic Hair Specular ("Angel Ring": Mythra=123, Pyra=4) — yielded to M3 when M3 is active
+        if (ubo.gen2_char_cfg0.x < 0.5 && (toon_row == 123u || toon_row == 4u) && metalness < 0.15 && center_z < 18.0) {
             vec3 T_raw = vec3(0.0, 1.0, 0.0) - N_ws * N_ws.y;
             vec3 T_hair = (dot(T_raw, T_raw) > 1e-4)
                 ? normalize(T_raw)
@@ -2649,9 +2676,61 @@ void main() {
         }
     }
 
-    // 5) Atmospheric Scattering & Aerial Perspective
+    // 4.7) Gen-2 M4 World Atmosphere & Environmental Response (Wet sheen, Foliage SSS, Water/Crystal Fresnel, Aerial Perspective)
+    if (!is_clay && ubo.gen2_world_cfg0.x > 0.5) {
+        // 4.7a) Rain puddle / wet-surface Fresnel glaze on upward-facing world geometry (mat_id == 1)
+        float m4_puddle = clamp(ubo.gen2_world_cfg1.x, 0.0, 1.5);
+        if (m4_wet_mask > 0.01 && m4_puddle > 0.005 && mat_id == 1u) {
+            float fres_wet = pow(1.0 - NdotV, 4.0);
+            float puddle_patch = smoothstep(0.45, 0.88, N_ws.y);
+            vec3 wet_sky = mix(hor, zen, clamp(0.25 + 0.55 * N_ws.y, 0.0, 1.0)) * mix(0.22, 0.85, sun_w);
+            float wet_gain = m4_wet_mask * m4_puddle * (0.14 + 0.52 * fres_wet) * mix(0.45, 1.0, puddle_patch) * mix(0.35, 1.0, ao);
+            out_rgb += min(wet_sky * wet_gain, vec3(0.85));
+        }
+
+        // 4.7b) Foliage & grass (0x04 / 0x84) sun-facing backlit subsurface translucency
+        float m4_f_sss = clamp(ubo.gen2_world_cfg2.x, 0.0, 1.5);
+        if (m4_is_foliage && m4_f_sss > 0.005 && center_z < 140.0) {
+            float f_dist = 1.0 - smoothstep(75.0, 140.0, center_z);
+            float back_dot = pow(clamp(dot(V_ray_ws, sun_dir_ws), 0.0, 1.0), 3.0);
+            float wrap_sun = clamp(dot(N_ws, sun_dir_ws) * 0.45 + 0.55, 0.0, 1.0);
+            vec3 leaf_tint = albedo_lin * vec3(1.18, 1.26, 0.72);
+            vec3 f_glow = leaf_tint * sun_tint * (back_dot * 0.55 + wrap_sun * 0.14) * sun_w * mix(0.25, 1.0, ao) * f_dist * m4_f_sss * 0.55;
+            out_rgb += min(f_glow, vec3(0.65));
+        }
+
+        // 4.7c) Water & smooth crystal Fresnel clarity boost (non-character)
+        float m4_wc = clamp(ubo.gen2_world_cfg2.z, 0.0, 1.5);
+        if (m4_wc > 0.005 && mat_id == 1u && roughness < 0.35 && metalness < 0.35 && center_z < 220.0) {
+            float wc_dist = 1.0 - smoothstep(120.0, 220.0, center_z);
+            float wc_fres = pow(1.0 - NdotV, 3.5);
+            vec3 wc_sky = mix(hor, zen, clamp(N_ws.y * 0.5 + 0.5, 0.0, 1.0)) * mix(0.28, 1.0, sun_w);
+            vec3 H_wc = normalize(sun_dir_ws + (-V_ray_ws));
+            float wc_glint = pow(max(dot(N_ws, H_wc), 0.0), 80.0) * 0.45 * mix(0.25, 1.0, sun_w);
+            out_rgb += min((wc_sky * wc_fres * 0.38 + sun_tint * wc_glint) * m4_wc * wc_dist, vec3(0.95));
+        }
+
+        // 4.7d) Distant aerial perspective (horizon-tinted depth haze, night-aware, character-safe)
+        float m4_aer = clamp(ubo.gen2_world_cfg1.y, 0.0, 1.5);
+        float m4_aer_start = clamp(ubo.gen2_world_cfg1.z, 10.0, 200.0);
+        float m4_aer_hf = clamp(ubo.gen2_world_cfg1.w, 0.0, 1.0);
+        if (m4_aer > 0.005 && mat_id != 2u && center_z > m4_aer_start && center_z < 1800.0) {
+            float d_aer = max(center_z - m4_aer_start, 0.0);
+            float h_att = exp(-max(V_ray_ws.y, 0.0) * (1.0 + 4.0 * m4_aer_hf));
+            float aer_w = (1.0 - exp(-d_aer * 0.0020 * m4_aer)) * h_att;
+            aer_w = clamp(aer_w, 0.0, 0.52);
+            float hor_l = dot(hor, vec3(0.2126, 0.7152, 0.0722));
+            vec3 aer_col = mix(vec3(hor_l), hor, 0.72) * mix(0.28, 0.92, sun_w);
+            // Slightly deeper mist during rain/fog
+            aer_col = mix(aer_col, vec3(hor_l * 0.82), clamp(ubo.gen2_world_cfg0.y, 0.0, 1.0) * 0.35);
+            out_rgb = mix(out_rgb, aer_col, aer_w);
+        }
+    }
+
+    // 5) Atmospheric Scattering & Aerial Perspective (yields to M4 aerial perspective when M4 aerial is active, except dbg==12)
     vec3 atmo_vis = vec3(0.0);
-    if ((ubo.cfg4.z > 0.5 && (ubo.cfg4.w > 0.001 || ubo.cfg5.y > 0.001) && center_z < 1800.0) || dbg == 12) {
+    bool m4_owns_aerial = (ubo.gen2_world_cfg0.x > 0.5 && ubo.gen2_world_cfg1.y > 0.005);
+    if ((!m4_owns_aerial && ubo.cfg4.z > 0.5 && (ubo.cfg4.w > 0.001 || ubo.cfg5.y > 0.001) && center_z < 1800.0) || dbg == 12) {
         float start_z = max(ubo.cfg5.z, 10.0);
         float near_mask = smoothstep(start_z, start_z + 45.0, center_z);
         float dist_after = max(center_z - start_z, 0.0);

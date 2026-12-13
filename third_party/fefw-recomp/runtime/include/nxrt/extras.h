@@ -382,6 +382,27 @@ struct PbrGen2CharacterLive {
 PbrGen2CharacterLive pbr_gen2_character_live();
 void set_pbr_gen2_character_live(const PbrGen2CharacterLive& s);
 
+// M4 World Atmosphere & Environmental Response (decoupled from relink_mode; off = bit-identical to M3)
+struct PbrGen2WorldLive {
+    bool enabled = false;
+    // Rain & wet surface physical response
+    float wetness_override = -1.0f;       // <0 = auto from live native weather; 0..1 = manual wetness override
+    float rain_roughness_drop = 0.55f;    // 0..1: compresses upward-facing world roughness (feeds SSR + composite)
+    float rain_albedo_darken = 0.25f;     // 0..0.6: porous albedo darkening when wet (stone/wood/earth)
+    float rain_puddle_strength = 0.45f;   // 0..1.5: upward-facing wet sheen & sky/SSR reflection boost
+    // Distant aerial perspective (horizon-tinted depth haze, night-aware, character-safe)
+    float aerial_strength = 0.35f;        // 0..1.5
+    float aerial_start_dist = 45.0f;      // 10..200 m
+    float aerial_height_falloff = 0.35f;  // 0..1.0
+    // Foliage & grass (mat_id==0 / flags&0x04) backlit translucency & harsh-sparkle softening
+    float foliage_translucency = 0.45f;   // 0..1.5
+    float foliage_softness = 0.35f;       // 0..1.0
+    // Water & crystal Fresnel/clarity enhancement (non-character)
+    float water_crystal_boost = 0.40f;    // 0..1.5
+};
+PbrGen2WorldLive pbr_gen2_world_live();
+void set_pbr_gen2_world_live(const PbrGen2WorldLive& s);
+
 struct PbrProbeResult {
     bool valid = false;
     bool pending = false;
