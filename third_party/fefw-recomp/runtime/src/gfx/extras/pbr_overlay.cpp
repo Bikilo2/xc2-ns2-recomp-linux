@@ -36,7 +36,14 @@ bool& pbr_ui_zh() {
     static bool zh = true;
     if (!init) {
         init = true;
-        zh = (nxrt::config_get_str("fps", "menu_lang", "zh") != "en");
+        std::ifstream f("controls.ini");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.find("menu_lang") != std::string::npos && line.find("en") != std::string::npos) {
+                zh = false;
+                break;
+            }
+        }
     }
     return zh;
 }
