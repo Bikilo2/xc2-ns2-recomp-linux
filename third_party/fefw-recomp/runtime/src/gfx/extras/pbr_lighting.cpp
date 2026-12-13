@@ -1772,6 +1772,15 @@ void probe_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e,
                 s.probe_res.energy_indirect = out[29];
                 s.probe_res.energy_spec = out[30];
                 s.probe_res.energy_atmo = out[31];
+                const WorldEnvDebugSnapshot env = world_env_debug_snapshot();
+                s.probe_res.env_valid = env.valid;
+                s.probe_res.map_id = env.map_id;
+                s.probe_res.weather_id = env.current_weather_id;
+                s.probe_res.weather_slot = env.current_slot;
+                s.probe_res.time_hour = env.hour;
+                s.probe_res.time_minute = env.minute;
+                copy_str(s.probe_res.map_name, sizeof s.probe_res.map_name, env.map_name);
+                copy_str(s.probe_res.map_res, sizeof s.probe_res.map_res, env.map_res);
                 copy_str(s.probe_res.status, sizeof s.probe_res.status, "ok");
             }
         }

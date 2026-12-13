@@ -646,4 +646,58 @@ WorldEnvDebugSnapshot world_env_debug_snapshot() {
     return g_world_env_dbg_snap;
 }
 
+namespace {
+std::mutex g_dpick_mu;
+std::atomic<bool> g_dpick_has_req{false};
+uint32_t g_dpick_next_id = 1;
+uint32_t g_dpick_req_id = 0;
+float g_dpick_req_qx = 0.0f;
+float g_dpick_req_qy = 0.0f;
+PbrDeepPickResult g_dpick_res{};
+}  // namespace
+
+uint32_t pbr_deep_pick_request(float qx, float qy) {
+    std::lock_guard lock(g_dpick_mu);
+    const uint32_t id = g_dpick_next_id++;
+    g_dpick_req_id = id;
+    g_dpick_req_qx = std::clamp(qx, 0.0f, 0.99999f);
+    g_dpick_req_qy = std::clamp(qy, 0.0f, 0.99999f);
+    g_dpick_res.pending = true;
+    g_dpick_res.request_id = id;
+    g_dpick_res.qx = g_dpick_req_qx;
+    g_dpick_res.qy = g_dpick_req_qy;
+    std::snprintf(g_dpick_res.status, sizeof g_dpick_res.status, "queued");
+    g_dpick_has_req.store(true, std::memory_order_release);
+    return id;
+}
+
+void pbr_deep_pick_clear() {
+    std::lock_guard lock(g_dpick_mu);
+    g_dpick_has_req.store(false, std::memory_order_release);
+    g_dpick_res = {};
+}
+
+PbrDeepPickResult pbr_deep_pick_result() {
+    std::lock_guard lock(g_dpick_mu);
+    return g_dpick_res;
+}
+
+bool pbr_deep_pick_consume(uint32_t* req_id, float* qx, float* qy) {
+    if (!g_dpick_has_req.load(std::memory_order_acquire)) return false;
+    std::lock_guard lock(g_dpick_mu);
+    if (!g_dpick_has_req.load(std::memory_order_relaxed)) return false;
+    g_dpick_has_req.store(false, std::memory_order_release);
+    if (req_id) *req_id = g_dpick_req_id;
+    if (qx) *qx = g_dpick_req_qx;
+    if (qy) *qy = g_dpick_req_qy;
+    return true;
+}
+
+void pbr_deep_pick_publish(const PbrDeepPickResult& res) {
+    std::lock_guard lock(g_dpick_mu);
+    if (g_dpick_res.request_id != 0 && res.request_id != g_dpick_res.request_id) return;
+    g_dpick_res = res;
+    g_dpick_res.pending = false;
+}
+
 }  // namespace nxrt::extras

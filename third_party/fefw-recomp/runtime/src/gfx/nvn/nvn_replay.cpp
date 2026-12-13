@@ -680,11 +680,24 @@ void draw_occ_end(uint32_t q) {
     if (!told) { told = true; NXLOG_I(kTag, "draw_occ: queries recorded on command buffer %p", static_cast<void*>(F->cb)); }
     g_docc_list.push_back({g_trace_n, q});
 }
-struct DrawOccScope {
-    bool on;
+struct DeepPickSavedScissor {
     uint32_t q = 0;
-    DrawOccScope() : on(draw_occ_begin(&q)) {}
-    ~DrawOccScope() { if (on) draw_occ_end(q); }
+    uint32_t sc_count = 0;
+    VkRect2D sc[16] = {};
+};
+bool deep_pick_begin(DeepPickSavedScissor* out);
+void deep_pick_end(const DeepPickSavedScissor& saved);
+
+struct DrawOccScope {
+    uint32_t q = 0;
+    bool on = false;
+    DeepPickSavedScissor dp_saved{};
+    bool dp_on = false;
+    DrawOccScope() : on(draw_occ_begin(&q)), dp_on(deep_pick_begin(&dp_saved)) {}
+    ~DrawOccScope() {
+        if (dp_on) deep_pick_end(dp_saved);
+        if (on) draw_occ_end(q);
+    }
 };
 void draw_occ_report() {
     if (!g_docc_on || !g_docc_pool || g_docc_list.empty()) return;
@@ -6461,6 +6474,366 @@ void snapshot_instances(uint32_t first_instance, uint32_t instances) {
     }
 }
 
+// ---- T1.2 Single-Frame On-Demand Deep Pick (zero cost when idle, strictly non-blocking) --------------------------------------
+constexpr uint32_t kDeepPickMax = 8192;
+enum class DeepPickPhase : uint8_t { Idle = 0, Recording = 1, WaitingReadback = 2 };
+VkQueryPool g_dpick_pool = VK_NULL_HANDLE;
+gfx::Buffer g_dpick_buf;
+DeepPickPhase g_dpick_phase = DeepPickPhase::Idle;
+int64_t g_dpick_frame = -1;
+uint64_t g_dpick_last_serial = 0;
+uint32_t g_dpick_wait_ticks = 0;
+uint32_t g_dpick_req_id = 0;
+float g_dpick_qx = 0.0f;
+float g_dpick_qy = 0.0f;
+uint32_t g_dpick_total_draws = 0;
+uint32_t g_dpick_used = 0;
+uint32_t g_dpick_submit_start = 0;
+uint32_t g_dpick_skip_occ = 0, g_dpick_skip_ncolor = 0, g_dpick_skip_ext = 0, g_dpick_skip_sc = 0;
+
+struct DeepPickRec {
+    uint32_t query = 0;
+    extras::PbrDeepPickDraw draw;
+};
+std::vector<DeepPickRec> g_dpick_recs;
+std::unordered_map<std::string, uint32_t> g_dpick_fs_uses;
+std::unordered_map<uint32_t, uint32_t> g_dpick_tex_uses;
+std::unordered_map<uint32_t, uint64_t> g_dpick_tex_hashes;
+
+uint64_t deep_pick_tex_content_hash(const Texture* t) {
+    if (!t || !t->mem || t->storage_size == 0) return 0;
+    auto it = g_dpick_tex_hashes.find(t->id);
+    if (it != g_dpick_tex_hashes.end()) return it->second;
+    uint64_t h = 14695981039346656037ull;
+    auto mix_u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            h ^= (v >> (i * 8)) & 0xFFu;
+            h *= 1099511628211ull;
+        }
+    };
+    mix_u64((static_cast<uint64_t>(t->b.width) << 32) | static_cast<uint64_t>(t->b.height));
+    mix_u64((static_cast<uint64_t>(t->b.format) << 32) | static_cast<uint64_t>(t->storage_size));
+    const uint8_t* p = t->mem;
+    const size_t n = static_cast<size_t>(t->storage_size);
+    const size_t head = std::min<size_t>(n, 2048u);
+    for (size_t i = 0; i < head; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ull;
+    }
+    if (n > head) {
+        const size_t tail = std::min<size_t>(n - head, 2048u);
+        const size_t off = n - tail;
+        for (size_t i = 0; i < tail; ++i) {
+            h ^= p[off + i];
+            h *= 1099511628211ull;
+        }
+    }
+    g_dpick_tex_hashes.emplace(t->id, h);
+    return h;
+}
+
+void deep_pick_reset_scratch() {
+    g_dpick_phase = DeepPickPhase::Idle;
+    g_dpick_last_serial = 0;
+    g_dpick_wait_ticks = 0;
+    g_dpick_recs.clear();
+    g_dpick_fs_uses.clear();
+    g_dpick_tex_uses.clear();
+    g_dpick_tex_hashes.clear();
+    g_dpick_total_draws = 0;
+    g_dpick_used = 0;
+    g_dpick_submit_start = 0;
+    g_dpick_skip_occ = g_dpick_skip_ncolor = g_dpick_skip_ext = g_dpick_skip_sc = 0;
+}
+
+void deep_pick_try_readback() {
+    if (g_dpick_phase != DeepPickPhase::WaitingReadback) return;
+    // Poll the live GPU timeline semaphore asynchronously until the captured command buffer(s) retire.
+    const uint64_t done = poll_completed();
+    if (g_dpick_last_serial != 0 && done < g_dpick_last_serial) {
+        if (++g_dpick_wait_ticks < 240) return;
+        NXLOG_W("dpick", "req#%u serial_timeout (done=%llu < want=%llu, queried=%u)",
+                g_dpick_req_id, static_cast<unsigned long long>(done),
+                static_cast<unsigned long long>(g_dpick_last_serial), g_dpick_used);
+        extras::PbrDeepPickResult err{};
+        err.request_id = g_dpick_req_id;
+        err.qx = g_dpick_qx;
+        err.qy = g_dpick_qy;
+        std::snprintf(err.status, sizeof err.status, "serial_timeout (%llu/%llu)",
+                      static_cast<unsigned long long>(done),
+                      static_cast<unsigned long long>(g_dpick_last_serial));
+        extras::pbr_deep_pick_publish(err);
+        deep_pick_reset_scratch();
+        return;
+    }
+
+    extras::PbrDeepPickResult res{};
+    res.request_id = g_dpick_req_id;
+    res.qx = g_dpick_qx;
+    res.qy = g_dpick_qy;
+    res.total_frame_draws = g_dpick_total_draws;
+    res.queried_draws = g_dpick_used;
+    const extras::WorldEnvDebugSnapshot env = extras::world_env_debug_snapshot();
+    res.env_valid = env.valid;
+    res.map_id = env.map_id;
+    res.weather_id = env.current_weather_id;
+    res.weather_slot = env.current_slot;
+    res.time_hour = env.hour;
+    res.time_minute = env.minute;
+    std::snprintf(res.map_name, sizeof res.map_name, "%s", env.map_name);
+    std::snprintf(res.map_res, sizeof res.map_res, "%s", env.map_res);
+
+    if (g_dpick_pool != VK_NULL_HANDLE && g_dpick_used > 0 && g_dpick_buf && g_dpick_buf.mapped) {
+        uint32_t pk_cnt[6] = {};
+        for (const DeepPickRec& rec : g_dpick_recs) {
+            if (rec.draw.pass_kind < 6) ++pk_cnt[rec.draw.pass_kind];
+        }
+        device().invalidate_buffer(g_dpick_buf);
+        const uint64_t* counts = reinterpret_cast<const uint64_t*>(g_dpick_buf.mapped);
+        NXLOG_I("dpick", "diag: copied=%u/%u skips(occ=%u ncolor=%u ext=%u sc=%u) passes(gbuf=%u depth=%u fwdB=%u fwdO=%u post=%u other=%u)",
+                g_dpick_submit_start, g_dpick_used,
+                g_dpick_skip_occ, g_dpick_skip_ncolor, g_dpick_skip_ext, g_dpick_skip_sc,
+                pk_cnt[1], pk_cnt[2], pk_cnt[3], pk_cnt[4], pk_cnt[5], pk_cnt[0]);
+        std::vector<extras::PbrDeepPickDraw> all_hits;
+        for (const DeepPickRec& rec : g_dpick_recs) {
+            if (rec.query >= g_dpick_submit_start) continue;
+            const uint64_t smp = counts[rec.query];
+            if (smp == 0) continue;
+            extras::PbrDeepPickDraw d = rec.draw;
+            d.samples = smp;
+            if (d.fs_hash[0]) {
+                auto it = g_dpick_fs_uses.find(d.fs_hash);
+                if (it != g_dpick_fs_uses.end()) d.fs_frame_uses = it->second;
+            }
+            for (uint32_t ti = 0; ti < d.tex_count; ++ti) {
+                auto it = g_dpick_tex_uses.find(d.tex[ti].tex_id);
+                if (it != g_dpick_tex_uses.end()) d.tex[ti].frame_uses = it->second;
+            }
+            all_hits.push_back(d);
+        }
+        // Prioritize scene geometry & forward transparents (water/cloud sea/VFX) ahead of fullscreen post passes.
+        auto pass_rank = [](uint8_t k) -> int {
+            switch (k) {
+                case 1: return 0;  // GBuf (opaque character/world)
+                case 4: return 1;  // ForwardOpaque
+                case 3: return 2;  // ForwardBlend (water, cloud sea, particles, crystal)
+                case 2: return 3;  // DepthOnly
+                case 5: return 4;  // Post / Fullscreen / UI
+                default: return 5;
+            }
+        };
+        std::stable_sort(all_hits.begin(), all_hits.end(), [&](const auto& a, const auto& b) {
+            const int ra = pass_rank(a.pass_kind), rb = pass_rank(b.pass_kind);
+            if (ra != rb) return ra < rb;
+            return a.draw_index < b.draw_index;
+        });
+        const uint32_t total_hits = static_cast<uint32_t>(all_hits.size());
+        for (uint32_t i = 0; i < total_hits && res.hit_count < extras::PbrDeepPickResult::kMaxHits; ++i) {
+            res.hits[res.hit_count++] = all_hits[i];
+        }
+        res.valid = true;
+        std::snprintf(res.status, sizeof res.status, "ok (%u/%u hits, %u of %u queried)",
+                      res.hit_count, total_hits, g_dpick_submit_start, res.queried_draws);
+        NXLOG_I("dpick", "req#%u done: %s (total_draws=%u)", g_dpick_req_id, res.status, res.total_frame_draws);
+    } else {
+        res.valid = true;
+        std::snprintf(res.status, sizeof res.status, "no_queries (total=%u)", g_dpick_total_draws);
+        NXLOG_I("dpick", "req#%u done: %s", g_dpick_req_id, res.status);
+    }
+
+    extras::pbr_deep_pick_publish(res);
+    deep_pick_reset_scratch();
+}
+
+void deep_pick_frame_begin(Frame& f) {
+    const int64_t now_frame = static_cast<int64_t>(counters().presents.load());
+    if (g_dpick_phase == DeepPickPhase::Recording) {
+        if (now_frame != g_dpick_frame) {
+            g_dpick_phase = DeepPickPhase::WaitingReadback;
+            g_dpick_wait_ticks = 0;
+        } else {
+            // Another submission within the same captured frame: track its latest serial.
+            if (f.serial > g_dpick_last_serial) g_dpick_last_serial = f.serial;
+            return;
+        }
+    }
+    if (g_dpick_phase == DeepPickPhase::WaitingReadback) {
+        deep_pick_try_readback();
+        if (g_dpick_phase != DeepPickPhase::Idle) return;
+    }
+
+    uint32_t req_id = 0;
+    float qx = 0.0f, qy = 0.0f;
+    if (!extras::pbr_deep_pick_consume(&req_id, &qx, &qy)) return;
+
+    if (g_dpick_pool == VK_NULL_HANDLE) {
+        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_OCCLUSION;
+        qi.queryCount = kDeepPickMax;
+        if (vkCreateQueryPool(vkdev(), &qi, nullptr, &g_dpick_pool) != VK_SUCCESS) {
+            g_dpick_pool = VK_NULL_HANDLE;
+            extras::PbrDeepPickResult err{};
+            err.request_id = req_id;
+            std::snprintf(err.status, sizeof err.status, "pool_create_fail");
+            extras::pbr_deep_pick_publish(err);
+            return;
+        }
+    }
+    g_dpick_phase = DeepPickPhase::Recording;
+    g_dpick_frame = now_frame;
+    g_dpick_last_serial = f.serial;
+    g_dpick_wait_ticks = 0;
+    g_dpick_req_id = req_id;
+    g_dpick_qx = qx;
+    g_dpick_qy = qy;
+    g_dpick_total_draws = 0;
+    g_dpick_used = 0;
+    g_dpick_submit_start = 0;
+    g_dpick_skip_occ = g_dpick_skip_ncolor = g_dpick_skip_ext = g_dpick_skip_sc = 0;
+    g_dpick_recs.clear();
+    g_dpick_fs_uses.clear();
+    g_dpick_tex_uses.clear();
+    g_dpick_tex_hashes.clear();
+    vkCmdResetQueryPool(f.cb, g_dpick_pool, 0, kDeepPickMax);
+}
+
+bool deep_pick_begin(DeepPickSavedScissor* out) {
+    if (g_dpick_phase != DeepPickPhase::Recording || !F || g_dpick_pool == VK_NULL_HANDLE) return false;
+    const uint32_t draw_idx = g_dpick_total_draws++;
+
+    // Count blast-radius usage across the whole frame (only runs on the 1 deep-pick frame).
+    if (S.stage[kFragment] && !S.stage[kFragment]->hash.empty()) {
+        g_dpick_fs_uses[S.stage[kFragment]->hash]++;
+    }
+    if (g_pl) {
+        for (uint32_t bi : g_pl->sampler_binding_idx) {
+            const BindingDesc& d = g_pl->bindings[bi];
+            TexResolved tmp;
+            const TexResolved& r = resolve_texture_ref(d, tmp);
+            if (r.tex) g_dpick_tex_uses[r.tex->id]++;
+        }
+    }
+
+    // Never nest an occlusion query while the game's own occlusion query or draw_occ is active (Vulkan VUID-00800).
+    if (g_occ_active >= 0 || (g_docc_on && g_trace)) { ++g_dpick_skip_occ; return false; }
+
+    // Only probe screen-like color passes (skip shadow maps / cubemaps / tiny LUTs).
+    if (S.ncolor == 0) { ++g_dpick_skip_ncolor; return false; }
+    if (P.extent.width < 320 || P.extent.height < 180 || P.extent.width <= P.extent.height) { ++g_dpick_skip_ext; return false; }
+    if (g_dpick_used >= kDeepPickMax || !g_bound_dyn.sc_valid || g_bound_dyn.sc_count == 0) { ++g_dpick_skip_sc; return false; }
+
+    const int32_t px = std::clamp<int32_t>(static_cast<int32_t>(std::floor(g_dpick_qx * static_cast<float>(P.extent.width))),
+                                           0, static_cast<int32_t>(P.extent.width) - 1);
+    const int32_t py = std::clamp<int32_t>(static_cast<int32_t>(std::floor(g_dpick_qy * static_cast<float>(P.extent.height))),
+                                           0, static_cast<int32_t>(P.extent.height) - 1);
+    const VkRect2D& sc0 = g_bound_dyn.sc[0];
+    if (px < sc0.offset.x || py < sc0.offset.y ||
+        px >= sc0.offset.x + static_cast<int32_t>(sc0.extent.width) ||
+        py >= sc0.offset.y + static_cast<int32_t>(sc0.extent.height)) {
+        return false;
+    }
+
+    if (F->serial > g_dpick_last_serial) g_dpick_last_serial = F->serial;
+    const uint32_t q = g_dpick_used++;
+    out->q = q;
+    out->sc_count = std::min<uint32_t>(g_bound_dyn.sc_count, 16u);
+    std::memcpy(out->sc, g_bound_dyn.sc, out->sc_count * sizeof(VkRect2D));
+
+    VkRect2D one[16];
+    for (uint32_t i = 0; i < out->sc_count; ++i) one[i] = {{px, py}, {1u, 1u}};
+    vkCmdSetScissorWithCount(F->cb, out->sc_count, one);
+    vkCmdBeginQuery(F->cb, g_dpick_pool, q,
+                    device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+
+    DeepPickRec rec{};
+    rec.query = q;
+    rec.draw.draw_index = draw_idx;
+    rec.draw.ncolor = static_cast<uint8_t>(std::min<uint32_t>(S.ncolor, 8u));
+    rec.draw.blend_enabled = (S.color.blend_enable_mask != 0);
+    rec.draw.depth_test = S.ds.depth_test;
+    rec.draw.depth_write = S.ds.depth_write;
+    rec.draw.rt_w = P.extent.width;
+    rec.draw.rt_h = P.extent.height;
+    if (S.ncolor >= 4 && S.depth_tex && S.ds.depth_test) {
+        rec.draw.pass_kind = 1;  // GBuf
+    } else if (S.ncolor == 0 && S.depth_tex) {
+        rec.draw.pass_kind = 2;  // DepthOnly
+    } else if (!S.ds.depth_test) {
+        rec.draw.pass_kind = 5;  // Post / Fullscreen / UI
+    } else if (rec.draw.blend_enabled) {
+        rec.draw.pass_kind = 3;  // ForwardBlend (water, cloud sea, particles, glass)
+    } else {
+        rec.draw.pass_kind = 4;  // ForwardOpaque
+    }
+    if (S.stage[kVertex]) {
+        std::snprintf(rec.draw.vs_hash, sizeof rec.draw.vs_hash, "%s", S.stage[kVertex]->hash.c_str());
+    }
+    if (S.stage[kFragment]) {
+        std::snprintf(rec.draw.fs_hash, sizeof rec.draw.fs_hash, "%s", S.stage[kFragment]->hash.c_str());
+    }
+    if (g_pl) {
+        for (uint32_t bi : g_pl->sampler_binding_idx) {
+            if (rec.draw.tex_count >= extras::PbrDeepPickDraw::kMaxTex) break;
+            const BindingDesc& d = g_pl->bindings[bi];
+            TexResolved tmp;
+            const TexResolved& r = resolve_texture_ref(d, tmp);
+            if (!r.tex) continue;
+            extras::PbrDeepPickTex& dt = rec.draw.tex[rec.draw.tex_count++];
+            dt.set = static_cast<uint8_t>(d.set);
+            dt.binding = static_cast<uint8_t>(d.binding);
+            dt.tex_id = r.tex->id;
+            dt.width = r.tex->b.width;
+            dt.height = r.tex->b.height;
+            dt.levels = r.tex->levels;
+            dt.is_rt = (r.tex->mem == nullptr || r.tex->storage_size == 0);
+            dt.content_hash = dt.is_rt ? 0ull : deep_pick_tex_content_hash(r.tex);
+            std::snprintf(dt.fmt, sizeof dt.fmt, "%s", (r.tex->fmt && r.tex->fmt->name) ? r.tex->fmt->name : "?");
+        }
+    }
+    g_dpick_recs.push_back(std::move(rec));
+    return true;
+}
+
+void deep_pick_end(const DeepPickSavedScissor& saved) {
+    vkCmdEndQuery(F->cb, g_dpick_pool, saved.q);
+    vkCmdSetScissorWithCount(F->cb, saved.sc_count, saved.sc);
+}
+
+void deep_pick_end_submit(Frame& f) {
+    if (g_dpick_phase != DeepPickPhase::Recording || g_dpick_pool == VK_NULL_HANDLE) return;
+    if (g_dpick_used <= g_dpick_submit_start) return;
+    if (!g_dpick_buf) {
+        if (device().create_buffer(kDeepPickMax * sizeof(uint64_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                   gfx::MemoryUse::Readback, &g_dpick_buf, "dpick_readback") != VK_SUCCESS) {
+            return;
+        }
+    }
+    const uint32_t first = g_dpick_submit_start;
+    const uint32_t count = g_dpick_used - first;
+    vkCmdCopyQueryPoolResults(f.cb, g_dpick_pool, first, count, g_dpick_buf.buffer,
+                              static_cast<VkDeviceSize>(first) * sizeof(uint64_t), sizeof(uint64_t),
+                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(f.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &mb, 0, nullptr, 0, nullptr);
+    g_dpick_submit_start = g_dpick_used;
+    if (f.serial > g_dpick_last_serial) g_dpick_last_serial = f.serial;
+}
+
+void deep_pick_shutdown() {
+    deep_pick_reset_scratch();
+    if (g_dpick_buf) {
+        device().destroy_buffer(g_dpick_buf);
+        g_dpick_buf = gfx::Buffer();
+    }
+    if (g_dpick_pool != VK_NULL_HANDLE && vkdev() != VK_NULL_HANDLE) {
+        vkDestroyQueryPool(vkdev(), g_dpick_pool, nullptr);
+    }
+    g_dpick_pool = VK_NULL_HANDLE;
+}
+
 void do_draw_arrays(const P_DrawArrays& p) {
     count_primitives(p.mode, p.count, p.instance_count);
     VkPrimitiveTopology topo;
@@ -8634,7 +9007,7 @@ void run_list(const CmdList& list, int depth) {
             }
             case Op::ResetCounter: {
                 const auto& p = r.payload<P_Counter>();
-                if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
+                if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready() && g_dpick_phase != DeepPickPhase::Recording) {
                     end_pass(true);
                     if (g_occ_active >= 0) vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
                     const uint32_t slot = g_occ_next++ % kOccSlots;
@@ -8902,6 +9275,7 @@ void replay_begin_submit(Frame& f) {
             occ_frame = now_frame;
             draw_occ_frame_begin(f.cb);
         }
+        deep_pick_frame_begin(f);
     }
     {   // S38: device-local pool copies and tracked barriers. [nvn] gpuperf_ab = N: both are off in even windows of N presents and on in odd
         // ones (the paired-window measurement of S29); without it they follow their own settings.
@@ -9141,6 +9515,7 @@ void replay_end_submit(Frame& f) {
     }
     flush_pending_reports();
     end_pass();
+    deep_pick_end_submit(f);
     flush_rt_cpu_readback();
     if (mirror_capture_on()) mirror_capture_end(F->cb);   // GPU writes in the copies back to the pools before the serial signals
     mirror_end_submit();
@@ -9263,6 +9638,7 @@ void replay_shutdown() {
     g_pbr_shadow_mask_captured = false;
     g_pbr_gbuf_draws = 0;
     g_pbr_gbuf_draws_after = 0;
+    deep_pick_shutdown();
     extras::pbr_shutdown();
     g_fb_clone_n.store(0, std::memory_order_relaxed);
 }

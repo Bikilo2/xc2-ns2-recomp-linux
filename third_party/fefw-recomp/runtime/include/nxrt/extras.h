@@ -431,11 +431,78 @@ struct PbrProbeResult {
     float energy_final = 0.0f;     // Measured final PBR composite luminance Y(out_color)
     float probe_ao = 1.0f;         // Sampled GTAO factor at probed pixel
     float probe_wet = 0.0f;        // Sampled M4 effective wetness mask at probed pixel
+    // T1.1 World context captured alongside the probe readback
+    bool env_valid = false;
+    uint32_t map_id = 0;
+    uint32_t weather_id = 0;
+    uint32_t weather_slot = 5;
+    int time_hour = 0;
+    int time_minute = 0;
+    char map_name[48] = {};
+    char map_res[16] = {};
     char status[64] = {};
 };
 uint32_t pbr_probe_request(float qx, float qy);
 void pbr_probe_clear();
 PbrProbeResult pbr_probe_result();
+
+// ---- T1.2 Single-Frame On-Demand Deep Pick (Draw + Shader + Bound Textures + Blast Radius) ------------------------------------
+struct PbrDeepPickTex {
+    uint8_t set = 0;
+    uint8_t binding = 0;
+    uint32_t tex_id = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t levels = 1;
+    uint64_t content_hash = 0;     // 64-bit FNV-1a over dims/fmt + sample bytes (0 if GPU-only RT)
+    uint32_t frame_uses = 0;       // Blast radius: how many draws in the captured frame bound this tex_id
+    bool is_rt = false;            // True if GPU-only / no CPU backing mem
+    char fmt[24] = {};             // e.g. "BC7", "RGBA8", "RGBA_ASTC_5x4"
+};
+
+struct PbrDeepPickDraw {
+    uint32_t draw_index = 0;       // 0-based draw sequence in the frame
+    uint64_t samples = 0;          // Hardware occlusion query passed samples at (px, py)
+    uint8_t pass_kind = 0;         // 0=Other, 1=GBuf, 2=DepthOnly, 3=ForwardBlend, 4=ForwardOpaque, 5=Post/FS
+    uint8_t ncolor = 0;
+    bool blend_enabled = false;
+    bool depth_test = false;
+    bool depth_write = false;
+    uint32_t rt_w = 0, rt_h = 0;
+    uint32_t fs_frame_uses = 0;    // Blast radius: how many draws in the captured frame used this FS hash
+    char vs_hash[20] = {};
+    char fs_hash[20] = {};
+    static constexpr uint32_t kMaxTex = 12;
+    uint32_t tex_count = 0;
+    PbrDeepPickTex tex[kMaxTex] = {};
+};
+
+struct PbrDeepPickResult {
+    bool valid = false;
+    bool pending = false;
+    uint32_t request_id = 0;
+    float qx = 0.0f, qy = 0.0f;
+    uint32_t total_frame_draws = 0;
+    uint32_t queried_draws = 0;
+    static constexpr uint32_t kMaxHits = 16;
+    uint32_t hit_count = 0;
+    PbrDeepPickDraw hits[kMaxHits] = {};
+    bool env_valid = false;
+    uint32_t map_id = 0;
+    uint32_t weather_id = 0;
+    uint32_t weather_slot = 5;
+    int time_hour = 0;
+    int time_minute = 0;
+    char map_name[48] = {};
+    char map_res[16] = {};
+    char status[64] = {};
+};
+
+uint32_t pbr_deep_pick_request(float qx, float qy);
+void pbr_deep_pick_clear();
+PbrDeepPickResult pbr_deep_pick_result();
+bool pbr_deep_pick_consume(uint32_t* req_id, float* qx, float* qy);
+void pbr_deep_pick_publish(const PbrDeepPickResult& res);
 
 void pbr_set_camera_matrices(const float view[16], const float vp[16]);
 
@@ -566,6 +633,8 @@ struct WorldEnvDebugSnapshot {
     bool time_stopped = false;        // true when clock progression is frozen
     int hour = 0;
     int minute = 0;
+    char map_name[48] = {};
+    char map_res[16] = {};
     char last_status[96] = {};
 };
 

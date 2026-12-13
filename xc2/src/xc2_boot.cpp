@@ -3018,6 +3018,18 @@ static void wrap_world_env_debug_update(::Ctx* c) {
                 }
                 *c = saved;
             }
+            {
+                static uint32_t s_cached_map_id = 0;
+                static char s_cached_map_name[48] = {};
+                static char s_cached_map_res[16] = {};
+                if (snap.map_id != s_cached_map_id || (snap.map_id != 0 && s_cached_map_name[0] == '\0' && s_cached_map_res[0] == '\0')) {
+                    s_cached_map_id = snap.map_id;
+                    xc2::nav::resolve_map_label(snap.map_id, s_cached_map_name, sizeof s_cached_map_name,
+                                                s_cached_map_res, sizeof s_cached_map_res);
+                }
+                std::snprintf(snap.map_name, sizeof snap.map_name, "%s", s_cached_map_name);
+                std::snprintf(snap.map_res, sizeof snap.map_res, "%s", s_cached_map_res);
+            }
             nxrt::extras::world_env_debug_set_snapshot(snap);
         }
     }
