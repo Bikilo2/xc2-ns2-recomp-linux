@@ -657,6 +657,7 @@ struct TexExportStatus {
     bool pending = false;
     uint32_t tex_id = 0;
     uint64_t content_hash = 0;
+    uint32_t queued_remaining = 0;
     char path[260] = {};
     char message[160] = {};
 };
@@ -680,5 +681,42 @@ void pbr_tex_override_request_reload();
 uint32_t pbr_tex_override_reload_seq();
 void pbr_publish_tex_override_stats(const TexOverrideStats& st);
 TexOverrideStats pbr_tex_override_stats();
+
+// ---- T1.5 Single-Frame Scene Scanner & T3 Diagnostic Hash Highlight ---------------------------------------------------------------
+inline constexpr uint32_t kPbrSceneScanMaxGroups = 32;
+
+struct SceneScanGroup {
+    uint8_t pass_kind = 0;      // 0=GBuf, 1=FwdOpaque, 2=FwdBlend, 3=Post
+    uint8_t ncolor = 0;
+    bool blend_enabled = false;
+    char fs_hash[24] = {};
+    uint32_t draw_count = 0;
+    uint32_t score = 0;
+    uint32_t tex_count = 0;
+    PbrDeepPickTex tex[PbrDeepPickDraw::kMaxTex] = {};
+};
+
+struct SceneScanResult {
+    bool valid = false;
+    bool pending = false;
+    uint32_t total_draws = 0;
+    uint32_t total_groups = 0;
+    uint32_t group_count = 0;
+    int32_t map_id = -1;
+    int32_t weather_id = -1;
+    char map_name[64] = {};
+    char map_res[24] = {};
+    char json_path[260] = {};
+    char status[160] = {};
+    SceneScanGroup groups[kPbrSceneScanMaxGroups] = {};
+};
+
+void pbr_scene_scan_request();
+bool pbr_scene_scan_consume();
+void pbr_scene_scan_publish(const SceneScanResult& res);
+SceneScanResult pbr_scene_scan_result();
+
+void pbr_tex_highlight_set(uint64_t content_hash);
+uint64_t pbr_tex_highlight_hash();
 
 }  // namespace nxrt::extras

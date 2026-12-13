@@ -6709,7 +6709,11 @@ void deep_pick_frame_begin(Frame& f) {
     vkCmdResetQueryPool(f.cb, g_dpick_pool, 0, kDeepPickMax);
 }
 
+void scene_scan_record_draw();
+bool g_sscan_recording = false;
+
 bool deep_pick_begin(DeepPickSavedScissor* out) {
+    if (g_sscan_recording) scene_scan_record_draw();
     if (g_dpick_phase != DeepPickPhase::Recording || !F || g_dpick_pool == VK_NULL_HANDLE) return false;
     const uint32_t draw_idx = g_dpick_total_draws++;
 
@@ -7297,8 +7301,245 @@ void tex_override_upload_one(Frame& f, const TexOvrKey& key) {
             static_cast<unsigned long long>(key.hash), w, h, levels, key.srgb ? "sRGB" : "UNORM", fit->second.c_str());
 }
 
+// ---- T1.5 Single-Frame Scene Scanner (zero idle cost; 1-frame draw/material-group census + JSON export) ----
+struct SceneScanAcc {
+    extras::SceneScanGroup grp{};
+    uint32_t max_dim = 0;
+};
+int64_t g_sscan_frame = -1;
+uint32_t g_sscan_total_draws = 0;
+std::unordered_map<std::string, SceneScanAcc> g_sscan_groups;
+std::unordered_map<uint64_t, uint32_t> g_sscan_hash_uses;
+
+void scene_scan_record_draw() {
+    if (!g_sscan_recording || !F) return;
+    if (S.ncolor == 0 || P.extent.width < 320 || P.extent.height < 180 || P.extent.width <= P.extent.height) return;
+    if (!S.stage[kFragment] || S.stage[kFragment]->hash.empty() || !g_pl) return;
+    ++g_sscan_total_draws;
+
+    uint8_t pk = 4;
+    if (S.ncolor >= 4 && S.depth_tex && S.ds.depth_test) pk = 1;       // GBuf
+    else if (!S.ds.depth_test) pk = 5;                                 // Post
+    else if (S.color.blend_enable_mask != 0) pk = 3;                   // FwdBlend
+    else pk = 4;                                                       // FwdOpaque
+
+    extras::PbrDeepPickTex bound[extras::PbrDeepPickDraw::kMaxTex] = {};
+    uint32_t bcnt = 0;
+    uint32_t max_dim = 0;
+    std::string key = S.stage[kFragment]->hash;
+    key.push_back('|');
+    key.push_back(static_cast<char>('0' + pk));
+
+    auto is_pow2_tex = [](uint32_t v) { return v >= 16 && (v & (v - 1)) == 0; };
+    for (uint32_t bi : g_pl->sampler_binding_idx) {
+        if (bcnt >= extras::PbrDeepPickDraw::kMaxTex) break;
+        const BindingDesc& d = g_pl->bindings[bi];
+        TexResolved tmp;
+        const TexResolved& r = resolve_texture_ref(d, tmp);
+        if (!r.tex) continue;
+        const bool is_rt = (r.tex->mem == nullptr || r.tex->storage_size == 0);
+        if (is_rt || r.tex->b.target != NVN_TEXTURE_TARGET_2D) continue;
+        if (!is_pow2_tex(r.tex->b.width) || !is_pow2_tex(r.tex->b.height)) continue;
+
+        const uint64_t h = deep_pick_tex_content_hash(r.tex);
+        if (h == 0) continue;
+        g_sscan_hash_uses[h]++;
+        g_dpick_tex_refs[r.tex->id] = Ref<Texture>::share(r.tex);
+
+        extras::PbrDeepPickTex& dt = bound[bcnt++];
+        dt.set = static_cast<uint8_t>(d.set);
+        dt.binding = static_cast<uint8_t>(d.binding);
+        dt.tex_id = r.tex->id;
+        dt.width = r.tex->b.width;
+        dt.height = r.tex->b.height;
+        dt.levels = r.tex->levels;
+        dt.is_rt = false;
+        dt.content_hash = h;
+        std::snprintf(dt.fmt, sizeof dt.fmt, "%s", (r.tex->fmt && r.tex->fmt->name) ? r.tex->fmt->name : "?");
+        max_dim = std::max(max_dim, std::max(dt.width, dt.height));
+
+        char hbuf[24];
+        std::snprintf(hbuf, sizeof hbuf, ",%016llx", static_cast<unsigned long long>(h));
+        key += hbuf;
+    }
+    if (bcnt == 0) return;
+
+    auto it = g_sscan_groups.find(key);
+    if (it == g_sscan_groups.end()) {
+        SceneScanAcc acc{};
+        acc.grp.pass_kind = pk;
+        acc.grp.ncolor = static_cast<uint8_t>(std::min<uint32_t>(S.ncolor, 8u));
+        acc.grp.blend_enabled = (S.color.blend_enable_mask != 0);
+        std::snprintf(acc.grp.fs_hash, sizeof acc.grp.fs_hash, "%s", S.stage[kFragment]->hash.c_str());
+        acc.grp.draw_count = 1;
+        acc.grp.tex_count = bcnt;
+        for (uint32_t i = 0; i < bcnt; ++i) acc.grp.tex[i] = bound[i];
+        acc.max_dim = max_dim;
+        g_sscan_groups.emplace(std::move(key), std::move(acc));
+    } else {
+        it->second.grp.draw_count++;
+    }
+}
+
+void scene_scan_finish() {
+    g_sscan_recording = false;
+    std::vector<SceneScanAcc> list;
+    list.reserve(g_sscan_groups.size());
+    for (auto& kv : g_sscan_groups) {
+        SceneScanAcc& acc = kv.second;
+        for (uint32_t i = 0; i < acc.grp.tex_count; ++i) {
+            acc.grp.tex[i].frame_uses = g_sscan_hash_uses[acc.grp.tex[i].content_hash];
+        }
+        const uint32_t pass_w = (acc.grp.pass_kind == 1) ? 4u : (acc.grp.pass_kind == 3 ? 2u : 1u);
+        const uint32_t res_w = std::max(1u, acc.max_dim / 256u);
+        acc.grp.score = acc.grp.draw_count * res_w * pass_w;
+        list.push_back(std::move(acc));
+    }
+    std::sort(list.begin(), list.end(), [](const SceneScanAcc& a, const SceneScanAcc& b) {
+        if (a.grp.score != b.grp.score) return a.grp.score > b.grp.score;
+        return a.grp.draw_count > b.grp.draw_count;
+    });
+
+    extras::SceneScanResult res{};
+    res.valid = true;
+    res.pending = false;
+    res.total_draws = g_sscan_total_draws;
+    res.total_groups = static_cast<uint32_t>(list.size());
+    res.group_count = std::min<uint32_t>(static_cast<uint32_t>(list.size()), extras::kPbrSceneScanMaxGroups);
+    const extras::WorldEnvDebugSnapshot wenv = extras::world_env_debug_snapshot();
+    res.map_id = static_cast<int32_t>(wenv.map_id);
+    res.weather_id = static_cast<int32_t>(wenv.current_weather_id);
+    std::snprintf(res.map_name, sizeof res.map_name, "%s", wenv.map_name);
+    std::snprintf(res.map_res, sizeof res.map_res, "%s", wenv.map_res[0] ? wenv.map_res : "map");
+    for (uint32_t i = 0; i < res.group_count; ++i) {
+        res.groups[i] = list[i].grp;
+    }
+
+    const auto dir = tex_work_subdir("scene_scan");
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    char fname[96];
+    std::snprintf(fname, sizeof fname, "%s_w%d.json", res.map_res, res.weather_id);
+    const auto jpath = dir / fname;
+    if (FILE* fp = std::fopen(jpath.string().c_str(), "wb")) {
+        std::fprintf(fp, "{\n  \"map_id\": %d,\n  \"map_res\": \"%s\",\n  \"map_name\": \"%s\",\n  \"weather_id\": %d,\n",
+                     res.map_id, res.map_res, res.map_name, res.weather_id);
+        std::fprintf(fp, "  \"total_draws\": %u,\n  \"total_groups\": %u,\n  \"groups\": [\n",
+                     res.total_draws, res.total_groups);
+        const uint32_t dump_n = std::min<uint32_t>(static_cast<uint32_t>(list.size()), 128u);
+        for (uint32_t i = 0; i < dump_n; ++i) {
+            const auto& g = list[i].grp;
+            std::fprintf(fp, "    {\"rank\": %u, \"pass_kind\": %u, \"ncolor\": %u, \"blend\": %d, \"fs_hash\": \"%s\", \"draw_count\": %u, \"score\": %u, \"textures\": [\n",
+                         i + 1, static_cast<unsigned>(g.pass_kind), static_cast<unsigned>(g.ncolor),
+                         g.blend_enabled ? 1 : 0, g.fs_hash, g.draw_count, g.score);
+            for (uint32_t ti = 0; ti < g.tex_count; ++ti) {
+                const auto& t = g.tex[ti];
+                std::fprintf(fp, "      {\"slot\": \"s%ub%u\", \"tex_id\": %u, \"width\": %u, \"height\": %u, \"fmt\": \"%s\", \"hash\": \"%016llx\", \"frame_uses\": %u}%s\n",
+                             static_cast<unsigned>(t.set), static_cast<unsigned>(t.binding), t.tex_id, t.width, t.height,
+                             t.fmt, static_cast<unsigned long long>(t.content_hash), t.frame_uses,
+                             (ti + 1 < g.tex_count) ? "," : "");
+            }
+            std::fprintf(fp, "    ]}%s\n", (i + 1 < dump_n) ? "," : "");
+        }
+        std::fprintf(fp, "  ]\n}\n");
+        std::fclose(fp);
+        std::snprintf(res.json_path, sizeof res.json_path, "%s", jpath.string().c_str());
+    }
+    std::snprintf(res.status, sizeof res.status, "ok (%u groups / %u draws)", res.total_groups, res.total_draws);
+    extras::pbr_scene_scan_publish(res);
+    NXLOG_I("nvn.tex", "T1.5 scene_scan: %u material groups (%u draws) -> %s", res.total_groups, res.total_draws, res.json_path);
+    g_sscan_groups.clear();
+    g_sscan_hash_uses.clear();
+}
+
+void scene_scan_frame_begin(Frame&) {
+    const int64_t now_frame = static_cast<int64_t>(counters().presents.load());
+    if (g_sscan_recording && now_frame != g_sscan_frame) {
+        scene_scan_finish();
+    }
+    if (!g_sscan_recording && extras::pbr_scene_scan_consume()) {
+        g_sscan_recording = true;
+        g_sscan_frame = now_frame;
+        g_sscan_total_draws = 0;
+        g_sscan_groups.clear();
+        g_sscan_hash_uses.clear();
+    }
+}
+
+uint64_t g_tex_hl_hash = 0;
+gfx::Image g_tex_hl_img[2];  // 0=UNORM, 1=sRGB (4x4 neon magenta/cyan diagnostic checker)
+
+void tex_highlight_ensure_imgs(Frame& f) {
+    if (g_tex_hl_img[0] && g_tex_hl_img[1]) return;
+    uint8_t px[4 * 4 * 4];
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            const bool c = ((x ^ y) & 1) != 0;
+            uint8_t* p = &px[(y * 4 + x) * 4];
+            p[0] = c ? 255 : 0;
+            p[1] = c ? 20  : 255;
+            p[2] = 240;
+            p[3] = 255;
+        }
+    }
+    for (int s = 0; s < 2; ++s) {
+        if (g_tex_hl_img[s]) continue;
+        gfx::Buffer stg;
+        if (device().create_buffer(sizeof px, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload, &stg, "tex_hl_stg") != VK_SUCCESS) continue;
+        std::memcpy(stg.mapped, px, sizeof px);
+        device().flush_buffer(stg);
+        gfx::ImageDesc id;
+        id.format = (s == 1) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        id.width = 4;
+        id.height = 4;
+        id.mip_levels = 1;
+        id.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        id.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        id.create_view = true;
+        id.name = "tex_hl_diag";
+        if (device().create_image(id, &g_tex_hl_img[s]) != VK_SUCCESS) {
+            device().destroy_buffer(stg);
+            continue;
+        }
+        VkImageMemoryBarrier2 b0{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b0.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+        b0.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        b0.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        b0.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b0.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b0.image = g_tex_hl_img[s].image;
+        b0.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkDependencyInfo di0{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di0.imageMemoryBarrierCount = 1;
+        di0.pImageMemoryBarriers = &b0;
+        vkCmdPipelineBarrier2(f.cb, &di0);
+        VkBufferImageCopy cp{};
+        cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        cp.imageExtent = {4, 4, 1};
+        vkCmdCopyBufferToImage(f.cb, stg.buffer, g_tex_hl_img[s].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+        VkImageMemoryBarrier2 b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b1.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        b1.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        b1.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        b1.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        b1.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b1.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b1.image = g_tex_hl_img[s].image;
+        b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkDependencyInfo di1{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di1.imageMemoryBarrierCount = 1;
+        di1.pImageMemoryBarriers = &b1;
+        vkCmdPipelineBarrier2(f.cb, &di1);
+        g_tex_ovr_retire_bufs.push_back({f.serial, stg});
+    }
+}
+
 void tex_override_tick(Frame& f) {
     tex_override_reclaim_retired();
+    g_tex_hl_hash = extras::pbr_tex_highlight_hash();
+    if (g_tex_hl_hash != 0) {
+        tex_highlight_ensure_imgs(f);
+    }
     const uint32_t seq = extras::pbr_tex_override_reload_seq();
     if (seq != g_tex_ovr_last_seq) {
         g_tex_ovr_last_seq = seq;
@@ -7316,7 +7557,7 @@ void tex_override_tick(Frame& f) {
 }
 
 VkImageView tex_override_lookup(Texture* t) {
-    if (!g_tex_ovr_active || !t || !t->mem || t->storage_size == 0 || t->b.target != NVN_TEXTURE_TARGET_2D) {
+    if ((!g_tex_ovr_active && g_tex_hl_hash == 0) || !t || !t->mem || t->storage_size == 0 || t->b.target != NVN_TEXTURE_TARGET_2D) {
         return VK_NULL_HANDLE;
     }
     uint64_t h = 0;
@@ -7327,8 +7568,13 @@ VkImageView tex_override_lookup(Texture* t) {
         h = compute_tex_content_hash_raw(t);
         g_tex_ovr_id_hash.emplace(t->id, h);
     }
-    if (h == 0 || g_tex_ovr_files.find(h) == g_tex_ovr_files.end()) return VK_NULL_HANDLE;
+    if (h == 0) return VK_NULL_HANDLE;
     const bool srgb = tex_is_srgb_vk(t->fmt ? t->fmt->vk : VK_FORMAT_UNDEFINED);
+    if (g_tex_hl_hash != 0 && h == g_tex_hl_hash) {
+        const gfx::Image& hi = g_tex_hl_img[srgb ? 1 : 0];
+        if (hi) return hi.view;
+    }
+    if (!g_tex_ovr_active || g_tex_ovr_files.find(h) == g_tex_ovr_files.end()) return VK_NULL_HANDLE;
     const TexOvrKey key{h, srgb};
     auto git = g_tex_ovr_gpu.find(key);
     if (git != g_tex_ovr_gpu.end()) {
@@ -7346,6 +7592,10 @@ VkImageView tex_override_lookup(Texture* t) {
 
 void tex_override_shutdown() {
     tex_export_cleanup();
+    for (int s = 0; s < 2; ++s) {
+        if (g_tex_hl_img[s]) { device().destroy_image(g_tex_hl_img[s]); g_tex_hl_img[s] = {}; }
+    }
+    g_tex_hl_hash = 0;
     for (auto& kv : g_tex_ovr_gpu) {
         if (kv.second.img) device().destroy_image(kv.second.img);
     }
@@ -9805,6 +10055,7 @@ void replay_begin_submit(Frame& f) {
             draw_occ_frame_begin(f.cb);
         }
         deep_pick_frame_begin(f);
+        scene_scan_frame_begin(f);
         tex_override_tick(f);
         tex_export_tick(f);
     }

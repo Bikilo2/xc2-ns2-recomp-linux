@@ -7,7 +7,9 @@
 #include <atomic>
 #include <cctype>
 #include <cstdio>
+#include <deque>
 #include <mutex>
+#include <utility>
 
 #include "nxrt/config.h"
 #include "nxrt/log.h"
@@ -707,41 +709,63 @@ void pbr_deep_pick_publish(const PbrDeepPickResult& res) {
 namespace {
 std::mutex g_tex_exp_mu;
 std::atomic<bool> g_tex_exp_has_req{false};
-uint32_t g_tex_exp_req_id = 0;
-uint64_t g_tex_exp_req_hash = 0;
+std::deque<std::pair<uint32_t, uint64_t>> g_tex_exp_queue;
 TexExportStatus g_tex_exp_status{};
 
 std::mutex g_tex_ovr_mu;
 std::atomic<bool> g_tex_ovr_en{true};
 std::atomic<uint32_t> g_tex_ovr_reload_seq{1};
 TexOverrideStats g_tex_ovr_stats{};
+
+std::mutex g_sscan_mu;
+std::atomic<bool> g_sscan_req{false};
+SceneScanResult g_sscan_res{};
+std::atomic<uint64_t> g_tex_hl_hash{0};
 }  // namespace
 
 void pbr_request_tex_export(uint32_t tex_id, uint64_t content_hash) {
     std::lock_guard lock(g_tex_exp_mu);
-    g_tex_exp_req_id = tex_id;
-    g_tex_exp_req_hash = content_hash;
-    g_tex_exp_status = {};
-    g_tex_exp_status.pending = true;
-    g_tex_exp_status.tex_id = tex_id;
-    g_tex_exp_status.content_hash = content_hash;
-    std::snprintf(g_tex_exp_status.message, sizeof g_tex_exp_status.message, "export queued...");
-    g_tex_exp_has_req.store(true, std::memory_order_release);
+    bool dup = false;
+    for (const auto& kv : g_tex_exp_queue) {
+        if (kv.first == tex_id) { dup = true; break; }
+    }
+    if (!dup && g_tex_exp_queue.size() < 64) {
+        g_tex_exp_queue.emplace_back(tex_id, content_hash);
+    }
+    if (!g_tex_exp_status.pending) {
+        g_tex_exp_status = {};
+        g_tex_exp_status.pending = true;
+        g_tex_exp_status.tex_id = tex_id;
+        g_tex_exp_status.content_hash = content_hash;
+        std::snprintf(g_tex_exp_status.message, sizeof g_tex_exp_status.message, "export queued...");
+    }
+    g_tex_exp_status.queued_remaining = static_cast<uint32_t>(g_tex_exp_queue.size());
+    g_tex_exp_has_req.store(!g_tex_exp_queue.empty(), std::memory_order_release);
 }
 
 bool pbr_take_tex_export_request(uint32_t* tex_id, uint64_t* content_hash) {
     if (!g_tex_exp_has_req.load(std::memory_order_acquire)) return false;
     std::lock_guard lock(g_tex_exp_mu);
-    if (!g_tex_exp_has_req.load(std::memory_order_relaxed)) return false;
-    g_tex_exp_has_req.store(false, std::memory_order_release);
-    if (tex_id) *tex_id = g_tex_exp_req_id;
-    if (content_hash) *content_hash = g_tex_exp_req_hash;
+    if (g_tex_exp_queue.empty()) {
+        g_tex_exp_has_req.store(false, std::memory_order_release);
+        return false;
+    }
+    const auto item = g_tex_exp_queue.front();
+    g_tex_exp_queue.pop_front();
+    g_tex_exp_has_req.store(!g_tex_exp_queue.empty(), std::memory_order_release);
+    g_tex_exp_status.queued_remaining = static_cast<uint32_t>(g_tex_exp_queue.size());
+    if (tex_id) *tex_id = item.first;
+    if (content_hash) *content_hash = item.second;
     return true;
 }
 
 void pbr_publish_tex_export_status(const TexExportStatus& st) {
     std::lock_guard lock(g_tex_exp_mu);
     g_tex_exp_status = st;
+    g_tex_exp_status.queued_remaining = static_cast<uint32_t>(g_tex_exp_queue.size());
+    if (!g_tex_exp_queue.empty()) {
+        g_tex_exp_status.pending = true;
+    }
 }
 
 TexExportStatus pbr_tex_export_status() {
@@ -773,6 +797,35 @@ void pbr_publish_tex_override_stats(const TexOverrideStats& st) {
 TexOverrideStats pbr_tex_override_stats() {
     std::lock_guard lock(g_tex_ovr_mu);
     return g_tex_ovr_stats;
+}
+
+void pbr_scene_scan_request() {
+    std::lock_guard lock(g_sscan_mu);
+    g_sscan_res.pending = true;
+    std::snprintf(g_sscan_res.status, sizeof g_sscan_res.status, "scanning next frame...");
+    g_sscan_req.store(true, std::memory_order_release);
+}
+
+bool pbr_scene_scan_consume() {
+    return g_sscan_req.exchange(false, std::memory_order_acq_rel);
+}
+
+void pbr_scene_scan_publish(const SceneScanResult& res) {
+    std::lock_guard lock(g_sscan_mu);
+    g_sscan_res = res;
+}
+
+SceneScanResult pbr_scene_scan_result() {
+    std::lock_guard lock(g_sscan_mu);
+    return g_sscan_res;
+}
+
+void pbr_tex_highlight_set(uint64_t content_hash) {
+    g_tex_hl_hash.store(content_hash, std::memory_order_release);
+}
+
+uint64_t pbr_tex_highlight_hash() {
+    return g_tex_hl_hash.load(std::memory_order_acquire);
 }
 
 }  // namespace nxrt::extras

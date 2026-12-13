@@ -1985,6 +1985,11 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
                                 pbr_request_tex_export(t.tex_id, t.content_hash);
                             }
                             ImGui::SameLine();
+                            const bool is_hl = (t.content_hash != 0 && pbr_tex_highlight_hash() == t.content_hash);
+                            if (ImGui::SmallButton(is_hl ? tr("取消高亮", "Unhighlight") : tr("高亮", "Highlight"))) {
+                                pbr_tex_highlight_set(is_hl ? 0ull : t.content_hash);
+                            }
+                            ImGui::SameLine();
                             ImGui::Text("s%ub%u | t%-5u | %ux%u | %-12s | %016llx | %s %u",
                                         t.set, t.binding, t.tex_id, t.width, t.height, t.fmt,
                                         static_cast<unsigned long long>(t.content_hash), tr("波及", "uses"), t.frame_uses);
@@ -1994,7 +1999,13 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
                 }
                 const TexExportStatus exp_st = pbr_tex_export_status();
                 if (exp_st.pending) {
-                    ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.35f, 1.0f), "%s: t%u ...", tr("正在导出贴图", "Exporting texture"), exp_st.tex_id);
+                    if (exp_st.queued_remaining > 0) {
+                        ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.35f, 1.0f), "%s: t%u ... (%s %u)",
+                                           tr("正在导出贴图", "Exporting texture"), exp_st.tex_id,
+                                           tr("队列剩余", "queued"), exp_st.queued_remaining);
+                    } else {
+                        ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.35f, 1.0f), "%s: t%u ...", tr("正在导出贴图", "Exporting texture"), exp_st.tex_id);
+                    }
                 } else if (exp_st.message[0]) {
                     ImGui::TextColored(exp_st.ok ? ImVec4(0.42f, 0.92f, 0.56f, 1.0f) : ImVec4(1.0f, 0.45f, 0.35f, 1.0f),
                                        "%s: %s%s%s", tr("导出状态", "Export"), exp_st.message,
@@ -2019,6 +2030,26 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
                     }
                     ImGui::SetClipboardText(oss.str().c_str());
                 }
+                if (sel.tex_count > 0) {
+                    ImGui::SameLine();
+                    if (ImGui::Button(tr("一键导出此层PNG", "Export Layer PNGs"))) {
+                        auto is_pow2 = [](uint32_t v) { return v >= 16 && (v & (v - 1)) == 0; };
+                        uint32_t queued = 0;
+                        for (uint32_t ti = 0; ti < sel.tex_count; ++ti) {
+                            const PbrDeepPickTex& t = sel.tex[ti];
+                            if (t.is_rt) continue;
+                            if (!is_pow2(t.width) || !is_pow2(t.height)) continue;
+                            pbr_request_tex_export(t.tex_id, t.content_hash);
+                            ++queued;
+                        }
+                        if (queued == 0) {
+                            for (uint32_t ti = 0; ti < sel.tex_count; ++ti) {
+                                const PbrDeepPickTex& t = sel.tex[ti];
+                                if (!t.is_rt) pbr_request_tex_export(t.tex_id, t.content_hash);
+                            }
+                        }
+                    }
+                }
             }
         } else if (!dp.pending && dp.status[0]) {
             ImGui::TextColored(ImVec4(1.0f, 0.58f, 0.25f, 1.0f), "Deep Pick %s: %s", tr("状态", "status"), dp.status);
@@ -2040,6 +2071,76 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
                                 tr("已索引PNG", "Indexed PNGs"), ost.scanned_files,
                                 ost.loaded_gpu, tr("当前命中", "Active hits"), ost.active_hits,
                                 ost.dir[0] ? ost.dir : "work/tex_override");
+        }
+
+        // T1.5 Single-Frame Scene Scanner & Hash Highlight
+        ImGui::Separator();
+        {
+            static int s_scan_sel = 0;
+            const SceneScanResult ss = pbr_scene_scan_result();
+            if (ImGui::Button(tr("扫描当前场景 (T1.5)", "Scan Scene (T1.5)"))) {
+                pbr_scene_scan_request();
+                s_scan_sel = 0;
+            }
+            const uint64_t hl_h = pbr_tex_highlight_hash();
+            if (hl_h != 0) {
+                ImGui::SameLine();
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.15f, 0.65f, 0.90f));
+                if (ImGui::Button(tr("关闭荧光高亮", "Clear Highlight"))) {
+                    pbr_tex_highlight_set(0ull);
+                }
+                ImGui::PopStyleColor();
+            }
+            if (ss.pending) {
+                ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.35f, 1.0f), "%s", tr("正在抓拍单帧场景资产...", "Scanning single frame..."));
+            } else if (ss.valid && ss.group_count > 0) {
+                ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.60f, 1.0f), "%s: %s (%s) | %u %s / %u draws",
+                                   tr("场景扫描", "Scene Scan"),
+                                   ss.map_name[0] ? ss.map_name : ss.map_res, ss.map_res,
+                                   ss.total_groups, tr("组", "groups"), ss.total_draws);
+                if (ss.json_path[0]) {
+                    ImGui::TextDisabled("JSON: %s", ss.json_path);
+                }
+                if (s_scan_sel >= static_cast<int>(ss.group_count)) s_scan_sel = 0;
+                if (ImGui::BeginChild("##scene_scan_list", ImVec2(0.0f, 145.0f), ImGuiChildFlags_Borders)) {
+                    for (uint32_t gi = 0; gi < ss.group_count; ++gi) {
+                        const SceneScanGroup& g = ss.groups[gi];
+                        char row[192];
+                        std::snprintf(row, sizeof row, "#%u [%s] fs %.8s | %u draws | %u tex##ss_%u",
+                                      gi + 1, deep_pass_kind_label(g.pass_kind), g.fs_hash, g.draw_count, g.tex_count, gi);
+                        if (ImGui::Selectable(row, s_scan_sel == static_cast<int>(gi))) {
+                            s_scan_sel = static_cast<int>(gi);
+                        }
+                    }
+                }
+                ImGui::EndChild();
+                const SceneScanGroup& sg = ss.groups[s_scan_sel];
+                ImGui::Text("FS: %s | %u draws | %u tex", sg.fs_hash, sg.draw_count, sg.tex_count);
+                ImGui::SameLine();
+                if (ImGui::SmallButton(tr("一键导出此组PNG", "Export Group PNGs"))) {
+                    for (uint32_t ti = 0; ti < sg.tex_count; ++ti) {
+                        pbr_request_tex_export(sg.tex[ti].tex_id, sg.tex[ti].content_hash);
+                    }
+                }
+                for (uint32_t ti = 0; ti < sg.tex_count; ++ti) {
+                    const PbrDeepPickTex& t = sg.tex[ti];
+                    ImGui::PushID(1000 + static_cast<int>(ti));
+                    const bool is_hl = (t.content_hash != 0 && hl_h == t.content_hash);
+                    if (ImGui::SmallButton(is_hl ? tr("取消", "Off") : tr("高亮", "HL"))) {
+                        pbr_tex_highlight_set(is_hl ? 0ull : t.content_hash);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton(tr("导出", "Exp"))) {
+                        pbr_request_tex_export(t.tex_id, t.content_hash);
+                    }
+                    ImGui::SameLine();
+                    ImGui::Text("s%ub%u | %ux%u | %016llx | %s %u",
+                                t.set, t.binding, t.width, t.height,
+                                static_cast<unsigned long long>(t.content_hash),
+                                tr("波及", "uses"), t.frame_uses);
+                    ImGui::PopID();
+                }
+            }
         }
 
         // Visual Multi-Pin Sampling Board
