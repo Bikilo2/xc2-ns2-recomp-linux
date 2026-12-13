@@ -780,11 +780,13 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
                 if (f12_left == 1) NXLOG_I("input", "F12: %d raw frame(s) written", shot_raw_idx);
             }
         } else if (f12_left > 0 && g_renderer) {
-            char path[64];
-            std::snprintf(path, sizeof path, "shots_manual\\shot_%04u.png", ++shots);
             CreateDirectoryA("shots_manual", nullptr);
+            char path[64];
+            do {
+                std::snprintf(path, sizeof path, "shots_manual\\shot_%04u.png", ++shots);
+            } while (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES && shots < 99999u);
             g_renderer->request_screenshot(path);
-            if (--f12_left == 0) NXLOG_I("input", "F12: %u screenshots written", shots);
+            if (--f12_left == 0) NXLOG_I("input", "F12: wrote %s", path);
         }
         // F9 or Ctrl+F11: trace the next presented frame (plain F11 is fullscreen toggle in play mode).
         const bool trace_key = (down(VK_F9) || tapped(VK_F9)) || (down(VK_CONTROL) && (down(VK_F11) || tapped(VK_F11)));

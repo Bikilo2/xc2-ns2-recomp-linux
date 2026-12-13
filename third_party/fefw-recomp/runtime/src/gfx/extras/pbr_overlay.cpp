@@ -961,7 +961,55 @@ const char* mat_id_label(uint32_t mat_id, uint32_t flags) {
     }
 }
 
+void apply_m1_default_rules(PbrGen2MaterialLive& mat) {
+    const bool prev_mask = mat.show_hit_mask;
+    mat = PbrGen2MaterialLive{};
+    mat.enabled = true;
+    mat.show_hit_mask = prev_mask;
+    mat.highlight_rule = -1;
+    // Rule 0: Metal (e.g. Port railings: flags=1, B=0, r0~0.435, m0~0.094)
+    mat.rules[0].enabled = true;
+    mat.rules[0].flags = 1;
+    mat.rules[0].match_etc_b = true;
+    mat.rules[0].etc_b = 0;
+    mat.rules[0].r0_min = 0.20f;
+    mat.rules[0].r0_max = 0.56f;
+    mat.rules[0].m0_min = 0.04f;
+    mat.rules[0].m0_max = 1.00f;
+    mat.rules[0].roughness_scale = 0.65f;
+    mat.rules[0].roughness_bias = -0.04f;
+    mat.rules[0].metal_bias = 0.65f;
+    mat.rules[0].spec_scale = 1.35f;
+    // Rule 1: Wood (e.g. Torigoth bridge: flags=1, B=0, r0~0.702, m0~0.000)
+    mat.rules[1].enabled = true;
+    mat.rules[1].flags = 1;
+    mat.rules[1].match_etc_b = true;
+    mat.rules[1].etc_b = 0;
+    mat.rules[1].r0_min = 0.58f;
+    mat.rules[1].r0_max = 0.78f;
+    mat.rules[1].m0_min = 0.00f;
+    mat.rules[1].m0_max = 0.04f;
+    mat.rules[1].roughness_scale = 1.00f;
+    mat.rules[1].roughness_bias = -0.24f;
+    mat.rules[1].metal_bias = 0.00f;
+    mat.rules[1].spec_scale = 1.35f;
+    // Rule 2: Stone (e.g. Torigoth walls: flags=1, B=0, r0~0.878, m0~0.000)
+    mat.rules[2].enabled = true;
+    mat.rules[2].flags = 1;
+    mat.rules[2].match_etc_b = true;
+    mat.rules[2].etc_b = 0;
+    mat.rules[2].r0_min = 0.80f;
+    mat.rules[2].r0_max = 1.00f;
+    mat.rules[2].m0_min = 0.00f;
+    mat.rules[2].m0_max = 0.04f;
+    mat.rules[2].roughness_scale = 1.00f;
+    mat.rules[2].roughness_bias = 0.05f;
+    mat.rules[2].metal_bias = 0.00f;
+    mat.rules[2].spec_scale = 0.60f;
+}
+
 void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, bool& mat_chg,
+                    PbrGen2LightingLive& g2lt, bool& g2lt_chg,
                     const PbrDiagSnapshot& diag, const PbrLookDevLive& look, float s, float alpha) {
     static constexpr const char* kDbgItems[] = {
         "0  最终合成 (Final)",
@@ -1142,6 +1190,10 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
         ProbeUiState& pui = probe_ui();
         if (ue_toggle("g2_en_in", "启用材质规则生效 (命中后跳过 Relink 粗糙度下限)", &mat.enabled)) mat_chg = true;
         if (ue_toggle("g2_mask", "显示规则命中遮罩 (不改光照/历史)", &mat.show_hit_mask)) mat_chg = true;
+        if (ImGui::Button("加载 M1 三类基线 (0=金属 / 1=木材 / 2=石材·树干)", ImVec2(-1.0f, 0.0f))) {
+            apply_m1_default_rules(mat);
+            mat_chg = true;
+        }
         static constexpr const char* kRuleSlots[] = {
             "规则 0", "规则 1", "规则 2", "规则 3", "规则 4", "规则 5", "规则 6", "规则 7"
         };
@@ -1198,6 +1250,32 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
             mat = PbrGen2MaterialLive{};
             mat_chg = true;
         }
+    }
+    ue_card_end();
+
+    // Card 6: Gen-2 M2 Unified Lighting & Night Deduplication (transient)
+    grid.next();
+    if (ue_card_begin("##c_gen2_lt", "Gen-2 统一光照与夜景去重 (M2 内存态)", "治理原生灯与 PBR 后期灯双重叠加；关闭时逐位等价 Gen-1", &g2lt.enabled, &g2lt_chg, alpha)) {
+        if (ue_toggle("g2lt_en", "启用 M2 统一光照去重", &g2lt.enabled)) g2lt_chg = true;
+        if (ImGui::Button("加载 M2 夜景推荐值")) {
+            g2lt.enabled = true;
+            g2lt.pt_diffuse_scale = 0.15f;
+            g2lt.pt_spec_scale = 1.20f;
+            g2lt.native_light_dedup_strength = 0.65f;
+            g2lt.night_ambient_floor = 0.22f;
+            g2lt.indoor_outdoor_blend = -1.0f;
+            g2lt_chg = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("重置 M2")) {
+            g2lt = PbrGen2LightingLive{};
+            g2lt_chg = true;
+        }
+        if (ue_slider("g2lt_ptd", "点光源漫反射倍率 (防双重叠加)", &g2lt.pt_diffuse_scale, 0.0f, 2.0f, 1.0f, "%.2f")) g2lt_chg = true;
+        if (ue_slider("g2lt_pts", "点光源 GGX 高光倍率", &g2lt.pt_spec_scale, 0.0f, 2.0f, 1.0f, "%.2f")) g2lt_chg = true;
+        if (ue_slider("g2lt_ded", "原生光照去重抑制", &g2lt.native_light_dedup_strength, 0.0f, 1.0f, 0.0f, "%.2f")) g2lt_chg = true;
+        if (ue_slider("g2lt_nfl", "夜景暗部层次加深", &g2lt.night_ambient_floor, 0.0f, 0.50f, 0.0f, "%.2f")) g2lt_chg = true;
+        if (ue_slider("g2lt_ind", "室内外过渡 (-1=自动, 0=室外, 1=室内)", &g2lt.indoor_outdoor_blend, -1.0f, 1.0f, -1.0f, "%.2f")) g2lt_chg = true;
     }
     ue_card_end();
 
@@ -1282,11 +1360,13 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
         const auto before_world = world;
         PbrDebugLive dbg = pbr_debug_live();
         PbrGen2MaterialLive mat = pbr_gen2_material_live();
+        PbrGen2LightingLive g2lt = pbr_gen2_lighting_live();
         const PbrDiagSnapshot diag = pbr_diag_snapshot();
         bool look_chg = false;
         bool world_chg = false;
         bool dbg_chg = false;
         bool mat_chg = false;
+        bool g2lt_chg = false;
 
         // Compact top bar line 1: runtime status + panel alpha
         const char* cam_name = diag.cam_source == 2 ? "GfInfo" : diag.cam_source == 1 ? "UBO" : "Fallback";
@@ -1348,7 +1428,7 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                 tab_body("##pane_wd", [&] { draw_tab_world(world, world_chg, s, ps.bg_alpha); });
             }
             if (ImGui::BeginTabItem("诊断与实验")) {
-                tab_body("##pane_db", [&] { draw_tab_debug(dbg, dbg_chg, mat, mat_chg, diag, look, s, ps.bg_alpha); });
+                tab_body("##pane_db", [&] { draw_tab_debug(dbg, dbg_chg, mat, mat_chg, g2lt, g2lt_chg, diag, look, s, ps.bg_alpha); });
             }
             ImGui::EndTabBar();
         }
@@ -1360,6 +1440,7 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
         if (world_chg) set_world_override_live(clamped_world(world), &before_world);
         if (dbg_chg) set_pbr_debug_live(clamped_debug(dbg));
         if (mat_chg) set_pbr_gen2_material_live(mat);
+        if (g2lt_chg) set_pbr_gen2_lighting_live(g2lt);
     }
     ImGui::End();
 

@@ -2113,9 +2113,27 @@ void main() {
     // closeup / heel closeup / pure sky / looking straight down, in-game 14:02 through 01:09) put mat_id 3 at 0.00-0.16%
     // of the screen and never on vegetation: grass and terrain are mat_id 0 with flags 0x04/0x84, sky is 0x00, world
     // props 0x01/0x11 and characters 0x02/0x12/0x42/0x52. See docs/internal/handover 202.
+    // Gen-2 M2 Unified Lighting parameters (neutral when ubo.gen2_light_cfg0.x < 0.5 -> bit-identical Gen-1)
+    bool g2_light_en = (ubo.gen2_light_cfg0.x > 0.5);
+    float g2_pt_diff_scale = g2_light_en ? clamp(ubo.gen2_light_cfg0.y, 0.0, 2.0) : 1.0;
+    float g2_pt_spec_scale = g2_light_en ? clamp(ubo.gen2_light_cfg0.z, 0.0, 2.0) : 1.0;
+    float g2_dedup = g2_light_en ? clamp(ubo.gen2_light_cfg0.w, 0.0, 1.0) : 0.0;
+    float g2_night_floor = g2_light_en ? clamp(ubo.gen2_light_cfg1.x, 0.0, 0.50) : 0.0;
+    float g2_indoor_w = 0.0;
+    if (g2_light_en) {
+        if (ubo.gen2_light_cfg1.y >= -0.001) {
+            g2_indoor_w = clamp(ubo.gen2_light_cfg1.y, 0.0, 1.0);
+        } else {
+            float sky_open = clamp(N_ws.y * 0.5 + 0.5, 0.0, 1.0) * ao;
+            float no_sun_w = have_sm ? (1.0 - sun_w) * (1.0 - sun_vis * 0.5) : (1.0 - sun_w);
+            g2_indoor_w = clamp((1.0 - smoothstep(0.15, 0.65, sky_open)) * no_sun_w * 0.75, 0.0, 0.85);
+        }
+    }
+
     float spec_occ = mix(0.25, 1.0, ao) * (smooth_f * smooth_f) * refl_dist;
     float night_ibl = have_engine_lights ? mix(mix(0.55, 1.0, smoothstep(0.25, 0.55, metalness)), 1.0, sun_w) : 1.0;
-    vec3 ibl_refl = (ubo.cfg3.x > 0.5) ? (sky_ibl_col * spec_occ * ubo.cfg3.y * night_ibl) : vec3(0.0);
+    float g2_ibl_atten = g2_light_en ? mix(1.0, 0.30, g2_indoor_w) : 1.0;
+    vec3 ibl_refl = (ubo.cfg3.x > 0.5) ? (sky_ibl_col * spec_occ * ubo.cfg3.y * night_ibl * g2_ibl_atten) : vec3(0.0);
 
     float ssr_a = (ubo.cfg2.z > 0.5) ? clamp(ssr_sample.a * ubo.cfg2.w * refl_dist * smooth_f, 0.0, 1.0) : 0.0;
     vec3 final_refl = (ubo.cfg3.x > 0.5)
@@ -2191,7 +2209,8 @@ void main() {
                 }
 
                 float wrap_nl = clamp((raw_nl + 0.35) / 1.35, 0.0, 1.0);
-                vec3 diff_fill = albedo_wet * (1.0 - metalness * 0.85) * wrap_nl * 0.045 * pt_diff_char;
+                float g2_dedup_diff_gate = g2_light_en ? mix(1.0, 1.0 - smoothstep(0.18, 0.85, est_lit), g2_dedup) : 1.0;
+                vec3 diff_fill = albedo_wet * (1.0 - metalness * 0.85) * wrap_nl * 0.045 * pt_diff_char * g2_pt_diff_scale * g2_dedup_diff_gate;
                 vec3 raw_lcol = max(ubo.pt_col_int[i].rgb, vec3(0.0));
                 float lmax = max(raw_lcol.r, max(raw_lcol.g, raw_lcol.b));
                 vec3 lcol = raw_lcol / (1.0 + lmax * 0.15);
@@ -2203,7 +2222,7 @@ void main() {
                         best_pt_col = lcol;
                     }
                 }
-                pt_accum += lcol * att * (spec * NdotL * pt_spec_char * metal_pt_boost + diff_fill) * mix(0.35, 1.0, ao);
+                pt_accum += lcol * att * (spec * NdotL * pt_spec_char * metal_pt_boost * g2_pt_spec_scale + diff_fill) * mix(0.35, 1.0, ao);
             }
             float pt_cs_vis = (ubo.cfg1.z > 0.5 && sun_w < 0.15) ? mix(0.25, 1.0, cs) : 1.0;
             pt_pbr_out = min(pt_accum * ubo.cfg8.w * pt_cs_vis, vec3(3.0));
@@ -2228,7 +2247,21 @@ void main() {
         vec3 moon_diff = albedo_wet * (1.0 - metalness * 0.85) * m_ndotl * 0.065 * ((mat_id == 2u) ? 0.55 : 1.0);
         vec3 moon_spec_c = F * m_spec * 0.35 * m_char_spec * refl_dist;
         float moon_vis = mix(0.30, 1.0, ao) * ((ubo.cfg1.z > 0.5) ? mix(0.35, 1.0, cs) : 1.0);
-        out_rgb += moon_col * (moon_diff + moon_spec_c) * moon_vis * night_w * moon_yield * ubo.cfg9.w;
+        float g2_moon_atten = g2_light_en ? mix(1.0, 0.15, g2_indoor_w) : 1.0;
+        out_rgb += moon_col * (moon_diff + moon_spec_c) * moon_vis * night_w * moon_yield * ubo.cfg9.w * g2_moon_atten;
+    }
+
+    // 4.4) Gen-2 M2 Night Contrast & Native/PBR Double-Lighting Suppression (non-character world surfaces only)
+    if (!is_clay && g2_light_en && mat_id != 2u && sun_w < 0.25) {
+        float g2_night_w = 1.0 - smoothstep(0.0, 0.25, sun_w);
+        if (g2_night_floor > 0.001) {
+            float dark_w = (1.0 - smoothstep(0.06, 0.55, est_lit)) * g2_night_w;
+            out_rgb *= mix(1.0, 1.0 - g2_night_floor, dark_w);
+        }
+        if (g2_dedup > 0.001) {
+            float lit_band = smoothstep(0.22, 0.65, est_lit) * (1.0 - smoothstep(1.10, 1.85, est_lit)) * g2_night_w * (1.0 - metalness * 0.70);
+            out_rgb *= mix(1.0, 1.0 - 0.28 * g2_dedup, lit_band);
+        }
     }
 
     // 4.5) Relink Stylized Material Passes: World-Coupled Character Lighting, Terminator SSS, Depth Rim, Foliage SSS
@@ -2560,11 +2593,11 @@ void main() {
     if (dbg == 0 && ubo.gen2_mat_cfg.y > 0.5 && gm.hit_rule >= 0) {
         int want_rule = int(floor(ubo.gen2_mat_cfg.z + 0.5));
         if (want_rule < 0 || gm.hit_rule == want_rule) {
-            vec3 mask_col = (gm.hit_rule == 0) ? vec3(1.0, 0.15, 0.85) :
-                            (gm.hit_rule == 1) ? vec3(0.10, 0.95, 1.0) :
-                            (gm.hit_rule == 2) ? vec3(1.0, 0.85, 0.10) :
-                                                 vec3(0.25, 1.0, 0.35);
-            out_rgb = mix(max(out_rgb, vec3(0.0)), mask_col, 0.58);
+            vec3 mask_col = (gm.hit_rule == 0) ? vec3(0.45, 0.05, 0.36) :
+                            (gm.hit_rule == 1) ? vec3(0.04, 0.38, 0.44) :
+                            (gm.hit_rule == 2) ? vec3(0.45, 0.34, 0.04) :
+                                                 vec3(0.08, 0.42, 0.14);
+            out_rgb = mix(max(out_rgb, vec3(0.0)), mask_col, 0.62);
         }
     }
 
