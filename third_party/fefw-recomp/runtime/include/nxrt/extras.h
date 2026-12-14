@@ -445,6 +445,9 @@ struct PbrGen2WorldLive {
     float foliage_softness = 0.35f;       // 0..1.0
     // Water & crystal Fresnel/clarity enhancement (non-character)
     float water_crystal_boost = 0.40f;    // 0..1.5
+    // Cloud Sea (fs f55686deaf0d98a0 late-depth surface) volume relief & sun transmittance
+    float cloud_sea_relief = 0.55f;       // 0..1.5: multi-scale cloud crest/trough relief & cool trough depth
+    float cloud_sea_transmittance = 0.65f;// 0..1.5: dual-lobe HG forward sun scattering & silver lining
 };
 PbrGen2WorldLive pbr_gen2_world_live();
 void set_pbr_gen2_world_live(const PbrGen2WorldLive& s);
@@ -707,9 +710,13 @@ TexExportStatus pbr_tex_export_status();
 struct TexOverrideStats {
     bool enabled = true;
     uint32_t scanned_files = 0;
+    uint32_t scanned_dds = 0;
+    uint32_t scanned_png = 0;
+    uint32_t pack_count = 0;
     uint32_t loaded_gpu = 0;
     uint32_t active_hits = 0;
     uint32_t generation = 0;
+    uint64_t vram_bytes = 0;
     char dir[260] = {};
     char last_msg[160] = {};
 };

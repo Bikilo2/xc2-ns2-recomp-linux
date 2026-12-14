@@ -36,6 +36,7 @@
 #include "nxrt/log.h"
 #include "api_dlss.h"
 #include "nvn_decoded.h"
+#include "nvn_dds.h"
 #include "nvn_enums.h"
 #include "nvn_hudless.h"
 #include "nvn_format.h"
@@ -7141,9 +7142,17 @@ struct TexOvrKeyHash {
         return static_cast<size_t>(k.hash ^ (k.srgb ? 0x9e3779b97f4a7c15ull : 0ull));
     }
 };
+struct TexOvrFile {
+    std::string path;
+    bool is_dds = false;
+    int priority = 0;
+    std::string pack_name;
+};
 struct TexOvrEntry {
     gfx::Image img;
     uint32_t w = 0, h = 0, mips = 1;
+    uint64_t vram_bytes = 0;
+    const char* fmt_name = "RGBA8";
     bool failed = false;
 };
 struct RetiredImg { uint64_t serial = 0; gfx::Image img; };
@@ -7151,8 +7160,9 @@ struct RetiredBuf { uint64_t serial = 0; gfx::Buffer buf; };
 
 bool g_tex_ovr_active = false;
 uint32_t g_tex_ovr_last_seq = 0;
+uint32_t g_tex_ovr_pack_count = 0;
 std::string g_tex_ovr_dir;
-std::unordered_map<uint64_t, std::string> g_tex_ovr_files;
+std::unordered_map<uint64_t, TexOvrFile> g_tex_ovr_files;
 std::unordered_map<uint32_t, uint64_t> g_tex_ovr_id_hash;
 std::unordered_map<TexOvrKey, TexOvrEntry, TexOvrKeyHash> g_tex_ovr_gpu;
 std::unordered_set<TexOvrKey, TexOvrKeyHash> g_tex_ovr_queued;
@@ -7182,11 +7192,24 @@ void tex_override_publish_stats(const char* msg = nullptr) {
     extras::TexOverrideStats st{};
     st.enabled = extras::pbr_tex_override_enabled();
     st.scanned_files = static_cast<uint32_t>(g_tex_ovr_files.size());
+    uint32_t dds_cnt = 0, png_cnt = 0;
+    for (const auto& kv : g_tex_ovr_files) {
+        if (kv.second.is_dds) ++dds_cnt;
+        else ++png_cnt;
+    }
+    st.scanned_dds = dds_cnt;
+    st.scanned_png = png_cnt;
+    st.pack_count = g_tex_ovr_pack_count;
     uint32_t ok_gpu = 0;
+    uint64_t vram_sum = 0;
     for (const auto& kv : g_tex_ovr_gpu) {
-        if (!kv.second.failed && kv.second.img) ++ok_gpu;
+        if (!kv.second.failed && kv.second.img) {
+            ++ok_gpu;
+            vram_sum += kv.second.vram_bytes;
+        }
     }
     st.loaded_gpu = ok_gpu;
+    st.vram_bytes = vram_sum;
     st.active_hits = static_cast<uint32_t>(g_tex_ovr_hit_hashes.size());
     st.generation = g_tex_ovr_last_seq;
     std::snprintf(st.dir, sizeof st.dir, "%s", g_tex_ovr_dir.c_str());
@@ -7214,6 +7237,29 @@ void tex_override_reclaim_retired() {
     }
 }
 
+std::filesystem::path tex_override_root_dir() {
+    if (const char* env_dir = std::getenv("NXRT_TEX_OVERRIDE_DIR"); env_dir && env_dir[0]) {
+        return std::filesystem::path(env_dir);
+    }
+    std::error_code ec;
+    const std::filesystem::path local_dir = std::filesystem::current_path(ec) / "tex_override";
+    if (!ec && std::filesystem::is_directory(local_dir, ec)) {
+        return local_dir;
+    }
+    const std::string save_dir = config_get_str("fs", "save_dir", "");
+    if (!save_dir.empty()) {
+        std::filesystem::path p(save_dir);
+        if (p.has_parent_path()) {
+            const std::filesystem::path parent = p.parent_path();
+            if (!parent.empty() && parent != ".") {
+                return parent / "tex_override";
+            }
+        }
+    }
+    // Packaged installs use relative `save_dir = save` next to xc2_boot.exe -> resolve to `<install_root>/tex_override`.
+    return local_dir.empty() ? std::filesystem::path("tex_override") : local_dir;
+}
+
 void tex_override_scan(uint64_t retire_serial) {
     for (auto& kv : g_tex_ovr_gpu) {
         if (kv.second.img) g_tex_ovr_retire_imgs.push_back({retire_serial, kv.second.img});
@@ -7224,28 +7270,118 @@ void tex_override_scan(uint64_t retire_serial) {
     g_tex_ovr_files.clear();
     g_tex_ovr_id_hash.clear();
     g_tex_ovr_hit_hashes.clear();
+    g_tex_ovr_pack_count = 0;
 
-    const std::filesystem::path dir = tex_work_subdir("tex_override");
+    const std::filesystem::path dir = tex_override_root_dir();
     g_tex_ovr_dir = dir.string();
     std::error_code ec;
-    if (std::filesystem::exists(dir, ec) && std::filesystem::is_directory(dir, ec)) {
-        for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
-            if (!ent.is_regular_file(ec)) continue;
-            const std::filesystem::path p = ent.path();
-            std::string ext = p.extension().string();
-            for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (ext != ".png") continue;
-            uint64_t h = 0;
-            if (!parse_hex16_prefix(p.stem().string(), &h)) continue;
-            g_tex_ovr_files[h] = p.string();
+
+    auto ends_with_ci = [](const std::string& s, const char* suf) {
+        const size_t sl = std::strlen(suf);
+        if (s.size() < sl) return false;
+        for (size_t i = 0; i < sl; ++i) {
+            if (std::tolower(static_cast<unsigned char>(s[s.size() - sl + i])) != suf[i]) return false;
         }
+        return true;
+    };
+
+    auto register_candidate = [&](const std::filesystem::path& p, int layer_order, const std::string& pack_name) {
+        std::string ext = p.extension().string();
+        for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const bool is_dds = (ext == ".dds");
+        const bool is_png = (ext == ".png");
+        if (!is_dds && !is_png) return;
+        uint64_t h = 0;
+        if (!parse_hex16_prefix(p.stem().string(), &h)) return;
+        auto it = g_tex_ovr_files.find(h);
+        if (it == g_tex_ovr_files.end()) {
+            g_tex_ovr_files.emplace(h, TexOvrFile{p.string(), is_dds, layer_order, pack_name});
+            return;
+        }
+        // Higher layer always overrides lower layer; within the same layer, .dds beats .png.
+        if (layer_order > it->second.priority || (layer_order == it->second.priority && is_dds && !it->second.is_dds)) {
+            it->second = TexOvrFile{p.string(), is_dds, layer_order, pack_name};
+        }
+    };
+
+    if (std::filesystem::exists(dir, ec) && std::filesystem::is_directory(dir, ec)) {
+        struct PackDir {
+            std::filesystem::path path;
+            std::string dir_name;
+            dds::PackMeta meta;
+        };
+        std::vector<PackDir> packs;
+        std::vector<std::filesystem::path> root_files;
+
+        for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
+            const std::filesystem::path p = ent.path();
+            if (ent.is_regular_file(ec)) {
+                root_files.push_back(p);
+                continue;
+            }
+            if (!ent.is_directory(ec)) continue;
+            const std::string dname = p.filename().string();
+            if (dname.empty() || dname[0] == '.' || ends_with_ci(dname, "_disabled") || ends_with_ci(dname, ".disabled")) {
+                continue;
+            }
+            dds::PackMeta meta{};
+            meta.name = dname;
+            const std::filesystem::path meta_path = p / "pack.json";
+            if (std::filesystem::is_regular_file(meta_path, ec)) {
+                std::ifstream ifs(meta_path, std::ios::binary);
+                if (ifs) {
+                    std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                    dds::parse_pack_meta(txt, &meta);
+                }
+            }
+            if (!meta.enabled) continue;
+            packs.push_back({p, dname, std::move(meta)});
+        }
+
+        // Deterministic pack load order: ascending (priority, dir_name) so higher priority / later name wins.
+        std::sort(packs.begin(), packs.end(), [](const PackDir& a, const PackDir& b) {
+            if (a.meta.priority != b.meta.priority) return a.meta.priority < b.meta.priority;
+            return a.dir_name < b.dir_name;
+        });
+
+        int layer_order = 1;
+        for (const auto& pk : packs) {
+            const size_t before_cnt = g_tex_ovr_files.size();
+            std::vector<std::filesystem::path> pk_files;
+            std::error_code rec_ec;
+            for (const auto& ent : std::filesystem::recursive_directory_iterator(
+                     pk.path, std::filesystem::directory_options::skip_permission_denied, rec_ec)) {
+                if (ent.is_regular_file(rec_ec)) pk_files.push_back(ent.path());
+            }
+            std::sort(pk_files.begin(), pk_files.end());
+            for (const auto& f : pk_files) {
+                register_candidate(f, layer_order, pk.meta.name);
+            }
+            if (!pk_files.empty() || g_tex_ovr_files.size() > before_cnt) {
+                ++g_tex_ovr_pack_count;
+            }
+            ++layer_order;
+        }
+
+        // Root loose files always have highest priority for rapid developer iteration.
+        std::sort(root_files.begin(), root_files.end());
+        for (const auto& f : root_files) {
+            register_candidate(f, layer_order + 1000, "root");
+        }
+    }
+
+    uint32_t dds_cnt = 0, png_cnt = 0;
+    for (const auto& kv : g_tex_ovr_files) {
+        if (kv.second.is_dds) ++dds_cnt;
+        else ++png_cnt;
     }
     g_tex_ovr_active = extras::pbr_tex_override_enabled() && !g_tex_ovr_files.empty();
     char msg[128];
-    std::snprintf(msg, sizeof msg, "scanned %zu PNG(s)", g_tex_ovr_files.size());
+    std::snprintf(msg, sizeof msg, "scanned %u DDS + %u PNG (%u packs)", dds_cnt, png_cnt, g_tex_ovr_pack_count);
     tex_override_publish_stats(msg);
     if (!g_tex_ovr_files.empty()) {
-        NXLOG_I("nvn.tex", "T3 tex_override: indexed %zu PNG override(s) in %s", g_tex_ovr_files.size(), g_tex_ovr_dir.c_str());
+        NXLOG_I("nvn.tex", "T3 tex_override: indexed %zu override(s) (%u DDS, %u PNG, %u pack(s)) in %s",
+                g_tex_ovr_files.size(), dds_cnt, png_cnt, g_tex_ovr_pack_count, g_tex_ovr_dir.c_str());
     }
 }
 
@@ -7254,11 +7390,138 @@ void tex_override_upload_one(Frame& f, const TexOvrKey& key) {
     auto fit = g_tex_ovr_files.find(key.hash);
     if (fit == g_tex_ovr_files.end()) { ent.failed = true; return; }
 
+    const auto t0 = std::chrono::steady_clock::now();
+    const TexOvrFile& src = fit->second;
+
+    if (src.is_dds) {
+        std::ifstream ifs(src.path, std::ios::binary | std::ios::ate);
+        if (!ifs) {
+            ent.failed = true;
+            NXLOG_W("nvn.tex", "T3 tex_override: failed to open DDS %s", src.path.c_str());
+            return;
+        }
+        const std::streamoff fsz = ifs.tellg();
+        if (fsz < 128) {
+            ent.failed = true;
+            NXLOG_W("nvn.tex", "T3 tex_override: DDS too small (%lld B): %s", static_cast<long long>(fsz), src.path.c_str());
+            return;
+        }
+        std::vector<uint8_t> raw(static_cast<size_t>(fsz));
+        ifs.seekg(0, std::ios::beg);
+        if (!ifs.read(reinterpret_cast<char*>(raw.data()), fsz)) {
+            ent.failed = true;
+            NXLOG_W("nvn.tex", "T3 tex_override: failed to read DDS %s", src.path.c_str());
+            return;
+        }
+
+        dds::ParsedImage parsed{};
+        std::string derr;
+        if (!dds::parse_dds(raw.data(), raw.size(), &parsed, &derr)) {
+            ent.failed = true;
+            NXLOG_W("nvn.tex", "T3 tex_override: invalid DDS %s: %s", src.path.c_str(), derr.c_str());
+            return;
+        }
+        if (parsed.block_dim > 1 && !device().features().bc) {
+            ent.failed = true;
+            NXLOG_W("nvn.tex", "T3 tex_override: GPU lacks BCn support for %s (%s)", src.path.c_str(), parsed.fmt_name);
+            return;
+        }
+
+        const VkFormat vk_fmt = (key.srgb && parsed.has_srgb) ? parsed.vk_srgb : parsed.vk_unorm;
+        const uint32_t levels = static_cast<uint32_t>(parsed.mips.size());
+
+        std::vector<VkDeviceSize> stg_offs(levels);
+        VkDeviceSize total_bytes = 0;
+        VkDeviceSize payload_bytes = 0;
+        for (uint32_t l = 0; l < levels; ++l) {
+            total_bytes = (total_bytes + 15ull) & ~15ull;  // 16-byte aligned for BCn VkBufferImageCopy
+            stg_offs[l] = total_bytes;
+            total_bytes += static_cast<VkDeviceSize>(parsed.mips[l].byte_size);
+            payload_bytes += static_cast<VkDeviceSize>(parsed.mips[l].byte_size);
+        }
+
+        gfx::Buffer stg;
+        if (device().create_buffer(total_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload, &stg, "tex_ovr_dds_stg") != VK_SUCCESS) {
+            ent.failed = true;
+            return;
+        }
+        uint8_t* dst_ptr = static_cast<uint8_t*>(stg.mapped);
+        for (uint32_t l = 0; l < levels; ++l) {
+            std::memcpy(dst_ptr + stg_offs[l], raw.data() + parsed.mips[l].file_offset, parsed.mips[l].byte_size);
+        }
+        device().flush_buffer(stg);
+
+        gfx::ImageDesc id;
+        id.format = vk_fmt;
+        id.width = parsed.width;
+        id.height = parsed.height;
+        id.mip_levels = levels;
+        id.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        id.flags = 0;
+        id.create_view = true;
+        id.name = "tex_override_dds";
+        if (device().create_image(id, &ent.img) != VK_SUCCESS) {
+            device().destroy_buffer(stg);
+            ent.failed = true;
+            return;
+        }
+
+        VkImageMemoryBarrier2 b0{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b0.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+        b0.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        b0.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        b0.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b0.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b0.image = ent.img.image;
+        b0.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
+        VkDependencyInfo di0{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di0.imageMemoryBarrierCount = 1;
+        di0.pImageMemoryBarriers = &b0;
+        vkCmdPipelineBarrier2(f.cb, &di0);
+
+        std::vector<VkBufferImageCopy> copies(levels);
+        for (uint32_t l = 0; l < levels; ++l) {
+            copies[l].bufferOffset = stg_offs[l];
+            copies[l].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
+            copies[l].imageExtent = {parsed.mips[l].w, parsed.mips[l].h, 1};
+        }
+        vkCmdCopyBufferToImage(f.cb, stg.buffer, ent.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               levels, copies.data());
+
+        VkImageMemoryBarrier2 b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b1.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        b1.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        b1.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        b1.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        b1.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b1.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b1.image = ent.img.image;
+        b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
+        VkDependencyInfo di1{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di1.imageMemoryBarrierCount = 1;
+        di1.pImageMemoryBarriers = &b1;
+        vkCmdPipelineBarrier2(f.cb, &di1);
+
+        g_tex_ovr_retire_bufs.push_back({f.serial, stg});
+        ent.w = parsed.width;
+        ent.h = parsed.height;
+        ent.mips = levels;
+        ent.vram_bytes = static_cast<uint64_t>(payload_bytes);
+        ent.fmt_name = parsed.fmt_name;
+        ent.failed = false;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        NXLOG_I("nvn.tex", "T3 tex_override: loaded DDS %016llx (%ux%u, %u mips, %s %s, %.2f MB, %.1f ms) [%s] from %s",
+                static_cast<unsigned long long>(key.hash), parsed.width, parsed.height, levels, parsed.fmt_name,
+                (key.srgb && parsed.has_srgb) ? "sRGB" : "UNORM",
+                static_cast<double>(payload_bytes) / (1024.0 * 1024.0), ms, src.pack_name.c_str(), src.path.c_str());
+        return;
+    }
+
     std::vector<uint8_t> rgba;
     uint32_t w = 0, h = 0;
-    if (!gfx::load_png_rgba(fit->second, &rgba, &w, &h) || w == 0 || h == 0 || rgba.size() < static_cast<size_t>(w) * h * 4u) {
+    if (!gfx::load_png_rgba(src.path, &rgba, &w, &h) || w == 0 || h == 0 || rgba.size() < static_cast<size_t>(w) * h * 4u) {
         ent.failed = true;
-        NXLOG_W("nvn.tex", "T3 tex_override: failed to decode %s", fit->second.c_str());
+        NXLOG_W("nvn.tex", "T3 tex_override: failed to decode %s", src.path.c_str());
         return;
     }
 
@@ -7319,7 +7582,7 @@ void tex_override_upload_one(Frame& f, const TexOvrKey& key) {
     id.height = h;
     id.mip_levels = levels;
     id.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    id.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    id.flags = 0;
     id.create_view = true;
     id.name = "tex_override";
     if (device().create_image(id, &ent.img) != VK_SUCCESS) {
@@ -7368,9 +7631,13 @@ void tex_override_upload_one(Frame& f, const TexOvrKey& key) {
     ent.w = w;
     ent.h = h;
     ent.mips = levels;
+    ent.vram_bytes = static_cast<uint64_t>(total_bytes);
+    ent.fmt_name = "RGBA8";
     ent.failed = false;
-    NXLOG_I("nvn.tex", "T3 tex_override: loaded %016llx (%ux%u, %u mips, %s) from %s",
-            static_cast<unsigned long long>(key.hash), w, h, levels, key.srgb ? "sRGB" : "UNORM", fit->second.c_str());
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    NXLOG_I("nvn.tex", "T3 tex_override: loaded PNG %016llx (%ux%u, %u mips, RGBA8 %s, %.2f MB, %.1f ms) [%s] from %s",
+            static_cast<unsigned long long>(key.hash), w, h, levels, key.srgb ? "sRGB" : "UNORM",
+            static_cast<double>(total_bytes) / (1024.0 * 1024.0), ms, src.pack_name.c_str(), src.path.c_str());
 }
 
 // ---- T1.5 Single-Frame Scene Scanner (zero idle cost; 1-frame draw/material-group census + JSON export) ----
@@ -7710,6 +7977,7 @@ void tex_override_shutdown() {
     g_tex_ovr_queued.clear();
     g_tex_ovr_pending.clear();
     g_tex_ovr_hit_hashes.clear();
+    g_tex_ovr_pack_count = 0;
     g_tex_ovr_active = false;
     g_tex_ovr_last_seq = 0;
 }

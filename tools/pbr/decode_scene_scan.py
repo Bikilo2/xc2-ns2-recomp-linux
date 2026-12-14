@@ -9,8 +9,10 @@ Usage:
   2. Explicitly merge multi-camera scan JSONs for a map into one deduplicated JSON:
        python tools/pbr/decode_scene_scan.py merge ma07a
        python tools/pbr/decode_scene_scan.py merge work/scene_scan/ma07a_w12_*.json -o work/scene_scan/ma07a_merged.json
-  3. Pack CC0 PBR materials into work/tex_override/ according to a pack plan JSON:
-       python tools/pbr/decode_scene_scan.py pack my_pack_plan.json
+  3. Pack CC0 PBR materials into work/tex_override/ (DDS by default, or --format png):
+       python tools/pbr/decode_scene_scan.py pack my_pack_plan.json --format dds
+  4. Convert existing override PNGs into a zero-decode DDS texture pack:
+       python tools/pbr/decode_scene_scan.py convert work/tex_override --out-dir work/tex_override/01_my_pack --pack-name "My 2K Pack"
 """
 from __future__ import annotations
 
@@ -425,11 +427,37 @@ def cmd_decode(args: argparse.Namespace) -> int:
 def cmd_pack(args: argparse.Namespace) -> int:
     from PIL import Image
     import numpy as np
+    import dds_codec
 
     plan = json.loads(Path(args.plan_json).read_text(encoding="utf-8"))
     out_dir = Path(args.out_dir)
+    pack_meta = plan.get("pack")
+    if isinstance(pack_meta, dict) and pack_meta.get("dir"):
+        out_dir = out_dir / str(pack_meta["dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
     export_dir = Path(args.export_dir)
+    out_fmt = (args.format or plan.get("format") or "dds").lower()
+
+    if isinstance(pack_meta, dict):
+        manifest = {
+            "name": pack_meta.get("name", out_dir.name),
+            "version": pack_meta.get("version", "1.0.0"),
+            "author": pack_meta.get("author", ""),
+            "enabled": bool(pack_meta.get("enabled", True)),
+            "priority": int(pack_meta.get("priority", 0)),
+            "map_res": pack_meta.get("map_res", ""),
+            "description": pack_meta.get("description", ""),
+        }
+        (out_dir / "pack.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    def save_tex(rgba: np.ndarray, stem: str, dds_fmt: str, *, is_normal: bool = False) -> None:
+        if out_fmt == "png":
+            Image.fromarray(rgba, "RGBA").save(out_dir / f"{stem}.png", optimize=True)
+            return
+        actual_fmt, mips, pbytes = dds_codec.encode_rgba_to_dds(
+            rgba, out_dir / f"{stem}.dds", dds_fmt, is_normal=is_normal
+        )
+        print(f"    -> {stem}.dds ({actual_fmt}, {mips} mips, {pbytes / (1024 * 1024):.2f} MB)")
 
     def load_tiled(path: Path, is_rgb: bool, tile: int, size: int = 2048):
         if tile <= 1:
@@ -459,6 +487,12 @@ def cmd_pack(args: argparse.Namespace) -> int:
         nrm_strength = float(entry.get("normal_strength", 0.85))
         gloss_mean = float(entry.get("gloss_mean", 0.24))
 
+        albedo_dds_fmt = str(entry.get("albedo_fmt", plan.get("albedo_fmt", "bc7_srgb")))
+        # Safe default: use BC7/BC1 RGB for normals unless caller explicitly specifies bc5_unorm
+        # (since some XC2 shaders sample .xyz directly rather than reconstructing Z from .xy).
+        normal_dds_fmt = str(entry.get("normal_fmt", plan.get("normal_fmt", "bc7_unorm")))
+        packed_dds_fmt = str(entry.get("packed_fmt", plan.get("packed_fmt", "auto")))
+
         col = load_tiled(cc0 / f"{prefix}_Color.png", True, tile, size)
         nrm = load_tiled(cc0 / f"{prefix}_NormalGL.png", True, tile, size)
         rgh = load_tiled(cc0 / f"{prefix}_Roughness.png", False, tile, size)
@@ -481,7 +515,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
                 col_m = col
             out = np.full((size, size, 4), 255, dtype=np.uint8)
             out[:, :, :3] = np.round(col_m * 255.0).astype(np.uint8)
-            Image.fromarray(out, "RGBA").save(out_dir / f"{h}_{name}_albedo.png", optimize=True)
+            save_tex(out, f"{h}_{name}_albedo", albedo_dds_fmt, is_normal=False)
 
         if "normal" in targets:
             h = targets["normal"]
@@ -491,25 +525,110 @@ def cmd_pack(args: argparse.Namespace) -> int:
             v /= np.maximum(np.sqrt(np.sum(v ** 2, axis=-1, keepdims=True)), 1e-6)
             out = np.full((size, size, 4), 255, dtype=np.uint8)
             out[:, :, :3] = np.clip(np.round((v * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
-            Image.fromarray(out, "RGBA").save(out_dir / f"{h}_{name}_normal.png", optimize=True)
+            save_tex(out, f"{h}_{name}_normal", normal_dds_fmt, is_normal=True)
 
         for pspec in targets.get("packed", []):
             h = pspec["hash"]
             ch_map = pspec["channels"]
             out = np.full((size, size, 4), 255, dtype=np.uint8)
+            active_chs = []
             for idx, ch in enumerate(("r", "g", "b")):
                 val = ch_map.get(ch, 128)
                 if val == "gloss":
                     out[:, :, idx] = g_u8
+                    active_chs.append(ch)
                 elif val == "ao":
                     out[:, :, idx] = a_u8
+                    active_chs.append(ch)
                 elif val == "roughness":
                     out[:, :, idx] = np.round(rgh * 255.0).astype(np.uint8)
+                    active_chs.append(ch)
                 else:
                     out[:, :, idx] = int(val)
-            Image.fromarray(out, "RGBA").save(out_dir / f"{h}_{name}_packed.png", optimize=True)
+            pfmt = str(pspec.get("fmt", packed_dds_fmt))
+            if pfmt == "auto":
+                if active_chs == ["r"]:
+                    pfmt = "bc4_unorm"
+                elif set(active_chs).issubset({"r", "g"}):
+                    pfmt = "bc5_unorm"
+                else:
+                    pfmt = "bc7_unorm"
+            save_tex(out, f"{h}_{name}_packed", pfmt, is_normal=False)
 
-        print(f"Packed material '{name}' -> {out_dir}")
+        print(f"Packed material '{name}' ({out_fmt}) -> {out_dir}")
+    return 0
+
+
+def cmd_convert(args: argparse.Namespace) -> int:
+    from PIL import Image
+    import numpy as np
+    import dds_codec
+
+    in_path = Path(args.input)
+    if in_path.is_file():
+        pngs = [in_path]
+    elif in_path.is_dir():
+        pngs = sorted(in_path.glob("*.png"))
+    else:
+        print(f"ERROR: input not found: {in_path}", file=sys.stderr)
+        return 1
+    if not pngs:
+        print(f"ERROR: no PNG files found in {in_path}", file=sys.stderr)
+        return 1
+
+    out_dir = Path(args.out_dir) if args.out_dir else (in_path if in_path.is_dir() else in_path.parent)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.pack_name:
+        manifest = {
+            "name": args.pack_name,
+            "version": "1.0.0",
+            "enabled": True,
+            "priority": int(args.priority),
+        }
+        (out_dir / "pack.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    total_png_vram = 0
+    total_dds_vram = 0
+    for p in pngs:
+        im = Image.open(p).convert("RGBA")
+        rgba = np.array(im, dtype=np.uint8)
+        h, w, _ = rgba.shape
+        # Uncompressed RGBA8 + full mip chain ~ 1.333x mip0
+        total_png_vram += int(w * h * 4 * 4 // 3)
+
+        lower = p.stem.lower()
+        is_normal = any(tok in lower for tok in ("_normal", "_nrm", "_norm"))
+        is_linear = is_normal or any(tok in lower for tok in ("_ao", "_gloss", "_rough", "_mask", "_metal", "_packed", "_glow"))
+
+        req = args.fmt.lower()
+        if req == "auto":
+            if is_normal:
+                # Safe default for unknown shader swizzle: BC7_UNORM (falls back to BC1_UNORM without texconv)
+                fmt = "bc7_unorm"
+            elif any(tok in lower for tok in ("_ao",)) and np.allclose(rgba[:, :, 0], rgba[:, :, 1], atol=2):
+                fmt = "bc4_unorm"
+            elif is_linear:
+                fmt = "bc7_unorm"
+            else:
+                fmt = "bc7_srgb"
+        elif req in ("bc7", "bc1", "bc3", "rgba8"):
+            fmt = f"{req}_{'unorm' if is_linear else 'srgb'}"
+        elif req in ("bc4", "bc5"):
+            fmt = f"{req}_unorm"
+        else:
+            fmt = req
+
+        out_dds = out_dir / f"{p.stem}.dds"
+        actual_fmt, mips, pbytes = dds_codec.encode_rgba_to_dds(rgba, out_dds, fmt, is_normal=is_normal)
+        total_dds_vram += pbytes
+        print(f"  {p.name} ({w}x{h}) -> {out_dds.name} [{actual_fmt}, {mips} mips, {pbytes / (1024 * 1024):.2f} MB]")
+
+    saved_pct = (1.0 - (total_dds_vram / max(total_png_vram, 1))) * 100.0
+    print(
+        f"Converted {len(pngs)} texture(s): estimated VRAM {total_png_vram / (1024 * 1024):.1f} MB (RGBA8 PNG) -> "
+        f"{total_dds_vram / (1024 * 1024):.1f} MB (DDS), saved {saved_pct:.1f}%"
+    )
     return 0
 
 
@@ -533,11 +652,20 @@ def main() -> int:
     p_mrg.add_argument("--scan-dir", default=str(DEFAULT_SCAN_DIR))
     p_mrg.set_defaults(func=cmd_merge)
 
-    p_pack = sub.add_parser("pack", help="Batch-pack CC0 PBR materials into tex_override")
+    p_pack = sub.add_parser("pack", help="Batch-pack CC0 PBR materials into tex_override (DDS or PNG)")
     p_pack.add_argument("plan_json")
     p_pack.add_argument("--out-dir", default=str(DEFAULT_OVERRIDE_DIR))
     p_pack.add_argument("--export-dir", default=str(DEFAULT_EXPORT_DIR))
+    p_pack.add_argument("--format", choices=["dds", "png"], default="", help="Output format (default: plan.format or dds)")
     p_pack.set_defaults(func=cmd_pack)
+
+    p_conv = sub.add_parser("convert", help="Convert override PNG(s) into pre-mipped DDS texture pack")
+    p_conv.add_argument("input", help="Input PNG file or directory of PNGs")
+    p_conv.add_argument("--out-dir", default="", help="Output directory (defaults to input directory)")
+    p_conv.add_argument("--fmt", default="auto", help="auto | bc7 | bc5 | bc4 | bc1 | rgba8 | explicit dxgi name")
+    p_conv.add_argument("--pack-name", default="", help="Optional pack.json display name to generate")
+    p_conv.add_argument("--priority", type=int, default=0, help="Optional pack.json priority (higher overrides lower)")
+    p_conv.set_defaults(func=cmd_convert)
 
     args = ap.parse_args()
     return args.func(args)

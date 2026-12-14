@@ -287,7 +287,9 @@ bool write_gen2_preset_file(const std::filesystem::path& p,
     wf("m4_aerial_hf", m4.aerial_height_falloff);
     wf("m4_foliage_sss", m4.foliage_translucency);
     wf("m4_foliage_soft", m4.foliage_softness);
-    wf("m4_water_crystal", m4.water_crystal_boost, true);
+    wf("m4_water_crystal", m4.water_crystal_boost);
+    wf("m4_cloud_sea_relief", m4.cloud_sea_relief);
+    wf("m4_cloud_sea_trans", m4.cloud_sea_transmittance, true);
     ofs << "}\n";
     return ofs.good();
 }
@@ -387,6 +389,8 @@ bool read_gen2_preset_file(const std::filesystem::path& p,
     rf("m4_foliage_sss", m4.foliage_translucency, 0.0f, 1.5f);
     rf("m4_foliage_soft", m4.foliage_softness, 0.0f, 1.0f);
     rf("m4_water_crystal", m4.water_crystal_boost, 0.0f, 1.5f);
+    rf("m4_cloud_sea_relief", m4.cloud_sea_relief, 0.0f, 1.5f);
+    rf("m4_cloud_sea_trans", m4.cloud_sea_transmittance, 0.0f, 1.5f);
     return true;
 }
 
@@ -1302,6 +1306,9 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
         if (ue_slider("g2wd_fsss", tr("草地/植被背光透光 (0x04/0x84)", "Foliage Backlit SSS (0x04/0x84)"), &g2wd.foliage_translucency, 0.0f, 1.5f, 0.45f, "%.2f")) g2wd_chg = true;
         if (ue_slider("g2wd_fsoft", tr("草地/植被高光柔化", "Foliage Specular Softening"), &g2wd.foliage_softness, 0.0f, 1.0f, 0.35f, "%.2f")) g2wd_chg = true;
         if (ue_slider("g2wd_wc", tr("水面/水晶菲涅尔增强", "Water / Crystal Fresnel Boost"), &g2wd.water_crystal_boost, 0.0f, 1.5f, 0.40f, "%.2f")) g2wd_chg = true;
+        ImGui::Separator();
+        if (ue_slider("g2wd_cs_rel", tr("云海层次立体感", "Cloud Sea Volume Relief"), &g2wd.cloud_sea_relief, 0.0f, 1.5f, 0.55f, "%.2f")) g2wd_chg = true;
+        if (ue_slider("g2wd_cs_trn", tr("云海阳光透射 / 银边", "Cloud Sea Sun Transmittance"), &g2wd.cloud_sea_transmittance, 0.0f, 1.5f, 0.65f, "%.2f")) g2wd_chg = true;
     }
     ue_card_end();
 
@@ -2081,7 +2088,7 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
             ImGui::TextColored(ImVec4(1.0f, 0.58f, 0.25f, 1.0f), "Deep Pick %s: %s", tr("状态", "status"), dp.status);
         }
 
-        // T3 Hash Texture Hot-Replace Control Bar (work/tex_override/<16-hex-hash>*.png)
+        // T3 Hash Texture Hot-Replace Control Bar (work/tex_override/[pack/]<16-hex-hash>*.{dds,png})
         ImGui::Separator();
         {
             const TexOverrideStats ost = pbr_tex_override_stats();
@@ -2090,12 +2097,15 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
                 pbr_tex_override_set_enabled(ovr_en);
             }
             ImGui::SameLine();
-            if (ImGui::Button(tr("热重载 PNG", "Hot Reload PNGs"))) {
+            if (ImGui::Button(tr("热重载材质", "Hot Reload Textures"))) {
                 pbr_tex_override_request_reload();
             }
-            ImGui::TextDisabled("%s: %u | GPU: %u | %s: %u  (%s)",
-                                tr("已索引PNG", "Indexed PNGs"), ost.scanned_files,
-                                ost.loaded_gpu, tr("当前命中", "Active hits"), ost.active_hits,
+            ImGui::TextDisabled("%s: %u (DDS:%u PNG:%u %s:%u) | GPU: %u (%.1f MB) | %s: %u  (%s)",
+                                tr("已索引", "Indexed"), ost.scanned_files,
+                                ost.scanned_dds, ost.scanned_png,
+                                tr("包", "Packs"), ost.pack_count,
+                                ost.loaded_gpu, static_cast<double>(ost.vram_bytes) / (1024.0 * 1024.0),
+                                tr("当前命中", "Active hits"), ost.active_hits,
                                 ost.dir[0] ? ost.dir : "work/tex_override");
         }
 
