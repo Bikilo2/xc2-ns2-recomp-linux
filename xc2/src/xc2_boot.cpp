@@ -302,12 +302,12 @@ static const nxrt::play::GameToggle kXc2Toggles[] = {
         "xc2",
         "draw_distance",
         false,
-        "高画质视距增强（LOD / NPC）",
-        "Extended draw distance (LOD / NPCs)",
-        "开启：提高地形模型与道具的 LOD 距离（含 360 米防远景过载上限），并提高 NPC/人群/实体的生成与消失距离（[xc2] lod_dist_mult / npc_dist_mult）。"
-        "防隐身保护下城镇 NPC 带池保护；写入 [xc2] draw_distance，实时生效。",
-        "On: scales model and prop LOD distances (with a 360 m smart cap) and the NPC / crowd / entity spawn and despawn distances ([xc2] lod_dist_mult / npc_dist_mult). "
-        "Town NPC pools are guarded; writes [xc2] draw_distance, applies live.",
+        "高画质视距增强（LOD）",
+        "Extended draw distance (LOD)",
+        "开启：提高地形模型与道具的 LOD 距离（含 360 米防远景过载上限）与程序草地视距（[xc2] lod_dist_mult / grass_dist_mult）。"
+        "NPC/怪物刷新距离默认保持原版 1.0×，避免耗尽对象池导致任务 NPC、具名怪或任务怪刷不出（高阶用户可在 nxrt.ini 调 [xc2] npc_dist_mult）；写入 [xc2] draw_distance，实时生效。",
+        "On: scales model and prop LOD distances (with a 360 m smart cap) and procedural grass radii ([xc2] lod_dist_mult / grass_dist_mult). "
+        "NPC/enemy spawn distances default to stock 1.0x so quest NPCs, Unique Monsters, and quest enemy waves never starve for actor slots (power users can still set [xc2] npc_dist_mult in nxrt.ini); writes [xc2] draw_distance, applies live.",
         "高画质视距增强已开启",
         "Extended draw distance on",
         "高画质视距增强已关闭（原版视距）",

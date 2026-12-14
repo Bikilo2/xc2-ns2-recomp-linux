@@ -133,12 +133,19 @@ void test_npc_classification_and_pool_guard() {
 
     Config cfg;
     cfg.draw_distance = true;
+    // Default npc_dist_mult is stock 1.0x so enabling draw_distance never starves quest NPCs, UMs, or enemy waves.
+    EXPECT_NEAR(cfg.npc_dist_mult, 1.0f, 1e-6f);
+    EXPECT_NEAR(effective_npc_mult(cfg, NpcPopKind::Named), 1.0f, 1e-6f);
+    EXPECT_NEAR(effective_npc_mult(cfg, NpcPopKind::Crowd), 1.0f, 1e-6f);
+    EXPECT_NEAR(effective_npc_mult(cfg, NpcPopKind::Other), 1.0f, 1e-6f);
+
+    // Explicit opt-in npc_dist_mult with npc_pool_guard protects field entities/enemies (1.0x) and caps crowd (1.25x).
     cfg.npc_dist_mult = 4.0f;
     cfg.npc_pool_guard = true;
 
     EXPECT_NEAR(effective_npc_mult(cfg, NpcPopKind::Named), 4.0f, 1e-6f);
-    EXPECT_NEAR(effective_npc_mult(cfg, NpcPopKind::Crowd), 1.6f, 1e-6f);
-    EXPECT_NEAR(effective_npc_mult(cfg, NpcPopKind::Other), 2.0f, 1e-6f);
+    EXPECT_NEAR(effective_npc_mult(cfg, NpcPopKind::Crowd), 1.25f, 1e-6f);
+    EXPECT_NEAR(effective_npc_mult(cfg, NpcPopKind::Other), 1.0f, 1e-6f);
 
     cfg.npc_pool_guard = false;
     EXPECT_NEAR(effective_npc_mult(cfg, NpcPopKind::Crowd), 4.0f, 1e-6f);

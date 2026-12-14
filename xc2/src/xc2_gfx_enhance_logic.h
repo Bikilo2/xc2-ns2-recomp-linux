@@ -15,8 +15,8 @@ struct Config {
     bool lod_affect_shadow = false;  // [xc2] lod_affect_shadow (scale shadow cascade map LOD pass)
     float grass_dist_mult = 2.0f;    // [xc2] grass_dist_mult (1.0 .. 3.5)
     int grass_heap_extra_mb = 8;     // [xc2] grass_heap_extra_mb (0 .. 16 MiB, applied at boot when draw_distance=1)
-    float npc_dist_mult = 2.0f;      // [xc2] npc_dist_mult (1.0 .. 4.0)
-    bool npc_pool_guard = true;      // [xc2] npc_pool_guard (cap distant crowd/entity mult to avoid town pool exhaustion)
+    float npc_dist_mult = 1.0f;      // [xc2] npc_dist_mult (1.0 .. 4.0; default 1.0 prevents actor-pool starvation of quest NPCs/enemies/UMs)
+    bool npc_pool_guard = true;      // [xc2] npc_pool_guard (keep field entities/enemies at 1.0x and cap crowd at 1.25x to avoid pool exhaustion)
 
     bool shadow_enhance = false;     // [xc2] shadow_enhance (default off: stock CSM & char shadows)
     int shadow_res_mode = 2;         // [xc2] shadow_res_mode (0:Vanilla, 1:All-2048, 2:4096/2048/2048, 3:All-4096)
@@ -38,8 +38,8 @@ constexpr float kMaxGrassDenseMeters = 150.0f;
 constexpr float kVanillaRingInnerMeters = 30.0f;
 constexpr float kStreamMaxMult = 2.5f;
 constexpr float kLiveNoHeapMaxGrassMult = 2.0f;
-constexpr float kNpcPoolGuardCrowdMax = 1.6f;
-constexpr float kNpcPoolGuardOtherMax = 2.0f;
+constexpr float kNpcPoolGuardCrowdMax = 1.25f;
+constexpr float kNpcPoolGuardOtherMax = 1.0f;
 
 inline float clamp_float(float v, float lo, float hi, float fallback) {
     if (!std::isfinite(v)) return fallback;
@@ -58,7 +58,7 @@ inline Config sanitize_config(Config cfg) {
     cfg.lod_dist_mult = clamp_float(cfg.lod_dist_mult, 1.0f, 5.0f, 3.0f);
     cfg.grass_dist_mult = clamp_float(cfg.grass_dist_mult, 1.0f, 3.5f, 2.0f);
     cfg.grass_heap_extra_mb = clamp_int(cfg.grass_heap_extra_mb, 0, 16);
-    cfg.npc_dist_mult = clamp_float(cfg.npc_dist_mult, 1.0f, 4.0f, 2.0f);
+    cfg.npc_dist_mult = clamp_float(cfg.npc_dist_mult, 1.0f, 4.0f, 1.0f);
     cfg.shadow_res_mode = clamp_int(cfg.shadow_res_mode, 0, 3);
     cfg.char_shadow_mode = clamp_int(cfg.char_shadow_mode, 0, 3);
     return cfg;

@@ -24,7 +24,7 @@ struct AtomicConfig {
     std::atomic<bool> lod_affect_shadow{false};
     std::atomic<float> grass_dist_mult{2.0f};
     std::atomic<int> grass_heap_extra_mb{8};
-    std::atomic<float> npc_dist_mult{2.0f};
+    std::atomic<float> npc_dist_mult{1.0f};
     std::atomic<bool> npc_pool_guard{true};
 
     std::atomic<bool> shadow_enhance{false};
@@ -73,7 +73,7 @@ Config read_config_from_ini() {
     c.lod_affect_shadow = nxrt::config_get_bool("xc2", "lod_affect_shadow", false);
     c.grass_dist_mult = static_cast<float>(nxrt::config_get_double("xc2", "grass_dist_mult", 2.0));
     c.grass_heap_extra_mb = static_cast<int>(nxrt::config_get_int("xc2", "grass_heap_extra_mb", 8));
-    c.npc_dist_mult = static_cast<float>(nxrt::config_get_double("xc2", "npc_dist_mult", 2.0));
+    c.npc_dist_mult = static_cast<float>(nxrt::config_get_double("xc2", "npc_dist_mult", 1.0));
     c.npc_pool_guard = nxrt::config_get_bool("xc2", "npc_pool_guard", true);
     c.shadow_enhance = nxrt::config_get_bool("xc2", "shadow_enhance", false);
     c.shadow_res_mode = static_cast<int>(nxrt::config_get_int("xc2", "shadow_res_mode", 2));
