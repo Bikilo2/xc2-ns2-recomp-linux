@@ -1918,6 +1918,11 @@ void tab_gameplay(const LiveStatus& live, Page& p, float bottom_h) {
                 }
             }
             if (val) draw_game_choices(*gd, t, p);
+            if (val && t.draw_custom) {
+                ImGui::Indent(px(22.0f));
+                t.draw_custom(g_zh);
+                ImGui::Unindent(px(22.0f));
+            }
         }
     };
 

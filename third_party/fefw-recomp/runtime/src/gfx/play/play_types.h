@@ -346,6 +346,7 @@ struct GameToggle {
     const char* off_notice_zh = nullptr;  // optional toast when turned off
     const char* off_notice_en = nullptr;  // optional toast when turned off
     bool experimental = true;             // true = gameplay-altering / experimental; false = read-only UX enhancement
+    void (*draw_custom)(bool lang_zh) = nullptr;  // optional custom ImGui block rendered indented under the toggle while on
 };
 
 // One value of a GameChoice row.

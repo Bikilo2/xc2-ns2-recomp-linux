@@ -67,6 +67,7 @@
 #include "xc2_party_overlay.h"
 #include "xc2_party_switch.h"
 #include "xc2_wardrobe.h"
+#include "xc2_weapon_transmog.h"
 #include "xc2_prompts.h"
 #include "xc2_toon_grad.h"
 #include "voice/xc2_voice_overlay.h"
@@ -297,6 +298,26 @@ static const nxrt::play::GameToggle kXc2Toggles[] = {
         "衣橱已关闭（服装由游戏决定）",
         "Wardrobe off (outfits follow the game)",
         true,
+    },
+    {
+        "wpn_transmog",
+        "xc2",
+        "weapon_transmog",
+        false,
+        "武器幻化（双栏自选）",
+        "Weapon Transmog",
+        "开启：在下方展开全部异刃与武器外观选择面板（支持锁定本刃初始外观与跨类自由幻化）。"
+        "纯外观：不改动任何核心芯片、RomFS 文件或存档；数据实时读取自本地游戏内存。"
+        "修改后在大地图探索状态下自动刷新 3D 武器模型（也可点击面板内的立即刷新按钮）。写入 [xc2] weapon_transmog，实时生效。",
+        "On: expands a dual-pane Blade & weapon skin selector below (supports locking default Blade weapons and free/cross-type skins). "
+        "Purely visual: leaves Core Chips, RomFS, and saves untouched; catalog reads live from local BDAT tables. "
+        "3D weapons refresh automatically in the field (or via the Refresh button inside the panel). Writes [xc2] weapon_transmog; applies live.",
+        "武器幻化已开启",
+        "Weapon Transmog on",
+        "武器幻化已关闭（跟随核心芯片）",
+        "Weapon Transmog off (follow Core Chips)",
+        true,
+        xc2::weapon_transmog::draw_f1_ui,
     },
 };
 
@@ -742,6 +763,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         {
             xc2::party::sync_enabled();
             xc2::gfx_enhance::sync_config();
+            xc2::weapon_transmog::sync_config();
             static bool party_act_init = false;
             static uint64_t party_act_prev[4] = {};
             static constexpr nxrt::play::Act kPartyActs[4] = {
@@ -5976,6 +5998,7 @@ int main(int argc, char **argv) {
     arm_native_res(main_base);
     xc2::party::arm_301(main_base);
     xc2::wardrobe::arm_301(main_base);
+    xc2::weapon_transmog::arm_301(main_base);
     arm_world_env_debug_301(main_base);
     xc2::gfx_enhance::arm_301(main_base);
     arm_qte_ring_smooth(main_base);

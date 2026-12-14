@@ -208,3 +208,9 @@ inline 71006a8d80   # GfObjPopH spawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
 inline 71006a9088   # GfObjPopH despawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
 inline 71006a909c   # GfObjPopH despawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
 
+# Weapon transmog (3.0.1: override weapon resource ID in x1 before bl f_710057b130; x20 = blade_id)
+inline 7100578ba0      # weapon model load: blade main-hand (R)
+inline 7100578ca4      # weapon model load: driver main-hand (R)
+inline 7100578da0      # weapon model load: blade off-hand (L)
+inline 7100578e20      # weapon model load: driver off-hand (L)
+
