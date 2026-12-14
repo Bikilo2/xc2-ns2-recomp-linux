@@ -7,6 +7,7 @@
 #include <imgui_internal.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -28,26 +29,12 @@
 namespace nxrt::extras {
 namespace {
 
-constexpr const char* kTag = "pbr-ui";
+// Follows the F1 menu language; the top bar EN / 中文 button overrides it until the menu language changes.
+std::atomic<bool> g_lang_zh{true};
+bool lang_zh() { return g_lang_zh.load(std::memory_order_relaxed); }
+const char* tr(const char* zh, const char* en) { return lang_zh() ? zh : en; }
 
-// ---- Bilingual UI language (mirrors F1 menu_lang, live toggleable via top bar EN / 中文) ------------------------------------------
-bool& pbr_ui_zh() {
-    static bool init = false;
-    static bool zh = true;
-    if (!init) {
-        init = true;
-        std::ifstream f("controls.ini");
-        std::string line;
-        while (std::getline(f, line)) {
-            if (line.find("menu_lang") != std::string::npos && line.find("en") != std::string::npos) {
-                zh = false;
-                break;
-            }
-        }
-    }
-    return zh;
-}
-inline const char* tr(const char* zh, const char* en) { return pbr_ui_zh() ? zh : en; }
+constexpr const char* kTag = "pbr-ui";
 
 const char* weather_id_name(uint32_t wid, bool zh) {
     switch (wid) {
@@ -122,12 +109,12 @@ std::string sanitize_preset_name(const char* raw) {
 }
 
 WorldOverrideLive clamped_world(WorldOverrideLive s) {
-    s.grass_dist_scale = std::clamp(s.grass_dist_scale, 0.5f, 4.0f);
+    s.grass_dist_scale = clamp_grass_scale(s.grass_dist_scale);
     s.world_lod_scale = std::clamp(s.world_lod_scale, 1.0f, 4.0f);
-    s.shadow_dist_scale = std::clamp(s.shadow_dist_scale, 0.5f, 2.5f);
     s.shadow_soft_radius = std::clamp(s.shadow_soft_radius, 0.5f, 4.0f);
-    s.csm_res_scale = std::clamp(s.csm_res_scale, 1.0f, 4.0f);
-    s.csm_dist_scale = std::clamp(s.csm_dist_scale, 1.0f, 2.5f);
+    s.csm_res_scale = clamp_shadow_res(s.csm_res_scale);
+    s.csm_dist_scale = clamp_shadow_dist(s.csm_dist_scale);
+    s.shadow_dist_scale = s.csm_dist_scale;   // one shadow distance, as in F1
     s.csm_depth_bias = std::clamp(s.csm_depth_bias, 0.25f, 3.0f);
     s.csm_normal_bias = std::clamp(s.csm_normal_bias, 0.0f, 4.0f);
     s.csm_char_dist = std::clamp(s.csm_char_dist, 10.0f, 100.0f);
@@ -642,7 +629,7 @@ bool ue_slider(const char* id, const char* label, float* v, float vmin, float vm
         changed = true;
     }
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-        ImGui::SetTooltip("默认: %.2f | 右键恢复默认 · Ctrl+点击直接输入", vdef);
+        ImGui::SetTooltip(tr("默认: %.2f | 右键恢复默认 · Ctrl+点击直接输入", "Default: %.2f | Right-click to reset · Ctrl+click to type"), vdef);
     }
 
     ImGui::PopStyleColor(5);
@@ -1449,15 +1436,11 @@ void draw_tab_world(WorldOverrideLive& world, bool& world_chg,
     grid.next();
     if (ue_card_begin("##c_lod",
                       tr("世界 LOD 与植被视距", "World LOD & Foliage Draw Distance"),
-                      tr("实时修改 MPF 草地与阴影剔除距离（地图/模型 LOD 已由 [xc2] draw_distance 接管）",
-                         "Live MPF grass & shadow cull distance (map/model LOD is owned by [xc2] draw_distance)"),
+                      tr("实时修改 MPF 草地视距（地图/模型 LOD 已由 [xc2] draw_distance 接管）",
+                         "Live MPF grass distance (map/model LOD is owned by [xc2] draw_distance)"),
                       &world.lod_enable, &world_chg, alpha)) {
-        if (ue_slider("grass_dist", tr("草地/植被视距", "Grass / Foliage Distance"), &world.grass_dist_scale, 0.50f, 4.00f, 1.60f, "%.2fx")) world_chg = true;
+        if (ue_slider("grass_dist", tr("草地/植被视距", "Grass / Foliage Distance"), &world.grass_dist_scale, kGrassScaleMin, kGrassScaleMax, WorldTuning{}.grass, "%.2fx")) world_chg = true;
         if (ue_slider("world_lod", tr("地图/模型 LOD 距离（退役）", "Map/Model LOD Distance (Retired)"), &world.world_lod_scale, 1.00f, 4.00f, 1.00f, "%.2fx")) world_chg = true;
-        if (ue_toggle("shd_dist_on", tr("阴影缓存距离调节", "Shadow Cache Distance Override"), &world.shadow_dist_enable)) world_chg = true;
-        if (world.shadow_dist_enable) {
-            if (ue_slider("shd_dist", tr("阴影距离倍率", "Shadow Distance Scale"), &world.shadow_dist_scale, 0.50f, 2.50f, 1.00f, "%.2fx")) world_chg = true;
-        }
     }
     ue_card_end();
 
@@ -1467,7 +1450,7 @@ void draw_tab_world(WorldOverrideLive& world, bool& world_chg,
                       tr("级联阴影 CSM 与软滤波", "Cascaded Shadows (CSM) & Soft Filter"),
                       tr("2x=2048² / 4x=4096² · 人物聚焦建议 20–30 m", "2x=2048² / 4x=4096² · Character focus 20-30 m"),
                       &world.csm_enable, &world_chg, alpha)) {
-        if (ue_slider("csm_res", tr("Shadow Map 分辨率倍率", "Shadow Map Resolution Scale"), &world.csm_res_scale, 1.0f, 4.0f, 2.0f, "%.1fx")) world_chg = true;
+        if (ue_slider("csm_res", tr("Shadow Map 分辨率倍率", "Shadow Map Resolution Scale"), &world.csm_res_scale, kShadowResMin, kShadowResMax, WorldTuning{}.shadow_res, "%.1fx")) world_chg = true;
         if (ue_toggle("csm_d32", tr("32-bit 浮点阴影深度 (D16→D32)", "32-bit Float Shadow Depth (D16->D32)"), &world.csm_d32_depth)) world_chg = true;
         if (ue_toggle("shw_soft_on", tr("SunShadowMask 双边软阴影滤波", "SunShadowMask Bilateral Soft Filter"), &world.shadow_soft_filter)) world_chg = true;
         if (world.shadow_soft_filter) {
@@ -1478,7 +1461,10 @@ void draw_tab_world(WorldOverrideLive& world, bool& world_chg,
         if (world.csm_true_sun_angle) {
             if (ue_slider("csm_min_pitch", tr("阴影最低仰角 (越小影越长)", "Min Shadow Elevation (Lower = Longer)"), &world.csm_min_sun_pitch, 10.0f, 75.0f, 18.0f, "%.0f°")) world_chg = true;
         }
-        if (ue_slider("csm_dist", tr("场景级联切换距离", "Cascade Split Distance Scale"), &world.csm_dist_scale, 1.00f, 2.50f, 1.50f, "%.2fx")) world_chg = true;
+        if (ue_slider("csm_dist", tr("阴影距离倍率", "Shadow Distance Scale"), &world.csm_dist_scale, kShadowDistMin, kShadowDistMax, WorldTuning{}.shadow, "%.2fx")) {
+            world.shadow_dist_scale = world.csm_dist_scale;   // one value for cascades and the shadow cache
+            world_chg = true;
+        }
         if (ue_slider("csm_dbias", tr("Depth Bias 倍率", "Depth Bias Scale"), &world.csm_depth_bias, 0.25f, 3.00f, 1.00f, "%.2fx")) world_chg = true;
         if (ue_slider("csm_nbias", tr("Slope/Normal 偏移 Bias", "Slope / Normal Bias"), &world.csm_normal_bias, 0.00f, 4.00f, 1.25f, "%.2f")) world_chg = true;
     }
@@ -1520,7 +1506,7 @@ void draw_tab_world(WorldOverrideLive& world, bool& world_chg,
         int hl_idx = std::clamp(mat.highlight_rule + 1, 0, 8);
         ImGui::SetNextItemWidth(150.0f * s);
         if (ImGui::Combo(tr("遮罩高亮##g2_hl", "Mask Highlight##g2_hl"), &hl_idx,
-                         pbr_ui_zh() ? kMaskTargetsZh : kMaskTargetsEn, 9)) {
+                         lang_zh() ? kMaskTargetsZh : kMaskTargetsEn, 9)) {
             mat.highlight_rule = hl_idx - 1;
             mat_chg = true;
         }
@@ -1528,7 +1514,7 @@ void draw_tab_world(WorldOverrideLive& world, bool& world_chg,
         pui.edit_rule = std::clamp(pui.edit_rule, 0, static_cast<int>(PbrGen2MaterialLive::kMaxRules) - 1);
         ImGui::SetNextItemWidth(110.0f * s);
         ImGui::Combo(tr("编辑槽位##g2_slot", "Edit Slot##g2_slot"), &pui.edit_rule,
-                     pbr_ui_zh() ? kRuleSlotsZh : kRuleSlotsEn, 8);
+                     lang_zh() ? kRuleSlotsZh : kRuleSlotsEn, 8);
         PbrMatRule& r = mat.rules[pui.edit_rule];
         ImGui::SameLine();
         if (ImGui::Checkbox(tr("本条启用##g2_ren", "Enabled##g2_ren"), &r.enabled)) mat_chg = true;
@@ -1601,6 +1587,30 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
         "20 材质 flags 三合一 (Etc.a / &7 / toon 行)",
         "21 眼睛识别 (Eye mask)"
     };
+    static constexpr const char* kDbgItemsEn[] = {
+        "0  Final image",
+        "1  Albedo (t8)",
+        "2  View-space normals (t10)",
+        "3  Roughness (1 - gloss)",
+        "4  Metalness (t9.R)",
+        "5  Material ID (MatID)",
+        "6  XeGTAO occlusion",
+        "7  Contact shadows",
+        "8  Linear depth",
+        "9  SSGI bounce light",
+        "10 SSR reflections",
+        "11 Sky IBL + probe swatches",
+        "12 Atmosphere and aerial perspective",
+        "13 Clay (grey model)",
+        "14 All lights (Lights)",
+        "15 Shadow mask (ShadowMask)",
+        "16 Point light PBR contribution",
+        "17 CSM 3D alignment",
+        "18 Volumetric froxels",
+        "19 Official toon gradient (ToonGrad)",
+        "20 Material flags (Etc.a / &7 / toon row)",
+        "21 Eye mask"
+    };
 
     CardGrid grid;
     grid.begin(s);
@@ -1611,7 +1621,7 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
                       tr("世界时间与天气调试 (内存态)", "World Time & Weather Debug (Transient)"),
                       tr("直调原生引擎 setWeatherSlot / setTime / stopTime；重启恢复", "Calls native setWeatherSlot / setTime / stopTime; resets on restart"),
                       nullptr, nullptr, alpha)) {
-        const bool zh = pbr_ui_zh();
+        const bool zh = lang_zh();
         const WorldEnvDebugSnapshot env = world_env_debug_snapshot();
         static float s_fade_sec = 0.5f;
         static int s_edit_hour = 12;
@@ -1750,7 +1760,7 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
         ImGui::SameLine(0.0f, 0.0f);
         ImGui::SetCursorPosX(orig_x + full_w - combo_w);
         ImGui::SetNextItemWidth(combo_w);
-        if (ImGui::Combo("##dbg_view", &dbg.debug_view, kDbgItems, IM_ARRAYSIZE(kDbgItems))) {
+        if (ImGui::Combo("##dbg_view", &dbg.debug_view, lang_zh() ? kDbgItems : kDbgItemsEn, IM_ARRAYSIZE(kDbgItems))) {
             dbg_chg = true;
         }
 
@@ -1820,7 +1830,7 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
                       tr("点击画面取样；支持单像素穿透多层 Draw / Shader / 纹理与波及统计；未触发零开销",
                          "Click scene to probe G-Buffer + penetrating Draws / Shaders / Textures; zero idle cost"),
                       nullptr, nullptr, alpha)) {
-        const bool zh = pbr_ui_zh();
+        const bool zh = lang_zh();
         ProbeUiState& pui = probe_ui();
         const PbrProbeResult pr = pbr_probe_result();
         const PbrDeepPickResult dp = pbr_deep_pick_result();
@@ -2270,11 +2280,12 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
 
     bool keep_open = open ? *open : true;
     const ImGuiWindowFlags wflags = ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse;
-    if (ImGui::Begin(tr("画面增强与实时调光  [End]###pbr_tuner_overlay", "Graphics & Live PBR Tuner  [End]###pbr_tuner_overlay"), &keep_open, wflags)) {
+    if (ImGui::Begin(tr("画面增强与实时调光  [End]###pbr_tuner_overlay", "Graphics Tuner  [End]###pbr_tuner_overlay"), &keep_open, wflags)) {
         PbrLookDevLive look = pbr_lookdev_live();
         WorldOverrideLive world = world_override_live();
         const auto before_look = look;
         const auto before_world = world;
+        const WorldTuning tuning_before = world_tuning();
         PbrDebugLive dbg = pbr_debug_live();
         PbrGen2MaterialLive mat = pbr_gen2_material_live();
         PbrGen2LightingLive g2lt = pbr_gen2_lighting_live();
@@ -2305,8 +2316,8 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
             const float gap = 6.0f * s;
             ImGui::SameLine(0.0f, 0.0f);
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - (lang_w + gap + aw)));
-            if (ImGui::Button(pbr_ui_zh() ? "EN / 中文##pbr_lang" : "中文 / EN##pbr_lang", ImVec2(lang_w, 0.0f))) {
-                pbr_ui_zh() = !pbr_ui_zh();
+            if (ImGui::Button(lang_zh() ? "EN / 中文##pbr_lang" : "中文 / EN##pbr_lang", ImVec2(lang_w, 0.0f))) {
+                g_lang_zh.store(!lang_zh(), std::memory_order_relaxed);
             }
             ImGui::SameLine(0.0f, gap);
             ImGui::SetNextItemWidth(aw);
@@ -2371,6 +2382,34 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
         if (g2lt_chg) set_pbr_gen2_lighting_live(g2lt);
         if (g2ch_chg) set_pbr_gen2_character_live(g2ch);
         if (g2wd_chg) set_pbr_gen2_world_live(g2wd);
+
+        // The settings F1 also shows are saved once the slider is released. A failed save stays on screen until a retry
+        // or the next change saves them.
+        static bool s_save_due = false;
+        static std::string s_save_err;
+        const WorldTuning now = world_tuning();
+        if (world_chg && (now.grass != tuning_before.grass ||
+                          now.shadow != tuning_before.shadow ||
+                          now.shadow_res != tuning_before.shadow_res)) {
+            s_save_due = true;
+        }
+        if (!s_save_err.empty()) {
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.40f, 1.0f), "%s%s",
+                               tr("无法保存世界设置：", "Could not save the World settings: "), s_save_err.c_str());
+            ImGui::PopTextWrapPos();
+            if (ImGui::Button(tr("重试保存", "Retry save"))) s_save_due = true;
+        }
+        if (s_save_due && !ImGui::IsAnyItemActive()) {
+            s_save_due = false;
+            std::string err;
+            if (set_world_tuning(now, &err)) {
+                s_save_err.clear();
+            } else {
+                s_save_err = err.empty() ? "unknown error" : err;
+                NXLOG_W(kTag, "World settings not saved: %s", s_save_err.c_str());
+            }
+        }
     }
     ImGui::End();
 
@@ -2729,6 +2768,13 @@ bool pbr_diag_pack_tick(bool capture_busy, std::string* out_shot_path, std::stri
         return true;
     }
     return false;
+}
+
+void pbr_overlay_set_lang_zh(bool zh) {
+    static std::atomic<int> s_menu_zh{-1};   // only a change of the menu language resets the top bar choice
+    if (s_menu_zh.exchange(zh ? 1 : 0, std::memory_order_relaxed) != (zh ? 1 : 0)) {
+        g_lang_zh.store(zh, std::memory_order_relaxed);
+    }
 }
 
 }  // namespace nxrt::extras
