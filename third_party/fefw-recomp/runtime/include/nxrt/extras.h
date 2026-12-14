@@ -194,11 +194,15 @@ struct WorldOverrideLive {
     bool shadow_dist_enable = false;
     float shadow_dist_scale = 1.5f;   // always equal to csm_dist_scale (see WorldTuning)
 
-    // Cascaded shadow maps & SunShadowMask bilateral filter (11)
+    // Cascaded shadow maps, PCSS contact-hardening & SunShadowMask filter (15)
     bool csm_enable = false;
     bool csm_d32_depth = false;
     bool shadow_soft_filter = false;
     float shadow_soft_radius = 1.75f;
+    bool shadow_pcss_enable = false;
+    float shadow_pcss_light_size = 1.15f; // 0.2..3.0: angular sun size (contact stays sharp, far penumbra softens)
+    float shadow_csm_blend = 0.15f;       // 0.0..0.35: smooth cascade 0->1 & 1->2 transition band
+    float shadow_far_fade = 0.18f;        // 0.0..0.40: smooth far-distance fade-out at Cascade 2 edge
     float csm_res_scale = 2.0f;
     float csm_dist_scale = 1.5f;
     float csm_depth_bias = 1.0f;

@@ -14,6 +14,9 @@ bool pbr_lighting_wanted();
 // Feed camera matrices from G-Buffer vertex UBO0 (same convention as temporal_note_gbuffer).
 void pbr_note_gbuffer_camera(const uint32_t* words, size_t n_words);
 
+// Feed frame-exact CSM 0..2 matrices and shadow tone (fp_c3[4..15], fp_c3[29].xy) from SunShadowMask draw UBO.
+bool pbr_note_shadow_mask_ubo(const float* fp_c3, size_t n_floats);
+
 // Telemetry helpers for replay diagnostics (live F1 status + work/pbr_diag.json).
 void pbr_note_diag_gbuf_seen();
 void pbr_note_diag_gbuf_meta(uint32_t draws, uint32_t draws_after, uint32_t col_id, uint32_t etc_id, uint32_t nom_id, uint32_t dep_id, const char* trigger);
@@ -32,9 +35,14 @@ bool pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
                          VkExtent2D extent, int depth_mode,
                          VkImage vel = VK_NULL_HANDLE, VkFormat vel_fmt = VK_FORMAT_UNDEFINED);
 
+bool pbr_shadow_pcss_wanted();
+
 bool pbr_capture_shadow_mask(void* gfx_device, VkCommandBuffer cb,
                              VkImage src_image, VkFormat src_format,
-                             VkExtent2D extent);
+                             VkExtent2D extent,
+                             const VkImageView csm_views[3] = nullptr,
+                             const VkImageLayout csm_layouts[3] = nullptr,
+                             const VkExtent2D csm_extents[3] = nullptr);
 
 void pbr_copy_shadow_mask_back(void* gfx_device, VkCommandBuffer cb,
                                 VkImage dst_image, VkFormat dst_format,

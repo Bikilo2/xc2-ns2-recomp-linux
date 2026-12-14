@@ -113,6 +113,9 @@ WorldOverrideLive clamped_world(WorldOverrideLive s) {
     s.grass_dist_scale = clamp_grass_scale(s.grass_dist_scale);
     s.world_lod_scale = std::clamp(s.world_lod_scale, 1.0f, 4.0f);
     s.shadow_soft_radius = std::clamp(s.shadow_soft_radius, 0.5f, 4.0f);
+    s.shadow_pcss_light_size = std::clamp(s.shadow_pcss_light_size, 0.2f, 3.0f);
+    s.shadow_csm_blend = std::clamp(s.shadow_csm_blend, 0.0f, 0.35f);
+    s.shadow_far_fade = std::clamp(s.shadow_far_fade, 0.0f, 0.40f);
     s.csm_res_scale = clamp_shadow_res(s.csm_res_scale);
     s.csm_dist_scale = clamp_shadow_dist(s.csm_dist_scale);
     s.shadow_dist_scale = s.csm_dist_scale;   // one shadow distance, as in F1
@@ -1463,6 +1466,12 @@ void draw_tab_world(WorldOverrideLive& world, bool& world_chg,
         if (world.shadow_soft_filter) {
             if (ue_slider("shw_soft_rad", tr("软阴影滤波半径", "Soft Filter Radius"), &world.shadow_soft_radius, 0.5f, 4.0f, 1.75f, "%.2f px")) world_chg = true;
         }
+        if (ue_toggle("shw_pcss_on", tr("PCSS 接触硬化软阴影 + CSM 平滑过渡", "PCSS Contact-Hardening + CSM Smooth Blend"), &world.shadow_pcss_enable)) world_chg = true;
+        if (world.shadow_pcss_enable) {
+            if (ue_slider("shw_pcss_sz", tr("PCSS 光源柔度 (接触锐利/远影柔和)", "PCSS Light Size (Contact-Hardening)"), &world.shadow_pcss_light_size, 0.2f, 3.0f, 1.15f, "%.2f")) world_chg = true;
+            if (ue_slider("shw_csm_bld", tr("CSM 级联平滑过渡带", "CSM Cascade Blend Band"), &world.shadow_csm_blend, 0.0f, 0.35f, 0.15f, "%.2f")) world_chg = true;
+            if (ue_slider("shw_far_fad", tr("远景阴影平滑淡出", "Far Shadow Smooth Fade"), &world.shadow_far_fade, 0.0f, 0.40f, 0.18f, "%.2f")) world_chg = true;
+        }
         if (ue_slider("csm_char", tr("角色阴影聚焦距离", "Character Shadow Focus Dist"), &world.csm_char_dist, 10.0f, 100.0f, 25.0f, "%.0f m")) world_chg = true;
         if (ue_toggle("csm_true_sun", tr("真实太阳阴影角度 (早晚长影)", "True Sun Shadow Angle (Long Dawn/Dusk)"), &world.csm_true_sun_angle)) world_chg = true;
         if (world.csm_true_sun_angle) {
@@ -2758,6 +2767,10 @@ void write_diag_pack_meta(const std::filesystem::path& dir, const char* ts_str,
         "    \"csm_d32_depth\": %s,\n"
         "    \"shadow_soft_filter\": %s,\n"
         "    \"shadow_soft_radius\": %.2f,\n"
+        "    \"shadow_pcss_enable\": %s,\n"
+        "    \"shadow_pcss_light_size\": %.2f,\n"
+        "    \"shadow_csm_blend\": %.2f,\n"
+        "    \"shadow_far_fade\": %.2f,\n"
         "    \"csm_res_scale\": %.2f,\n"
         "    \"csm_char_dist\": %.1f,\n"
         "    \"csm_true_sun_angle\": %s,\n"
@@ -2815,6 +2828,8 @@ void write_diag_pack_meta(const std::filesystem::path& dir, const char* ts_str,
         wcfg.lod_enable ? "true" : "false", wcfg.grass_dist_scale, wcfg.world_lod_scale,
         wcfg.csm_enable ? "true" : "false", wcfg.csm_d32_depth ? "true" : "false",
         wcfg.shadow_soft_filter ? "true" : "false", wcfg.shadow_soft_radius,
+        wcfg.shadow_pcss_enable ? "true" : "false", wcfg.shadow_pcss_light_size,
+        wcfg.shadow_csm_blend, wcfg.shadow_far_fade,
         wcfg.csm_res_scale, wcfg.csm_char_dist,
         wcfg.csm_true_sun_angle ? "true" : "false", wcfg.csm_min_sun_pitch,
         wcfg.sun_smooth_time,

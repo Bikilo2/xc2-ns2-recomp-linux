@@ -4970,24 +4970,14 @@ void pbr_capture_shadow_mask_now(const char* trigger) {
     const VkExtent3D se = tex_image_extent(sm, 0);
     if (se.width < 16 || se.height < 16) return;
     end_pass();
-    tex_ensure_current(sm, *F);
-    tex_transition(sm, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    const bool filtered = extras::pbr_capture_shadow_mask(&device(), F->cb,
-                                                        tex_image(sm), tex_vk_format(sm),
-                                                        VkExtent2D{se.width, se.height});
-    bool wrote_back = false;
-    if (filtered && tex_copy_dest_ok(sm)) {
-        tex_transition(sm, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        extras::pbr_copy_shadow_mask_back(&device(), F->cb,
-                                          tex_image(sm), tex_vk_format(sm),
-                                          VkExtent2D{se.width, se.height});
-        wrote_back = true;
-    }
-    if (g_pbr_csm_count >= 3 && extras::pbr_csm_capture_wanted()) {
+    VkImageView csm_views[3] = {};
+    VkImageLayout csm_layouts[3] = {};
+    VkExtent2D csm_extents[3] = {};
+    bool csm_ready = false;
+    const bool want_csm_copy = extras::pbr_csm_capture_wanted();
+    const bool want_csm_pcss = extras::pbr_shadow_pcss_wanted();
+    if (g_pbr_csm_count >= 3 && (want_csm_copy || want_csm_pcss)) {
         // Pick 3 cascade textures (when 4 are bound, indices 0..2 initially; verified by binding dump + Debug View 17)
-        VkImageView views[3] = {};
-        VkImageLayout layouts[3] = {};
-        VkExtent2D extents[3] = {};
         bool ok = true;
         for (uint32_t i = 0; i < 3; ++i) {
             Texture* t = g_pbr_csm_tex[i].get();
@@ -5000,13 +4990,30 @@ void pbr_capture_shadow_mask_now(const char* trigger) {
             VkImageView v = tex_sampled_view(t, dr);
             if (!v) { ok = false; break; }
             const VkExtent3D ext = tex_image_extent(t, 0);
-            views[i] = v;
-            layouts[i] = sl;
-            extents[i] = {ext.width, ext.height};
+            csm_views[i] = v;
+            csm_layouts[i] = sl;
+            csm_extents[i] = {ext.width, ext.height};
         }
-        if (ok) {
-            extras::pbr_capture_csm_cascades(&device(), F->cb, views, layouts, extents, 3);
-        }
+        csm_ready = ok;
+    }
+    tex_ensure_current(sm, *F);
+    tex_transition(sm, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    const bool filtered = extras::pbr_capture_shadow_mask(&device(), F->cb,
+                                                        tex_image(sm), tex_vk_format(sm),
+                                                        VkExtent2D{se.width, se.height},
+                                                        csm_ready ? csm_views : nullptr,
+                                                        csm_ready ? csm_layouts : nullptr,
+                                                        csm_ready ? csm_extents : nullptr);
+    bool wrote_back = false;
+    if (filtered && tex_copy_dest_ok(sm)) {
+        tex_transition(sm, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        extras::pbr_copy_shadow_mask_back(&device(), F->cb,
+                                          tex_image(sm), tex_vk_format(sm),
+                                          VkExtent2D{se.width, se.height});
+        wrote_back = true;
+    }
+    if (csm_ready && want_csm_copy) {
+        extras::pbr_capture_csm_cascades(&device(), F->cb, csm_views, csm_layouts, csm_extents, 3);
     }
     g_dirty = kAllDirty;
     g_pbr_shadow_mask_captured = true;
@@ -5525,6 +5532,16 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                         }
                         g_pbr_shadow_mask = S.color_tex[0];
                         g_pbr_shadow_mask_seen = true;
+                        for (uint32_t slot = 0; slot < 8; ++slot) {
+                            const GState::Bind& su = S.ubo[kFragment][slot];
+                            if (su.addr && su.size >= 480) {
+                                if (const void* hp = host_ptr(su.addr)) {
+                                    if (extras::pbr_note_shadow_mask_ubo(reinterpret_cast<const float*>(hp), su.size / 4)) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

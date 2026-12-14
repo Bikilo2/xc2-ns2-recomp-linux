@@ -322,7 +322,7 @@ void publish_world_fast(const WorldOverrideLive& w) {
     if (w.csm_d32_depth) f |= kWorldFlagCsmD32;
     if (w.cloud_shadow_override) f |= kWorldFlagCloud;
     if (w.shadow_dist_enable) f |= kWorldFlagShadowDist;
-    if (f != 0 || w.shadow_soft_filter || w.csm_true_sun_angle) f |= kWorldFlagAny;
+    if (f != 0 || w.shadow_soft_filter || w.shadow_pcss_enable || w.csm_true_sun_angle) f |= kWorldFlagAny;
     g_world_flags_fast.store(f, std::memory_order_relaxed);
 }
 
@@ -365,6 +365,7 @@ void apply_world_master(WorldOverrideLive& w, bool on) {
     w.csm_enable = on;
     w.csm_d32_depth = on;
     w.shadow_soft_filter = on;
+    w.shadow_pcss_enable = on;
     w.csm_true_sun_angle = on;
     w.cloud_shadow_override = on;
 }
@@ -569,6 +570,7 @@ void set_world_override_live(const WorldOverrideLive& s, const WorldOverrideLive
         if (s.csm_enable == before->csm_enable) next.csm_enable = g_world_override_live.csm_enable;
         if (s.csm_d32_depth == before->csm_d32_depth) next.csm_d32_depth = g_world_override_live.csm_d32_depth;
         if (s.shadow_soft_filter == before->shadow_soft_filter) next.shadow_soft_filter = g_world_override_live.shadow_soft_filter;
+        if (s.shadow_pcss_enable == before->shadow_pcss_enable) next.shadow_pcss_enable = g_world_override_live.shadow_pcss_enable;
         if (s.csm_true_sun_angle == before->csm_true_sun_angle) next.csm_true_sun_angle = g_world_override_live.csm_true_sun_angle;
         if (s.cloud_shadow_override == before->cloud_shadow_override) next.cloud_shadow_override = g_world_override_live.cloud_shadow_override;
     }

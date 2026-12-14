@@ -191,11 +191,22 @@ struct TemporalPush {
 };
 static_assert(sizeof(TemporalPush) == 112);
 
-struct ShadowFilterPush {
+struct ShadowFilterUbo {
     float dims[4];
-    float params[4];
+    float proj_xy[4];
+    float csm_m0[16];
+    float csm_m1[16];
+    float csm_m2[16];
+    float csm_dist[4];
+    float csm_bias[4];
+    float csm_zdepth[4];
+    float csm_uv_scale[4];
+    float csm_texel[4];
+    float filter_params[4];
+    float pcss_params[4];
+    float shadow_tone[4];
 };
-static_assert(sizeof(ShadowFilterPush) == 32);
+static_assert(sizeof(ShadowFilterUbo) == 352);
 
 struct CsmCopyPush {
     float dims[4];
@@ -426,6 +437,17 @@ struct State {
     PipeObj p_bloom_up[OutEntry::kBloomMips - 1];
     PipeObj p_bloom_apply;
     gfx::Buffer comp_ubos[PipeObj::kRing] = {};
+    gfx::Buffer shadow_ubos[PipeObj::kRing] = {};
+
+    // Render-thread frame-exact CSM 0..2 matrices & shadow tone read directly from SunShadowMask draw UBO3 (fp_c3).
+    struct RtCsmFrame {
+        bool valid = false;
+        bool has_tone = false;
+        uint64_t capture_gen = 0;
+        float mat[3][16] = {};
+        float tone_contrast = 1.0f;
+        float tone_floor = 0.0f;
+    } rt_csm;
 
     // Read-only G-Buffer pixel probe (lazily allocated only when clicked; zero overhead when unused).
     gfx::Buffer probe_buf;
@@ -842,7 +864,7 @@ bool ensure_init(gfx::Device* dev) {
     const VkDescriptorPoolSize ps[] = {
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2560},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 896},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 128},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 192},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96},
     };
     VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -859,7 +881,7 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 4, 1, 1, sizeof(ContactShadowsPush), kPbrContactShadowsCs, sizeof(kPbrContactShadowsCs), s.p_cs) ||
         !make_pipe_obj(*dev, s.pool, 4, 1, 1, sizeof(SsrPush), kPbrSsrCs, sizeof(kPbrSsrCs), s.p_ssr) ||
         !make_pipe_obj(*dev, s.pool, 7, 2, 0, sizeof(TemporalPush), kPbrTemporalDenoiseCs, sizeof(kPbrTemporalDenoiseCs), s.p_temp) ||
-        !make_pipe_obj(*dev, s.pool, 3, 1, 0, sizeof(ShadowFilterPush), kPbrShadowFilterCs, sizeof(kPbrShadowFilterCs), s.p_shadow_filter) ||
+        !make_pipe_obj(*dev, s.pool, 7, 1, 1, 0, kPbrShadowFilterCs, sizeof(kPbrShadowFilterCs), s.p_shadow_filter) ||
         !make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(CsmCopyPush), kPbrCsmCopyCs, sizeof(kPbrCsmCopyCs), s.p_csm_copy) ||
         !make_pipe_obj(*dev, s.pool, 5, 1, 1, sizeof(FroxelPush), kPbrFroxelInjectCs, sizeof(kPbrFroxelInjectCs), s.p_froxel_inject) ||
         !make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(FroxelIntPush), kPbrFroxelIntegrateCs, sizeof(kPbrFroxelIntegrateCs), s.p_froxel_integrate) ||
@@ -886,8 +908,9 @@ bool ensure_init(gfx::Device* dev) {
     }
 
     for (uint32_t i = 0; i < PipeObj::kRing; ++i) {
-        if (dev->create_buffer(sizeof(CompUbo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, gfx::MemoryUse::Upload, &s.comp_ubos[i], "pbr_comp_ubo") != VK_SUCCESS) {
-            NXLOG_E(kTag, "failed to create composite UBO");
+        if (dev->create_buffer(sizeof(CompUbo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, gfx::MemoryUse::Upload, &s.comp_ubos[i], "pbr_comp_ubo") != VK_SUCCESS ||
+            dev->create_buffer(sizeof(ShadowFilterUbo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, gfx::MemoryUse::Upload, &s.shadow_ubos[i], "pbr_shadow_ubo") != VK_SUCCESS) {
+            NXLOG_E(kTag, "failed to create PBR UBO");
             pbr_shutdown();
             return false;
         }
@@ -1371,9 +1394,52 @@ bool pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
     return true;
 }
 
+bool pbr_note_shadow_mask_ubo(const float* fp_c3, size_t n_floats) {
+    if (!fp_c3 || n_floats < 120) return false;  // need at least vec4[0..29] (120 floats = 480 B)
+    // SunShadowMask fp_c3 layout (verified in 292faa92cb07ee59.frag / a299a459f92d0361.frag):
+    //   vec4[4..7]   = CSM cascade 0 matrix (view-space -> UVZ)
+    //   vec4[8..11]  = CSM cascade 1 matrix
+    //   vec4[12..15] = CSM cascade 2 matrix
+    //   vec4[29].xy  = shadow contrast (x) and shadow floor (y), lit ceiling = x + y
+    float uv_scale[3] = {};
+    for (int k = 0; k < 3; ++k) {
+        const float* m = fp_c3 + (4 + k * 4) * 4;
+        for (int i = 0; i < 16; ++i) {
+            if (!std::isfinite(m[i])) return false;
+        }
+        if (std::fabs(m[3]) > 1e-3f || std::fabs(m[7]) > 1e-3f || std::fabs(m[11]) > 1e-3f) return false;
+        const float lu = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
+        const float lv = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
+        uv_scale[k] = 0.5f * (lu + lv);
+        if (uv_scale[k] < 1e-5f || uv_scale[k] > 5.0f) return false;
+    }
+    if (!(uv_scale[0] > uv_scale[1] * 1.05f && uv_scale[1] > uv_scale[2] * 1.05f)) return false;
+
+    State& s = st();
+    for (int k = 0; k < 3; ++k) {
+        std::memcpy(s.rt_csm.mat[k], fp_c3 + (4 + k * 4) * 4, sizeof(s.rt_csm.mat[k]));
+    }
+    const float tx = fp_c3[29 * 4 + 0];
+    const float ty = fp_c3[29 * 4 + 1];
+    s.rt_csm.has_tone = std::isfinite(tx) && std::isfinite(ty) && tx >= -0.05f && tx <= 1.25f &&
+                        ty >= -0.05f && ty <= 1.25f && (tx + ty) >= 0.05f && (tx + ty) <= 1.25f;
+    s.rt_csm.tone_contrast = s.rt_csm.has_tone ? std::clamp(tx, 0.0f, 1.0f) : 1.0f;
+    s.rt_csm.tone_floor = s.rt_csm.has_tone ? std::clamp(ty, 0.0f, 1.0f) : 0.0f;
+    s.rt_csm.valid = true;
+    return true;
+}
+
+bool pbr_shadow_pcss_wanted() {
+    const WorldOverrideLive wcfg = world_override_live();
+    return wcfg.shadow_pcss_enable;
+}
+
 bool pbr_capture_shadow_mask(void* gfx_device, VkCommandBuffer cb,
                              VkImage src_image, VkFormat src_format,
-                             VkExtent2D extent) {
+                             VkExtent2D extent,
+                             const VkImageView csm_views[3],
+                             const VkImageLayout csm_layouts[3],
+                             const VkExtent2D csm_extents[3]) {
     auto* dev = static_cast<gfx::Device*>(gfx_device);
     State& s = st();
     TargetEntry* e = s.last_captured;
@@ -1405,8 +1471,9 @@ bool pbr_capture_shadow_mask(void* gfx_device, VkCommandBuffer cb,
     };
 
     const WorldOverrideLive wcfg = world_override_live();
-    const bool do_filter = wcfg.shadow_soft_filter && wcfg.shadow_soft_radius > 0.05f &&
-                           s.p_shadow_filter.pipe != VK_NULL_HANDLE;
+    const bool do_bilat = wcfg.shadow_soft_filter && wcfg.shadow_soft_radius > 0.05f;
+    const bool do_pcss  = wcfg.shadow_pcss_enable;
+    const bool do_filter = (do_bilat || do_pcss) && s.p_shadow_filter.pipe != VK_NULL_HANDLE;
     if (!do_filter) {
         copy_or_blit_in(e->shadow_mask);
         transition_tex(cb, e->shadow_mask, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -1425,28 +1492,95 @@ bool pbr_capture_shadow_mask(void* gfx_device, VkCommandBuffer cb,
                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
+    const bool have_csm_views = csm_views && csm_layouts && csm_extents &&
+                                csm_views[0] && csm_views[1] && csm_views[2] &&
+                                csm_extents[0].width >= 16 && csm_extents[1].width >= 16 && csm_extents[2].width >= 16;
+    const PbrCsmSnapshot csms = pbr_csm_snapshot();
+    int cam_src = 0;
+    const CameraInfo cam = active_camera(&cam_src);
+    const PbrLightSnapshot ls = pbr_light_snapshot();
+
     const uint32_t slot = s.p_shadow_filter.next;
     s.p_shadow_filter.next = (s.p_shadow_filter.next + 1) % PipeObj::kRing;
+
+    ShadowFilterUbo sf_ubo = {};
+    sf_ubo.dims[0] = static_cast<float>(e->w);
+    sf_ubo.dims[1] = static_cast<float>(e->h);
+    sf_ubo.dims[2] = 1.0f / static_cast<float>(e->w);
+    sf_ubo.dims[3] = 1.0f / static_cast<float>(e->h);
+    const float aspect = static_cast<float>(e->w) / static_cast<float>(std::max(1u, e->h));
+    sf_ubo.proj_xy[0] = cam.valid ? static_cast<float>(std::fabs(cam.p32) / cam.p00) : (aspect * 0.57735f);
+    sf_ubo.proj_xy[1] = cam.valid ? static_cast<float>(std::fabs(cam.p32) / cam.p11) : 0.57735f;
+    sf_ubo.proj_xy[2] = static_cast<float>(cam.jit_x);
+    sf_ubo.proj_xy[3] = static_cast<float>(cam.jit_y);
+
+    const bool use_rt_csm = s.rt_csm.valid;
+    s.rt_csm.valid = false;
+    const bool csm_ready = have_csm_views && (use_rt_csm || csms.valid) && cam.valid;
+    for (int i = 0; i < 16; ++i) {
+        sf_ubo.csm_m0[i] = use_rt_csm ? s.rt_csm.mat[0][i] : csms.mat[0][i];
+        sf_ubo.csm_m1[i] = use_rt_csm ? s.rt_csm.mat[1][i] : csms.mat[1][i];
+        sf_ubo.csm_m2[i] = use_rt_csm ? s.rt_csm.mat[2][i] : csms.mat[2][i];
+    }
+    sf_ubo.csm_dist[0] = csms.dist[0];
+    sf_ubo.csm_dist[1] = csms.dist[1];
+    sf_ubo.csm_dist[2] = csms.dist[2];
+    sf_ubo.csm_dist[3] = csm_ready ? 1.0f : 0.0f;
+    sf_ubo.csm_bias[0] = csms.bias[0];
+    sf_ubo.csm_bias[1] = csms.bias[1];
+    sf_ubo.csm_bias[2] = csms.bias[2];
+    sf_ubo.csm_bias[3] = std::clamp(wcfg.csm_normal_bias, 0.25f, 4.0f);
+    for (int k = 0; k < 3; ++k) {
+        const float* m = use_rt_csm ? s.rt_csm.mat[k] : csms.mat[k];
+        const float lu = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
+        const float lv = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
+        const float lz = std::sqrt(m[2] * m[2] + m[6] * m[6] + m[10] * m[10]);
+        sf_ubo.csm_uv_scale[k] = 0.5f * (lu + lv);
+        sf_ubo.csm_zdepth[k] = (csms.zdepth[k] > 1.0f) ? csms.zdepth[k] : (lz > 1e-7f ? (1.0f / lz) : 1500.0f);
+        sf_ubo.csm_texel[k] = have_csm_views ? (1.0f / static_cast<float>(csm_extents[k].width)) : (1.0f / 2048.0f);
+    }
+    sf_ubo.csm_zdepth[3] = ls.valid ? std::clamp(ls.sun_weight, 0.0f, 1.0f) : 0.0f;
+    sf_ubo.csm_uv_scale[3] = std::clamp(wcfg.csm_char_dist, 10.0f, 100.0f);
+    sf_ubo.csm_texel[3] = 0.0f;
+
+    sf_ubo.filter_params[0] = do_bilat ? std::clamp(wcfg.shadow_soft_radius, 0.5f, 4.0f) : 0.0f;
+    sf_ubo.filter_params[1] = 0.015f;
+    sf_ubo.filter_params[2] = 8.0f;
+    sf_ubo.filter_params[3] = 1.0f;
+    sf_ubo.pcss_params[0] = (do_pcss && csm_ready) ? 1.0f : 0.0f;
+    sf_ubo.pcss_params[1] = std::clamp(wcfg.shadow_pcss_light_size, 0.2f, 3.0f);
+    sf_ubo.pcss_params[2] = std::clamp(wcfg.shadow_csm_blend, 0.0f, 0.35f);
+    sf_ubo.pcss_params[3] = std::clamp(wcfg.shadow_far_fade, 0.0f, 0.40f);
+    sf_ubo.shadow_tone[0] = (use_rt_csm && s.rt_csm.has_tone) ? s.rt_csm.tone_contrast : 1.0f;
+    sf_ubo.shadow_tone[1] = (use_rt_csm && s.rt_csm.has_tone) ? s.rt_csm.tone_floor : 0.0f;
+    sf_ubo.shadow_tone[2] = (use_rt_csm && s.rt_csm.has_tone) ? std::clamp(s.rt_csm.tone_contrast + s.rt_csm.tone_floor, 0.05f, 1.0f) : 1.0f;
+    sf_ubo.shadow_tone[3] = (use_rt_csm && s.rt_csm.has_tone) ? 1.0f : 0.0f;
+
+    if (s.shadow_ubos[slot].mapped) {
+        std::memcpy(s.shadow_ubos[slot].mapped, &sf_ubo, sizeof sf_ubo);
+        dev->flush_buffer(s.shadow_ubos[slot]);
+    }
+
+    VkImageView v0 = have_csm_views ? csm_views[0] : e->lin_depth.img.view;
+    VkImageView v1 = have_csm_views ? csm_views[1] : e->lin_depth.img.view;
+    VkImageView v2 = have_csm_views ? csm_views[2] : e->lin_depth.img.view;
+    VkImageLayout l0 = have_csm_views ? csm_layouts[0] : e->lin_depth.layout;
+    VkImageLayout l1 = have_csm_views ? csm_layouts[1] : e->lin_depth.layout;
+    VkImageLayout l2 = have_csm_views ? csm_layouts[2] : e->lin_depth.layout;
+
     VkDescriptorSet sf_set = s.p_shadow_filter.sets[slot];
     write_desc_compute(dev->device(), sf_set, {
-        {s.linear, {e->shadow_mask_raw.img.view, e->shadow_mask_raw.layout}},
+        {s.linear,  {e->shadow_mask_raw.img.view, e->shadow_mask_raw.layout}},
         {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
         {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
-    }, {e->shadow_mask.img.view});
-
-    ShadowFilterPush pc = {};
-    pc.dims[0] = static_cast<float>(e->w);
-    pc.dims[1] = static_cast<float>(e->h);
-    pc.dims[2] = 1.0f / static_cast<float>(e->w);
-    pc.dims[3] = 1.0f / static_cast<float>(e->h);
-    pc.params[0] = std::clamp(wcfg.shadow_soft_radius, 0.5f, 4.0f);
-    pc.params[1] = 0.015f;
-    pc.params[2] = 8.0f;
-    pc.params[3] = 1.0f;
+        {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
+        {s.nearest, {v0, l0}},
+        {s.nearest, {v1, l1}},
+        {s.nearest, {v2, l2}},
+    }, {e->shadow_mask.img.view}, s.shadow_ubos[slot].buffer, sizeof sf_ubo);
 
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_shadow_filter.pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_shadow_filter.pl, 0, 1, &sf_set, 0, nullptr);
-    vkCmdPushConstants(cb, s.p_shadow_filter.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     vkCmdDispatch(cb, (e->w + 7) / 8, (e->h + 7) / 8, 1);
 
     transition_tex(cb, e->shadow_mask, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -1454,6 +1588,18 @@ bool pbr_capture_shadow_mask(void* gfx_device, VkCommandBuffer cb,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
     e->shadow_mask_valid = true;
+
+    static bool s_logged_pcss = false;
+    if (!s_logged_pcss && do_pcss && csm_ready) {
+        s_logged_pcss = true;
+        NXLOG_I(kTag, "PCSS active on native CSM0..2 (%ux%u, %ux%u, %ux%u) src=%s tone=(%.2f,%.2f,h=%d) light_size=%.2f csm_blend=%.2f far_fade=%.2f sun_w=%.2f",
+                csm_extents[0].width, csm_extents[0].height,
+                csm_extents[1].width, csm_extents[1].height,
+                csm_extents[2].width, csm_extents[2].height,
+                use_rt_csm ? "rt_ubo" : "async_snap",
+                sf_ubo.shadow_tone[0], sf_ubo.shadow_tone[1], (sf_ubo.shadow_tone[3] > 0.5f) ? 1 : 0,
+                sf_ubo.pcss_params[1], sf_ubo.pcss_params[2], sf_ubo.pcss_params[3], sf_ubo.csm_zdepth[3]);
+    }
     return true;
 }
 
@@ -2923,6 +3069,9 @@ void pbr_shutdown() {
     for (auto& p : s.p_bloom_up) destroy_pipe_obj(d, p);
     destroy_pipe_obj(d, s.p_bloom_apply);
     for (auto& b : s.comp_ubos) {
+        if (b) { s.dev->destroy_buffer(b); b = gfx::Buffer{}; }
+    }
+    for (auto& b : s.shadow_ubos) {
         if (b) { s.dev->destroy_buffer(b); b = gfx::Buffer{}; }
     }
     if (s.probe_buf) {
