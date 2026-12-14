@@ -762,8 +762,16 @@ F1Rows& f1_rows() {
 
 }  // namespace
 
-const nxrt::play::GameChoice* f1_choices(unsigned* count) {
-    const F1Rows& r = f1_rows();
+const nxrt::play::GameChoice* f1_choices(unsigned* count,
+                                         const nxrt::play::GameChoice* extra,
+                                         unsigned extra_count) {
+    F1Rows& r = f1_rows();
+    static bool s_extra_appended = false;
+    if (!s_extra_appended && extra && extra_count > 0) {
+        s_extra_appended = true;
+        r.rows.reserve(r.rows.size() + extra_count);
+        for (unsigned i = 0; i < extra_count; ++i) r.rows.push_back(extra[i]);
+    }
     if (count) *count = static_cast<unsigned>(r.rows.size());
     return r.rows.data();
 }

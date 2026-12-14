@@ -122,6 +122,13 @@ void test_grass_scaling_and_heap_guard() {
     EXPECT_NEAR(compute_grass_ring_inner(180.0f, 3.0f), 90.0f, 1e-4f);
     EXPECT_NEAR(compute_grass_ring_inner(100.0f, 3.0f), 75.0f, 1e-4f);
     EXPECT_NEAR(compute_grass_ring_inner(300.0f, 6.0f), 150.0f, 1e-4f);
+
+    EXPECT_NEAR(combined_grass_dist_scale(false, 2.5f, false, 3.0f), 1.0f, 1e-6f);
+    EXPECT_NEAR(combined_grass_dist_scale(true, 0.7f, false, 3.0f), 0.7f, 1e-6f);
+    EXPECT_NEAR(combined_grass_dist_scale(false, 1.6f, true, 2.5f), 2.5f, 1e-6f);
+    EXPECT_NEAR(combined_grass_dist_scale(true, 1.6f, true, 2.5f), 2.5f, 1e-6f);
+    EXPECT_NEAR(combined_grass_dist_scale(true, 3.2f, true, 2.0f), 3.2f, 1e-6f);
+    EXPECT_NEAR(combined_grass_dist_scale(false, 1.6f, true, std::numeric_limits<float>::quiet_NaN()), 2.0f, 1e-6f);
 }
 
 void test_npc_classification_and_pool_guard() {

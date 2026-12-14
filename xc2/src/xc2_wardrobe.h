@@ -14,7 +14,9 @@ namespace xc2::wardrobe {
 // party models after a change. Call after xc2::party::arm_301 (both wrap GameApplet::update).
 void arm_301(uint64_t main_base);
 
-// The per-character rows for F1 > Gameplay, shown under the [xc2] wardrobe toggle.
-const nxrt::play::GameChoice* f1_choices(unsigned* count);
+// The per-character rows for F1 > Gameplay, shown under the [xc2] wardrobe toggle, plus optional extra GameChoice rows.
+const nxrt::play::GameChoice* f1_choices(unsigned* count,
+                                         const nxrt::play::GameChoice* extra = nullptr,
+                                         unsigned extra_count = 0);
 
 }  // namespace xc2::wardrobe

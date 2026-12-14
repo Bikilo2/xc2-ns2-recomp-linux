@@ -113,13 +113,16 @@ entryhook 7100892790   # DrMdoCtlSeamMpf::checkRead (scale SEAM_MPFMAP_READ_CHEC
 inline 710082a928      # DrMdoCtlSeamAll::reqReadMpf after w25=+40.0f/w26=-40.0f (scale MPF chunk stream-in distance)
 inline 7100832528      # DrMdoCtlMpfAutoMgr::init before alloc(0x2e5a20) (add 12 MB extra grass instance pool)
 inline 7100832578      # DrMdoCtlMpfAutoMgr::init after w10=0x2c0000 (redirect [mgr+232] to +0x2e5a20, size=12 MB)
-inline 71007fdc70      # DrMdoCtlMpf::uploadFadeUbo after ldp s0,s1,[x23,#0x18] (scale GPU grass fade_start/fade_end)
 inline 7100801e18      # DrMdoCtlMpfAuto::updateGrid fine (mode 3) after the radius pick (grass blades: 50.0f hard-coded)
 inline 7100892408      # DrMdoCtlSeamMpf::init before alloc (add 0x8300 bytes for 256-slot subtile pool)
 inline 710089263c      # DrMdoCtlSeamMpf::init before epilogue ldp (repoint node+0x98/0xa8/0xb0/0xb8 to 256-slot pool)
 inline 7100893d1c      # DrMdoCtlSeamMpf::reqSubTiles after fadd s3,s0,s0 (scale +-60m subtile active box)
 inline 7100893f10      # DrMdoCtlSeamMpf::reqSubTiles before cmp w19,#0; ccmp w20,#9 (raise subtile cap 10 -> 255)
 entryhook 71007fedc0   # DrMdoCtlMpfAuto::invalidatePosCache (evict count==0 placeholder chunks on subtile load)
+inline 71008029f8      # DrMdoCtlMpfAuto::updateGrid multi-ring dense grass KEEP radius (scale hardcoded 30.0f in s12)
+inline 7100802aa4      # DrMdoCtlMpfAuto::updateGrid multi-ring span base (set s0 = -s12 before fadd s9, s14, s0)
+inline 7100803014      # DrMdoCtlMpfAuto::updateGrid multi-ring dense grass GENERATE radius (set s0 = inner_r after fmov s0, #30.0)
+inline 710082e6fc      # ScnObjMap foliage/clutter fade distance (before fadd s2, s0, s0 -> scale s0 by m)
 
 # Cascaded Shadow Map (CSM) upgrade hooks (3.0.1)
 inline 7100846078      # DrPixlShadowCacheMan::update C0 resolution before cmp w9,w8

@@ -96,6 +96,16 @@ inline float effective_grass_mult(const Config& cfg, bool heap_expanded) {
     return m;
 }
 
+inline float combined_grass_dist_scale(bool world_lod_on, float world_grass_scale,
+                                       bool draw_distance_on, float draw_grass_mult) {
+    const float ws = clamp_float(world_grass_scale, 0.5f, 4.0f, 1.6f);
+    const float ds = clamp_float(draw_grass_mult, 1.0f, 3.5f, 2.0f);
+    if (world_lod_on && draw_distance_on) return (ws > ds) ? ws : ds;
+    if (world_lod_on) return ws;
+    if (draw_distance_on) return ds;
+    return 1.0f;
+}
+
 inline float scale_grass_layer_radius(float vr, float mult) {
     if (mult <= kMultEpsilon || !std::isfinite(vr) || vr <= 0.0f || vr >= 1e6f) return vr;
     float nv = vr * mult;
