@@ -604,3 +604,7 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 ## 2026-12-13 - M3 bright-light/torch highlight attenuation for face & Eye Jewel 2.1
 
 - `runtime/scripts/gen_pbr_shaders.py` and generated `runtime/src/gfx/extras/pbr_shaders.inc`: add smooth base-luminance highlight attenuation (`skin_hi_atten` over `[0.45..1.05]` -> `0.12` on Skin Bloom, 2-light fill, peach-fuzz, and terminator SSS; `eye_hi_atten` over `[0.35..0.95]` -> `0.18` and `dot_hi_atten` on Eye Jewel 2.1, plus restraining M3 `iris_caustic` gain `1.45 -> 1.15`) so close-range torches and bright noon sunlight no longer blow out character faces or wash out colored irises while preserving dark-scene clarity.
+
+## 2026-12-14 - Wardrobe/mod `.wismt` upgrade skip-reason diagnostics (#226)
+
+- `runtime/src/services/fs_romfs.cpp`: populate `reason` on all early-exit branches of `try_upgrade_ns1_wismt()` (including DRSM header rejection, `flags=0x...` when already Switch 2, prefix bounds, and stock donor checks) so wardrobe/mod logs distinguish genuine Switch 2 files (`raw(ns2 flags=0x...)`) from skipped/unparseable `.wismt` files (`kept(...)`) instead of printing bare `raw` or empty `()`.
