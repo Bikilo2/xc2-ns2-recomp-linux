@@ -20,6 +20,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "nxrt/config.h"
@@ -2089,23 +2090,161 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
                                 ost.dir[0] ? ost.dir : "work/tex_override");
         }
 
-        // T1.5 Single-Frame Scene Scanner & Hash Highlight
+        // T1.5 Single-Frame Scene Scanner & Instant Full-Group Magenta Highlight
         ImGui::Separator();
         {
+            struct HashDictCache {
+                bool attempted = false;
+                std::unordered_map<uint64_t, std::string> entries;
+                std::string loaded_path;
+
+                void load(const char* scan_json_path) {
+                    attempted = true;
+                    entries.clear();
+                    loaded_path.clear();
+                    std::vector<std::filesystem::path> cands;
+                    if (scan_json_path && scan_json_path[0]) {
+                        cands.push_back(std::filesystem::path(scan_json_path).parent_path() / "hash_dict.json");
+                    }
+                    const std::string save_dir = config_get_str("fs", "save_dir", "");
+                    if (!save_dir.empty()) {
+                        cands.push_back(std::filesystem::path(save_dir).parent_path() / "scene_scan" / "hash_dict.json");
+                    }
+                    cands.push_back(std::filesystem::path("work") / "scene_scan" / "hash_dict.json");
+                    std::filesystem::path found;
+                    std::error_code ec;
+                    for (const auto& c : cands) {
+                        if (std::filesystem::is_regular_file(c, ec)) { found = c; break; }
+                    }
+                    if (found.empty()) return;
+                    std::ifstream ifs(found, std::ios::binary);
+                    if (!ifs) return;
+                    std::string buf((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                    size_t pos = buf.find("\"hashes\"");
+                    if (pos == std::string::npos) pos = 0;
+                    const size_t n = buf.size();
+                    auto is_hex16 = [&](size_t q) {
+                        if (q + 17 >= n || buf[q + 17] != '"') return false;
+                        for (size_t i = 1; i <= 16; ++i) {
+                            const unsigned char c = static_cast<unsigned char>(buf[q + i]);
+                            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+                        }
+                        return true;
+                    };
+                    while (pos < n) {
+                        const size_t q = buf.find('"', pos);
+                        if (q == std::string::npos) break;
+                        if (is_hex16(q)) {
+                            size_t after = q + 18;
+                            while (after < n && (buf[after] == ' ' || buf[after] == '\t' || buf[after] == '\r' || buf[after] == '\n')) ++after;
+                            if (after < n && buf[after] == ':') {
+                                const size_t brace = buf.find('{', after);
+                                const size_t end_brace = (brace != std::string::npos) ? buf.find('}', brace) : std::string::npos;
+                                if (brace != std::string::npos && end_brace != std::string::npos) {
+                                    const size_t nk = buf.find("\"name\"", brace);
+                                    if (nk != std::string::npos && nk < end_brace) {
+                                        const size_t colon = buf.find(':', nk + 6);
+                                        const size_t vq1 = (colon != std::string::npos && colon < end_brace) ? buf.find('"', colon + 1) : std::string::npos;
+                                        const size_t vq2 = (vq1 != std::string::npos && vq1 + 1 < end_brace) ? buf.find('"', vq1 + 1) : std::string::npos;
+                                        if (vq2 != std::string::npos && vq2 > vq1 + 1) {
+                                            char hbuf[17];
+                                            std::memcpy(hbuf, buf.data() + q + 1, 16);
+                                            hbuf[16] = '\0';
+                                            const uint64_t hv = std::strtoull(hbuf, nullptr, 16);
+                                            if (hv != 0) {
+                                                entries.emplace(hv, buf.substr(vq1 + 1, vq2 - vq1 - 1));
+                                            }
+                                        }
+                                    }
+                                    pos = end_brace + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        pos = q + 1;
+                    }
+                    loaded_path = found.string();
+                }
+
+                static const char* category_tag(const std::string& raw, bool zh) {
+                    std::string u;
+                    u.reserve(raw.size());
+                    for (unsigned char c : raw) u.push_back(static_cast<char>(std::toupper(c)));
+                    auto has = [&](const char* tok) { return u.find(tok) != std::string::npos; };
+                    if (has("SMPAC")) return zh ? "[复合PBR] " : "[Packed PBR] ";
+                    if (has("BODY")) return zh ? "[巨神兽本体] " : "[Titan Body] ";
+                    if (has("LAWN") || has("GRASS") || has("GRDGR")) return zh ? "[草地] " : "[Grass] ";
+                    if (has("BARK") || has("TRUNK") || has("TREE")) return zh ? "[树干] " : "[Bark/Trunk] ";
+                    if (has("LEAF") || has("FLOWER") || has("PLNT")) return zh ? "[植被] " : "[Foliage] ";
+                    if (has("MOSS")) return zh ? "[苔藓] " : "[Moss] ";
+                    if (has("ROK") || has("ROCK") || has("CLF") || has("CLIFF") || has("CAVE")) return zh ? "[岩壁] " : "[Rock/Cliff] ";
+                    if (has("SOIL") || has("GRDSO") || has("MUD") || has("SAND")) return zh ? "[泥土] " : "[Soil/Mud] ";
+                    if (has("GRDVI") || has("VINE")) return zh ? "[藤蔓] " : "[Vine] ";
+                    if (has("WAT") || has("PUDDLE") || has("LAKE") || has("FALL") || has("RIVER")) return zh ? "[水面] " : "[Water] ";
+                    if (has("CLOUD") || has("SKY") || has("SUN") || has("MOON")) return zh ? "[天空/云海] " : "[Sky/Cloud] ";
+                    if (has("WALL") || has("ROOF") || has("FLOOR") || has("BRIDGE") || has("DECK") ||
+                        has("WOOD") || has("HOUSE") || has("WINDOW") || has("RUI") || has("BU0")) return zh ? "[建筑/遗迹] " : "[Building/Ruin] ";
+                    if (has("META") || has("IRON") || has("BRASS") || has("SHIP") || has("TANK") || has("FENCE")) return zh ? "[金属/船体] " : "[Metal/Ship] ";
+                    if (has("PC0") || has("BL0") || has("FACE") || has("HAIR") || has("EYE")) return zh ? "[角色/异刃] " : "[Char/Blade] ";
+                    if (has("OB0") || has("OJ")) return zh ? "[场景物件] " : "[Prop] ";
+                    if (has("BASE0")) return zh ? "[地形基底] " : "[Terrain Base] ";
+                    return "";
+                }
+
+                std::string format_name(uint64_t h, bool zh) const {
+                    auto it = entries.find(h);
+                    if (it == entries.end() || it->second.empty()) return {};
+                    const char* tag = category_tag(it->second, zh);
+                    return tag[0] ? (std::string(tag) + it->second) : it->second;
+                }
+
+                std::string group_primary_label(const SceneScanGroup& g, bool zh) const {
+                    std::string fallback;
+                    uint32_t best_dim = 0;
+                    std::string best;
+                    for (uint32_t i = 0; i < g.tex_count; ++i) {
+                        auto it = entries.find(g.tex[i].content_hash);
+                        if (it == entries.end() || it->second.empty()) continue;
+                        if (fallback.empty()) fallback = it->second;
+                        const bool is_pack = (it->second.find("smpac") != std::string::npos || it->second.find("SMPAC") != std::string::npos);
+                        const uint32_t dim = std::max(g.tex[i].width, g.tex[i].height);
+                        if (!is_pack && dim >= best_dim) {
+                            best_dim = dim;
+                            best = it->second;
+                        }
+                    }
+                    const std::string& pick = !best.empty() ? best : fallback;
+                    if (pick.empty()) return {};
+                    const char* tag = category_tag(pick, zh);
+                    return tag[0] ? (std::string(tag) + pick) : pick;
+                }
+            };
+            static HashDictCache s_hdict;
             static int s_scan_sel = 0;
+            static bool s_auto_hl_group = true;
             const SceneScanResult ss = pbr_scene_scan_result();
+            if (!s_hdict.attempted && (ss.valid || ss.json_path[0])) {
+                s_hdict.load(ss.json_path);
+            }
             if (ImGui::Button(tr("扫描当前场景 (T1.5)", "Scan Scene (T1.5)"))) {
                 pbr_scene_scan_request();
                 s_scan_sel = 0;
             }
-            const uint64_t hl_h = pbr_tex_highlight_hash();
-            if (hl_h != 0) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton(tr("重载字典", "Reload Dict"))) {
+                s_hdict.load(ss.json_path);
+            }
+            const TexHighlightState hl = pbr_tex_highlight_state();
+            if (hl.active) {
                 ImGui::SameLine();
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.15f, 0.65f, 0.90f));
-                if (ImGui::Button(tr("关闭荧光高亮", "Clear Highlight"))) {
-                    pbr_tex_highlight_set(0ull);
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.88f, 0.08f, 0.78f, 0.95f));
+                if (ImGui::Button(tr("关闭品红高亮", "Clear Magenta HL"))) {
+                    pbr_tex_highlight_clear();
                 }
                 ImGui::PopStyleColor();
+            }
+            if (!s_hdict.entries.empty()) {
+                ImGui::TextDisabled("%s: %zu %s", tr("离线资产字典", "Hash Dict"), s_hdict.entries.size(), tr("条", "entries"));
             }
             if (ss.pending) {
                 ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.35f, 1.0f), "%s", tr("正在抓拍单帧场景资产...", "Scanning single frame..."));
@@ -2117,32 +2256,59 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
                 if (ss.json_path[0]) {
                     ImGui::TextDisabled("JSON: %s", ss.json_path);
                 }
+                ImGui::Checkbox(tr("点击组时整组即时变品红", "Auto Magenta Highlight on Group Click"), &s_auto_hl_group);
+                auto hl_group_now = [](const SceneScanGroup& g) {
+                    uint64_t hs[PbrDeepPickDraw::kMaxTex] = {};
+                    uint32_t hn = 0;
+                    for (uint32_t i = 0; i < g.tex_count && i < PbrDeepPickDraw::kMaxTex; ++i) {
+                        if (g.tex[i].content_hash != 0) hs[hn++] = g.tex[i].content_hash;
+                    }
+                    pbr_tex_highlight_set_group(g.fs_hash, hs, hn);
+                };
+                const bool zh = lang_zh();
                 if (s_scan_sel >= static_cast<int>(ss.group_count)) s_scan_sel = 0;
-                if (ImGui::BeginChild("##scene_scan_list", ImVec2(0.0f, 145.0f), ImGuiChildFlags_Borders)) {
+                if (ImGui::BeginChild("##scene_scan_list", ImVec2(0.0f, 165.0f), ImGuiChildFlags_Borders)) {
                     for (uint32_t gi = 0; gi < ss.group_count; ++gi) {
                         const SceneScanGroup& g = ss.groups[gi];
-                        char row[192];
-                        std::snprintf(row, sizeof row, "#%u [%s] fs %.8s | %u draws | %u tex##ss_%u",
-                                      gi + 1, deep_pass_kind_label(g.pass_kind), g.fs_hash, g.draw_count, g.tex_count, gi);
+                        const std::string glabel = s_hdict.group_primary_label(g, zh);
+                        char row[256];
+                        if (!glabel.empty()) {
+                            std::snprintf(row, sizeof row, "#%u [%s] %s | %ud %ut##ss_%u",
+                                          gi + 1, deep_pass_kind_label(g.pass_kind), glabel.c_str(), g.draw_count, g.tex_count, gi);
+                        } else {
+                            std::snprintf(row, sizeof row, "#%u [%s] fs %.8s | %u draws | %u tex##ss_%u",
+                                          gi + 1, deep_pass_kind_label(g.pass_kind), g.fs_hash, g.draw_count, g.tex_count, gi);
+                        }
                         if (ImGui::Selectable(row, s_scan_sel == static_cast<int>(gi))) {
                             s_scan_sel = static_cast<int>(gi);
+                            if (s_auto_hl_group || (hl.active && hl.fs_hash[0] != '\0')) {
+                                hl_group_now(g);
+                            }
                         }
                     }
                 }
                 ImGui::EndChild();
                 const SceneScanGroup& sg = ss.groups[s_scan_sel];
                 ImGui::Text("FS: %s | %u draws | %u tex", sg.fs_hash, sg.draw_count, sg.tex_count);
+                const bool is_grp_hl = hl.active && hl.fs_hash[0] != '\0' && std::strcmp(hl.fs_hash, sg.fs_hash) == 0;
+                ImGui::PushStyleColor(ImGuiCol_Button, is_grp_hl ? ImVec4(0.88f, 0.08f, 0.78f, 0.95f) : ImVec4(0.45f, 0.14f, 0.42f, 0.85f));
+                if (ImGui::SmallButton(is_grp_hl ? tr("取消整组品红", "Off Group HL") : tr("整组变品红", "Highlight Group"))) {
+                    if (is_grp_hl) pbr_tex_highlight_clear();
+                    else hl_group_now(sg);
+                }
+                ImGui::PopStyleColor();
                 ImGui::SameLine();
                 if (ImGui::SmallButton(tr("一键导出此组PNG", "Export Group PNGs"))) {
                     for (uint32_t ti = 0; ti < sg.tex_count; ++ti) {
                         pbr_request_tex_export(sg.tex[ti].tex_id, sg.tex[ti].content_hash);
                     }
                 }
+                const uint64_t hl_single = pbr_tex_highlight_hash();
                 for (uint32_t ti = 0; ti < sg.tex_count; ++ti) {
                     const PbrDeepPickTex& t = sg.tex[ti];
                     ImGui::PushID(1000 + static_cast<int>(ti));
-                    const bool is_hl = (t.content_hash != 0 && hl_h == t.content_hash);
-                    if (ImGui::SmallButton(is_hl ? tr("取消", "Off") : tr("高亮", "HL"))) {
+                    const bool is_hl = (t.content_hash != 0 && hl_single == t.content_hash);
+                    if (ImGui::SmallButton(is_hl ? tr("取消", "Off") : tr("单张品红", "HL"))) {
                         pbr_tex_highlight_set(is_hl ? 0ull : t.content_hash);
                     }
                     ImGui::SameLine();
@@ -2150,10 +2316,18 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
                         pbr_request_tex_export(t.tex_id, t.content_hash);
                     }
                     ImGui::SameLine();
-                    ImGui::Text("s%ub%u | %ux%u | %016llx | %s %u",
-                                t.set, t.binding, t.width, t.height,
-                                static_cast<unsigned long long>(t.content_hash),
-                                tr("波及", "uses"), t.frame_uses);
+                    const std::string tlabel = s_hdict.format_name(t.content_hash, zh);
+                    if (!tlabel.empty()) {
+                        ImGui::Text("s%ub%u | %ux%u | %016llx | %s (%s %u)",
+                                    t.set, t.binding, t.width, t.height,
+                                    static_cast<unsigned long long>(t.content_hash),
+                                    tlabel.c_str(), tr("波及", "uses"), t.frame_uses);
+                    } else {
+                        ImGui::Text("s%ub%u | %ux%u | %016llx | %s %u",
+                                    t.set, t.binding, t.width, t.height,
+                                    static_cast<unsigned long long>(t.content_hash),
+                                    tr("波及", "uses"), t.frame_uses);
+                    }
                     ImGui::PopID();
                 }
             }

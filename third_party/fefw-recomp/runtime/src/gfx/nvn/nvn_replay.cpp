@@ -13,6 +13,7 @@
 #include <mutex>
 #include <cstdio>
 #include <chrono>
+#include <ctime>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -7472,12 +7473,27 @@ void scene_scan_finish() {
     const auto dir = tex_work_subdir("scene_scan");
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    char fname[96];
-    std::snprintf(fname, sizeof fname, "%s_w%d.json", res.map_res, res.weather_id);
-    const auto jpath = dir / fname;
+    const std::time_t now_t = std::time(nullptr);
+    std::tm tm_loc{};
+#ifdef _WIN32
+    localtime_s(&tm_loc, &now_t);
+#else
+    localtime_r(&now_t, &tm_loc);
+#endif
+    char ts_file[32] = {};
+    char ts_iso[32] = {};
+    std::strftime(ts_file, sizeof ts_file, "%Y%m%d_%H%M%S", &tm_loc);
+    std::strftime(ts_iso, sizeof ts_iso, "%Y-%m-%dT%H:%M:%S", &tm_loc);
+    char fname[128];
+    std::snprintf(fname, sizeof fname, "%s_w%d_%s.json", res.map_res, res.weather_id, ts_file);
+    auto jpath = dir / fname;
+    for (int seq = 1; std::filesystem::exists(jpath, ec) && seq < 100; ++seq) {
+        std::snprintf(fname, sizeof fname, "%s_w%d_%s_%02d.json", res.map_res, res.weather_id, ts_file, seq);
+        jpath = dir / fname;
+    }
     if (FILE* fp = std::fopen(jpath.string().c_str(), "wb")) {
-        std::fprintf(fp, "{\n  \"map_id\": %d,\n  \"map_res\": \"%s\",\n  \"map_name\": \"%s\",\n  \"weather_id\": %d,\n",
-                     res.map_id, res.map_res, res.map_name, res.weather_id);
+        std::fprintf(fp, "{\n  \"timestamp\": \"%s\",\n  \"map_id\": %d,\n  \"map_res\": \"%s\",\n  \"map_name\": \"%s\",\n  \"weather_id\": %d,\n",
+                     ts_iso, res.map_id, res.map_res, res.map_name, res.weather_id);
         std::fprintf(fp, "  \"total_draws\": %u,\n  \"total_groups\": %u,\n  \"groups\": [\n",
                      res.total_draws, res.total_groups);
         const uint32_t dump_n = std::min<uint32_t>(static_cast<uint32_t>(list.size()), 128u);
@@ -7520,21 +7536,19 @@ void scene_scan_frame_begin(Frame&) {
     }
 }
 
-uint64_t g_tex_hl_hash = 0;
-gfx::Image g_tex_hl_img[2];  // 0=UNORM, 1=sRGB (4x4 neon magenta/cyan diagnostic checker)
+uint32_t g_tex_hl_last_seq = 0;
+extras::TexHighlightState g_tex_hl{};
+gfx::Image g_tex_hl_img[2];  // 0=UNORM, 1=sRGB (4x4 pure solid neon magenta diagnostic highlight)
 
 void tex_highlight_ensure_imgs(Frame& f) {
     if (g_tex_hl_img[0] && g_tex_hl_img[1]) return;
     uint8_t px[4 * 4 * 4];
-    for (int y = 0; y < 4; ++y) {
-        for (int x = 0; x < 4; ++x) {
-            const bool c = ((x ^ y) & 1) != 0;
-            uint8_t* p = &px[(y * 4 + x) * 4];
-            p[0] = c ? 255 : 0;
-            p[1] = c ? 20  : 255;
-            p[2] = 240;
-            p[3] = 255;
-        }
+    for (int i = 0; i < 4 * 4; ++i) {
+        uint8_t* p = &px[i * 4];
+        p[0] = 255;
+        p[1] = 0;
+        p[2] = 255;
+        p[3] = 255;
     }
     for (int s = 0; s < 2; ++s) {
         if (g_tex_hl_img[s]) continue;
@@ -7590,8 +7604,12 @@ void tex_highlight_ensure_imgs(Frame& f) {
 
 void tex_override_tick(Frame& f) {
     tex_override_reclaim_retired();
-    g_tex_hl_hash = extras::pbr_tex_highlight_hash();
-    if (g_tex_hl_hash != 0) {
+    const uint32_t hl_seq = extras::pbr_tex_highlight_seq();
+    if (hl_seq != g_tex_hl_last_seq) {
+        g_tex_hl_last_seq = hl_seq;
+        g_tex_hl = extras::pbr_tex_highlight_state();
+    }
+    if (g_tex_hl.active) {
         tex_highlight_ensure_imgs(f);
     }
     const uint32_t seq = extras::pbr_tex_override_reload_seq();
@@ -7611,7 +7629,7 @@ void tex_override_tick(Frame& f) {
 }
 
 VkImageView tex_override_lookup(Texture* t) {
-    if ((!g_tex_ovr_active && g_tex_hl_hash == 0) || !t || !t->mem || t->storage_size == 0 || t->b.target != NVN_TEXTURE_TARGET_2D) {
+    if ((!g_tex_ovr_active && !g_tex_hl.active) || !t || !t->mem || t->storage_size == 0 || t->b.target != NVN_TEXTURE_TARGET_2D) {
         return VK_NULL_HANDLE;
     }
     uint64_t h = 0;
@@ -7624,9 +7642,20 @@ VkImageView tex_override_lookup(Texture* t) {
     }
     if (h == 0) return VK_NULL_HANDLE;
     const bool srgb = tex_is_srgb_vk(t->fmt ? t->fmt->vk : VK_FORMAT_UNDEFINED);
-    if (g_tex_hl_hash != 0 && h == g_tex_hl_hash) {
-        const gfx::Image& hi = g_tex_hl_img[srgb ? 1 : 0];
-        if (hi) return hi.view;
+    if (g_tex_hl.active) {
+        bool fs_ok = (g_tex_hl.fs_hash[0] == '\0');
+        if (!fs_ok && S.stage[kFragment] && S.stage[kFragment]->hash == g_tex_hl.fs_hash) {
+            fs_ok = true;
+        }
+        if (fs_ok) {
+            for (uint32_t i = 0; i < g_tex_hl.count; ++i) {
+                if (g_tex_hl.hashes[i] == h) {
+                    const gfx::Image& hi = g_tex_hl_img[srgb ? 1 : 0];
+                    if (hi) return hi.view;
+                    break;
+                }
+            }
+        }
     }
     if (!g_tex_ovr_active || g_tex_ovr_files.find(h) == g_tex_ovr_files.end()) return VK_NULL_HANDLE;
     const TexOvrKey key{h, srgb};
@@ -7649,7 +7678,8 @@ void tex_override_shutdown() {
     for (int s = 0; s < 2; ++s) {
         if (g_tex_hl_img[s]) { device().destroy_image(g_tex_hl_img[s]); g_tex_hl_img[s] = {}; }
     }
-    g_tex_hl_hash = 0;
+    g_tex_hl = {};
+    g_tex_hl_last_seq = 0;
     for (auto& kv : g_tex_ovr_gpu) {
         if (kv.second.img) device().destroy_image(kv.second.img);
     }

@@ -856,6 +856,9 @@ TexOverrideStats g_tex_ovr_stats{};
 std::mutex g_sscan_mu;
 std::atomic<bool> g_sscan_req{false};
 SceneScanResult g_sscan_res{};
+std::mutex g_tex_hl_mu;
+std::atomic<uint32_t> g_tex_hl_seq{0};
+TexHighlightState g_tex_hl_state{};
 std::atomic<uint64_t> g_tex_hl_hash{0};
 }  // namespace
 
@@ -957,7 +960,56 @@ SceneScanResult pbr_scene_scan_result() {
 }
 
 void pbr_tex_highlight_set(uint64_t content_hash) {
+    std::lock_guard lock(g_tex_hl_mu);
+    g_tex_hl_state = {};
+    if (content_hash != 0) {
+        g_tex_hl_state.active = true;
+        g_tex_hl_state.count = 1;
+        g_tex_hl_state.hashes[0] = content_hash;
+    }
     g_tex_hl_hash.store(content_hash, std::memory_order_release);
+    g_tex_hl_seq.fetch_add(1, std::memory_order_release);
+}
+
+void pbr_tex_highlight_set_group(const char* fs_hash, const uint64_t* hashes, uint32_t count) {
+    std::lock_guard lock(g_tex_hl_mu);
+    g_tex_hl_state = {};
+    const uint32_t n = std::min<uint32_t>(count, PbrDeepPickDraw::kMaxTex);
+    uint32_t out_n = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (hashes && hashes[i] != 0) {
+            bool dup = false;
+            for (uint32_t j = 0; j < out_n; ++j) {
+                if (g_tex_hl_state.hashes[j] == hashes[i]) { dup = true; break; }
+            }
+            if (!dup) g_tex_hl_state.hashes[out_n++] = hashes[i];
+        }
+    }
+    if (out_n > 0) {
+        g_tex_hl_state.active = true;
+        g_tex_hl_state.count = out_n;
+        if (fs_hash && fs_hash[0]) {
+            std::snprintf(g_tex_hl_state.fs_hash, sizeof g_tex_hl_state.fs_hash, "%s", fs_hash);
+        }
+    }
+    g_tex_hl_hash.store(0ull, std::memory_order_release);
+    g_tex_hl_seq.fetch_add(1, std::memory_order_release);
+}
+
+void pbr_tex_highlight_clear() {
+    std::lock_guard lock(g_tex_hl_mu);
+    g_tex_hl_state = {};
+    g_tex_hl_hash.store(0ull, std::memory_order_release);
+    g_tex_hl_seq.fetch_add(1, std::memory_order_release);
+}
+
+uint32_t pbr_tex_highlight_seq() {
+    return g_tex_hl_seq.load(std::memory_order_acquire);
+}
+
+TexHighlightState pbr_tex_highlight_state() {
+    std::lock_guard lock(g_tex_hl_mu);
+    return g_tex_hl_state;
 }
 
 uint64_t pbr_tex_highlight_hash() {

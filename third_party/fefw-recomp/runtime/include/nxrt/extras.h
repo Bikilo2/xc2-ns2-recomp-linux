@@ -750,7 +750,18 @@ bool pbr_scene_scan_consume();
 void pbr_scene_scan_publish(const SceneScanResult& res);
 SceneScanResult pbr_scene_scan_result();
 
+struct TexHighlightState {
+    bool active = false;
+    char fs_hash[24] = {};  // empty = match any FS (single-texture mode); non-empty = match this material group's FS
+    uint32_t count = 0;
+    uint64_t hashes[PbrDeepPickDraw::kMaxTex] = {};
+};
+
 void pbr_tex_highlight_set(uint64_t content_hash);
+void pbr_tex_highlight_set_group(const char* fs_hash, const uint64_t* hashes, uint32_t count);
+void pbr_tex_highlight_clear();
+uint32_t pbr_tex_highlight_seq();
+TexHighlightState pbr_tex_highlight_state();
 uint64_t pbr_tex_highlight_hash();
 
 }  // namespace nxrt::extras
