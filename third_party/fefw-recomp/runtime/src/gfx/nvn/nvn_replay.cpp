@@ -3033,6 +3033,11 @@ bool g_pbr_gbuf_seen = false;
 bool g_pbr_cloud_depth = false;
 extras::CaptureStatus g_pbr_capture;
 bool g_pbr_shadow_mask_seen = false;
+// Source-level vanilla Bloom scaling (zero shader patches; preserves temporal extract history & sun god-rays):
+// Armed after bright-pass extract FS (931dc23486c3f879 / 60e9f029daba9f13), consumed by the very first separable blur
+// pass FS (7f43f36e5aa00367) via dynamic VK_BLEND_FACTOR_CONSTANT_COLOR * src + ZERO * dst.
+bool g_vanilla_bloom_pending = false;
+float g_vanilla_bloom_draw_scale = -1.0f;
 bool g_pbr_shadow_mask_captured = false;
 uint32_t g_pbr_frame = 0;
 uint32_t g_pbr_gbuf_draws = 0;
@@ -4061,6 +4066,15 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         if (key.blend_enable[i] && (uses_src1(static_cast<VkBlendFactor>(key.blend_src_rgb[i])) || uses_src1(static_cast<VkBlendFactor>(key.blend_dst_rgb[i])) ||
                                     uses_src1(static_cast<VkBlendFactor>(key.blend_src_a[i])) || uses_src1(static_cast<VkBlendFactor>(key.blend_dst_a[i]))))
             key.dual_src = 1;
+    }
+    if (g_vanilla_bloom_draw_scale >= 0.0f && key.color_count > 0 && P.ncolor > 0) {
+        key.blend_enable[0]  = 1;
+        key.blend_src_rgb[0] = VK_BLEND_FACTOR_CONSTANT_COLOR;
+        key.blend_dst_rgb[0] = VK_BLEND_FACTOR_ZERO;
+        key.blend_op_rgb[0]  = VK_BLEND_OP_ADD;
+        key.blend_src_a[0]   = VK_BLEND_FACTOR_ONE;
+        key.blend_dst_a[0]   = VK_BLEND_FACTOR_ZERO;
+        key.blend_op_a[0]    = VK_BLEND_OP_ADD;
     }
     key.sdr_tone_map = extras::hdr_shown_as_sdr() && S.stage[kFragment] && extras::hdr_tonemap_patched(S.stage[kFragment]->hash) ? 1 : 0;
     key.xfb = g_xfb_active && device().features().transform_feedback && S.stage[kVertex] && xfb_stride(S.stage[kVertex]) ? 1 : 0;
@@ -5176,6 +5190,7 @@ void scene_upscale_for_draw(const ProgLayout& pl) {
     g_pbr_shadow_mask_captured = false;
     g_pbr_gbuf_draws = 0;
     g_pbr_gbuf_draws_after = 0;
+    g_vanilla_bloom_pending = false;
 
     if (!is_generic_tm) return;
 
@@ -5628,6 +5643,28 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (g_prog_writes || g_xfb_active) g_pass_unsafe = true;
     rs_mark(kRsPass);
     const VkPrimitiveTopology topo = vk_topology(mode);
+    g_vanilla_bloom_draw_scale = -1.0f;
+    const float vbloom_scale = extras::pbr_vanilla_bloom_scale();
+    if (vbloom_scale < 0.999f) {
+        if (const ShaderInfo* fs = S.stage[kFragment];
+            fs && P.ncolor == 1 && P.color_fmt[0] == VK_FORMAT_R16G16B16A16_SFLOAT && S.color.blend_enable_mask == 0) {
+            if (fs->hash == "931dc23486c3f879" || fs->hash == "60e9f029daba9f13") {
+                g_vanilla_bloom_pending = true;
+            } else if (g_vanilla_bloom_pending && fs->hash == "7f43f36e5aa00367") {
+                g_vanilla_bloom_pending = false;
+                g_vanilla_bloom_draw_scale = vbloom_scale;
+                g_dirty |= kPipe;
+                static bool logged_once = false;
+                if (!logged_once) {
+                    logged_once = true;
+                    NXLOG_I(kTag, "pbr: vanilla Bloom source scaling active (scale=%.2f on first blur pass 7f43f36e5aa00367)",
+                            static_cast<double>(vbloom_scale));
+                }
+            }
+        }
+    } else {
+        g_vanilla_bloom_pending = false;
+    }
     if (g_draw_uint_samplers != (g_pipe_key_valid ? g_pipe_key.uint_samplers : 0ull)) g_dirty |= kPipe;
     if (g_dirty & kPipe) ++g_rs.draws_pipe;
     if ((g_dirty & kPipe) || topo != g_pipe_topo || !g_pipe) {
@@ -5649,9 +5686,9 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                 g_key_inst_mask |= 1u << b;
         }
     }
-    if (!g_pipe) return false;
+    if (!g_pipe) { g_vanilla_bloom_draw_scale = -1.0f; return false; }
     // a draw inside a stream-out section that has no stream-out variant and nothing to render to has no effect
-    if (g_xfb_active && !g_pipe_xfb && !P.ncolor && !S.depth_tex) return false;
+    if (g_xfb_active && !g_pipe_xfb && !P.ncolor && !S.depth_tex) { g_vanilla_bloom_draw_scale = -1.0f; return false; }
     if (g_trace) {
         char a[96], b[96], c[96];
         std::string line;
@@ -5886,6 +5923,12 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     rs_mark(kRsPipe);
     if (want_ultrawide_center_ui() != g_vp_centered) g_dirty |= kDynVp;
     set_dynamic_state(g_dirty, topo, indexed, index_type);
+    if (g_vanilla_bloom_draw_scale >= 0.0f) {
+        const float bc[4] = {g_vanilla_bloom_draw_scale, g_vanilla_bloom_draw_scale, g_vanilla_bloom_draw_scale, 1.0f};
+        vkCmdSetBlendConstants(F->cb, bc);
+        std::memcpy(g_bound_dyn.blend_color, bc, sizeof(bc));
+        g_bound_dyn.blend_valid = true;
+    }
     rs_mark(kRsDyn);
     if (ubo_fast) {
         const uint16_t used_dirty = (g_ubo_dirty_mask[0] & pl->ubo_mask[0]) |
@@ -6005,6 +6048,10 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         }
     }
     g_dirty = g_mirror_stale ? (kVb | kDesc) : 0;     // a storage buffer of this draw made copied pages stale: the next draw binds again
+    if (g_vanilla_bloom_draw_scale >= 0.0f) {
+        g_vanilla_bloom_draw_scale = -1.0f;
+        g_dirty |= kPipe | kDynBlend;
+    }
     g_vb_dirty_mask = g_mirror_stale ? 0xFFFF : 0;
     g_mirror_stale = false;
     *topo_out = topo;
@@ -10429,6 +10476,7 @@ void replay_shutdown() {
     g_pbr_shadow_mask_captured = false;
     g_pbr_gbuf_draws = 0;
     g_pbr_gbuf_draws_after = 0;
+    g_vanilla_bloom_pending = false;
     deep_pick_shutdown();
     tex_override_shutdown();
     extras::pbr_shutdown();
@@ -10458,6 +10506,7 @@ Ref<Texture> take_scene_depth(int* out_depth_mode) {
     g_pbr_shadow_mask_captured = false;
     g_pbr_gbuf_draws = 0;
     g_pbr_gbuf_draws_after = 0;
+    g_vanilla_bloom_pending = false;
     if (out_depth_mode) *out_depth_mode = g_scene_depth_mode;
     return g_scene_depth;
 }

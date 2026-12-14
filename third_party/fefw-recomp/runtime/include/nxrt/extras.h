@@ -390,12 +390,17 @@ struct PbrGen2LightingLive {
     float indoor_outdoor_blend = -1.0f;       // <0 = auto; 0..1 manual override
     // Modern Soft Bloom (5-mip Karis-averaged Jimenez downsample + 9-tap tent upsample; off = zero VRAM/GPU cost)
     bool soft_bloom_enable = false;
-    float soft_bloom_strength = 0.26f;        // 0..1.5
-    float soft_bloom_threshold = 0.90f;       // 0.2..3.0 linear HDR knee threshold
-    float soft_bloom_radius = 0.70f;          // 0.2..1.2 mip scatter weight
+    float soft_bloom_strength = 0.30f;        // 0..1.5
+    float soft_bloom_threshold = 0.75f;       // 0.2..3.0 linear HDR knee threshold
+    float soft_bloom_radius = 0.65f;          // 0.2..1.2 mip scatter weight
+    // Source-level scaling of XC2's vanilla Bloom (scales first blur pass after bright-pass extract,
+    // preserving temporal history and sun god-rays; 1.0 = bit-exact vanilla, 0.0 = off)
+    float vanilla_bloom_scale = 1.0f;         // 0..1.0
 };
 PbrGen2LightingLive pbr_gen2_lighting_live();
 void set_pbr_gen2_lighting_live(const PbrGen2LightingLive& s);
+// Lock-free hot-path getter for NVN replay (returns 1.0f when PBR/M2 is off unless NXRT_VANILLA_BLOOM_SCALE is set).
+float pbr_vanilla_bloom_scale();
 
 // M3 Stylized Character Sub-Material & Shading (decoupled from relink_mode; off = bit-identical to M2)
 struct PbrGen2CharacterLive {

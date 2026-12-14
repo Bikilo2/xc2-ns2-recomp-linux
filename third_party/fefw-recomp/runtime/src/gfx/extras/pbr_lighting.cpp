@@ -365,8 +365,8 @@ struct TargetEntry {
 struct OutEntry {
     uint32_t w = 0, h = 0;
     TrackedTex out_color;
-    // Lazily allocated 5-mip energy-conserving Soft Bloom chain (zero VRAM when soft bloom is off)
-    static constexpr uint32_t kBloomMips = 5;
+    // Lazily allocated 7-mip energy-conserving Soft Bloom chain (zero VRAM when soft bloom is off)
+    static constexpr uint32_t kBloomMips = 7;
     TrackedTex bloom_down[kBloomMips];
     TrackedTex bloom_up[kBloomMips - 1];
     TrackedTex bloom_out;
@@ -840,13 +840,13 @@ bool ensure_init(gfx::Device* dev) {
     vk_gauge_samplers().add(1);
 
     const VkDescriptorPoolSize ps[] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2048},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 640},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2560},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 896},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 128},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96},
     };
     VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = PipeObj::kRing * 23;
+    dpi.maxSets = PipeObj::kRing * 28;
     dpi.poolSizeCount = 4;
     dpi.pPoolSizes = ps;
     if (vkCreateDescriptorPool(d, &dpi, nullptr, &s.pool) != VK_SUCCESS) { pbr_shutdown(); return false; }
@@ -2774,8 +2774,13 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
             }
         }
         if (oe->bloom_ready) {
-            const float b_thresh = std::clamp(light_live.soft_bloom_threshold, 0.2f, 3.0f);
-            const float b_knee = b_thresh * 0.55f;
+            const float sun_luma = 0.2126f * std::max(ubo.engine_sun_col[0], 0.0f) +
+                                   0.7152f * std::max(ubo.engine_sun_col[1], 0.0f) +
+                                   0.0722f * std::max(ubo.engine_sun_col[2], 0.0f);
+            const float day_w = std::clamp(ubo.engine_sun_dir[3] * std::clamp(sun_luma / 2.5f, 0.0f, 1.0f), 0.0f, 1.0f);
+            const float adapt_scale = 0.42f + 0.58f * day_w;
+            const float b_thresh = std::max(std::clamp(light_live.soft_bloom_threshold, 0.2f, 3.0f) * adapt_scale, 0.08f);
+            const float b_knee = b_thresh * 0.65f;
             const float b_radius = std::clamp(light_live.soft_bloom_radius, 0.2f, 1.2f);
             const float b_str = std::clamp(light_live.soft_bloom_strength, 0.0f, 1.5f);
 
@@ -2799,7 +2804,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                 bp.params[0] = (i == 0) ? 1.0f : 0.0f;
                 bp.params[1] = b_thresh;
                 bp.params[2] = b_knee;
-                bp.params[3] = 8.0f;
+                bp.params[3] = 12.0f;
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_down[i].pipe);
                 vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_down[i].pl, 0, 1, &dset, 0, nullptr);
                 vkCmdPushConstants(cb, s.p_bloom_down[i].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof bp, &bp);
@@ -2827,8 +2832,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                 bp.dims[1] = static_cast<float>(oe->bloom_h[i]);
                 bp.dims[2] = 1.0f / static_cast<float>(std::max(oe->bloom_w[i + 1], 1u));
                 bp.dims[3] = 1.0f / static_cast<float>(std::max(oe->bloom_h[i + 1], 1u));
-                bp.params[0] = b_radius;
-                bp.params[1] = std::clamp(0.45f + 0.30f * b_radius, 0.25f, 0.85f);
+                bp.params[0] = 0.55f + 1.35f * b_radius;
+                bp.params[1] = std::clamp(0.25f + 0.52f * b_radius, 0.20f, 0.88f);
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_up[i].pipe);
                 vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_up[i].pl, 0, 1, &uset, 0, nullptr);
                 vkCmdPushConstants(cb, s.p_bloom_up[i].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof bp, &bp);

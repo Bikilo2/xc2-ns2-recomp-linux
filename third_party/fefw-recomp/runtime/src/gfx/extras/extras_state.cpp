@@ -341,6 +341,8 @@ PbrGen2MaterialLive g_pbr_gen2_mat_live;
 std::mutex g_pbr_gen2_light_mu;
 std::atomic<uint64_t> g_pbr_gen2_light_seq{0};
 PbrGen2LightingLive g_pbr_gen2_light_live;
+std::atomic<float> g_pbr_vanilla_bloom_env{-1.0f};      // >= 0 when NXRT_VANILLA_BLOOM_SCALE forces an override
+std::atomic<float> g_pbr_vanilla_bloom_m2{1.0f};        // effective M2 scale when M2 is enabled (1.0 when M2 is off)
 
 std::mutex g_pbr_gen2_char_mu;
 std::atomic<uint64_t> g_pbr_gen2_char_seq{0};
@@ -435,9 +437,10 @@ void apply_gen2_recommended_defaults(PbrGen2MaterialLive& mat, PbrGen2LightingLi
     lt.night_ambient_floor = 0.25f;
     lt.indoor_outdoor_blend = -1.0f;
     lt.soft_bloom_enable = true;
-    lt.soft_bloom_strength = 0.26f;
-    lt.soft_bloom_threshold = 0.90f;
-    lt.soft_bloom_radius = 0.70f;
+    lt.soft_bloom_strength = 0.30f;
+    lt.soft_bloom_threshold = 0.75f;
+    lt.soft_bloom_radius = 0.65f;
+    lt.vanilla_bloom_scale = 0.15f;
 
     ch = PbrGen2CharacterLive{};
     ch.enabled = true;
@@ -495,6 +498,10 @@ void init_pbr_live_once() {
             g_pbr_lookdev_live.eye_strength = std::clamp(static_cast<float>(std::atof(eye_str_env)), 0.0f, 1.5f);
         }
     }
+    if (const char* vbs_env = std::getenv("NXRT_VANILLA_BLOOM_SCALE"); vbs_env && vbs_env[0]) {
+        const float v = static_cast<float>(std::atof(vbs_env));
+        if (std::isfinite(v)) g_pbr_vanilla_bloom_env.store(std::clamp(v, 0.0f, 1.0f), std::memory_order_relaxed);
+    }
     {
         std::lock_guard<std::mutex> lk(g_pbr_dbg_mu);
         if (force_hist) g_pbr_debug_live.flags_hist = true;
@@ -517,6 +524,7 @@ void init_pbr_live_once() {
         {
             std::lock_guard<std::mutex> lk(g_pbr_gen2_light_mu);
             g_pbr_gen2_light_live = lt;
+            g_pbr_vanilla_bloom_m2.store(lt.enabled ? std::clamp(lt.vanilla_bloom_scale, 0.0f, 1.0f) : 1.0f, std::memory_order_relaxed);
             g_pbr_gen2_light_seq.fetch_add(1, std::memory_order_release);
         }
         {
@@ -673,7 +681,17 @@ void set_pbr_gen2_lighting_live(const PbrGen2LightingLive& s) {
     std::call_once(g_pbr_init_once, init_pbr_live_once);
     std::lock_guard lock(g_pbr_gen2_light_mu);
     g_pbr_gen2_light_live = s;
+    const float sc = (s.enabled && std::isfinite(s.vanilla_bloom_scale)) ? std::clamp(s.vanilla_bloom_scale, 0.0f, 1.0f) : 1.0f;
+    g_pbr_vanilla_bloom_m2.store(sc, std::memory_order_relaxed);
     g_pbr_gen2_light_seq.fetch_add(1, std::memory_order_release);
+}
+
+float pbr_vanilla_bloom_scale() {
+    ensure_pbr_init();
+    const float env_v = g_pbr_vanilla_bloom_env.load(std::memory_order_relaxed);
+    if (env_v >= 0.0f) return env_v;
+    if (!g_pbr_lighting_fast.load(std::memory_order_relaxed)) return 1.0f;
+    return g_pbr_vanilla_bloom_m2.load(std::memory_order_relaxed);
 }
 
 PbrGen2CharacterLive pbr_gen2_character_live() {

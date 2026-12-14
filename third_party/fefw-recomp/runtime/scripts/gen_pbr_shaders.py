@@ -3282,7 +3282,8 @@ void main() {
 
     vec3 base = textureLod(u_curr_down, uv, 0.0).rgb;
     float sc = clamp(pc.params.y, 0.05, 0.95);
-    vec3 out_c = mix(base, s, sc);
+    // Standard Jimenez progressive additive upsample preserves tight inner halo + silky wide scatter
+    vec3 out_c = base + s * sc;
     imageStore(u_dst, p, vec4(max(out_c, vec3(0.0)), 1.0));
 }
 """
@@ -3311,7 +3312,9 @@ void main() {
     }
     vec3 b = max(textureLod(u_bloom, uv, 0.0).rgb, vec3(0.0));
     // Soft highlight shoulder prevents eye/face blowouts while preserving silky atmospheric halo
-    vec3 b_soft = (b * pc.params.x) / (vec3(1.0) + b * (pc.params.x * 0.25));
+    // Normalize progressive 7-mip sum so strength slider stays intuitive and visibly responsive
+    vec3 b_norm = b * (pc.params.x * 0.28);
+    vec3 b_soft = b_norm / (vec3(1.0) + b_norm * 0.25);
     imageStore(u_dst, p, vec4(max(sc.rgb + b_soft, vec3(0.0)), sc.a));
 }
 """

@@ -255,6 +255,7 @@ bool write_gen2_preset_file(const std::filesystem::path& p,
     wf("m2_soft_bloom_str", m2.soft_bloom_strength);
     wf("m2_soft_bloom_thresh", m2.soft_bloom_threshold);
     wf("m2_soft_bloom_radius", m2.soft_bloom_radius);
+    wf("m2_vanilla_bloom_scale", m2.vanilla_bloom_scale);
 
     wb("m3_enabled", m3.enabled);
     wf("m3_skin_sss", m3.skin_sss_strength);
@@ -353,6 +354,7 @@ bool read_gen2_preset_file(const std::filesystem::path& p,
     rf("m2_soft_bloom_str", m2.soft_bloom_strength, 0.0f, 1.5f);
     rf("m2_soft_bloom_thresh", m2.soft_bloom_threshold, 0.2f, 3.0f);
     rf("m2_soft_bloom_radius", m2.soft_bloom_radius, 0.2f, 1.2f);
+    rf("m2_vanilla_bloom_scale", m2.vanilla_bloom_scale, 0.0f, 1.0f);
 
     rb("m3_enabled", m3.enabled);
     rf("m3_skin_sss", m3.skin_sss_strength, 0.0f, 1.5f);
@@ -873,9 +875,10 @@ void draw_tab_overview(PbrLookDevLive& look, bool& look_chg,
             g2lt.night_ambient_floor = 0.25f;
             g2lt.indoor_outdoor_blend = -1.0f;
             g2lt.soft_bloom_enable = true;
-            g2lt.soft_bloom_strength = 0.26f;
-            g2lt.soft_bloom_threshold = 0.90f;
-            g2lt.soft_bloom_radius = 0.70f;
+            g2lt.soft_bloom_strength = 0.30f;
+            g2lt.soft_bloom_threshold = 0.75f;
+            g2lt.soft_bloom_radius = 0.65f;
+            g2lt.vanilla_bloom_scale = 0.15f;
             g2lt_chg = true;
             const bool prev_m3_mask = g2ch.show_submat_mask;
             g2ch = PbrGen2CharacterLive{};
@@ -1188,9 +1191,10 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
             g2lt.night_ambient_floor = 0.22f;
             g2lt.indoor_outdoor_blend = -1.0f;
             g2lt.soft_bloom_enable = true;
-            g2lt.soft_bloom_strength = 0.26f;
-            g2lt.soft_bloom_threshold = 0.90f;
-            g2lt.soft_bloom_radius = 0.70f;
+            g2lt.soft_bloom_strength = 0.30f;
+            g2lt.soft_bloom_threshold = 0.75f;
+            g2lt.soft_bloom_radius = 0.65f;
+            g2lt.vanilla_bloom_scale = 0.15f;
             g2lt_chg = true;
         }
         ImGui::SameLine();
@@ -1203,11 +1207,13 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
         if (ue_slider("g2lt_nfl", tr("夜景暗部层次加深", "Night Dark-Level Anchor"), &g2lt.night_ambient_floor, 0.0f, 0.50f, 0.0f, "%.2f")) g2lt_chg = true;
         if (ue_slider("g2lt_ind", tr("室内外过渡 (-1=自动, 0=室外, 1=室内)", "Indoor/Outdoor Blend (-1=Auto, 0=Out, 1=In)"), &g2lt.indoor_outdoor_blend, -1.0f, 1.0f, -1.0f, "%.2f")) g2lt_chg = true;
         ImGui::Separator();
-        if (ue_toggle("g2lt_blm", tr("现代柔和 Bloom (5-Mip Karis)", "Modern Soft Bloom (5-Mip Karis)"), &g2lt.soft_bloom_enable)) g2lt_chg = true;
+        if (ue_slider("g2lt_vblm", tr("原版 Bloom 保留倍率", "Vanilla Bloom Scale"),
+                      &g2lt.vanilla_bloom_scale, 0.0f, 1.0f, 1.0f, "%.2f")) g2lt_chg = true;
+        if (ue_toggle("g2lt_blm", tr("现代柔和 Bloom (7-Mip 自适应)", "Modern Soft Bloom (7-Mip Adaptive)"), &g2lt.soft_bloom_enable)) g2lt_chg = true;
         if (g2lt.soft_bloom_enable) {
-            if (ue_slider("g2lt_blm_str", tr("柔和 Bloom 强度", "Soft Bloom Strength"), &g2lt.soft_bloom_strength, 0.0f, 1.50f, 0.26f, "%.2f")) g2lt_chg = true;
-            if (ue_slider("g2lt_blm_thr", tr("高光提取阈值 (HDR)", "Bloom Threshold (HDR)"), &g2lt.soft_bloom_threshold, 0.20f, 3.00f, 0.90f, "%.2f")) g2lt_chg = true;
-            if (ue_slider("g2lt_blm_rad", tr("辉光扩散半径", "Bloom Scatter Radius"), &g2lt.soft_bloom_radius, 0.20f, 1.20f, 0.70f, "%.2f")) g2lt_chg = true;
+            if (ue_slider("g2lt_blm_str", tr("柔和 Bloom 强度", "Soft Bloom Strength"), &g2lt.soft_bloom_strength, 0.0f, 1.50f, 0.30f, "%.2f")) g2lt_chg = true;
+            if (ue_slider("g2lt_blm_thr", tr("高光提取阈值 (HDR)", "Bloom Threshold (HDR)"), &g2lt.soft_bloom_threshold, 0.20f, 3.00f, 0.75f, "%.2f")) g2lt_chg = true;
+            if (ue_slider("g2lt_blm_rad", tr("辉光扩散半径", "Bloom Scatter Radius"), &g2lt.soft_bloom_radius, 0.20f, 1.20f, 0.65f, "%.2f")) g2lt_chg = true;
         }
     }
     ue_card_end();
