@@ -3032,6 +3032,7 @@ uint32_t g_pbr_csm_bindings[4] = {};
 uint32_t g_pbr_csm_count = 0;
 int g_pbr_depth_mode = 0;
 bool g_pbr_gbuf_seen = false;
+bool g_pbr_gbuf_cam_captured = false;
 bool g_pbr_cloud_depth = false;
 extras::CaptureStatus g_pbr_capture;
 bool g_pbr_shadow_mask_seen = false;
@@ -5193,6 +5194,7 @@ void scene_upscale_for_draw(const ProgLayout& pl) {
     g_pbr_csm_count = 0;
     g_pbr_vel = Ref<Texture>{};
     g_pbr_gbuf_seen = false;
+    g_pbr_gbuf_cam_captured = false;
     g_pbr_capture = {};
     g_pbr_cloud_depth = false;
     g_pbr_shadow_mask_seen = false;
@@ -5441,9 +5443,17 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                 const bool rev = (dfn == NVN_DEPTH_FUNC_GREATER || dfn == NVN_DEPTH_FUNC_GEQUAL);
                 g_pbr_depth_mode = (neg1 ? 2 : 0) + (rev ? 1 : 0);
                 g_pbr_gbuf_seen = true;
-                const GState::Bind& u = S.ubo[kVertex][0];
-                if (u.addr && u.size >= 272) {
-                    extras::pbr_note_gbuffer_camera(reinterpret_cast<const uint32_t*>(host_ptr(u.addr)), u.size / 4);
+                if (!g_pbr_gbuf_cam_captured) {
+                    for (uint32_t bi = 0; bi < 16 && !g_pbr_gbuf_cam_captured; ++bi) {
+                        const GState::Bind& u = S.ubo[kVertex][bi];
+                        if (u.addr && u.size >= 128) {
+                            if (const void* hp = host_ptr(u.addr)) {
+                                if (extras::pbr_note_gbuffer_camera(reinterpret_cast<const uint32_t*>(hp), u.size / 4)) {
+                                    g_pbr_gbuf_cam_captured = true;
+                                }
+                            }
+                        }
+                    }
                 }
             } else {
                 ++g_pbr_gbuf_draws_after;
@@ -10785,6 +10795,7 @@ void replay_shutdown() {
     for (auto& ct : g_pbr_csm_tex) ct = Ref<Texture>{};
     g_pbr_csm_count = 0;
     g_pbr_gbuf_seen = false;
+    g_pbr_gbuf_cam_captured = false;
     g_pbr_capture = {};
     g_pbr_cloud_depth = false;
     g_pbr_shadow_mask_seen = false;
@@ -10815,6 +10826,7 @@ Ref<Texture> take_scene_depth(int* out_depth_mode) {
     g_pbr_csm_count = 0;
     g_pbr_vel = Ref<Texture>{};
     g_pbr_gbuf_seen = false;
+    g_pbr_gbuf_cam_captured = false;
     g_pbr_capture = {};
     g_pbr_cloud_depth = false;
     g_pbr_shadow_mask_seen = false;

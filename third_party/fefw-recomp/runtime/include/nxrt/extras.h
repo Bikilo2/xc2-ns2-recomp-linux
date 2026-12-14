@@ -448,6 +448,9 @@ struct PbrGen2WorldLive {
     // Cloud Sea (fs f55686deaf0d98a0 late-depth surface) volume relief & sun transmittance
     float cloud_sea_relief = 0.55f;       // 0..1.5: multi-scale cloud crest/trough relief & cool trough depth
     float cloud_sea_transmittance = 0.65f;// 0..1.5: dual-lobe HG forward sun scattering & silver lining
+    // Rock / Cliff world-space triplanar micro-normal & ledge/slope weathering (all maps)
+    float rock_triplanar_strength = 0.65f;// 0..1.5: anti-aliased 3-band geological strata/facet/grain micro-normal
+    float rock_slope_detail = 0.50f;      // 0..1.5: cliff ledge moss/damp transition & steep strata crevices
 };
 PbrGen2WorldLive pbr_gen2_world_live();
 void set_pbr_gen2_world_live(const PbrGen2WorldLive& s);

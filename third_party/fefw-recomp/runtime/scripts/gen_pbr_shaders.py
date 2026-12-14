@@ -680,7 +680,7 @@ COMP_UBO_BODY = r"""    vec4 dims;             // x: w, y: h, z: 1/w, w: 1/h
     vec4 gen2_world_cfg0;      // x: enabled, y: eff_wetness, z: rain_roughness_drop, w: rain_albedo_darken
     vec4 gen2_world_cfg1;      // x: rain_puddle_strength, y: aerial_strength, z: aerial_start_dist, w: aerial_height_falloff
     vec4 gen2_world_cfg2;      // x: foliage_translucency, y: foliage_softness, z: water_crystal_boost, w: cloud_sea_relief
-    vec4 gen2_world_cfg3;      // x: cloud_sea_transmittance, y..w: reserved
+    vec4 gen2_world_cfg3;      // x: cloud_sea_transmittance, y: rock_triplanar_strength, z: rock_slope_detail, w: reserved
 """
 
 GEN2_MATERIAL_GLSL = r"""
@@ -1444,6 +1444,73 @@ float vnoise2(vec2 p) {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
+// Analytical 2D quintic-Hermite value noise: returns vec3(value [0..1], d/dx, d/dy)
+vec3 vnoise2_grad(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u  = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    vec2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    float k1 = b - a;
+    float k2 = c - a;
+    float k3 = a - b - c + d;
+    float val = a + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+    vec2 grad = du * vec2(k1 + k3 * u.y, k2 + k3 * u.x);
+    return vec3(val, grad);
+}
+
+// Anti-aliased 3-band domain-warped geological rock height (zero-mean) + analytical 2D gradient:
+// Domain warping breaks axis-aligned corduroy/parallel lines into organic broken rock shelves & facets.
+// Band 0: warped tilted strata/ledges (~0.48-0.72 m^-1, visible up to ~180 m)
+// Band 1: rotated chiseled rock facets (~1.65 m^-1, visible up to ~55 m)
+// Band 2: fine mineral grain (~5.2 m^-1, visible up to ~16 m)
+vec3 rock_plane_eval(vec2 uv_p, vec2 strata_scale, float w0, float w1, float w2) {
+    float h = 0.0;
+    vec2 g = vec2(0.0);
+
+    // Organic low-frequency domain warp (destroys regular grid / parallel stripe alignment)
+    vec2 warp = vec2(
+        vnoise2(uv_p * 0.24 + vec2(3.1, 7.4)),
+        vnoise2(uv_p * 0.24 + vec2(17.9, 11.2))
+    ) - vec2(0.5);
+
+    if (w0 > 0.005) {
+        const mat2 rot12 = mat2(0.9781, -0.2079, 0.2079, 0.9781);
+        vec2 p0 = (rot12 * (uv_p + warp * vec2(1.45, 0.95))) * strata_scale;
+        vec3 n0 = vnoise2_grad(p0);
+        float d0 = n0.x * 2.0 - 1.0;
+        float r0_abs = sqrt(d0 * d0 + 0.035);
+        float r0 = 1.0 - r0_abs;
+        vec2 g0_lin = transpose(rot12) * (n0.yz * strata_scale);
+        vec2 dr0 = (-2.0 * d0 / r0_abs) * g0_lin;
+        h += (mix(n0.x, r0, 0.50) - 0.50) * (0.48 * w0);
+        g += mix(g0_lin, dr0, 0.50) * (0.48 * w0);
+    }
+    if (w1 > 0.005) {
+        const mat2 rot47 = mat2(0.6820, -0.7314, 0.7314, 0.6820);
+        vec2 p1 = (rot47 * (uv_p + warp * 0.55)) * 1.65 + vec2(13.7, 7.3);
+        vec3 n1 = vnoise2_grad(p1);
+        float d1 = n1.x * 2.0 - 1.0;
+        float r1_abs = sqrt(d1 * d1 + 0.035);
+        float r1 = 1.0 - r1_abs;
+        vec2 g1_uv = transpose(rot47) * (n1.yz * 1.65);
+        vec2 dr1 = (-2.0 * d1 / r1_abs) * g1_uv;
+        h += (mix(n1.x, r1, 0.55) - 0.50) * (0.36 * w1);
+        g += mix(g1_uv, dr1, 0.55) * (0.24 * w1);
+    }
+    if (w2 > 0.005) {
+        const mat2 rotm31 = mat2(0.8572, 0.5150, -0.5150, 0.8572);
+        vec3 n2 = vnoise2_grad((rotm31 * uv_p) * 5.2 + vec2(29.1, 19.8));
+        vec2 g2_uv = transpose(rotm31) * (n2.yz * 5.2);
+        h += (n2.x - 0.50) * (0.16 * w2);
+        g += g2_uv * (0.075 * w2);
+    }
+    return vec3(h, g);
+}
+
 // Activision GTAO multi-bounce approximation, Jimenez et al. 2016 ("Practical Realtime Strategies for Accurate
 // Indirect Occlusion"). The six-line expression follows Community Shaders' MultiBounceAO (package/Shaders/Common/
 // Shading.hlsli, GPL-3.0); see THIRD_PARTY_NOTICES.md.
@@ -2115,11 +2182,159 @@ void main() {
         }
     }
 
+    float raw_scene_luma = dot(max(scene.rgb, vec3(0.0)), luma_w);
+
+    // Gen-2 M4 Rock / Cliff World-Space Triplanar + Albedo-Coupled Micro-Normal, Mineral Specular & Slope Weathering
+    // Combines Nyquist-band-limited 3-band geological triplanar (repairs UV-stretched cliffs & blurry stone paths)
+    // with depth-guarded albedo-crack detail coupling (makes 2K BC7 & vanilla rock walls pop in 3D even in caverns).
+    vec3 rock_col_mul = vec3(1.0);
+    vec3 rock_spec_add = vec3(0.0);
+    float rock_tri_cov = 0.0;
+    if (!is_clay && have_world_pos && ubo.gen2_world_cfg0.x > 0.5 &&
+        (ubo.gen2_world_cfg3.y > 0.005 || ubo.gen2_world_cfg3.z > 0.005) &&
+        mat_id != 2u && mat_id != 3u && metalness < 0.30 && center_z < 210.0) {
+        float rough_gate = smoothstep(0.28, 0.52, roughness);
+        float emis_gate  = 1.0 - smoothstep(1.2, 2.6, raw_scene_luma);
+        float foam_gate  = 1.0 - smoothstep(0.68, 0.90, dot(gcol.rgb, luma_w));
+        float dist_fade  = smoothstep(0.25, 0.90, center_z) * (1.0 - smoothstep(135.0, 210.0, center_z));
+        float cliff_w    = 1.0 - smoothstep(0.32, 0.80, abs(N_ws.y));
+        float surf_w     = mix(0.82, 1.0, cliff_w);
+        if (m4_is_foliage) {
+            float green_ex = gcol.g - max(gcol.r, gcol.b);
+            float grass_skip = smoothstep(0.012, 0.08, green_ex) * smoothstep(0.18, 0.55, N_ws.y);
+            surf_w = mix(0.78 * (1.0 - grass_skip), 0.96, cliff_w) * (1.0 - grass_skip * 0.92);
+        }
+        float rock_w = dist_fade * rough_gate * emis_gate * foam_gate * surf_w;
+        if (rock_w > 0.01) {
+            float tri_str   = clamp(ubo.gen2_world_cfg3.y, 0.0, 1.5);
+            float slope_str = clamp(ubo.gen2_world_cfg3.z, 0.0, 1.5);
+
+            // World-space pixel footprint for analytical Nyquist band-limiting (zero distance shimmer)
+            float px_world = max(center_z * max(ubo.proj_xy.x * ubo.dims.z, ubo.proj_xy.y * ubo.dims.w) * 2.0, 1e-4);
+            float w0 = 1.0 - smoothstep(0.18, 0.45, 0.72 * px_world);
+            float w1 = 1.0 - smoothstep(0.18, 0.45, 1.65 * px_world);
+            float w2 = 1.0 - smoothstep(0.18, 0.45, 5.20 * px_world);
+
+            vec3 tw = pow(max(abs(N_ws) - 0.15, vec3(0.0)), vec3(4.0));
+            tw /= max(tw.x + tw.y + tw.z, 1e-4);
+            vec3 grad_ws = vec3(0.0);
+            float rock_h = 0.0;
+            if (tw.x > 0.04) {
+                vec3 rx = rock_plane_eval(world_pos.zy, vec2(0.48, 0.72), w0, w1, w2);
+                rock_h += rx.x * tw.x;
+                grad_ws += vec3(0.0, rx.z, rx.y) * tw.x;
+            }
+            if (tw.y > 0.04) {
+                vec3 ry = rock_plane_eval(world_pos.xz + vec2(11.3, 5.7), vec2(0.56, 0.56), w0, w1, w2);
+                rock_h += ry.x * tw.y;
+                grad_ws += vec3(ry.y, 0.0, ry.z) * tw.y;
+            }
+            if (tw.z > 0.04) {
+                vec3 rz = rock_plane_eval(world_pos.xy + vec2(23.1, 19.4), vec2(0.48, 0.72), w0, w1, w2);
+                rock_h += rz.x * tw.z;
+                grad_ws += vec3(rz.y, rz.z, 0.0) * tw.z;
+            }
+
+            // Depth-guarded 4-tap albedo micro-relief coupling (locks onto 2K/vanilla rock cracks without silhouette halo)
+            vec3 alb_grad_ws = vec3(0.0);
+            float alb_cavity = 0.0;
+            float alb_detail = 0.0;
+            float alb_dist_w = 1.0 - smoothstep(45.0, 110.0, center_z);
+            if (tri_str > 0.005 && alb_dist_w > 0.01) {
+                vec2 step_a = ubo.dims.zw * 1.25;
+                float z_tol_a = max(center_z * 0.04, 0.15);
+                vec2 uvR = clamp(uv + vec2( step_a.x, 0.0), vec2(0.0), vec2(1.0));
+                vec2 uvL = clamp(uv - vec2( step_a.x, 0.0), vec2(0.0), vec2(1.0));
+                vec2 uvD = clamp(uv + vec2(0.0,  step_a.y), vec2(0.0), vec2(1.0));
+                vec2 uvU = clamp(uv - vec2(0.0,  step_a.y), vec2(0.0), vec2(1.0));
+                float Lc = dot(gcol.rgb, luma_w);
+                float Lr = (abs(textureLod(u_lin_depth, uvR, 0.0).r - center_z) < z_tol_a) ? dot(textureLod(u_gbuf_col, uvR, 0.0).rgb, luma_w) : Lc;
+                float Ll = (abs(textureLod(u_lin_depth, uvL, 0.0).r - center_z) < z_tol_a) ? dot(textureLod(u_gbuf_col, uvL, 0.0).rgb, luma_w) : Lc;
+                float Ld = (abs(textureLod(u_lin_depth, uvD, 0.0).r - center_z) < z_tol_a) ? dot(textureLod(u_gbuf_col, uvD, 0.0).rgb, luma_w) : Lc;
+                float Lu = (abs(textureLod(u_lin_depth, uvU, 0.0).r - center_z) < z_tol_a) ? dot(textureLod(u_gbuf_col, uvU, 0.0).rgb, luma_w) : Lc;
+                float dLx = (Lr - Ll) * 0.5;
+                float dLy = (Ld - Lu) * 0.5;
+                alb_detail = clamp((abs(dLx) + abs(dLy)) * 8.0, 0.0, 1.0) * alb_dist_w;
+                alb_cavity = clamp(Lc - 0.25 * (Lr + Ll + Ld + Lu), -0.22, 0.22) * alb_dist_w;
+                vec3 cam_R = vs_to_ws(vec3(1.0, 0.0, 0.0));
+                vec3 cam_U = vs_to_ws(vec3(0.0, 1.0, 0.0));
+                alb_grad_ws = (cam_R * dLx - cam_U * dLy) * (3.8 * alb_dist_w);
+            }
+
+            vec3 N_orig = N_ws;
+            // Smart synergy: blurry low-detail stone gets full triplanar; crisp 2K rock walls couple strongly with albedo cracks
+            vec3 combined_grad = grad_ws * mix(1.0, 0.58, alb_detail) + alb_grad_ws;
+            vec3 tang_grad = clamp(combined_grad - N_orig * dot(combined_grad, N_orig), vec3(-1.8), vec3(1.8));
+            float eff_tri = tri_str * rock_w;
+            vec3 N_rock = normalize(N_orig - tang_grad * (0.85 * eff_tri));
+            N_ws = N_rock;
+            R_ws = reflect(V_ray_ws, N_ws);
+            rock_tri_cov = clamp(eff_tri, 0.0, 1.0);
+
+            // Cavern/shade-aware directional relief: blends top-down skylight key with sun key
+            vec3 sky_key_dir = normalize(vec3(sun_dir_ws.x * 0.35, 0.90, sun_dir_ws.z * 0.35));
+            float sun_direct_w = sun_w * (have_sm ? mix(0.30, 1.0, sun_vis) : 1.0);
+            vec3 key_dir = normalize(mix(sky_key_dir, sun_dir_ws, sun_direct_w));
+            float key_energy = mix(0.65, 1.0, sun_direct_w);
+
+            float ndl_orig = max(dot(N_orig, key_dir), 0.0);
+            float ndl_rock = max(dot(N_rock, key_dir), 0.0);
+            float d_ndl = ((ndl_rock - ndl_orig) / max(ndl_orig + 0.22, 0.22)) * key_energy;
+            float d_sky = (N_rock.y - N_orig.y) * 0.65;
+            float cav_total = clamp(rock_h * 1.45 + alb_cavity * 2.2, -0.65, 0.65);
+            float rock_shade = clamp(1.0 + (d_ndl * 0.85 + d_sky * 0.45 + cav_total * 0.55) * eff_tri, 0.48, 1.58);
+            rock_col_mul *= vec3(rock_shade);
+
+            // Exposed mineral cleavage planes get crisper roughness & directional micro-specular catchlight
+            float ridge_mask = smoothstep(-0.04, 0.26, cav_total);
+            eff_rough = mix(eff_rough, max(eff_rough * 0.52, 0.28), ridge_mask * clamp(eff_tri, 0.0, 1.0) * 0.72);
+            eff_rough = clamp(eff_rough + max(-cav_total, 0.0) * 0.12 * eff_tri, 0.08, 0.995);
+
+            vec3 H_rk = normalize(key_dir + (-V_ray_ws));
+            float rk_spec = pow(max(dot(N_rock, H_rk), 0.0), mix(18.0, 56.0, ridge_mask));
+            float rk_fres = pow(1.0 - max(dot(N_rock, -V_ray_ws), 0.0), 3.5);
+            vec3 rk_env = mix(hor, zen, clamp(R_ws.y * 0.5 + 0.5, 0.0, 1.0));
+            vec3 rk_light_col = mix(rk_env * 0.90, sun_tint * max(hor, vec3(0.45)), sun_direct_w * 0.55);
+            float rk_spec_luma = clamp(raw_scene_luma, 0.04, 0.85);
+            rock_spec_add = rk_light_col * (rk_spec * 0.24 * (0.40 + 0.60 * ridge_mask) + rk_fres * 0.14 * ridge_mask)
+                          * eff_tri * key_energy * rk_spec_luma;
+
+            // Cliff Ledge Moss/Damp Transition, Steep Strata Fracture Seams & Vertical Runoff Sheen
+            if (slope_str > 0.005) {
+                float eff_slope = slope_str * rock_w;
+                float patch_n = vnoise2(world_pos.xz * 0.14 + vec2(4.2, 8.9)) * 0.65
+                              + vnoise2(world_pos.xz * 0.42 + vec2(7.1, 3.3)) * 0.35;
+                float damp_w = clamp(ubo.gen2_world_cfg0.y, 0.0, 1.0);
+                // Upward-facing cliff ledges & stone paths: organic moss/lichen & damp porous darkening
+                float ledge_w = smoothstep(0.40, 0.82, N_rock.y)
+                              * smoothstep(0.30, 0.72, patch_n - cav_total * 0.35);
+                float gnd_green = clamp((gnd.g - max(gnd.r, gnd.b)) * 7.0 + 0.18, 0.0, 1.0);
+                vec3 moss_tint = mix(vec3(0.68, 0.73, 0.78), vec3(0.58, 0.78, 0.54), max(gnd_green, damp_w * 0.35));
+                vec3 ledge_mul = mix(vec3(1.0), moss_tint, ledge_w * clamp(eff_slope * 0.52, 0.0, 0.68));
+                rock_col_mul *= ledge_mul;
+                albedo_wet *= ledge_mul;
+                eff_rough = mix(eff_rough, max(eff_rough * 0.60, 0.22), ledge_w * clamp(eff_slope * (0.28 + 0.55 * damp_w), 0.0, 0.75));
+
+                // Steep cliff deep strata crevices + domain-warped humid/rain mineral runoff streaks
+                float seam_w = smoothstep(0.04, -0.26, rock_h) * cliff_w;
+                rock_col_mul *= (1.0 - seam_w * clamp(eff_slope * 0.46, 0.0, 0.55));
+                float base_damp = max(damp_w, 0.32);
+                float streak_warp = (vnoise2(vec2((world_pos.x - world_pos.z) * 0.22, world_pos.y * 0.18)) - 0.5) * 1.4;
+                float streak_n = vnoise2(vec2((world_pos.x + world_pos.z) * 0.55 + streak_warp, world_pos.y * 0.14));
+                float wet_cliff = cliff_w * base_damp * smoothstep(0.38, 0.78, streak_n) * clamp(eff_slope, 0.0, 1.2);
+                rock_col_mul *= (1.0 - wet_cliff * 0.24);
+                eff_rough = mix(eff_rough, max(eff_rough * 0.45, 0.14), wet_cliff * 0.70);
+                rock_spec_add += rk_env * (rk_fres * 0.20 + rk_spec * 0.18) * wet_cliff * rk_spec_luma;
+            }
+        }
+    }
+
     // World Detail Item 2: <22 m Procedural Triplanar Micro-Normals (crisp close-up rock/wall relief)
+    // Smoothly yields where M4 Rock Triplanar is active to avoid double-bumping.
     float micro_shade_mul = 1.0;
-    if (!is_clay && have_world_pos && mat_id != 2u && mat_id != 3u && metalness < 0.45 && center_z < 22.0 && ubo.cfg10.z > 0.001) {
+    if (!is_clay && have_world_pos && mat_id != 2u && mat_id != 3u && metalness < 0.45 && center_z < 22.0 && ubo.cfg10.z > 0.001 && rock_tri_cov < 0.95) {
         float micro_fade = (1.0 - smoothstep(10.0, 22.0, center_z)) * smoothstep(0.25, 0.90, center_z)
-                         * smoothstep(0.15, 0.42, roughness);
+                         * smoothstep(0.15, 0.42, roughness) * (1.0 - rock_tri_cov * 0.90);
         if (micro_fade > 0.005) {
             vec3 tw = pow(abs(N_ws), vec3(4.0));
             tw /= max(tw.x + tw.y + tw.z, 1e-4);
@@ -2189,10 +2404,12 @@ void main() {
         ? mix(mix(char_scale, char_scale * 0.65, char_skin), max(char_scale, 0.85), char_metal) * mix(1.0, 0.15, eye_exempt)
         : 1.0;
 
-    float raw_scene_luma = dot(max(scene.rgb, vec3(0.0)), luma_w);
     float raw_albedo_luma = max(dot(pow(max(gcol.rgb, vec3(0.0)), vec3(2.2)), luma_w), 0.04);
     float est_lit = clamp(raw_scene_luma / raw_albedo_luma, 0.0, 2.0);
-    vec3 out_rgb = is_clay ? vec3(0.42 * clamp(est_lit, 0.15, 1.35)) : (scene.rgb * macro_col_mul * micro_shade_mul);
+    vec3 out_rgb = is_clay ? vec3(0.42 * clamp(est_lit, 0.15, 1.35)) : (scene.rgb * macro_col_mul * micro_shade_mul * rock_col_mul);
+    if (!is_clay) {
+        out_rgb += rock_spec_add / (vec3(1.0) + max(out_rgb, vec3(0.0)) * 0.85);
+    }
 
     // World Detail Item 3: Gentle De-lighting Shadow Recovery (prevents double-darkening with GTAO)
     if (!is_clay && ubo.cfg10.w > 0.001) {

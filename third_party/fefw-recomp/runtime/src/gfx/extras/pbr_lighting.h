@@ -12,7 +12,7 @@ namespace nxrt::extras {
 bool pbr_lighting_wanted();
 
 // Feed camera matrices from G-Buffer vertex UBO0 (same convention as temporal_note_gbuffer).
-void pbr_note_gbuffer_camera(const uint32_t* words, size_t n_words);
+bool pbr_note_gbuffer_camera(const uint32_t* words, size_t n_words);
 
 // Feed frame-exact CSM 0..2 matrices and shadow tone (fp_c3[4..15], fp_c3[29].xy) from SunShadowMask draw UBO.
 bool pbr_note_shadow_mask_ubo(const float* fp_c3, size_t n_floats);

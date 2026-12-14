@@ -288,7 +288,7 @@ struct CompUbo {
     float gen2_world_cfg0[4];  // x: enabled, y: eff_wetness, z: rain_roughness_drop, w: rain_albedo_darken
     float gen2_world_cfg1[4];  // x: rain_puddle_strength, y: aerial_strength, z: aerial_start_dist, w: aerial_height_falloff
     float gen2_world_cfg2[4];  // x: foliage_translucency, y: foliage_softness, z: water_crystal_boost, w: cloud_sea_relief
-    float gen2_world_cfg3[4];  // x: cloud_sea_transmittance, y..w: reserved
+    float gen2_world_cfg3[4];  // x: cloud_sea_transmittance, y: rock_triplanar_strength, z: rock_slope_detail, w: reserved
 };
 static_assert(sizeof(CompUbo) == 1600);
 
@@ -1129,8 +1129,10 @@ void clear_tex_ro(VkCommandBuffer cb, TrackedTex& t, float r, float g, float b, 
 CameraInfo active_camera(int* out_src = nullptr) {
     State& s = st();
     std::lock_guard<std::mutex> lk(s.cam_mu);
-    if (s.direct_cam.valid) { if (out_src) *out_src = 2; return s.direct_cam; }
+    // Prefer the render-thread same-frame G-Buffer UBO camera (zero frame lag vs depth/G-Buffer);
+    // fall back to guest main-thread direct_cam only when a frame did not capture a G-Buffer camera UBO.
     if (s.ubo_cam.valid) { if (out_src) *out_src = 1; return s.ubo_cam; }
+    if (s.direct_cam.valid) { if (out_src) *out_src = 2; return s.direct_cam; }
     if (out_src) *out_src = 0;
     return CameraInfo{};
 }
@@ -1211,20 +1213,106 @@ void pbr_note_diag_skip(const char* reason) {
     maybe_write_diag_json();
 }
 
-void pbr_note_gbuffer_camera(const uint32_t* words, size_t n_words) {
-    if (!words || n_words < 68) return;
+bool pbr_note_gbuffer_camera(const uint32_t* words, size_t n_words) {
+    if (!words || n_words < 44) return false;
+    const size_t cap = std::min<size_t>(n_words, 68);
     float f[68];
-    std::memcpy(f, words, sizeof f);
-    M4 vp, v;
-    for (int i = 0; i < 16; ++i) {
-        vp.m[i] = f[i];
-        v.m[i] = f[52 + i];
-    }
+    std::memcpy(f, words, cap * sizeof(float));
+
     CameraInfo cam;
-    if (!extract_camera(v, vp, cam)) return;
+    bool found = false;
+
+    // Fast path: XC2 G-Buffer scene camera UBO (vp_c3, typically 164 floats / 656 B):
+    //   f[ 0..11] = View matrix V (3x4 row-major, implicit row 3 = [0,0,0,1])
+    //   f[12..27] = Projection matrix P (4x4 row-major, with exact per-frame TAA jitter)
+    //   f[28..43] = View-Projection matrix VP (4x4 row-major)
+    //   f[44..55] = Inverse View matrix inv(V) (3x4 row-major)
+    {
+        bool fin = true;
+        for (int i = 0; i < 44; ++i) {
+            if (!std::isfinite(f[i])) { fin = false; break; }
+        }
+        if (fin) {
+            M4 v;
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 4; ++c)
+                    v.at(r, c) = f[r * 4 + c];
+            v.at(3, 0) = 0.0; v.at(3, 1) = 0.0; v.at(3, 2) = 0.0; v.at(3, 3) = 1.0;
+
+            bool ortho = true;
+            for (int r = 0; r < 3; ++r) {
+                double len = 0.0;
+                for (int c = 0; c < 3; ++c) len += v.at(r, c) * v.at(r, c);
+                if (std::fabs(len - 1.0) > 0.02) { ortho = false; break; }
+            }
+            if (ortho) {
+                const double d01 = v.at(0, 0) * v.at(1, 0) + v.at(0, 1) * v.at(1, 1) + v.at(0, 2) * v.at(1, 2);
+                const double d02 = v.at(0, 0) * v.at(2, 0) + v.at(0, 1) * v.at(2, 1) + v.at(0, 2) * v.at(2, 2);
+                if (std::fabs(d01) > 0.02 || std::fabs(d02) > 0.02) ortho = false;
+            }
+            if (ortho) {
+                M4 p;
+                for (int r = 0; r < 4; ++r)
+                    for (int c = 0; c < 4; ++c)
+                        p.at(r, c) = f[12 + r * 4 + c];
+                const bool proj_ok =
+                    std::fabs(std::fabs(p.at(3, 2)) - 1.0) < 0.01 &&
+                    std::fabs(p.at(0, 0)) >= 0.2 && std::fabs(p.at(0, 0)) <= 8.0 &&
+                    std::fabs(p.at(1, 1)) >= 0.2 && std::fabs(p.at(1, 1)) <= 8.0 &&
+                    std::fabs(p.at(0, 1)) < 1e-3 && std::fabs(p.at(0, 3)) < 1e-3 &&
+                    std::fabs(p.at(1, 0)) < 1e-3 && std::fabs(p.at(1, 3)) < 1e-3 &&
+                    std::fabs(p.at(2, 0)) < 1e-3 && std::fabs(p.at(2, 1)) < 1e-3 &&
+                    std::fabs(p.at(3, 0)) < 1e-3 && std::fabs(p.at(3, 1)) < 1e-3 &&
+                    std::fabs(p.at(3, 3)) < 1e-3;
+                if (proj_ok) {
+                    // Cross-check VP row 3 (f[40..43]) == p(3,2) * V row 2 (f[8..11])
+                    const double s32 = p.at(3, 2);
+                    const bool vp_ok =
+                        std::fabs(f[40] - s32 * f[8]) < 0.02 &&
+                        std::fabs(f[41] - s32 * f[9]) < 0.02 &&
+                        std::fabs(f[42] - s32 * f[10]) < 0.02 &&
+                        std::fabs(f[43] - s32 * f[11]) < 0.05;
+                    if (vp_ok) {
+                        cam.valid = true;
+                        cam.view = v;
+                        cam.p00 = std::fabs(p.at(0, 0));
+                        cam.p11 = std::fabs(p.at(1, 1));
+                        cam.p22 = p.at(2, 2);
+                        cam.p23 = p.at(2, 3);
+                        cam.p32 = s32;
+                        cam.zsgn = (s32 > 0.0) ? 1.0 : -1.0;
+                        cam.jit_x = p.at(0, 2) / s32;
+                        cam.jit_y = p.at(1, 2) / s32;
+                        found = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Legacy fallback: upstream 68-float column-major UBO (vp=0..15, v=52..67)
+    if (!found && cap >= 68) {
+        M4 vp, v;
+        for (int i = 0; i < 16; ++i) {
+            vp.m[i] = f[i];
+            v.m[i] = f[52 + i];
+        }
+        found = extract_camera(v, vp, cam);
+    }
+
+    if (!found) return false;
     State& s = st();
-    std::lock_guard<std::mutex> lk(s.cam_mu);
-    s.ubo_cam = cam;
+    {
+        std::lock_guard<std::mutex> lk(s.cam_mu);
+        s.ubo_cam = cam;
+    }
+    static bool s_logged_ubo_cam = false;
+    if (!s_logged_ubo_cam) {
+        s_logged_ubo_cam = true;
+        NXLOG_I(kTag, "render-thread G-Buffer camera locked (vp_c3 3x4 V + 4x4 P, n_words=%zu p00=%.4f p11=%.4f jit=(%+.5f,%+.5f))",
+                n_words, cam.p00, cam.p11, cam.jit_x, cam.jit_y);
+    }
+    return true;
 }
 
 void pbr_set_camera_matrices(const float view[16], const float vp[16]) {
@@ -2371,8 +2459,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.gen2_world_cfg2[2] = std::clamp(world_live.water_crystal_boost, 0.0f, 1.5f);
     ubo.gen2_world_cfg2[3] = std::clamp(world_live.cloud_sea_relief, 0.0f, 1.5f);
     ubo.gen2_world_cfg3[0] = std::clamp(world_live.cloud_sea_transmittance, 0.0f, 1.5f);
-    ubo.gen2_world_cfg3[1] = 0.0f;
-    ubo.gen2_world_cfg3[2] = 0.0f;
+    ubo.gen2_world_cfg3[1] = std::clamp(world_live.rock_triplanar_strength, 0.0f, 1.5f);
+    ubo.gen2_world_cfg3[2] = std::clamp(world_live.rock_slope_detail, 0.0f, 1.5f);
     ubo.gen2_world_cfg3[3] = 0.0f;
 
     const uint32_t cslot = s.p_comp.next;
@@ -3032,6 +3120,10 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     e->hist_idx ^= 1u;
     e->shadow_mask_valid = false;
     e->csm_valid = false;
+    {
+        std::lock_guard<std::mutex> lk(s.cam_mu);
+        s.ubo_cam.valid = false;
+    }
 
     {
         std::lock_guard<std::mutex> lk(s.diag_mu);
