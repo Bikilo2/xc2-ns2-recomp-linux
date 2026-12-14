@@ -614,3 +614,7 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 ## 2026-12-14 - Wardrobe/mod `.wismt` upgrade skip-reason diagnostics (#226)
 
 - `runtime/src/services/fs_romfs.cpp`: populate `reason` on all early-exit branches of `try_upgrade_ns1_wismt()` (including DRSM header rejection, `flags=0x...` when already Switch 2, prefix bounds, and stock donor checks) so wardrobe/mod logs distinguish genuine Switch 2 files (`raw(ns2 flags=0x...)`) from skipped/unparseable `.wismt` files (`kept(...)`) instead of printing bare `raw` or empty `()`.
+
+## 2026-12-14 - M4 grass & vegetation tuft relief, root contact darkening & dual-lobe backlit SSS
+
+- `runtime/include/nxrt/extras.h`, `runtime/src/gfx/extras/pbr_lighting.cpp`, `runtime/src/gfx/extras/pbr_overlay.cpp`, `runtime/scripts/gen_pbr_shaders.py`, `runtime/src/gfx/extras/pbr_shaders.inc`: wire `PbrGen2WorldLive::foliage_depth_detail` (default `0.65`) into `CompUbo::gen2_world_cfg3.w` (preserving `1600 B`), persist `m4_foliage_depth` in `gen2_active.json`, and expose the bilingual End-panel slider; add Nyquist-band-limited world-space grass tuft relief (`grass_tuft_eval`), depth-guarded 4-tap albedo blade-edge micro-normal coupling, XeGTAO/contact-shadow root darkening with emerald shadow saturation, and upgrade `4.7b` to shadow-aware dual-lobe emerald-gold backlit SSS + soft canopy velvet scattering.

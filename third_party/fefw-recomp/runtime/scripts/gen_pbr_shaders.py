@@ -680,7 +680,7 @@ COMP_UBO_BODY = r"""    vec4 dims;             // x: w, y: h, z: 1/w, w: 1/h
     vec4 gen2_world_cfg0;      // x: enabled, y: eff_wetness, z: rain_roughness_drop, w: rain_albedo_darken
     vec4 gen2_world_cfg1;      // x: rain_puddle_strength, y: aerial_strength, z: aerial_start_dist, w: aerial_height_falloff
     vec4 gen2_world_cfg2;      // x: foliage_translucency, y: foliage_softness, z: water_crystal_boost, w: cloud_sea_relief
-    vec4 gen2_world_cfg3;      // x: cloud_sea_transmittance, y: rock_triplanar_strength, z: rock_slope_detail, w: reserved
+    vec4 gen2_world_cfg3;      // x: cloud_sea_transmittance, y: rock_triplanar_strength, z: rock_slope_detail, w: foliage_depth_detail
 """
 
 GEN2_MATERIAL_GLSL = r"""
@@ -1511,6 +1511,39 @@ vec3 rock_plane_eval(vec2 uv_p, vec2 strata_scale, float w0, float w1, float w2)
     return vec3(h, g);
 }
 
+// Anti-aliased 2-band domain-warped grass clump / blade-cluster relief (zero-mean) + analytical 2D gradient:
+// Band 0: meadow tuft/clump undulation (~1.15 m^-1, visible up to ~95 m)
+// Band 1: fine blade-cluster micro-tufts (~3.8 m^-1, visible up to ~30 m)
+vec3 grass_tuft_eval(vec2 uv_p, float w0, float w1) {
+    float h = 0.0;
+    vec2 g = vec2(0.0);
+    vec2 warp = vec2(
+        vnoise2(uv_p * 0.35 + vec2(5.2, 13.7)),
+        vnoise2(uv_p * 0.35 + vec2(19.4, 2.8))
+    ) - vec2(0.5);
+    if (w0 > 0.005) {
+        const mat2 rot23 = mat2(0.9205, -0.3907, 0.3907, 0.9205);
+        vec2 p0 = (rot23 * (uv_p + warp * 0.65)) * 1.15;
+        vec3 n0 = vnoise2_grad(p0);
+        float d0 = n0.x * 2.0 - 1.0;
+        float d0_abs = sqrt(d0 * d0 + 0.08);
+        float dome = 1.0 - d0_abs;
+        vec2 g0 = transpose(rot23) * (n0.yz * 1.15);
+        vec2 dd0 = (-2.0 * d0 / d0_abs) * g0;
+        h += mix(n0.x - 0.50, dome - 0.55, 0.45) * (0.58 * w0);
+        g += mix(g0, dd0, 0.45) * (0.42 * w0);
+    }
+    if (w1 > 0.005) {
+        const mat2 rotm58 = mat2(0.5299, 0.8480, -0.8480, 0.5299);
+        vec2 p1 = (rotm58 * (uv_p + warp * 0.25)) * 3.80 + vec2(17.1, 23.9);
+        vec3 n1 = vnoise2_grad(p1);
+        vec2 g1 = transpose(rotm58) * (n1.yz * 3.80);
+        h += (n1.x - 0.50) * (0.42 * w1);
+        g += g1 * (0.18 * w1);
+    }
+    return vec3(h, g);
+}
+
 // Activision GTAO multi-bounce approximation, Jimenez et al. 2016 ("Practical Realtime Strategies for Accurate
 // Indirect Occlusion"). The six-line expression follows Community Shaders' MultiBounceAO (package/Shaders/Common/
 // Shading.hlsli, GPL-3.0); see THIRD_PARTY_NOTICES.md.
@@ -2329,6 +2362,92 @@ void main() {
         }
     }
 
+    // Gen-2 M4 Grass & Foliage (0x04 / 0x84) World-Space Tuft Relief, Albedo Blade Coupling & Root Contact Darkening
+    // Breaks flat card/terrain uniformity via Nyquist-band-limited clump relief, root-to-tip stratification, and lush shadow depth.
+    vec3 veg_col_mul = vec3(1.0);
+    float m4_veg_w = 0.0;
+    float m4_veg_tip = 0.5;
+    if (!is_clay && ubo.gen2_world_cfg0.x > 0.5 && m4_is_foliage && metalness < 0.25 && center_z < 150.0) {
+        // Select green, yellow-green, and Uraya emerald/teal vegetation while rejecting gray rock, brown dirt, and white foam
+        float veg_chroma = smoothstep(0.018, 0.090, gcol.g - max(gcol.r * 0.92, gcol.b * 0.96));
+        float veg_rough_g = smoothstep(0.24, 0.48, roughness);
+        float veg_emis_g  = 1.0 - smoothstep(1.2, 2.5, raw_scene_luma);
+        float veg_foam_g  = 1.0 - smoothstep(0.70, 0.90, dot(gcol.rgb, luma_w));
+        m4_veg_w = veg_chroma * veg_rough_g * veg_emis_g * veg_foam_g;
+        float base_tip = clamp(smoothstep(0.28, 0.88, ao) * mix(0.65, 1.0, cs), 0.0, 1.0);
+        m4_veg_tip = base_tip;
+
+        float veg_dep_str = clamp(ubo.gen2_world_cfg3.w, 0.0, 1.5);
+        if (have_world_pos && veg_dep_str > 0.005 && m4_veg_w > 0.01 && center_z < 130.0) {
+            float veg_dist = smoothstep(0.20, 0.75, center_z) * (1.0 - smoothstep(75.0, 130.0, center_z));
+            float eff_veg = veg_dep_str * m4_veg_w * veg_dist * (1.0 - rock_tri_cov * 0.85);
+            if (eff_veg > 0.01) {
+                float px_world_v = max(center_z * max(ubo.proj_xy.x * ubo.dims.z, ubo.proj_xy.y * ubo.dims.w) * 2.0, 1e-4);
+                float gw0 = 1.0 - smoothstep(0.18, 0.45, 1.15 * px_world_v);
+                float gw1 = 1.0 - smoothstep(0.18, 0.45, 3.80 * px_world_v);
+                vec3 gt = grass_tuft_eval(world_pos.xz, gw0, gw1);
+                vec3 tuft_grad_ws = vec3(gt.y, 0.0, gt.z);
+
+                // Depth-guarded 4-tap albedo blade-edge micro-relief (locks onto 2K BC7 & vanilla grass blades without silhouette halo)
+                vec3 veg_alb_grad = vec3(0.0);
+                float veg_alb_cav = 0.0;
+                float veg_alb_det = 0.0;
+                float veg_alb_dist = 1.0 - smoothstep(28.0, 62.0, center_z);
+                if (veg_alb_dist > 0.01) {
+                    vec2 step_v = ubo.dims.zw * 1.15;
+                    float z_tol_v = max(center_z * 0.035, 0.12);
+                    vec2 uvR = clamp(uv + vec2( step_v.x, 0.0), vec2(0.0), vec2(1.0));
+                    vec2 uvL = clamp(uv - vec2( step_v.x, 0.0), vec2(0.0), vec2(1.0));
+                    vec2 uvD = clamp(uv + vec2(0.0,  step_v.y), vec2(0.0), vec2(1.0));
+                    vec2 uvU = clamp(uv - vec2(0.0,  step_v.y), vec2(0.0), vec2(1.0));
+                    float Lc = dot(gcol.rgb, luma_w);
+                    float Lr = (abs(textureLod(u_lin_depth, uvR, 0.0).r - center_z) < z_tol_v) ? dot(textureLod(u_gbuf_col, uvR, 0.0).rgb, luma_w) : Lc;
+                    float Ll = (abs(textureLod(u_lin_depth, uvL, 0.0).r - center_z) < z_tol_v) ? dot(textureLod(u_gbuf_col, uvL, 0.0).rgb, luma_w) : Lc;
+                    float Ld = (abs(textureLod(u_lin_depth, uvD, 0.0).r - center_z) < z_tol_v) ? dot(textureLod(u_gbuf_col, uvD, 0.0).rgb, luma_w) : Lc;
+                    float Lu = (abs(textureLod(u_lin_depth, uvU, 0.0).r - center_z) < z_tol_v) ? dot(textureLod(u_gbuf_col, uvU, 0.0).rgb, luma_w) : Lc;
+                    float dLx = (Lr - Ll) * 0.5;
+                    float dLy = (Ld - Lu) * 0.5;
+                    veg_alb_det = clamp((abs(dLx) + abs(dLy)) * 7.5, 0.0, 1.0) * veg_alb_dist;
+                    veg_alb_cav = clamp(Lc - 0.25 * (Lr + Ll + Ld + Lu), -0.20, 0.20) * veg_alb_dist;
+                    vec3 cam_R = vs_to_ws(vec3(1.0, 0.0, 0.0));
+                    vec3 cam_U = vs_to_ws(vec3(0.0, 1.0, 0.0));
+                    veg_alb_grad = (cam_R * dLx - cam_U * dLy) * (3.2 * veg_alb_dist);
+                }
+
+                // Soft organic normal perturbation (plush botanical clumps, never rocky)
+                vec3 N_veg_orig = N_ws;
+                vec3 comb_vgrad = tuft_grad_ws * mix(1.0, 0.55, veg_alb_det) + veg_alb_grad;
+                vec3 tang_vgrad = clamp(comb_vgrad - N_veg_orig * dot(comb_vgrad, N_veg_orig), vec3(-1.35), vec3(1.35));
+                vec3 N_veg = normalize(N_veg_orig - tang_vgrad * (0.52 * eff_veg));
+                N_ws = N_veg;
+                R_ws = reflect(V_ray_ws, N_ws);
+                rock_tri_cov = max(rock_tri_cov, clamp(eff_veg, 0.0, 1.0));
+
+                // Root-to-tip stratification combining XeGTAO, contact shadow, tuft height & blade cavity
+                float micro_h = clamp(gt.x * 1.55 + veg_alb_cav * 2.4, -0.55, 0.55);
+                m4_veg_tip = clamp(base_tip * 0.62 + (micro_h * 0.5 + 0.5) * 0.38, 0.0, 1.0);
+                float root_w = pow(clamp(1.0 - m4_veg_tip, 0.0, 1.0), 1.35);
+
+                // Root contact darkening with lush deep-emerald shadow saturation (avoids muddy gray roots)
+                float root_dk = clamp(root_w * eff_veg * 0.42, 0.0, 0.44);
+                vec3 root_mul = mix(vec3(1.0), vec3(0.62, 0.72, 0.66), root_dk);
+
+                // Directional tuft micro-relief & gentle sunlit crown lift (cavern & overcast safe)
+                vec3 vsky_dir = normalize(vec3(sun_dir_ws.x * 0.30, 0.92, sun_dir_ws.z * 0.30));
+                float vsun_w = sun_w * (have_sm ? mix(0.25, 1.0, sun_vis) : 1.0);
+                vec3 vkey_dir = normalize(mix(vsky_dir, sun_dir_ws, vsun_w));
+                float vndl0 = max(dot(N_veg_orig, vkey_dir), 0.0);
+                float vndl1 = max(dot(N_veg, vkey_dir), 0.0);
+                float vd_ndl = ((vndl1 - vndl0) / max(vndl0 + 0.28, 0.28)) * mix(0.60, 1.0, vsun_w);
+                float vd_sky = (N_veg.y - N_veg_orig.y) * 0.45;
+                float tip_lift = smoothstep(0.52, 0.96, m4_veg_tip) * 0.14 * mix(0.55, 1.0, vsun_w);
+                float veg_shade = clamp(1.0 + (vd_ndl * 0.52 + vd_sky * 0.35 + tip_lift) * eff_veg, 0.62, 1.34);
+                vec3 tip_tint = mix(vec3(1.0), vec3(1.04, 1.06, 0.93), smoothstep(0.55, 0.95, m4_veg_tip) * clamp(eff_veg * vsun_w * 0.55, 0.0, 0.55));
+                veg_col_mul = root_mul * tip_tint * veg_shade;
+            }
+        }
+    }
+
     // World Detail Item 2: <22 m Procedural Triplanar Micro-Normals (crisp close-up rock/wall relief)
     // Smoothly yields where M4 Rock Triplanar is active to avoid double-bumping.
     float micro_shade_mul = 1.0;
@@ -2406,7 +2525,7 @@ void main() {
 
     float raw_albedo_luma = max(dot(pow(max(gcol.rgb, vec3(0.0)), vec3(2.2)), luma_w), 0.04);
     float est_lit = clamp(raw_scene_luma / raw_albedo_luma, 0.0, 2.0);
-    vec3 out_rgb = is_clay ? vec3(0.42 * clamp(est_lit, 0.15, 1.35)) : (scene.rgb * macro_col_mul * micro_shade_mul * rock_col_mul);
+    vec3 out_rgb = is_clay ? vec3(0.42 * clamp(est_lit, 0.15, 1.35)) : (scene.rgb * macro_col_mul * micro_shade_mul * rock_col_mul * veg_col_mul);
     if (!is_clay) {
         out_rgb += rock_spec_add / (vec3(1.0) + max(out_rgb, vec3(0.0)) * 0.85);
     }
@@ -3050,15 +3169,32 @@ void main() {
             out_rgb += min(wet_sky * wet_gain, vec3(0.85));
         }
 
-        // 4.7b) Foliage & grass (0x04 / 0x84) sun-facing backlit subsurface translucency
-        float m4_f_sss = clamp(ubo.gen2_world_cfg2.x, 0.0, 1.5);
-        if (m4_is_foliage && m4_f_sss > 0.005 && center_z < 140.0) {
-            float f_dist = 1.0 - smoothstep(75.0, 140.0, center_z);
-            float back_dot = pow(clamp(dot(V_ray_ws, sun_dir_ws), 0.0, 1.0), 3.0);
-            float wrap_sun = clamp(dot(N_ws, sun_dir_ws) * 0.45 + 0.55, 0.0, 1.0);
-            vec3 leaf_tint = albedo_lin * vec3(1.18, 1.26, 0.72);
-            vec3 f_glow = leaf_tint * sun_tint * (back_dot * 0.55 + wrap_sun * 0.14) * sun_w * mix(0.25, 1.0, ao) * f_dist * m4_f_sss * 0.55;
-            out_rgb += min(f_glow, vec3(0.65));
+        // 4.7b) Foliage & grass (0x04 / 0x84) dual-lobe emerald-gold backlit SSS + soft canopy velvet scatter
+        float m4_f_sss  = clamp(ubo.gen2_world_cfg2.x, 0.0, 1.5);
+        float m4_f_soft = clamp(ubo.gen2_world_cfg2.y, 0.0, 1.0);
+        if (m4_is_foliage && (m4_f_sss > 0.005 || m4_f_soft > 0.005) && center_z < 145.0) {
+            float f_dist = 1.0 - smoothstep(80.0, 145.0, center_z);
+            float f_veg_mask = mix(0.20, 1.0, m4_veg_w);
+            float f_sun_vis = have_sm ? mix(0.18, 1.0, sun_vis) : 1.0;
+            float f_graz = pow(1.0 - NdotV, 2.2);
+            vec3 f_add = vec3(0.0);
+            if (m4_f_sss > 0.005 && sun_w > 0.01) {
+                float v_dot_s   = clamp(dot(V_ray_ws, sun_dir_ws), 0.0, 1.0);
+                float back_core = pow(v_dot_s, 5.0);
+                float back_wide = pow(v_dot_s, 2.0) * (0.35 + 0.65 * f_graz);
+                float wrap_sun  = clamp(dot(N_ws, sun_dir_ws) * 0.45 + 0.55, 0.0, 1.0);
+                float tip_sss   = mix(0.35, 1.32, m4_veg_tip);
+                vec3 leaf_tint  = albedo_lin * vec3(1.22, 1.38, 0.52);
+                f_add += leaf_tint * sun_tint * (back_core * 0.68 + back_wide * 0.36 + wrap_sun * 0.16)
+                       * sun_w * f_sun_vis * tip_sss * mix(0.28, 1.0, ao) * f_dist * f_veg_mask * m4_f_sss * 0.62;
+            }
+            if (m4_f_soft > 0.005 && m4_veg_w > 0.01) {
+                // Soft sky-tinted botanical velvet sheen on upward canopy/blade tips (works on overcast days & in caverns)
+                float f_velvet = f_graz * smoothstep(0.15, 0.85, N_ws.y) * m4_veg_tip * ao * f_dist * m4_veg_w;
+                vec3 canopy_sky = mix(hor, zen, 0.45) * mix(0.38, 0.95, sun_w);
+                f_add += albedo_lin * vec3(1.05, 1.12, 0.92) * canopy_sky * f_velvet * m4_f_soft * 0.26;
+            }
+            out_rgb += min(f_add, vec3(0.85)) / (vec3(1.0) + max(out_rgb, vec3(0.0)) * 0.65);
         }
 
         // 4.7c) Water & smooth crystal Fresnel clarity boost (non-character)

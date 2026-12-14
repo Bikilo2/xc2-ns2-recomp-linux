@@ -451,6 +451,8 @@ struct PbrGen2WorldLive {
     // Rock / Cliff world-space triplanar micro-normal & ledge/slope weathering (all maps)
     float rock_triplanar_strength = 0.65f;// 0..1.5: anti-aliased 3-band geological strata/facet/grain micro-normal
     float rock_slope_detail = 0.50f;      // 0..1.5: cliff ledge moss/damp transition & steep strata crevices
+    // Grass / Vegetation (0x04 / 0x84) world-space tuft relief, root contact darkening & canopy scatter
+    float foliage_depth_detail = 0.65f;   // 0..1.5: anti-aliased grass tuft relief, root AO & tip stratification
 };
 PbrGen2WorldLive pbr_gen2_world_live();
 void set_pbr_gen2_world_live(const PbrGen2WorldLive& s);

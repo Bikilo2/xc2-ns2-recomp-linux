@@ -288,7 +288,7 @@ struct CompUbo {
     float gen2_world_cfg0[4];  // x: enabled, y: eff_wetness, z: rain_roughness_drop, w: rain_albedo_darken
     float gen2_world_cfg1[4];  // x: rain_puddle_strength, y: aerial_strength, z: aerial_start_dist, w: aerial_height_falloff
     float gen2_world_cfg2[4];  // x: foliage_translucency, y: foliage_softness, z: water_crystal_boost, w: cloud_sea_relief
-    float gen2_world_cfg3[4];  // x: cloud_sea_transmittance, y: rock_triplanar_strength, z: rock_slope_detail, w: reserved
+    float gen2_world_cfg3[4];  // x: cloud_sea_transmittance, y: rock_triplanar_strength, z: rock_slope_detail, w: foliage_depth_detail
 };
 static_assert(sizeof(CompUbo) == 1600);
 
@@ -2461,7 +2461,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.gen2_world_cfg3[0] = std::clamp(world_live.cloud_sea_transmittance, 0.0f, 1.5f);
     ubo.gen2_world_cfg3[1] = std::clamp(world_live.rock_triplanar_strength, 0.0f, 1.5f);
     ubo.gen2_world_cfg3[2] = std::clamp(world_live.rock_slope_detail, 0.0f, 1.5f);
-    ubo.gen2_world_cfg3[3] = 0.0f;
+    ubo.gen2_world_cfg3[3] = std::clamp(world_live.foliage_depth_detail, 0.0f, 1.5f);
 
     const uint32_t cslot = s.p_comp.next;
     s.p_comp.next = (s.p_comp.next + 1) % PipeObj::kRing;

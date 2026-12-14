@@ -291,7 +291,8 @@ bool write_gen2_preset_file(const std::filesystem::path& p,
     wf("m4_cloud_sea_relief", m4.cloud_sea_relief);
     wf("m4_cloud_sea_trans", m4.cloud_sea_transmittance);
     wf("m4_rock_triplanar", m4.rock_triplanar_strength);
-    wf("m4_rock_slope", m4.rock_slope_detail, true);
+    wf("m4_rock_slope", m4.rock_slope_detail);
+    wf("m4_foliage_depth", m4.foliage_depth_detail, true);
     ofs << "}\n";
     return ofs.good();
 }
@@ -395,6 +396,7 @@ bool read_gen2_preset_file(const std::filesystem::path& p,
     rf("m4_cloud_sea_trans", m4.cloud_sea_transmittance, 0.0f, 1.5f);
     rf("m4_rock_triplanar", m4.rock_triplanar_strength, 0.0f, 1.5f);
     rf("m4_rock_slope", m4.rock_slope_detail, 0.0f, 1.5f);
+    rf("m4_foliage_depth", m4.foliage_depth_detail, 0.0f, 1.5f);
     return true;
 }
 
@@ -1309,6 +1311,7 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
         ImGui::Separator();
         if (ue_slider("g2wd_fsss", tr("草地/植被背光透光 (0x04/0x84)", "Foliage Backlit SSS (0x04/0x84)"), &g2wd.foliage_translucency, 0.0f, 1.5f, 0.45f, "%.2f")) g2wd_chg = true;
         if (ue_slider("g2wd_fsoft", tr("草地/植被高光柔化", "Foliage Specular Softening"), &g2wd.foliage_softness, 0.0f, 1.0f, 0.35f, "%.2f")) g2wd_chg = true;
+        if (ue_slider("g2wd_fdep", tr("草地/植被微层次与根部暗化", "Grass / Foliage Relief & Root AO"), &g2wd.foliage_depth_detail, 0.0f, 1.5f, 0.65f, "%.2f")) g2wd_chg = true;
         if (ue_slider("g2wd_wc", tr("水面/水晶菲涅尔增强", "Water / Crystal Fresnel Boost"), &g2wd.water_crystal_boost, 0.0f, 1.5f, 0.40f, "%.2f")) g2wd_chg = true;
         ImGui::Separator();
         if (ue_slider("g2wd_cs_rel", tr("云海层次立体感", "Cloud Sea Volume Relief"), &g2wd.cloud_sea_relief, 0.0f, 1.5f, 0.55f, "%.2f")) g2wd_chg = true;
