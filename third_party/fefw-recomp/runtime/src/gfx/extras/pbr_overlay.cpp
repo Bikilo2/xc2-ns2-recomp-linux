@@ -290,6 +290,7 @@ bool write_gen2_preset_file(const std::filesystem::path& p,
     wf("m4_water_crystal", m4.water_crystal_boost);
     wf("m4_cloud_sea_relief", m4.cloud_sea_relief);
     wf("m4_cloud_sea_trans", m4.cloud_sea_transmittance);
+    wf("m4_cloud_sea_shore_fog", m4.cloud_sea_shore_fog);
     wf("m4_rock_triplanar", m4.rock_triplanar_strength);
     wf("m4_rock_slope", m4.rock_slope_detail);
     wf("m4_foliage_depth", m4.foliage_depth_detail, true);
@@ -394,6 +395,7 @@ bool read_gen2_preset_file(const std::filesystem::path& p,
     rf("m4_water_crystal", m4.water_crystal_boost, 0.0f, 1.5f);
     rf("m4_cloud_sea_relief", m4.cloud_sea_relief, 0.0f, 1.5f);
     rf("m4_cloud_sea_trans", m4.cloud_sea_transmittance, 0.0f, 1.5f);
+    rf("m4_cloud_sea_shore_fog", m4.cloud_sea_shore_fog, 0.0f, 1.5f);
     rf("m4_rock_triplanar", m4.rock_triplanar_strength, 0.0f, 1.5f);
     rf("m4_rock_slope", m4.rock_slope_detail, 0.0f, 1.5f);
     rf("m4_foliage_depth", m4.foliage_depth_detail, 0.0f, 1.5f);
@@ -1316,6 +1318,7 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
         ImGui::Separator();
         if (ue_slider("g2wd_cs_rel", tr("云海层次立体感", "Cloud Sea Volume Relief"), &g2wd.cloud_sea_relief, 0.0f, 1.5f, 0.55f, "%.2f")) g2wd_chg = true;
         if (ue_slider("g2wd_cs_trn", tr("云海阳光透射 / 银边", "Cloud Sea Sun Transmittance"), &g2wd.cloud_sea_transmittance, 0.0f, 1.5f, 0.65f, "%.2f")) g2wd_chg = true;
+        if (ue_slider("g2wd_cs_shf", tr("云海海岸软雾漫溢融合", "Cloud Sea Coastal Soft-Fog Spill"), &g2wd.cloud_sea_shore_fog, 0.0f, 1.5f, 0.65f, "%.2f")) g2wd_chg = true;
         ImGui::Separator();
         if (ue_slider("g2wd_rk_tri", tr("岩石/悬崖三平面微法线", "Rock / Cliff Triplanar Micro-Normal"), &g2wd.rock_triplanar_strength, 0.0f, 1.5f, 0.65f, "%.2f")) g2wd_chg = true;
         if (ue_slider("g2wd_rk_slp", tr("岩崖顶面/陡坡苔藓与湿润", "Cliff Ledge / Slope Weathering"), &g2wd.rock_slope_detail, 0.0f, 1.5f, 0.50f, "%.2f")) g2wd_chg = true;

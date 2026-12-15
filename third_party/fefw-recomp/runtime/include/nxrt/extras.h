@@ -445,9 +445,10 @@ struct PbrGen2WorldLive {
     float foliage_softness = 0.35f;       // 0..1.0
     // Water & crystal Fresnel/clarity enhancement (non-character)
     float water_crystal_boost = 0.40f;    // 0..1.5
-    // Cloud Sea (fs f55686deaf0d98a0 late-depth surface) volume relief & sun transmittance
+    // Cloud Sea (fs f55686deaf0d98a0 late-depth surface) volume relief, sun transmittance & 3D volumetric coastal mist
     float cloud_sea_relief = 0.55f;       // 0..1.5: multi-scale cloud crest/trough relief & cool trough depth
     float cloud_sea_transmittance = 0.65f;// 0..1.5: dual-lobe HG forward sun scattering & silver lining
+    float cloud_sea_shore_fog = 0.65f;    // 0..1.5: zero-noise 3D volumetric coastal soft-fog spill above live sea level
     // Rock / Cliff world-space triplanar micro-normal & ledge/slope weathering (all maps)
     float rock_triplanar_strength = 0.65f;// 0..1.5: anti-aliased 3-band geological strata/facet/grain micro-normal
     float rock_slope_detail = 0.50f;      // 0..1.5: cliff ledge moss/damp transition & steep strata crevices

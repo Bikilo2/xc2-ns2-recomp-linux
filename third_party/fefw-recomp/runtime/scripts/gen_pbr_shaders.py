@@ -92,7 +92,8 @@ layout(local_size_x = 16, local_size_y = 16) in;
 layout(set = 0, binding = 0) uniform sampler2D u_radiance_half;
 layout(set = 0, binding = 1) uniform sampler2D u_lin_depth_half;
 layout(set = 0, binding = 2) uniform sampler2D u_sky_probe_prev;
-layout(set = 0, binding = 3, rgba32f) writeonly uniform image2D u_sky_probe_curr;
+layout(set = 0, binding = 3) uniform sampler2D u_late_depth;
+layout(set = 0, binding = 4, rgba32f) writeonly uniform image2D u_sky_probe_curr;
 
 layout(push_constant) uniform Push {
     vec4 dims;        // x: half_w, y: half_h, z: 1/half_w, w: 1/half_h
@@ -101,12 +102,16 @@ layout(push_constant) uniform Push {
     vec4 inv_v_row1;  // xyz: row 1 of inv(view) rotation
     vec4 inv_v_row2;  // xyz: row 2 of inv(view) rotation
     vec4 params;      // x: reset_probe, y: smooth_alpha, z: cam_valid, w: unused
+    vec4 inv_v_trans; // xyz: camera world pos, w: valid
+    vec4 late_depth;  // rational depth transform, all zero when unavailable
 } pc;
 
 shared vec4 s_zen[256];
 shared vec4 s_hor[256];
 shared vec4 s_gnd[256];
 shared vec4 s_sun[256];
+shared vec4 s_sea_y[256];
+shared vec4 s_sea_c[256];
 
 vec3 uv_to_view(vec2 uv, float dist) {
     vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
@@ -147,19 +152,40 @@ void main() {
         gnd = vec4(c, 1.0);
     }
 
+    vec4 sea_y = vec4(0.0);
+    vec4 sea_c = vec4(0.0);
+    if (pc.late_depth.x != 0.0 && pc.params.z > 0.5 && pc.inv_v_trans.w > 0.5) {
+        float ld = textureLod(u_late_depth, uv, 0.0).r;
+        float denom = ld * pc.late_depth.y + pc.late_depth.z;
+        float vz = (abs(denom) > 1e-7) ? (pc.late_depth.x / denom) : -1.0;
+        bool is_sea = (vz > 2.0 && vz < 1800.0) && (z <= 0.01 || vz + max(0.02, z * 0.002) < z);
+        if (is_sea) {
+            vec3 p_vs = uv_to_view(uv, vz);
+            float wy = pc.inv_v_trans.y + dot(pc.inv_v_row1.xyz, p_vs);
+            float wt = 1.0 / (1.0 + vz * 0.003);
+            sea_y = vec4(wy * wt, wt, 0.0, 1.0);
+            sea_c = vec4(max(c, vec3(0.0)) * wt, wt);
+        }
+    }
+
     s_zen[tid] = zen;
     s_hor[tid] = hor;
     s_gnd[tid] = gnd;
     s_sun[tid] = sun;
+    s_sea_y[tid] = sea_y;
+    s_sea_c[tid] = sea_c;
     barrier();
 
     if (tid == 0u) {
         vec4 z_acc = vec4(0.0), h_acc = vec4(0.0), g_acc = vec4(0.0), s_acc = vec4(0.0);
+        vec4 sy_acc = vec4(0.0), sc_acc = vec4(0.0);
         for (uint i = 0u; i < 256u; ++i) {
             z_acc += s_zen[i];
             h_acc += s_hor[i];
             g_acc += s_gnd[i];
             s_acc += s_sun[i];
+            sy_acc += s_sea_y[i];
+            sc_acc += s_sea_c[i];
         }
 
         bool rst = pc.params.x > 0.5;
@@ -167,6 +193,8 @@ void main() {
         vec4 p_hor = texelFetch(u_sky_probe_prev, ivec2(1, 0), 0);
         vec4 p_gnd = texelFetch(u_sky_probe_prev, ivec2(2, 0), 0);
         vec4 p_sun = texelFetch(u_sky_probe_prev, ivec2(3, 0), 0);
+        vec4 p_sea_y = texelFetch(u_sky_probe_prev, ivec2(4, 0), 0);
+        vec4 p_sea_c = texelFetch(u_sky_probe_prev, ivec2(5, 0), 0);
 
         vec3 def_zen = vec3(0.25, 0.45, 0.85);
         vec3 def_hor = vec3(0.65, 0.75, 0.88);
@@ -198,10 +226,24 @@ void main() {
             out_lum = mix(b_lum, cand_lum, a);
         }
 
+        float out_sea_y = (rst || p_sea_y.y < 0.5) ? 0.0 : p_sea_y.x;
+        float out_sea_v = (rst || pc.late_depth.x == 0.0) ? 0.0 : p_sea_y.y;
+        vec3 out_sea_c = (rst || p_sea_c.w < 0.5) ? out_hor : p_sea_c.rgb;
+        if (sy_acc.w >= 3.0 && sy_acc.y > 1e-4) {
+            float cand_y = sy_acc.x / sy_acc.y;
+            vec3 cand_c = sc_acc.rgb / max(sc_acc.w, 1e-4);
+            float sa = (rst || p_sea_y.y < 0.5) ? 1.0 : 0.14;
+            out_sea_y = mix(out_sea_y, cand_y, sa);
+            out_sea_c = mix(out_sea_c, cand_c, sa);
+            out_sea_v = 1.0;
+        }
+
         imageStore(u_sky_probe_curr, ivec2(0, 0), vec4(out_zen, sky_frac));
         imageStore(u_sky_probe_curr, ivec2(1, 0), vec4(out_hor, 1.0));
         imageStore(u_sky_probe_curr, ivec2(2, 0), vec4(out_gnd, 1.0));
         imageStore(u_sky_probe_curr, ivec2(3, 0), vec4(out_sun, out_lum));
+        imageStore(u_sky_probe_curr, ivec2(4, 0), vec4(out_sea_y, out_sea_v, 0.0, 0.0));
+        imageStore(u_sky_probe_curr, ivec2(5, 0), vec4(out_sea_c, out_sea_v));
     }
 }
 """
@@ -662,7 +704,7 @@ COMP_UBO_BODY = r"""    vec4 dims;             // x: w, y: h, z: 1/w, w: 1/h
     vec4 toon_cfg;         // x: ramp mode (0 off, 1 finished rgb, 2 base albedo), y: strength, z: DLC table, w: day-weight override (-1 = auto)
     vec4 eye_cfg2;         // x: environment colour (engine ambient + local GI), y: iris refraction/limbal, z: lid + sclera
     vec4 late_depth;       // rational depth transform, all zero when unavailable
-    vec4 eye_cfg3;         // x: sky reflection, y: limbal/pupil layer contrast, z: highlight level
+    vec4 eye_cfg3;         // x: sky reflection, y: limbal/pupil layer contrast, z: highlight level, w: continuous time (s)
     // ---- Gen-2 Material Remap & Unified Lighting (M0/M1/M2) ----
     vec4 gen2_mat_cfg;         // x: enabled, y: show_hit_mask, z: highlight_rule (-1 = all), w: version
     vec4 gen2_rule_match[8];   // x: enabled, y: flags, z: match_etc_b, w: etc_b
@@ -670,7 +712,7 @@ COMP_UBO_BODY = r"""    vec4 dims;             // x: w, y: h, z: 1/w, w: 1/h
     vec4 gen2_rule_adj[8];     // x: rough_scale, y: rough_bias, z: rough_min, w: rough_max
     vec4 gen2_rule_ext[8];     // x: metal_bias, y: spec_scale, z: 0, w: 0
     vec4 gen2_light_cfg0;      // x: enabled, y: pt_diffuse_scale, z: pt_spec_scale, w: native_light_dedup
-    vec4 gen2_light_cfg1;      // x: night_ambient_floor, y: indoor_outdoor_blend, z: 0, w: 0
+    vec4 gen2_light_cfg1;      // x: night_ambient_floor, y: indoor_outdoor_blend, z: cloud_sea_shore_fog, w: 0
     // ---- Gen-2 M3 Stylized Character Sub-Material & Shading ----
     vec4 gen2_char_cfg0;       // x: enabled, y: show_submat_mask, z: skin_sss_strength, w: skin_shadow_lift
     vec4 gen2_char_cfg1;       // x: hair_spec_strength, y: hair_stability, z: cloth_sheen_strength, w: cloth_shadow_sat
@@ -1384,14 +1426,15 @@ layout(set = 0, binding = 11) uniform sampler2D u_csm1;
 layout(set = 0, binding = 12) uniform sampler2D u_csm2;
 layout(set = 0, binding = 13) uniform sampler3D u_froxel_acc;
 layout(set = 0, binding = 14) uniform sampler2D u_late_depth;
-layout(set = 0, binding = 15, rgba16f) writeonly uniform image2D u_out;
+layout(set = 0, binding = 15) uniform sampler3D u_cloud_vol_3d;
+layout(set = 0, binding = 16, rgba16f) writeonly uniform image2D u_out;
 
-layout(set = 0, binding = 16, std140) uniform CompUbo {
+layout(set = 0, binding = 17, std140) uniform CompUbo {
 """ + COMP_UBO_BODY + r"""} ubo;
 """ + GEN2_MATERIAL_GLSL + r"""
 // The official XC2 toon gradient LUTs, uploaded once by the runtime: 4 tables (day / night / DLC day / DLC night) of
 // 512 columns (lighting u) x 256 rows (toon id) RGBA8, each texel one uint with R in the low byte.
-layout(set = 0, binding = 17, std430) readonly buffer ToonGradBuf {
+layout(set = 0, binding = 18, std430) readonly buffer ToonGradBuf {
     uint toon_grad_words[];
 } tgrad;
 
@@ -1804,6 +1847,71 @@ vec3 enhance_cloud_sea(vec3 base_col, vec2 uv, float visible_z, float opaque_z,
     out_col += scatter_add / (vec3(1.0) + max(out_col, vec3(0.0)) * 0.75);
 
     return max(out_col, vec3(0.0));
+}
+
+// Zero-Noise 3D Volumetric Coastal Mist on opaque cliffs/beaches/piers:
+// Analytically intersects the camera ray with the live Cloud Sea mist slab [sea_level_y - 4m, sea_level_y + mist_top]
+// using exact per-frame sea_level_y & mean Cloud Sea color from u_sky_probe(4..5, 0).
+// Zero screen-space neighbor probing, zero display noise, zero foreground halos!
+vec3 apply_volumetric_shore_mist(vec3 in_col, ivec2 pix, vec2 uv, float center_z, vec3 world_pos,
+                                 vec3 sun_dir_ws, float sun_w) {
+    if (ubo.gen2_world_cfg0.x <= 0.5 || ubo.late_depth.x == 0.0) return in_col;
+    float shore_str = clamp(ubo.gen2_light_cfg1.z, 0.0, 1.5);
+    if (shore_str <= 0.005 || center_z <= 3.0 || center_z >= 1100.0) return in_col;
+
+    vec4 sea_info = texelFetch(u_sky_probe, ivec2(4, 0), 0);
+    if (sea_info.y < 0.5) return in_col;
+    float sea_y = sea_info.x;
+    float mist_top = 8.0 + 11.0 * shore_str;
+    float y_lo = sea_y - 4.0;
+    float y_hi = sea_y + mist_top;
+
+    // Fast vertical slab reject
+    vec3 ro = ubo.inv_v_trans.xyz;
+    if (ro.y > y_hi && world_pos.y > y_hi) return in_col;
+    if (ro.y < y_lo && world_pos.y < y_lo) return in_col;
+
+    vec3 rd = normalize(vs_to_ws_vec(uv_to_view(uv, 1.0)));
+    float t0 = 2.0;
+    float t1 = center_z;
+    if (abs(rd.y) > 1e-4) {
+        float ta = (y_lo - ro.y) / rd.y;
+        float tb = (y_hi - ro.y) / rd.y;
+        t0 = max(t0, min(ta, tb));
+        t1 = min(t1, max(ta, tb));
+    }
+    if (t1 <= t0 + 0.25) return in_col;
+
+    // Clamp max march segment so grazing horizontal rays stay crisp and fast
+    t1 = min(t1, t0 + 90.0);
+    float dt = (t1 - t0) / 8.0;
+    float ign = fract(52.9829189 * fract(dot(vec2(pix), vec2(0.06711056, 0.00583715))));
+    float time_s = ubo.eye_cfg3.w;
+    vec3 wind = vec3(time_s * 0.009, 0.0, time_s * 0.0055);
+    float h_scale = 4.2 + 3.8 * shore_str;
+
+    float od = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        float t = t0 + (float(i) + ign) * dt;
+        vec3 P = ro + rd * t;
+        float h_above = max(P.y - sea_y, 0.0);
+        float h_env = exp(-h_above / h_scale) * smoothstep(mist_top, mist_top * 0.25, h_above);
+        vec4 vn = textureLod(u_cloud_vol_3d, P * vec3(0.014, 0.028, 0.014) + wind, 0.0);
+        float wisp = mix(0.45, 1.15, vn.r * 0.65 + vn.g * 0.35);
+        od += h_env * wisp * dt * (0.018 * shore_str);
+    }
+
+    float mist_a = clamp(1.0 - exp(-od), 0.0, 0.62);
+    if (mist_a <= 0.002) return in_col;
+
+    vec3 sea_col = max(texelFetch(u_sky_probe, ivec2(5, 0), 0).rgb, vec3(0.03));
+    float sun_elev = clamp(sun_dir_ws.y, -0.2, 1.0);
+    float day_w = smoothstep(-0.05, 0.18, sun_elev);
+    float cos_t = clamp(dot(rd, sun_dir_ws), -1.0, 1.0);
+    float fwd = pow(max(cos_t, 0.0), 4.0) * 0.25 * day_w * sun_w;
+    vec3 mist_col = sea_col * (1.04 + fwd);
+    float dist_w = smoothstep(3.0, 10.0, center_z) * (1.0 - smoothstep(650.0, 1100.0, center_z));
+    return mix(in_col, mist_col, mist_a * dist_w);
 }
 
 // Apply foreground scattering even where distant materials skip surface relighting.
@@ -3227,6 +3335,11 @@ void main() {
             aer_col = mix(aer_col, vec3(dot(aer_col, luma_w) * 0.78), clamp(ubo.gen2_world_cfg0.y, 0.0, 1.0) * 0.35);
             atmo_vis = aer_col * aer_w;
             out_rgb = mix(out_rgb, aer_col, aer_w);
+        }
+
+        // 4.7e) Zero-Noise 3D Volumetric Coastal Mist on cliffs/shorelines above live sea_level_y
+        if (have_world_pos && mat_id != 2u && mat_id != 3u) {
+            out_rgb = apply_volumetric_shore_mist(out_rgb, p, uv, center_z, world_pos, sun_dir_ws, sun_w);
         }
     }
 

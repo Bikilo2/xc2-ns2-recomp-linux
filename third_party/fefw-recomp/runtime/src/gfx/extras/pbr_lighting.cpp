@@ -144,8 +144,10 @@ struct SkyProbePush {
     float inv_v_row1[4];
     float inv_v_row2[4];
     float params[4];
+    float inv_v_trans[4];
+    float late_depth[4];
 };
-static_assert(sizeof(SkyProbePush) == 96);
+static_assert(sizeof(SkyProbePush) == 128);
 
 struct SsgiPush {
     float dims[4];
@@ -278,7 +280,7 @@ struct CompUbo {
     float gen2_rule_adj[8][4];
     float gen2_rule_ext[8][4];
     float gen2_light_cfg0[4];
-    float gen2_light_cfg1[4];
+    float gen2_light_cfg1[4];  // x: night_ambient_floor, y: indoor_outdoor_blend, z: cloud_sea_shore_fog, w: 0
     // ---- Gen-2 M3 Stylized Character Sub-Material & Shading ----
     float gen2_char_cfg0[4];
     float gen2_char_cfg1[4];
@@ -432,6 +434,10 @@ struct State {
     bool init_tried = false, init_ok = false;
     VkSampler nearest = VK_NULL_HANDLE;
     VkSampler linear = VK_NULL_HANDLE;
+    VkSampler repeat_linear = VK_NULL_HANDLE;
+    TrackedTex cloud_vol_3d;
+    gfx::Buffer cloud_vol_3d_staging;
+    bool cloud_vol_3d_uploaded = false;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     PipeObj p_lin, p_prep, p_sky, p_ssgi, p_cs, p_ssr, p_temp, p_shadow_filter, p_csm_copy, p_froxel_inject, p_froxel_integrate, p_comp, p_probe;
     PipeObj p_bloom_down[OutEntry::kBloomMips];
@@ -862,6 +868,10 @@ bool ensure_init(gfx::Device* dev) {
     if (vkCreateSampler(d, &sci, nullptr, &s.linear) != VK_SUCCESS) { pbr_shutdown(); return false; }
     vk_gauge_samplers().add(1);
 
+    sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    if (vkCreateSampler(d, &sci, nullptr, &s.repeat_linear) != VK_SUCCESS) { pbr_shutdown(); return false; }
+    vk_gauge_samplers().add(1);
+
     const VkDescriptorPoolSize ps[] = {
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2560},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 896},
@@ -877,7 +887,7 @@ bool ensure_init(gfx::Device* dev) {
 
     if (!make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(DepthLinPush), kPbrDepthLinearizeCs, sizeof(kPbrDepthLinearizeCs), s.p_lin) ||
         !make_pipe_obj(*dev, s.pool, 2, 2, 0, sizeof(PrepHalfPush), kPbrPrepHalfCs, sizeof(kPbrPrepHalfCs), s.p_prep) ||
-        !make_pipe_obj(*dev, s.pool, 3, 1, 0, sizeof(SkyProbePush), kPbrSkyProbeCs, sizeof(kPbrSkyProbeCs), s.p_sky) ||
+        !make_pipe_obj(*dev, s.pool, 4, 1, 0, sizeof(SkyProbePush), kPbrSkyProbeCs, sizeof(kPbrSkyProbeCs), s.p_sky) ||
         !make_pipe_obj(*dev, s.pool, 4, 1, 0, sizeof(SsgiPush), kPbrSsgiCs, sizeof(kPbrSsgiCs), s.p_ssgi) ||
         !make_pipe_obj(*dev, s.pool, 4, 1, 1, sizeof(ContactShadowsPush), kPbrContactShadowsCs, sizeof(kPbrContactShadowsCs), s.p_cs) ||
         !make_pipe_obj(*dev, s.pool, 4, 1, 1, sizeof(SsrPush), kPbrSsrCs, sizeof(kPbrSsrCs), s.p_ssr) ||
@@ -886,7 +896,7 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(CsmCopyPush), kPbrCsmCopyCs, sizeof(kPbrCsmCopyCs), s.p_csm_copy) ||
         !make_pipe_obj(*dev, s.pool, 5, 1, 1, sizeof(FroxelPush), kPbrFroxelInjectCs, sizeof(kPbrFroxelInjectCs), s.p_froxel_inject) ||
         !make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(FroxelIntPush), kPbrFroxelIntegrateCs, sizeof(kPbrFroxelIntegrateCs), s.p_froxel_integrate) ||
-        !make_pipe_obj(*dev, s.pool, 15, 1, 1, 0, kPbrCompositeCs, sizeof(kPbrCompositeCs), s.p_comp, 1) ||
+        !make_pipe_obj(*dev, s.pool, 16, 1, 1, 0, kPbrCompositeCs, sizeof(kPbrCompositeCs), s.p_comp, 1) ||
         !make_pipe_obj(*dev, s.pool, 10, 0, 1, sizeof(ProbePush), kPbrProbeCs, sizeof(kPbrProbeCs), s.p_probe, 1) ||
         !make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(BloomPush), kPbrBloomApplyCs, sizeof(kPbrBloomApplyCs), s.p_bloom_apply)) {
         NXLOG_E(kTag, "pipeline creation failed");
@@ -927,6 +937,119 @@ bool ensure_init(gfx::Device* dev) {
         std::memset(s.toon_grad_buf.mapped, 0, static_cast<size_t>(s.toon_grad_buf.size));
     }
     dev->flush_buffer(s.toon_grad_buf);
+
+    // Precompute tileable 64x64x64 RGBA8 3D Perlin-Worley cloud noise volume (1 MB, L2-resident)
+    {
+        constexpr uint32_t kN = 64;
+        gfx::ImageDesc cd;
+        cd.type = VK_IMAGE_TYPE_3D;
+        cd.format = VK_FORMAT_R8G8B8A8_UNORM;
+        cd.width = kN;
+        cd.height = kN;
+        cd.depth = kN;
+        cd.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        cd.name = "pbr_cloud_vol_3d";
+        const VkDeviceSize vbytes = static_cast<VkDeviceSize>(kN) * kN * kN * 4u;
+        if (dev->create_image(cd, &s.cloud_vol_3d.img) != VK_SUCCESS ||
+            dev->create_buffer(vbytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload,
+                               &s.cloud_vol_3d_staging, "pbr_cloud_vol_3d_stage") != VK_SUCCESS) {
+            NXLOG_E(kTag, "failed to create 3D cloud volume texture");
+            pbr_shutdown();
+            return false;
+        }
+        auto hash3 = [](int x, int y, int z, uint32_t seed) -> float {
+            uint32_t h = static_cast<uint32_t>(x) * 374761393u
+                       ^ static_cast<uint32_t>(y) * 668265263u
+                       ^ static_cast<uint32_t>(z) * 2147483647u
+                       ^ (seed * 1274126177u);
+            h = (h ^ (h >> 13)) * 1274126177u;
+            h ^= (h >> 16);
+            return static_cast<float>(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+        };
+        auto worley3 = [&](float fx, float fy, float fz, int cells, uint32_t seed) -> float {
+            const float px = fx * cells, py = fy * cells, pz = fz * cells;
+            const int ix = static_cast<int>(std::floor(px));
+            const int iy = static_cast<int>(std::floor(py));
+            const int iz = static_cast<int>(std::floor(pz));
+            float min_d2 = 10.0f;
+            for (int dz = -1; dz <= 1; ++dz) {
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int cx = ((ix + dx) % cells + cells) % cells;
+                        const int cy = ((iy + dy) % cells + cells) % cells;
+                        const int cz = ((iz + dz) % cells + cells) % cells;
+                        const float jx = hash3(cx, cy, cz, seed + 1u);
+                        const float jy = hash3(cx, cy, cz, seed + 2u);
+                        const float jz = hash3(cx, cy, cz, seed + 3u);
+                        const float rx = (ix + dx + jx) - px;
+                        const float ry = (iy + dy + jy) - py;
+                        const float rz = (iz + dz + jz) - pz;
+                        const float d2 = rx * rx + ry * ry + rz * rz;
+                        if (d2 < min_d2) min_d2 = d2;
+                    }
+                }
+            }
+            const float d = std::sqrt(std::min(min_d2, 1.0f));
+            return std::clamp(1.0f - d, 0.0f, 1.0f);
+        };
+        auto vnoise3 = [&](float fx, float fy, float fz, int cells, uint32_t seed) -> float {
+            const float px = fx * cells, py = fy * cells, pz = fz * cells;
+            const int ix = static_cast<int>(std::floor(px));
+            const int iy = static_cast<int>(std::floor(py));
+            const int iz = static_cast<int>(std::floor(pz));
+            const float tx = px - ix, ty = py - iy, tz = pz - iz;
+            const float ux = tx * tx * (3.0f - 2.0f * tx);
+            const float uy = ty * ty * (3.0f - 2.0f * ty);
+            const float uz = tz * tz * (3.0f - 2.0f * tz);
+            auto g = [&](int dx, int dy, int dz) {
+                const int cx = ((ix + dx) % cells + cells) % cells;
+                const int cy = ((iy + dy) % cells + cells) % cells;
+                const int cz = ((iz + dz) % cells + cells) % cells;
+                return hash3(cx, cy, cz, seed);
+            };
+            const float c000 = g(0, 0, 0), c100 = g(1, 0, 0);
+            const float c010 = g(0, 1, 0), c110 = g(1, 1, 0);
+            const float c001 = g(0, 0, 1), c101 = g(1, 0, 1);
+            const float c011 = g(0, 1, 1), c111 = g(1, 1, 1);
+            const float x00 = c000 + (c100 - c000) * ux;
+            const float x10 = c010 + (c110 - c010) * ux;
+            const float x01 = c001 + (c101 - c001) * ux;
+            const float x11 = c011 + (c111 - c011) * ux;
+            const float y0 = x00 + (x10 - x00) * uy;
+            const float y1 = x01 + (x11 - x01) * uy;
+            return y0 + (y1 - y0) * uz;
+        };
+        uint8_t* dst = static_cast<uint8_t*>(s.cloud_vol_3d_staging.mapped);
+        if (dst) {
+            constexpr float invN = 1.0f / static_cast<float>(kN);
+            for (uint32_t z = 0; z < kN; ++z) {
+                const float fz = (static_cast<float>(z) + 0.5f) * invN;
+                for (uint32_t y = 0; y < kN; ++y) {
+                    const float fy = (static_cast<float>(y) + 0.5f) * invN;
+                    for (uint32_t x = 0; x < kN; ++x) {
+                        const float fx = (static_cast<float>(x) + 0.5f) * invN;
+                        const float p4 = vnoise3(fx, fy, fz, 4, 11u);
+                        const float p8 = vnoise3(fx, fy, fz, 8, 23u);
+                        const float perlin = p4 * 0.65f + p8 * 0.35f;
+                        const float w4 = worley3(fx, fy, fz, 4, 37u);
+                        const float w8 = worley3(fx, fy, fz, 8, 53u);
+                        const float w16 = worley3(fx, fy, fz, 16, 71u);
+                        // R: Perlin-Worley base cumulus billow; G: medium Worley FBM; B: fine Worley wisps; A: macro swell
+                        const float pw = std::clamp(perlin * 0.48f + (w4 * 0.68f + w8 * 0.32f) * 0.68f - 0.10f, 0.0f, 1.0f);
+                        const float wfbm = std::clamp(w8 * 0.65f + w16 * 0.35f, 0.0f, 1.0f);
+                        const float swell = std::clamp(p4 * 0.72f + vnoise3(fx, fy, fz, 8, 97u) * 0.28f, 0.0f, 1.0f);
+                        const size_t idx = (static_cast<size_t>(z) * kN * kN + y * kN + x) * 4u;
+                        dst[idx + 0] = static_cast<uint8_t>(std::lround(pw * 255.0f));
+                        dst[idx + 1] = static_cast<uint8_t>(std::lround(wfbm * 255.0f));
+                        dst[idx + 2] = static_cast<uint8_t>(std::lround(w16 * 255.0f));
+                        dst[idx + 3] = static_cast<uint8_t>(std::lround(swell * 255.0f));
+                    }
+                }
+            }
+            dev->flush_buffer(s.cloud_vol_3d_staging);
+        }
+        s.cloud_vol_3d_uploaded = false;
+    }
 
     s.init_ok = true;
     NXLOG_I(kTag, "Phase 2B PBR & screen-space lighting pipelines ready (SkyProbe + IBL + Atmo + SSGI + SSR + Temporal)");
@@ -1003,8 +1126,8 @@ TargetEntry* get_or_create_entry(gfx::Device& dev, uint32_t w, uint32_t h,
         !mk(e.radiance_half, hw, hh, VK_FORMAT_R16G16B16A16_SFLOAT, half_rw, "pbr_radiance_half") ||
         !mk(e.lin_depth_half[0], hw, hh, VK_FORMAT_R32_SFLOAT, half_rw, "pbr_lin_depth_half0") ||
         !mk(e.lin_depth_half[1], hw, hh, VK_FORMAT_R32_SFLOAT, half_rw, "pbr_lin_depth_half1") ||
-        !mk(e.sky_probe[0], 4, 1, VK_FORMAT_R32G32B32A32_SFLOAT, half_rw, "pbr_sky_probe0") ||
-        !mk(e.sky_probe[1], 4, 1, VK_FORMAT_R32G32B32A32_SFLOAT, half_rw, "pbr_sky_probe1") ||
+        !mk(e.sky_probe[0], 6, 1, VK_FORMAT_R32G32B32A32_SFLOAT, half_rw, "pbr_sky_probe0") ||
+        !mk(e.sky_probe[1], 6, 1, VK_FORMAT_R32G32B32A32_SFLOAT, half_rw, "pbr_sky_probe1") ||
         !mk(e.gi_raw, hw, hh, VK_FORMAT_R16G16B16A16_SFLOAT, half_rw, "pbr_gi_raw") ||
         !mk(e.ssr_raw, hw, hh, VK_FORMAT_R16G16B16A16_SFLOAT, half_rw, "pbr_ssr_raw") ||
         !mk(e.gi_hist[0], hw, hh, VK_FORMAT_R16G16B16A16_SFLOAT, half_rw, "pbr_gi_hist0") ||
@@ -2154,6 +2277,21 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         return VK_NULL_HANDLE;
     }
     upload_toon_grad_if_ready(*dev);
+    if (!s.cloud_vol_3d_uploaded && s.cloud_vol_3d.img.image && s.cloud_vol_3d_staging.buffer) {
+        transition_tex(cb, s.cloud_vol_3d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkBufferImageCopy reg = {};
+        reg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        reg.imageSubresource.layerCount = 1;
+        reg.imageExtent = {64, 64, 64};
+        vkCmdCopyBufferToImage(cb, s.cloud_vol_3d_staging.buffer, s.cloud_vol_3d.img.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+        transition_tex(cb, s.cloud_vol_3d, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        s.cloud_vol_3d_uploaded = true;
+    }
 
     const PbrLookDevLive cfg = pbr_lookdev_live();
     const PbrDebugLive dbg = pbr_debug_live();
@@ -2397,8 +2535,9 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.gen2_light_cfg0[3] = std::clamp(light_live.native_light_dedup_strength, 0.0f, 1.0f);
     ubo.gen2_light_cfg1[0] = std::clamp(light_live.night_ambient_floor, 0.0f, 0.5f);
     ubo.gen2_light_cfg1[1] = std::clamp(light_live.indoor_outdoor_blend, -1.0f, 1.0f);
-    ubo.gen2_light_cfg1[2] = 0.0f;
+    ubo.gen2_light_cfg1[2] = std::clamp(world_live.cloud_sea_shore_fog, 0.0f, 1.5f);
     ubo.gen2_light_cfg1[3] = 0.0f;
+    ubo.eye_cfg3[3] = std::fmod(static_cast<float>(s.frame_counter) * (1.0f / 60.0f), 3600.0f);
     ubo.gen2_char_cfg0[0] = char_live.enabled ? 1.0f : 0.0f;
     ubo.gen2_char_cfg0[1] = char_live.show_submat_mask ? 1.0f : 0.0f;
     ubo.gen2_char_cfg0[2] = std::clamp(char_live.skin_sss_strength, 0.0f, 1.5f);
@@ -2538,6 +2677,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         pc.params[0] = e->hist_valid ? 0.0f : 1.0f;
         pc.params[1] = 0.06f;
         pc.params[2] = cam.valid ? 1.0f : 0.0f;
+        std::copy_n(ubo.inv_v_trans, 4, pc.inv_v_trans);
+        std::copy_n(ubo.late_depth, 4, pc.late_depth);
 
         VkDescriptorSet set = s.p_sky.sets[s.p_sky.next];
         s.p_sky.next = (s.p_sky.next + 1) % PipeObj::kRing;
@@ -2545,6 +2686,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
             {s.linear, {e->radiance_half.img.view, e->radiance_half.layout}},
             {s.nearest, {e->lin_depth_half[curr_idx].img.view, e->lin_depth_half[curr_idx].layout}},
             {s.nearest, {e->sky_probe[prev_idx].img.view, e->sky_probe[prev_idx].layout}},
+            {s.nearest, {late_depth ? late_depth : e->lin_depth.img.view,
+                         late_depth ? late_layout : e->lin_depth.layout}},
         }, {e->sky_probe[curr_idx].img.view});
 
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_sky.pipe);
@@ -2957,6 +3100,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         {s.linear, {e->froxel_acc.img.view, e->froxel_acc.layout}},
         {s.nearest, {late_depth ? late_depth : e->lin_depth.img.view,
                      late_depth ? late_layout : e->lin_depth.layout}},
+        {s.repeat_linear, {s.cloud_vol_3d.img.view, s.cloud_vol_3d.layout}},
     }, {oe->out_color.img.view}, s.comp_ubos[cslot].buffer, sizeof ubo,
        s.toon_grad_buf.buffer, s.toon_grad_buf.size);
 
@@ -3185,6 +3329,12 @@ void pbr_shutdown() {
             copy_str(s.probe_res.status, sizeof s.probe_res.status, "device_reset");
         }
     }
+    s.cloud_vol_3d.destroy(*s.dev);
+    if (s.cloud_vol_3d_staging) {
+        s.dev->destroy_buffer(s.cloud_vol_3d_staging);
+        s.cloud_vol_3d_staging = gfx::Buffer{};
+    }
+    s.cloud_vol_3d_uploaded = false;
     if (s.toon_grad_buf) {
         s.dev->destroy_buffer(s.toon_grad_buf);
         s.toon_grad_buf = gfx::Buffer{};
@@ -3193,6 +3343,7 @@ void pbr_shutdown() {
     s.toon_grad_valid = false;
     if (s.pool) { vkDestroyDescriptorPool(d, s.pool, nullptr); vk_gauge_descriptor_pools().sub(1); s.pool = VK_NULL_HANDLE; }
     if (s.nearest) { vkDestroySampler(d, s.nearest, nullptr); vk_gauge_samplers().sub(1); s.nearest = VK_NULL_HANDLE; }
+    if (s.repeat_linear) { vkDestroySampler(d, s.repeat_linear, nullptr); vk_gauge_samplers().sub(1); s.repeat_linear = VK_NULL_HANDLE; }
     if (s.linear) { vkDestroySampler(d, s.linear, nullptr); vk_gauge_samplers().sub(1); s.linear = VK_NULL_HANDLE; }
     s.dev = nullptr;
     s.init_tried = false;
