@@ -19,7 +19,8 @@ class PackageTests(unittest.TestCase):
             "PAYLOAD-VERSION": "0.4.0", "WHATSNEW.txt": "v0.4.0",
             "RELEASE-NOTES.md": "# XC2 v0.4.0",
             "README.txt": "Release 0.4.0\nXC2-package-dist-0.4.0.zip\nxc2-launcher-0.4.0-src.zip",
-            "tools/report.py": "report", "engine/xc2_setup.py": "setup",
+            "tools/report.py": "report", "tools/pbr/workbench_server.py": "workbench",
+            "engine/xc2_setup.py": "setup",
             "xc2-launcher.exe": "launcher", "runtime/xc2_rt.dll": "runtime",
         }.items():
             path = self.root / name
