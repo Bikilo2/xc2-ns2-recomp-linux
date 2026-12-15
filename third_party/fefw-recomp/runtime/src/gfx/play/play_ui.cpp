@@ -1086,6 +1086,8 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
 }
 
 // ---- Tab 1: Graphics ----------------------------------------------------------------------------------------------------------------
+void draw_game_choices(const GameDefaults& gd, const GameToggle& t, Page& p);
+
 void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     DisplaySettings& d = p.edit.display;
     Game3dSettings& g3d = p.edit.game3d;
@@ -1423,14 +1425,12 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
             }
         }
         bool pbr_world = config_get_bool("pbr", "world", false);
-        if (card_toggle("pbr_world", "世界视距 / 草地 / 阴影 (实验)", "World LOD / grass / shadows (experimental)",
-                        "开启：程序化草地流送、级联阴影（CSM）、D32 阴影深度与云影整形的整套世界侧增强。模型与道具视距由「玩法」页的"
-                        "「高画质视距增强」控制。\n\n"
-                        "关闭（默认）：原版视距与阴影。开启后可在下方调整草地视距、阴影距离与阴影清晰度。与上面的光照开关互相独立；写入 [pbr] world。",
-                        "On: the world-side set - procedural grass streaming, cascaded shadow maps (CSM), D32 shadow depth and "
-                        "cloud-shadow shaping. Model and prop draw distance is Extended draw distance on the Gameplay page. "
-                        "When on, grass distance, shadow distance and shadow quality can be set below.\n\n"
-                        "Off (default): stock distances and shadows. Independent of the lighting switch above; writes [pbr] world.",
+        if (card_toggle("pbr_world", "世界视距与阴影增强 (实验)", "World LOD, grass & shadows (experimental)",
+                        "开启：统一控制多环程序化草地视距、级联阴影（CSM）距离与清晰度、模型/地形 LOD 与可选 NPC 刷新距离的整套世界侧增强。\n\n"
+                        "关闭（默认）：原版视距、草地与阴影。与上面的 PBR 光照开关互相独立；写入 [pbr] world，实时生效。",
+                        "On: unified world-side enhancements — multi-ring procedural grass distance, cascaded shadow map (CSM) "
+                        "distance/quality, model & map LOD, and optional NPC spawn distance.\n\n"
+                        "Off (default): stock draw distances, grass, and shadows. Independent of PBR lighting above; writes [pbr] world, applies live.",
                         &pbr_world, false, true)) {
             std::string err;
             if (!config_write("pbr", "world", pbr_world ? "true" : "false", &err)) {
@@ -1496,6 +1496,11 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                 }
             }
             ImGui::Unindent(px(22.0f));
+            if (const GameDefaults* gd = game_defaults(); gd && gd->choices && gd->choice_count > 0) {
+                GameToggle world_parent{};
+                world_parent.key = "world";
+                draw_game_choices(*gd, world_parent, p);
+            }
         }
         if (card_button("pbr_open_panel", "打开画面增强面板 (End)", "Open the Graphics Tuner (End)",
                         "立即关闭 F1 设置窗并在屏幕右侧呼出半透明调参面板（与游戏内按 End 键相同）。面板里改动本次运行有效，"
@@ -1832,12 +1837,12 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
 
 // The GameChoice rows that belong to toggle `t`, indented under it; each cycles its options and writes the value live.
 void draw_game_choices(const GameDefaults& gd, const GameToggle& t, Page& p) {
-    if (!gd.choices || gd.choice_count == 0) return;
+    if (!gd.choices || gd.choice_count == 0 || !t.key) return;
     bool indented = false;
     for (unsigned i = 0; i < gd.choice_count; ++i) {
         const GameChoice& c = gd.choices[i];
         if (!c.id || !c.section || !c.key || !c.parent_key || !c.options || c.option_count == 0) continue;
-        if (std::strcmp(c.section, t.section) != 0 || std::strcmp(c.parent_key, t.key) != 0) continue;
+        if ((t.section && std::strcmp(c.section, t.section) != 0) || std::strcmp(c.parent_key, t.key) != 0) continue;
         if (!indented) {
             ImGui::Indent(px(22.0f));
             indented = true;

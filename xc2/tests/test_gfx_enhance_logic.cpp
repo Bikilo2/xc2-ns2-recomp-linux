@@ -50,38 +50,20 @@ int g_failures = 0;
 void test_defaults_are_stock_no_ops() {
     const Config cfg;
     EXPECT_TRUE(!cfg.draw_distance);
-    EXPECT_TRUE(!cfg.shadow_enhance);
     EXPECT_NEAR(effective_lod_mult(cfg), 1.0f, 1e-6f);
-    EXPECT_NEAR(effective_grass_mult(cfg, true), 1.0f, 1e-6f);
-    EXPECT_NEAR(effective_grass_mult(cfg, false), 1.0f, 1e-6f);
     EXPECT_NEAR(effective_npc_mult(cfg, NpcPopKind::Named), 1.0f, 1e-6f);
     EXPECT_NEAR(effective_npc_mult(cfg, NpcPopKind::Crowd), 1.0f, 1e-6f);
     EXPECT_NEAR(effective_npc_mult(cfg, NpcPopKind::Other), 1.0f, 1e-6f);
-
-    for (int ci = 0; ci < 3; ++ci) {
-        EXPECT_EQ(target_env_shadow_res(cfg, ci, 1024u, true), 1024u);
-        EXPECT_EQ(target_env_shadow_res(cfg, ci, 512u, true), 512u);
-    }
-    EXPECT_NEAR(target_char_shadow_res(cfg, 1, 1024.0f), 1024.0f, 1e-6f);
-    EXPECT_NEAR(target_char_shadow_res(cfg, 2, 512.0f), 512.0f, 1e-6f);
 }
 
 void test_sanitize_bounds_and_nan() {
     Config dirty;
     dirty.lod_dist_mult = std::numeric_limits<float>::quiet_NaN();
-    dirty.grass_dist_mult = 99.0f;
-    dirty.grass_heap_extra_mb = -5;
     dirty.npc_dist_mult = 0.2f;
-    dirty.shadow_res_mode = 99;
-    dirty.char_shadow_mode = -3;
 
     const Config clean = sanitize_config(dirty);
     EXPECT_NEAR(clean.lod_dist_mult, 3.0f, 1e-6f);
-    EXPECT_NEAR(clean.grass_dist_mult, 3.5f, 1e-6f);
-    EXPECT_EQ(clean.grass_heap_extra_mb, 0);
     EXPECT_NEAR(clean.npc_dist_mult, 1.0f, 1e-6f);
-    EXPECT_EQ(clean.shadow_res_mode, 3);
-    EXPECT_EQ(clean.char_shadow_mode, 0);
 }
 
 void test_smart_lod_capping() {
@@ -103,25 +85,17 @@ void test_smart_lod_capping() {
     EXPECT_NEAR(scale_map_lod_dist_sq(200000.0f, 5.0f, true), 200000.0f, 1e-2f);
 }
 
-void test_grass_scaling_and_heap_guard() {
-    Config cfg;
-    cfg.draw_distance = true;
-    cfg.grass_dist_mult = 3.0f;
-
-    EXPECT_NEAR(effective_grass_mult(cfg, true), 3.0f, 1e-6f);
-    // Live toggle without boot-time heap expansion safely clamps at 2.0x to avoid OOM.
-    EXPECT_NEAR(effective_grass_mult(cfg, false), 2.0f, 1e-6f);
-
-    EXPECT_NEAR(scale_grass_layer_radius(60.0f, 3.0f), 180.0f, 1e-4f);
-    EXPECT_NEAR(scale_grass_layer_radius(100.0f, 3.0f), 220.0f, 1e-4f);
-
-    EXPECT_NEAR(scale_grass_dense_radius(50.0f, 0u, 3.0f), 150.0f, 1e-4f);
-    EXPECT_NEAR(scale_grass_dense_radius(50.0f, 1u, 3.0f), 50.0f, 1e-4f);
-    EXPECT_NEAR(scale_grass_dense_radius(50.0f, 2u, 3.0f), 50.0f, 1e-4f);
-
+void test_grass_scaling() {
     EXPECT_NEAR(compute_grass_ring_inner(180.0f, 3.0f), 90.0f, 1e-4f);
     EXPECT_NEAR(compute_grass_ring_inner(100.0f, 3.0f), 75.0f, 1e-4f);
     EXPECT_NEAR(compute_grass_ring_inner(300.0f, 6.0f), 150.0f, 1e-4f);
+
+    EXPECT_NEAR(combined_grass_dist_scale(false, 2.5f, false, 3.0f), 1.0f, 1e-6f);
+    EXPECT_NEAR(combined_grass_dist_scale(true, 0.7f, false, 3.0f), 0.7f, 1e-6f);
+    EXPECT_NEAR(combined_grass_dist_scale(false, 1.6f, true, 2.5f), 2.5f, 1e-6f);
+    EXPECT_NEAR(combined_grass_dist_scale(true, 1.6f, true, 2.5f), 2.5f, 1e-6f);
+    EXPECT_NEAR(combined_grass_dist_scale(true, 3.2f, true, 2.0f), 3.2f, 1e-6f);
+    EXPECT_NEAR(combined_grass_dist_scale(false, 1.6f, true, std::numeric_limits<float>::quiet_NaN()), 2.0f, 1e-6f);
 }
 
 void test_npc_classification_and_pool_guard() {
@@ -150,38 +124,6 @@ void test_npc_classification_and_pool_guard() {
     cfg.npc_pool_guard = false;
     EXPECT_NEAR(effective_npc_mult(cfg, NpcPopKind::Crowd), 4.0f, 1e-6f);
     EXPECT_NEAR(effective_npc_mult(cfg, NpcPopKind::Other), 4.0f, 1e-6f);
-}
-
-void test_shadow_resolution_and_pow2_invariant() {
-    Config cfg;
-    cfg.shadow_enhance = true;
-    cfg.shadow_res_mode = 2;   // Near 4096, mid/far 2048
-    cfg.char_shadow_mode = 2;  // Type 1 (player) 4096, Type 2 (other) 2048
-
-    // When pool_4k_ok is false (toggled ON mid-session), env CSM stays vanilla to prevent slot overflow.
-    EXPECT_EQ(target_env_shadow_res(cfg, 0, 1024u, false), 1024u);
-    EXPECT_EQ(target_env_shadow_res(cfg, 1, 1024u, false), 1024u);
-
-    // When pool_4k_ok is true, all outputs are strict powers of two.
-    const uint32_t c0 = target_env_shadow_res(cfg, 0, 1024u, true);
-    const uint32_t c1 = target_env_shadow_res(cfg, 1, 1024u, true);
-    const uint32_t c2 = target_env_shadow_res(cfg, 2, 1024u, true);
-    EXPECT_EQ(c0, 4096u);
-    EXPECT_EQ(c1, 2048u);
-    EXPECT_EQ(c2, 2048u);
-    EXPECT_TRUE(is_power_of_two(c0) && is_power_of_two(c1) && is_power_of_two(c2));
-
-    cfg.shadow_res_mode = 3;
-    EXPECT_EQ(target_env_shadow_res(cfg, 2, 1024u, true), 4096u);
-    EXPECT_EQ(target_env_shadow_res(cfg, 0, 0u, true), 0u);
-
-    // Character shadows rebuild live regardless of CSM pool flag.
-    EXPECT_NEAR(vanilla_char_shadow_res(4), 1024.0f, 1e-6f);
-    EXPECT_NEAR(vanilla_char_shadow_res(0), 64.0f, 1e-6f);
-    EXPECT_NEAR(target_char_shadow_res(cfg, 1, 1024.0f), 4096.0f, 1e-6f);
-    EXPECT_NEAR(target_char_shadow_res(cfg, 2, 1024.0f), 2048.0f, 1e-6f);
-    EXPECT_TRUE(should_rebuild_char_shadow(1024.0f, 4096.0f));
-    EXPECT_TRUE(!should_rebuild_char_shadow(4096.0f, 4096.0f));
 }
 
 struct Pair { int left = 0, right = 0; };
@@ -275,9 +217,8 @@ int main() {
     test_defaults_are_stock_no_ops();
     test_sanitize_bounds_and_nan();
     test_smart_lod_capping();
-    test_grass_scaling_and_heap_guard();
+    test_grass_scaling();
     test_npc_classification_and_pool_guard();
-    test_shadow_resolution_and_pow2_invariant();
     if (g_failures == 0) {
         std::printf("ALL xc2_gfx_enhance_logic tests passed.\n");
         return 0;
