@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-or-later
+﻿# SPDX-License-Identifier: GPL-3.0-or-later
 # Build the release split: xc2_rt.dll (runtime + boot code, a C ABI, no game code) and xc2_boot.exe (a stub plus
 # the libraries lifted from the player's own dump, compiled by the bundled Zig).
 #
@@ -157,7 +157,7 @@ if (-not $SkipPython) {
     # The wheels are for the embedded interpreter's version and platform, not for the one running pip here.
     $whl = Join-Path $stage 'wheels'
     New-Item -ItemType Directory -Path $whl | Out-Null
-    foreach ($name in 'capstone','lz4','zstandard') {
+    foreach ($name in 'capstone','lz4','zstandard','pillow','numpy') {
         $pin = $lock.$name
         $cached = Join-Path $env:TEMP "xc2-wheels-$pyver\$($pin.file)"
         $wheel = Join-Path $whl $pin.file
@@ -191,7 +191,7 @@ if (-not $SkipPython) {
     }
     $pydir = $live
     $mb = ((Get-ChildItem $pydir -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)
-    Write-Host ("python: {0:N0} MB embeddable + capstone/lz4/zstandard + nxrecomp -> {1}" -f $mb, $pydir)
+    Write-Host ("python: {0:N0} MB embeddable + capstone/lz4/zstandard/pillow/numpy + nxrecomp -> {1}" -f $mb, $pydir)
 }
 
 if ($SkipExe) { return }

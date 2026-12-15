@@ -20,12 +20,15 @@ from __future__ import annotations
 
 import argparse
 import base64
+import errno
 import io
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import webbrowser
@@ -38,7 +41,9 @@ import numpy as np
 from PIL import Image
 
 PBR_DIR = Path(__file__).resolve().parent
-REPO_ROOT = PBR_DIR.parents[1]
+IS_INSTALLED_LAYOUT = PBR_DIR.parents[1].name.lower() == "app" and (PBR_DIR.parents[2] / "xc2_boot.exe").exists()
+APP_ROOT = PBR_DIR.parents[2] if IS_INSTALLED_LAYOUT else PBR_DIR.parents[1]
+REPO_ROOT = APP_ROOT
 sys.path.insert(0, str(PBR_DIR))
 
 import build_hash_dict  # noqa: E402
@@ -47,14 +52,23 @@ import decode_scene_scan  # noqa: E402
 import mibl_thumb  # noqa: E402
 import workbench_html  # noqa: E402
 
-SCAN_DIR = REPO_ROOT / "work" / "scene_scan"
-EXPORT_DIR = REPO_ROOT / "work" / "tex_export"
-OVERRIDE_DIR = REPO_ROOT / "work" / "tex_override"
+SCAN_DIR = APP_ROOT / "work" / "scene_scan"
+EXPORT_DIR = APP_ROOT / "work" / "tex_export"
+OVERRIDE_DIR = (APP_ROOT / "tex_override") if IS_INSTALLED_LAYOUT else (APP_ROOT / "work" / "tex_override")
 DRAFT_PACK_DIR = OVERRIDE_DIR / "90_workbench_draft"
 HASH_DICT_PATH = SCAN_DIR / "hash_dict.json"
 PICKED_PATH = SCAN_DIR / "picked_asset.json"
 CMD_PATH = SCAN_DIR / "workbench_cmd.json"
+ALIVE_PATH = SCAN_DIR / "workbench_alive.json"
 THUMB_DIR = SCAN_DIR / "thumbs"
+
+
+def _detect_romfs_for_layout() -> Path:
+    if IS_INSTALLED_LAYOUT:
+        cand = APP_ROOT / "romfs"
+        if (cand / "bf2.ard").exists():
+            return cand
+    return build_hash_dict.detect_default_romfs()
 
 
 class WorkbenchState:
@@ -62,11 +76,46 @@ class WorkbenchState:
         self.hash_dict_raw: dict = {}
         self.hashes: dict[str, dict] = {}
         self.map_labels: dict[str, str] = {}
-        self.romfs_dir: Path = build_hash_dict.detect_default_romfs()
+        self.romfs_dir: Path = _detect_romfs_for_layout()
         self.ard = mibl_thumb.ArdThumbnailExtractor(self.romfs_dir, THUMB_DIR)
         self.spirv_cross = decode_scene_scan.find_spirv_cross()
         self.fs_cache: dict[str, dict] = {}
+        self.index_building: bool = False
+        self.index_error: str = ""
         self.reload_dict()
+
+    def start_build_index(self) -> tuple[bool, str]:
+        if self.index_building:
+            return (False, "already_running")
+        if not (self.romfs_dir / "bf2.ard").exists():
+            return (False, f"romfs not found: {self.romfs_dir}")
+        self.index_building = True
+        self.index_error = ""
+
+        def _worker() -> None:
+            try:
+                SCAN_DIR.mkdir(parents=True, exist_ok=True)
+                script = PBR_DIR / "build_hash_dict.py"
+                kwargs: dict = {}
+                if sys.platform == "win32":
+                    kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                proc = subprocess.run(
+                    [sys.executable, str(script), "--all-maps", "--romfs", str(self.romfs_dir), "--out", str(HASH_DICT_PATH)],
+                    capture_output=True,
+                    text=True,
+                    **kwargs,
+                )
+                if proc.returncode != 0:
+                    self.index_error = (proc.stderr or proc.stdout or f"exit {proc.returncode}")[-400:]
+                else:
+                    self.reload_dict()
+            except Exception as exc:
+                self.index_error = str(exc)
+            finally:
+                self.index_building = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return (True, "started")
 
     def reload_dict(self) -> None:
         if HASH_DICT_PATH.exists():
@@ -96,28 +145,163 @@ class WorkbenchState:
         src = str(dinfo.get("source", ""))
         return self.ard.get_or_build_thumbnail(h, src, max_dim=128)
 
-    def suggest_cc0_query(self, names: list[str]) -> tuple[str, str]:
-        joined = " ".join(names).upper()
+    def suggest_cc0_query(self, names: list[str], models: list[str] | None = None) -> tuple[str, str, str, bool]:
+        """Return (cc0_query, cat_zh, cat_en, is_character_or_actor)."""
+        joined = " ".join(list(names) + list(models or [])).upper()
+        # Character / Blade / NPC / Enemy / Weapon models first (never misclassify as ground!)
+        if re.search(r"\bBL\d{3,}", joined):
+            return ("Fabric", "异刃角色材质", "Blade Character", True)
+        if re.search(r"\bPC\d{3,}", joined):
+            return ("Fabric", "主角角色材质", "Playable Character", True)
+        if re.search(r"\bNP\d{3,}", joined):
+            return ("Fabric", "NPC 角色材质", "NPC Character", True)
+        if re.search(r"\bEN\d{3,}", joined):
+            return ("Leather", "敌人 / 怪物材质", "Enemy / Monster", True)
+        if re.search(r"\bWP\d{3,}", joined) or "_WEP" in joined or "_WPN" in joined:
+            return ("Metal", "武器材质", "Weapon", True)
+        if any(k in joined for k in ("_BODY_", "_FACE_", "_HAIR_", "_EYE_")):
+            return ("Fabric", "角色模型材质", "Character Model", True)
+
         rules = [
-            (("GRASS", "LAWN", "TURF"), ("Grass", "草地 / 草皮")),
-            (("LEAF", "FOLIAGE", "PLNT", "VINE", "BUSH"), ("Foliage", "立草 / 植被 / 树叶")),
-            (("MOSS",), ("Moss", "苔藓")),
-            (("BARK", "TRUNK", "WOOD", "TREE"), ("Bark", "树皮 / 木材")),
-            (("ROCK", "STONE", "CLIFF", "TERRACE", "ROK"), ("Rock", "岩石 / 悬崖")),
-            (("SOIL", "DIRT", "MUD", "SAND", "GRD"), ("Ground", "泥土 / 地面")),
-            (("WATER", "SEA", "RIVER"), ("Water", "水面法线")),
-            (("METAL", "BRASS", "IRON", "SHIP", "TANK", "FENCE"), ("Metal", "金属 / 船体")),
-            (("BRICK", "WALL", "TILE", "FLOOR", "BRIDGE"), ("Bricks", "砖石 / 建筑地板")),
-            (("CLOUD", "SKY"), ("Cloud", "云海 / 天空")),
+            (("GRASS", "LAWN", "TURF"), ("Grass", "草地 / 草皮", "Grass / Turf")),
+            (("LEAF", "FOLIAGE", "PLNT", "VINE", "BUSH"), ("Foliage", "立草 / 植被 / 树叶", "Foliage / Leaves")),
+            (("MOSS",), ("Moss", "苔藓", "Moss")),
+            (("BARK", "TRUNK", "WOOD", "TREE"), ("Bark", "树皮 / 木材", "Bark / Wood")),
+            (("ROCK", "STONE", "CLIFF", "TERRACE", "ROK"), ("Rock", "岩石 / 悬崖", "Rock / Cliff")),
+            (("SOIL", "DIRT", "MUD", "SAND", "GRD"), ("Ground", "泥土 / 地面", "Soil / Ground")),
+            (("WATER", "SEA", "RIVER"), ("Water", "水面法线", "Water Surface")),
+            (("METAL", "BRASS", "IRON", "SHIP", "TANK", "FENCE"), ("Metal", "金属 / 船体", "Metal / Hull")),
+            (("BRICK", "WALL", "TILE", "FLOOR", "BRIDGE"), ("Bricks", "砖石 / 建筑地板", "Bricks / Architecture")),
+            (("CLOUD", "SKY"), ("Cloud", "云海 / 天空", "Cloud Sea / Sky")),
         ]
-        for keys, res in rules:
+        for keys, (q, zh, en) in rules:
             if any(k in joined for k in keys):
-                return res
-        return ("Ground", "通用地表材质")
+                return (q, zh, en, False)
+        return ("Ground", "通用场景材质", "General Scene Material", False)
+
+    @staticmethod
+    def classify_texture_semantics(
+        asset_name: str, orig_fmt: str, base_role: str
+    ) -> tuple[str, str, str, str, bool]:
+        """
+        Return (role, role_zh, role_en, rec_fmt, is_color_vis).
+        Explicit XC2 channel suffixes always override generic heuristics so
+        e.g. BL000401_BODY_NRM / _MTL / _MSK are never misclassified as Albedo.
+        """
+        up = asset_name.upper()
+        fmt_up = orig_fmt.upper()
+
+        if any(k in up for k in ("_NRM", "_NORM", "NORMAL")) or fmt_up.startswith("RGTC2"):
+            is_bc5 = fmt_up.startswith("RGTC2")
+            return (
+                "NormalGL (XY)" if is_bc5 else "NormalGL (RGB)",
+                "法线贴图",
+                "Normal Map",
+                "BC5_UNORM" if is_bc5 else "BC7_UNORM",
+                False,
+            )
+        if "_GLO_MSK" in up or "_EMI_MSK" in up:
+            return ("Emissive Mask", "自发光蒙版", "Emissive Mask", "BC7_UNORM", False)
+        if "_GLO_COL" in up or "_EMI" in up or "EMISSIVE" in up:
+            return ("Emissive (RGB)", "自发光底色", "Emissive Color", "BC7_SRGB", True)
+        if re.search(r"(^|_)(MTL|MET|METAL|SPEC)(_|$|\d)", up):
+            return ("Metallic / Spec", "金属度 / 高光", "Metallic / Specular", "BC7_UNORM", False)
+        if any(k in up for k in ("_ALP", "ALPHA")) or fmt_up.startswith("RGTC1"):
+            return ("Alpha/Early-Z Mask (.r)", "镂空 / 透明蒙版", "Cutout / Alpha Mask", "BC4_UNORM", False)
+        if "_MSK" in up or "_MASK" in up:
+            return ("Material Mask", "材质区域蒙版", "Material Region Mask", "BC7_UNORM", False)
+        if re.search(r"(^|_)(AO|OCC)(_|$|\d)", up):
+            return ("AO / Cavity", "环境光遮蔽", "Ambient Occlusion", "BC7_UNORM", False)
+        if any(k in up for k in ("_GLS", "_GLOSS", "_RGH", "_ROUGH", "_PRM")):
+            return ("Gloss / Roughness", "光泽度 / 粗糙度", "Gloss / Roughness", "BC7_UNORM", False)
+        if re.fullmatch(r"TEMP\d+", up):
+            return ("Packed PRM / Temp", "多通道参数图 (光泽/AO/蒙版)", "Packed Param (Gloss/AO/Mask)", "BC7_UNORM", False)
+        if any(k in up for k in ("_COL", "ALBEDO", "DIFF", "BASECOLOR", "LAWN", "GRASS", "ROCK")):
+            return ("Albedo (RGB)", "基础底色", "Base Color", "BC7_SRGB", True)
+
+        # Fallback to PNG/shader heuristic role
+        rec_fmt, _ = workbench_html.recommend_dds_format(base_role, orig_fmt, asset_name)
+        rl = base_role.lower()
+        is_color = (rec_fmt == "BC7_SRGB") or ("albedo" in rl)
+        if "normal" in rl:
+            return (base_role, "法线贴图", "Normal Map", rec_fmt, False)
+        if "albedo" in rl:
+            return (base_role, "基础底色", "Base Color", "BC7_SRGB", True)
+        if "alpha" in rl or "mask" in rl:
+            return (base_role, "蒙版通道", "Mask Channel", rec_fmt, False)
+        if "packed" in rl:
+            return (base_role, "多通道打包", "Channel-Packed", rec_fmt, False)
+        if "scalar" in rl:
+            return (base_role, "单通道参数 / 蒙版", "Scalar Param / Mask", rec_fmt, False)
+        if "color/normal" in rl:
+            return (base_role, "色彩或法线待确认", "Color or Normal", rec_fmt, False)
+        return (base_role or "Unknown", "未知通道", "Unknown Channel", rec_fmt, is_color)
+
+    @staticmethod
+    def annotate_asset_name(asset_name: str, role_zh: str, role_en: str) -> tuple[str, str]:
+        """Build concise bilingual parenthetical notes while keeping the raw asset name intact."""
+        if not asset_name or asset_name == "?":
+            return (role_zh, role_en)
+        up = asset_name.upper()
+        zh_parts: list[str] = []
+        en_parts: list[str] = []
+
+        if re.match(r"^BL\d+", up):
+            zh_parts.append("异刃")
+            en_parts.append("Blade")
+        elif re.match(r"^PC\d+", up):
+            zh_parts.append("主角")
+            en_parts.append("Player")
+        elif re.match(r"^NP\d+", up):
+            zh_parts.append("NPC")
+            en_parts.append("NPC")
+        elif re.match(r"^EN\d+", up):
+            zh_parts.append("敌人")
+            en_parts.append("Enemy")
+        elif re.match(r"^WP\d+", up):
+            zh_parts.append("武器")
+            en_parts.append("Weapon")
+        elif re.match(r"^MA\d+", up):
+            zh_parts.append("场景")
+            en_parts.append("Map")
+        elif re.fullmatch(r"TEMP\d+", up):
+            zh_parts.append("临时/参数图")
+            en_parts.append("Temp/Param")
+
+        part_rules = (
+            ("_BODY", "身体/服装", "Body/Outfit"),
+            ("_FACE", "面部", "Face"),
+            ("_HAIR", "头发", "Hair"),
+            ("_EYE", "眼睛", "Eye"),
+            ("_GLO", "自发光", "Glow"),
+            ("_WING", "翅膀", "Wing"),
+            ("_ACC", "饰品", "Accessory"),
+            ("_WEP", "武器", "Weapon"),
+            ("_WPN", "武器", "Weapon"),
+        )
+        for tok, pzh, pen in part_rules:
+            if tok in up:
+                zh_parts.append(pzh)
+                en_parts.append(pen)
+                break
+
+        if role_zh and role_zh not in zh_parts:
+            zh_parts.append(role_zh)
+        if role_en and role_en not in en_parts:
+            en_parts.append(role_en)
+        return (" · ".join(zh_parts), " · ".join(en_parts))
 
     def enrich_picked(self) -> dict:
         if not PICKED_PATH.exists():
-            return {"available": False, "mtime": 0}
+            return {
+                "available": False,
+                "mtime": 0,
+                "maps_indexed_count": len(self.hash_dict_raw.get("maps_indexed", [])),
+                "hashes_count": len(self.hashes),
+                "romfs_found": (self.romfs_dir / "bf2.ard").exists(),
+                "index_building": self.index_building,
+                "index_error": self.index_error,
+            }
         mtime = PICKED_PATH.stat().st_mtime
         raw = json.loads(PICKED_PATH.read_text(encoding="utf-8"))
         overrides = workbench_html.scan_tex_overrides(OVERRIDE_DIR)
@@ -133,6 +317,7 @@ class WorkbenchState:
             texs_out = []
             albedo_hashes = []
             layer_names = []
+            layer_models = []
             has_albedo = False
             has_bc4_alpha = False
 
@@ -149,30 +334,33 @@ class WorkbenchState:
                 dinfo = self.hashes.get(th, {})
                 asset_name = dinfo.get("name") or "?"
                 layer_names.append(asset_name)
+                models_list = list(dinfo.get("models", []))
+                layer_models.extend(models_list)
                 orig_fmt = str(t.get("fmt") or dinfo.get("fmt") or "?")
-                role = cls.get("role") or "Unknown"
-                # Heuristic upgrade when not yet exported as PNG
-                if role in ("Color/Normal (RGB)", "Unknown"):
-                    up = asset_name.upper()
-                    if any(k in up for k in ("_NRM", "_NORM", "NORMAL")):
-                        role = "NormalGL (RGB)"
-                    elif any(k in up for k in ("_ALP", "ALPHA", "MASK")) or orig_fmt.startswith("RGTC1"):
-                        role = "Alpha/Early-Z Mask (.r)"
-                    elif any(k in up for k in ("_COL", "ALBEDO", "DIFF", "LAWN", "GRASS", "BODY", "ROCK")):
-                        role = "Albedo (RGB)"
-                rec_fmt, rec_tip = workbench_html.recommend_dds_format(role, orig_fmt, asset_name)
-                is_color_vis = (rec_fmt == "BC7_SRGB") or ("albedo" in role.lower()) or ("_col" in asset_name.lower())
+                base_role = cls.get("role") or "Unknown"
+                role, role_zh, role_en, rec_fmt, is_color_vis = self.classify_texture_semantics(
+                    asset_name, orig_fmt, base_role
+                )
+                asset_note_zh, asset_note_en = self.annotate_asset_name(asset_name, role_zh, role_en)
+                _, rec_tip = workbench_html.recommend_dds_format(role, orig_fmt, asset_name)
+
                 if is_color_vis:
                     has_albedo = True
                     albedo_hashes.append({"hash": th, "name": asset_name})
                 if rec_fmt == "BC4_UNORM" or "_alp" in asset_name.lower():
                     has_bc4_alpha = True
 
-                maps_list = list(dinfo.get("maps", []))
-                if cur_map and dinfo and cur_map not in maps_list:
-                    maps_list = sorted(set(maps_list + [cur_map]))
-                other_maps = [m for m in maps_list if m != cur_map]
-                scope = dinfo.get("scope", "exclusive" if not other_maps else ("global" if len(other_maps) >= 4 else "shared"))
+                raw_maps = list(dinfo.get("maps", []))
+                other_maps = [m for m in raw_maps if m != cur_map]
+                maps_list = sorted(set(raw_maps + ([cur_map] if (cur_map and not models_list) else [])))
+                if models_list and not other_maps:
+                    scope = "model"
+                elif not other_maps:
+                    scope = "exclusive"
+                elif len(other_maps) >= 4:
+                    scope = "global"
+                else:
+                    scope = "shared"
 
                 ov_list = overrides.get(th, [])
                 active_ov = next((x for x in ov_list if x["enabled"]), None)
@@ -182,11 +370,15 @@ class WorkbenchState:
                         "slot": slot,
                         "hash": th,
                         "asset_name": asset_name,
+                        "asset_note_zh": asset_note_zh,
+                        "asset_note_en": asset_note_en,
                         "materials": list(dinfo.get("materials", []))[:6],
                         "width": int(t.get("width", dinfo.get("width", 0))),
                         "height": int(t.get("height", dinfo.get("height", 0))),
                         "orig_fmt": orig_fmt,
                         "role": role,
+                        "role_zh": role_zh,
+                        "role_en": role_en,
                         "swizzles": sws,
                         "rec_fmt": rec_fmt,
                         "rec_tip": rec_tip,
@@ -194,7 +386,7 @@ class WorkbenchState:
                         "scope": scope,
                         "maps": maps_list,
                         "other_maps": other_maps,
-                        "models": list(dinfo.get("models", []))[:6],
+                        "models": models_list[:6],
                         "frame_uses": int(t.get("frame_uses", 0)),
                         "override": active_ov,
                         "override_count": len(ov_list),
@@ -204,10 +396,15 @@ class WorkbenchState:
 
             if not texs_out:
                 continue
-            cc0_q, cc0_cat = self.suggest_cc0_query(layer_names)
+            cc0_q, cat_zh, cat_en, is_actor = self.suggest_cc0_query(layer_names, layer_models)
             warnings = []
             if has_albedo and has_bc4_alpha:
-                warnings.append("同层含独立 Early-Z BC4 镂空蒙版，替换颜色贴图时请成套替换蒙版 (§1086)")
+                warnings.append(
+                    {
+                        "zh": "同层含独立 Early-Z BC4 镂空蒙版，替换颜色贴图时请成套替换蒙版 (§1086)",
+                        "en": "Layer includes a separate Early-Z BC4 cutout mask — replace the mask together with Albedo (§1086)",
+                    }
+                )
             layers_out.append(
                 {
                     "layer": h.get("layer", 0),
@@ -217,7 +414,10 @@ class WorkbenchState:
                     "fs_frame_uses": h.get("fs_frame_uses", 0),
                     "albedo_hashes": albedo_hashes,
                     "cc0_query": cc0_q,
-                    "cc0_category": cc0_cat,
+                    "cc0_category": cat_zh,
+                    "cc0_category_zh": cat_zh,
+                    "cc0_category_en": cat_en,
+                    "is_actor": is_actor,
                     "warnings": warnings,
                     "textures": texs_out,
                 }
@@ -235,6 +435,10 @@ class WorkbenchState:
             "status": raw.get("status", ""),
             "map_labels": labels,
             "maps_indexed_count": len(self.hash_dict_raw.get("maps_indexed", [])),
+            "hashes_count": len(self.hashes),
+            "romfs_found": (self.romfs_dir / "bf2.ard").exists(),
+            "index_building": self.index_building,
+            "index_error": self.index_error,
             "layers": layers_out,
         }
 
@@ -478,6 +682,7 @@ LIVE_UI_HTML = r"""<!DOCTYPE html>
   .b-yellow { background: rgba(247,201,72,.15); color: var(--yellow); border: 1px solid rgba(247,201,72,.35); }
   .b-red { background: rgba(255,107,107,.15); color: var(--red); border: 1px solid rgba(255,107,107,.35); }
   .b-blue { background: rgba(77,163,255,.15); color: var(--accent); border: 1px solid rgba(77,163,255,.35); }
+  .b-purple { background: rgba(186,122,255,.16); color: #d3a6ff; border: 1px solid rgba(186,122,255,.38); }
   .b-gray { background: rgba(147,161,184,.12); color: var(--muted); border: 1px solid rgba(147,161,184,.25); }
   .dropzone {
     border: 2px dashed var(--accent);
@@ -501,23 +706,20 @@ LIVE_UI_HTML = r"""<!DOCTYPE html>
 <body>
 <header>
   <div>
-    <h1>XC2 PBR 实时联调工作台 (Live Workbench)</h1>
+    <h1 id="hdrTitle">XC2 PBR 实时联调工作台 (Live Workbench)</h1>
     <div class="sub" id="hdrSub">正在连接游戏实时拾取数据 (work/scene_scan/picked_asset.json)...</div>
   </div>
-  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
     <button class="btn magenta" id="btnClearHl" style="display:none;" onclick="clearHighlight()">关闭品红高亮</button>
-    <button class="btn" onclick="sendCmd({action:'scene_scan'}, '已通知游戏执行一次全场景扫描')">远程扫描当前视角</button>
-    <button class="btn primary" onclick="sendCmd({action:'reload'}, '已通知游戏热重载 tex_override 材质包')">热重载游戏材质</button>
+    <button class="btn" id="btnScan" onclick="sendCmd({action:'scene_scan'}, tr('已通知游戏执行一次全场景扫描', 'Triggered in-game full scene scan'))">远程扫描当前视角</button>
+    <button class="btn primary" id="btnReload" onclick="sendCmd({action:'reload'}, tr('已通知游戏热重载 tex_override 材质包', 'Triggered in-game tex_override hot reload'))">热重载游戏材质</button>
+    <button class="btn magenta" id="btnLang" style="font-weight:700;" onclick="toggleLang()" title="Switch UI Language / 切换界面语言">EN / 中文</button>
   </div>
 </header>
 
 <div class="wrap">
-  <div class="banner info" id="guideBanner">
-    <b>小白 3 步上手：</b>
-    ① 在运行中的游戏里按 <b>End</b> 打开诊断面板，点击画面上你想改的草/石头/地面（Deep Pick 拾取）→ 这里会自动弹出它的全部贴图与影响范围；
-    ② 点「高亮定位」在游戏里确认位置（非颜色贴图会自动联动高亮同组 Albedo 并提示）；
-    ③ 从右侧推荐站点下载免费 CC0 素材 <code>.zip</code>，<b>直接拖进右侧框内</b>，自动转 DDS 并热重载进游戏看效果！
-  </div>
+  <div class="banner info" id="guideBanner"></div>
+  <div id="indexBanner" class="banner warn" style="display:none;"></div>
 
   <div id="hlAlert" class="banner warn" style="display:none;"></div>
   <div id="layerTabs" class="layer-tabs"></div>
@@ -531,6 +733,36 @@ let stateData = null;
 let lastMtime = 0;
 let selectedLayerIdx = 0;
 let activeHlKey = '';
+let uiLang = (localStorage.getItem('xc2_wb_lang') === 'en') ? 'en' : 'zh';
+
+function isZh() { return uiLang === 'zh'; }
+function tr(zh, en) { return isZh() ? zh : en; }
+
+function applyStaticI18n() {
+  document.documentElement.lang = isZh() ? 'zh-CN' : 'en';
+  document.title = tr('XC2 PBR 实时联调工作台 (Live Workbench)', 'XC2 PBR Live Workbench');
+  document.getElementById('hdrTitle').textContent = tr('XC2 PBR 实时联调工作台 (Live Workbench)', 'XC2 PBR Live Workbench');
+  document.getElementById('btnClearHl').textContent = tr('关闭品红高亮', 'Clear Magenta HL');
+  document.getElementById('btnScan').textContent = tr('远程扫描当前视角', 'Remote Scene Scan');
+  document.getElementById('btnReload').textContent = tr('热重载游戏材质', 'Hot Reload Textures');
+  document.getElementById('btnLang').textContent = isZh() ? 'EN / 中文 (当前: 中)' : 'EN / 中文 (Now: EN)';
+  document.getElementById('guideBanner').innerHTML = isZh()
+    ? `<b>快速 3 步上手：</b>
+       ① 在运行中的游戏里按 <b>End</b> 打开诊断面板，点顶部放大镜后点击画面上想改的物体（Deep Pick 拾取）→ 这里会自动弹出它的全部贴图与影响范围；
+       ② 点「高亮定位」或双击列表行在游戏里确认位置（非颜色贴图会自动联动高亮同组 Albedo 并提示）；
+       ③ 从右侧推荐站点下载免费 CC0 素材 <code>.zip</code>（或拖入自制 PNG），<b>直接拖进右侧框内</b>，自动转 DDS 并热重载进游戏看效果！`
+    : `<b>Quick 3-Step Guide:</b>
+       1) Press <b>End</b> in-game to open Diagnostics, click the top Magnifier, and left-click any surface (Deep Pick) — all bound textures & impact scope appear here automatically;
+       2) Click <b>Highlight</b> (or double-click any row) to locate it in-game (non-color maps auto-link to sibling Albedo with a tip);
+       3) Download a free CC0 <code>.zip</code> (or prepare a PNG) and <b>drop it into the box on the right</b> to auto-convert to DDS and hot-reload live!`;
+}
+
+function toggleLang() {
+  uiLang = isZh() ? 'en' : 'zh';
+  localStorage.setItem('xc2_wb_lang', uiLang);
+  applyStaticI18n();
+  render();
+}
 
 function setHlActive(key) {
   activeHlKey = key || '';
@@ -540,7 +772,7 @@ function setHlActive(key) {
 
 function clearHighlight() {
   setHlActive('');
-  sendCmd({ action: 'clear_highlight' }, '已关闭游戏内品红高亮');
+  sendCmd({ action: 'clear_highlight' }, tr('已关闭游戏内品红高亮', 'Cleared in-game magenta highlight'));
 }
 
 function esc(s) {
@@ -579,25 +811,39 @@ function highlightTexture(layerIdx, texIdx) {
     return;
   }
   setHlActive(key);
+  const roleLabel = `${t.role} (${isZh() ? (t.role_zh || t.role) : (t.role_en || t.role)})`;
   if (t.is_color_vis) {
     showHlAlert('');
-    sendCmd({ action: 'highlight', hashes: [t.hash], fs_hash: '' }, `已高亮颜色贴图：${t.asset_name}（再双击可取消）`);
+    sendCmd(
+      { action: 'highlight', hashes: [t.hash], fs_hash: '' },
+      tr(`已高亮颜色贴图：${t.asset_name}（再双击可取消）`, `Highlighted color texture: ${t.asset_name} (double-click again to clear)`)
+    );
     return;
   }
   // Non-color texture: smartly link to sibling Albedo so user sees visible magenta!
   if (layer.albedo_hashes && layer.albedo_hashes.length > 0) {
     const alb = layer.albedo_hashes[0];
-    showHlAlert(
-      `⚠️ <b>防误解提示：</b>你点击的 <code>${esc(t.asset_name)}</code> 属于 <b>${esc(t.role)}</b>（非颜色通道），单独替换成洋红在画面上不会呈紫红色。` +
-      `工作台已为你<b>自动联动高亮同材质组的颜色贴图 <code>${esc(alb.name)}</code></b>，帮你立刻在游戏里定位它所在的位置！（再双击取消高亮）`
+    showHlAlert(isZh()
+      ? `⚠️ <b>防误解提示：</b>你点击的 <code>${esc(t.asset_name)}</code> 属于 <b>${esc(roleLabel)}</b>（非颜色通道），单独替换成洋红在画面上不会呈紫红色。` +
+        `工作台已为你<b>自动联动高亮同材质组的颜色贴图 <code>${esc(alb.name)}</code></b>，帮你立刻在游戏里定位它所在的位置！（再双击取消高亮）`
+      : `⚠️ <b>Channel Tip:</b> <code>${esc(t.asset_name)}</code> is <b>${esc(roleLabel)}</b> (non-color data), so tinting it magenta directly won't appear purple in-game. ` +
+        `Workbench automatically <b>linked highlight to sibling Albedo <code>${esc(alb.name)}</code></b> so you can locate it immediately! (Double-click again to clear)`
     );
-    sendCmd({ action: 'highlight', hashes: [alb.hash], fs_hash: '' }, `已自动联动高亮同组 Albedo：${alb.name}`);
+    sendCmd(
+      { action: 'highlight', hashes: [alb.hash], fs_hash: '' },
+      tr(`已自动联动高亮同组 Albedo：${alb.name}`, `Auto-linked highlight to sibling Albedo: ${alb.name}`)
+    );
   } else {
-    showHlAlert(
-      `⚠️ <b>通道提示：</b><code>${esc(t.asset_name)}</code> 是 <b>${esc(t.role)}</b>（纯数据/蒙版通道），且当前层未检测到颜色贴图。` +
-      `高亮后画面不会呈紫红色，而是可能表现为法线扭曲、高光异常或草叶蒙版变成实心方块，这属于正常现象。`
+    showHlAlert(isZh()
+      ? `⚠️ <b>通道提示：</b><code>${esc(t.asset_name)}</code> 是 <b>${esc(roleLabel)}</b>（纯数据/蒙版通道），且当前层未检测到颜色贴图。` +
+        `高亮后画面不会呈紫红色，而是可能表现为法线扭曲、高光异常或蒙版变成实心，这属于正常现象。`
+      : `⚠️ <b>Channel Tip:</b> <code>${esc(t.asset_name)}</code> is <b>${esc(roleLabel)}</b> (data/mask only) and no Albedo was detected in this layer. ` +
+        `Highlighting will not turn purple; normal/spec/mask distortion is expected.`
     );
-    sendCmd({ action: 'highlight', hashes: [t.hash], fs_hash: '' }, `已高亮数据贴图：${t.asset_name}（无紫红属正常）`);
+    sendCmd(
+      { action: 'highlight', hashes: [t.hash], fs_hash: '' },
+      tr(`已高亮数据贴图：${t.asset_name}（无紫红属正常）`, `Highlighted data texture: ${t.asset_name} (no purple tint expected)`)
+    );
   }
 }
 
@@ -613,11 +859,17 @@ function highlightLayer(layerIdx) {
     ? layer.albedo_hashes.map(x => x.hash)
     : layer.textures.map(x => x.hash);
   if (layer.albedo_hashes && layer.albedo_hashes.length > 0) {
-    showHlAlert(`✅ 已高亮本层 <b>${hs.length}</b> 张颜色贴图（未锁死单一 Shader 变体，远近 LOD 会同步变紫红）。`);
+    showHlAlert(isZh()
+      ? `✅ 已高亮本层 <b>${hs.length}</b> 张颜色贴图（未锁死单一 Shader 变体，远近 LOD 会同步变紫红）。`
+      : `✅ Highlighted <b>${hs.length}</b> color texture(s) in this layer (cross-LOD, not locked to a single shader variant).`
+    );
   } else {
-    showHlAlert(`⚠️ 本层不含明显 Albedo 颜色贴图，已尝试高亮全部 ${hs.length} 张绑定贴图（若为纯法线/蒙版层可能无紫红）。`);
+    showHlAlert(isZh()
+      ? `⚠️ 本层不含明显 Albedo 颜色贴图，已尝试高亮全部 ${hs.length} 张绑定贴图（若为纯法线/蒙版层可能无紫红）。`
+      : `⚠️ No Albedo detected in this layer; highlighted all ${hs.length} bound texture(s) (normal/mask-only layers may not tint purple).`
+    );
   }
-  sendCmd({ action: 'highlight', hashes: hs, fs_hash: '' }, `已高亮材质层 #${layer.layer}`);
+  sendCmd({ action: 'highlight', hashes: hs, fs_hash: '' }, tr(`已高亮材质层 #${layer.layer}`, `Highlighted layer #${layer.layer}`));
 }
 
 function mapBadge(code) {
@@ -626,24 +878,87 @@ function mapBadge(code) {
 }
 
 function scopeBadge(t) {
-  if (t.scope === 'exclusive') return '<span class="badge b-green">🟢 仅本图独占</span>';
-  if (t.scope === 'shared') return `<span class="badge b-yellow">🟡 跨 ${t.maps.length} 图共享</span>`;
-  return `<span class="badge b-red">🔴 全局公共 (${t.maps.length}图)</span>`;
+  if (t.scope === 'model') {
+    return isZh()
+      ? '<span class="badge b-purple">🟣 角色/模型资产 (全图随行)</span>'
+      : '<span class="badge b-purple">🟣 Character/Model (All Maps)</span>';
+  }
+  if (t.scope === 'exclusive') {
+    return isZh()
+      ? '<span class="badge b-green">🟢 仅本图独占</span>'
+      : '<span class="badge b-green">🟢 Map-Exclusive</span>';
+  }
+  if (t.scope === 'shared') {
+    const n = (t.other_maps || []).length + 1;
+    return isZh()
+      ? `<span class="badge b-yellow">🟡 跨 ${n} 图共享</span>`
+      : `<span class="badge b-yellow">🟡 Shared (${n} maps)</span>`;
+  }
+  const n = Math.max((t.maps || []).length, (t.other_maps || []).length + 1);
+  return isZh()
+    ? `<span class="badge b-red">🔴 全局公共 (${n}图)</span>`
+    : `<span class="badge b-red">🔴 Global Shared (${n} maps)</span>`;
+}
+
+function renderIndexBanner() {
+  const el = document.getElementById('indexBanner');
+  if (!el || !stateData) return;
+  if (stateData.index_building) {
+    el.innerHTML = tr(
+      '⏳ <b>正在扫描本机 romfs 建立全图资产索引（约 45 秒，仅首次需要）...</b> 完成后会自动刷新显示官方资产名与跨图影响。',
+      '⏳ <b>Building all-map asset index from local romfs (~45 s, first-time only)...</b> Names & cross-map impact will appear automatically once done.'
+    );
+    el.style.display = 'block';
+    return;
+  }
+  if ((stateData.hashes_count || 0) === 0 && stateData.romfs_found) {
+    const err = stateData.index_error ? `<div style="color:var(--red);margin-top:4px;">${esc(stateData.index_error)}</div>` : '';
+    el.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+      <div>${tr(
+        '📌 <b>尚未建立本机全图资产索引：</b>建立后即可显示官方贴图名、原图缩略图与跨地图影响范围（仅首次需要约 45 秒）。',
+        '📌 <b>Local asset index not built yet:</b> Build once (~45 s from your local romfs) to unlock official texture names, thumbnails & cross-map impact.'
+      )}</div>
+      <button class="btn primary xs" onclick="triggerBuildIndex()">${tr('一键扫描本机资源建索引', 'Build Local Asset Index')}</button>
+    </div>${err}`;
+    el.style.display = 'block';
+    return;
+  }
+  el.style.display = 'none';
+}
+
+async function triggerBuildIndex() {
+  const r = await fetch('/api/build_index', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+  const j = await r.json();
+  if (j.ok) {
+    showToast(tr('已开始后台扫描本机 romfs 建索引（约 45 秒）...', 'Started background romfs index build (~45 s)...'));
+  } else {
+    showToast(j.error || 'Failed');
+  }
+  pollState(true);
 }
 
 function render() {
+  applyStaticI18n();
+  renderIndexBanner();
   if (!stateData || !stateData.available || !stateData.layers || stateData.layers.length === 0) {
+    document.getElementById('hdrSub').textContent = tr(
+      '正在连接游戏实时拾取数据 (work/scene_scan/picked_asset.json)...',
+      'Waiting for live in-game Deep Pick (work/scene_scan/picked_asset.json)...'
+    );
     document.getElementById('layerTabs').innerHTML = '';
     document.getElementById('mainArea').innerHTML = `
       <div class="card"><div class="card-body" style="padding:36px;text-align:center;color:var(--muted);">
-        尚未收到游戏内的点击拾取记录。<br/><br/>
-        请在运行中的游戏里按 <b>End</b> 打开调试面板，使用 <b>Deep Pick</b> 点击屏幕上任意草地/石头/物体，本页面将在 1 秒内自动刷新显示！
+        ${isZh()
+          ? '尚未收到游戏内的点击拾取记录。<br/><br/>请在运行中的游戏里按 <b>End</b> 打开调试面板，点击顶部大放大镜后在画面上左键点击任意物体，本页面将在 1 秒内自动刷新显示！'
+          : 'No in-game Deep Pick captured yet.<br/><br/>Press <b>End</b> in-game, open Diagnostics, click the top Magnifier, and left-click any surface — this view updates within 1 second!'
+        }
       </div></div>`;
     return;
   }
 
-  document.getElementById('hdrSub').textContent =
-    `当前地图：${stateData.map_name} (${stateData.map_res}) · 天气=${stateData.weather_id} · 拾取请求 #${stateData.request_id} · 全图字典覆盖 ${stateData.maps_indexed_count} 张地图`;
+  document.getElementById('hdrSub').textContent = isZh()
+    ? `当前地图：${stateData.map_name} (${stateData.map_res}) · 天气=${stateData.weather_id} · 拾取请求 #${stateData.request_id} · 全图字典覆盖 ${stateData.maps_indexed_count} 张地图`
+    : `Map: ${stateData.map_name} (${stateData.map_res}) · Weather=${stateData.weather_id} · Pick #${stateData.request_id} · Index: ${stateData.maps_indexed_count} maps`;
 
   if (selectedLayerIdx >= stateData.layers.length) selectedLayerIdx = 0;
 
@@ -651,22 +966,25 @@ function render() {
   stateData.layers.forEach((L, idx) => {
     const active = idx === selectedLayerIdx ? 'active' : '';
     const first = L.textures[0] ? L.textures[0].asset_name : L.fs_hash.slice(0, 8);
+    const cat = isZh() ? (L.cc0_category_zh || L.cc0_category) : (L.cc0_category_en || L.cc0_category);
     tabs += `<div class="layer-tab ${active}" onclick="selectedLayerIdx=${idx};render()">
-      <b>穿透层 #${L.layer}</b> · ${esc(L.cc0_category)}
-      <div class="muted">${esc(first)} (${L.textures.length} 张贴图)</div>
+      <b>${tr('穿透层', 'Layer')} #${L.layer}</b> · ${esc(cat)}
+      <div class="muted">${esc(first)} (${L.textures.length} ${tr('张贴图', 'textures')})</div>
     </div>`;
   });
   document.getElementById('layerTabs').innerHTML = tabs;
 
   const L = stateData.layers[selectedLayerIdx];
-  const albDef = L.textures.find(t => t.is_color_vis);
+  const layerCat = isZh() ? (L.cc0_category_zh || L.cc0_category) : (L.cc0_category_en || L.cc0_category);
+  const albDef = L.textures.find(t => t.is_color_vis && !t.role.toLowerCase().includes('emissive')) || L.textures.find(t => t.is_color_vis);
   const nrmDef = L.textures.find(t => t.role.toLowerCase().includes('normal'));
   const alpDef = L.textures.find(t => t.rec_fmt === 'BC4_UNORM' || t.asset_name.toLowerCase().includes('_alp'));
   const glsDef = L.textures.find(t => !t.is_color_vis && !t.role.toLowerCase().includes('normal') && t.rec_fmt !== 'BC4_UNORM');
 
   let warnHtml = '';
   for (const w of L.warnings || []) {
-    warnHtml += `<div class="banner warn" style="margin:0;border-radius:0;border-left:0;border-right:0;">⚠️ ${esc(w)}</div>`;
+    const wtxt = (typeof w === 'object' && w !== null) ? (isZh() ? w.zh : w.en) : String(w);
+    warnHtml += `<div class="banner warn" style="margin:0;border-radius:0;border-left:0;border-right:0;">⚠️ ${esc(wtxt)}</div>`;
   }
 
   let rows = '';
@@ -674,89 +992,117 @@ function render() {
     const thumb = t.has_thumb
       ? `<img class="thumb" src="/api/thumb/${t.hash}" alt="${t.hash}" />`
       : `<div class="thumb" style="display:flex;align-items:center;justify-content:center;font-size:10px;color:var(--muted);">${t.width}×${t.height}</div>`;
-    const otherMaps = (t.other_maps || []).slice(0, 6).map(mapBadge).join('') +
-      (t.other_maps && t.other_maps.length > 6 ? `<span class="badge b-gray">+${t.other_maps.length - 6}图</span>` : '');
+    const assetNote = isZh() ? (t.asset_note_zh || '') : (t.asset_note_en || '');
+    const roleNote = isZh() ? (t.role_zh || '') : (t.role_en || '');
+    const roleText = (roleNote && roleNote.toLowerCase() !== t.role.toLowerCase())
+      ? `${t.role} (${roleNote})`
+      : t.role;
+    let impactDetail = '';
+    if (t.scope === 'model') {
+      const mtags = (t.models || []).slice(0, 4).map(m => `<span class="badge b-gray">${esc(m)}</span>`).join('');
+      impactDetail = mtags || `<span class="muted">${tr('随角色模型在所有地图生效', 'Applies wherever this model appears')}</span>`;
+    } else {
+      const otherMaps = (t.other_maps || []).slice(0, 6).map(mapBadge).join('') +
+        (t.other_maps && t.other_maps.length > 6 ? `<span class="badge b-gray">+${t.other_maps.length - 6}${tr('图', ' maps')}</span>` : '');
+      impactDetail = otherMaps || `<span class="muted">${tr('仅影响当前地图', 'Current map only')}</span>`;
+    }
     const ov = t.override
       ? `<span class="badge b-green">✅ ${esc(t.override.pack)}</span><div class="muted mono">${esc(t.override.file)}</div>`
-      : '<span class="badge b-gray">未替换</span>';
-    rows += `<tr ondblclick="highlightTexture(${selectedLayerIdx}, ${ti})" title="双击快速品红高亮 / 再双击取消高亮" style="cursor:pointer;">
+      : `<span class="badge b-gray">${tr('未替换', 'Stock')}</span>`;
+    rows += `<tr ondblclick="highlightTexture(${selectedLayerIdx}, ${ti})" title="${esc(tr('双击快速品红高亮 / 再双击取消高亮', 'Double-click to toggle magenta highlight'))}" style="cursor:pointer;">
       <td>${thumb}</td>
       <td>
-        <div><b>${esc(t.asset_name)}</b></div>
+        <div><b>${esc(t.asset_name)}</b>${assetNote ? ` <span class="muted">(${esc(assetNote)})</span>` : ''}</div>
         <div class="muted mono">${t.hash} · ${t.width}×${t.height} ${esc(t.orig_fmt)}</div>
         <div style="margin-top:4px;">
-          <span class="badge b-blue">${esc(t.role)}</span>
-          <span class="badge b-gray">推荐 ${esc(t.rec_fmt)}</span>
+          <span class="badge b-blue">${esc(roleText)}</span>
+          <span class="badge b-gray">${tr('推荐', 'Rec.')} ${esc(t.rec_fmt)}</span>
         </div>
       </td>
       <td>
         ${scopeBadge(t)}
-        <div style="margin-top:4px;">${otherMaps || '<span class="muted">仅影响当前地图</span>'}</div>
+        <div style="margin-top:4px;">${impactDetail}</div>
       </td>
       <td>
         ${ov}
         <div style="margin-top:6px;">
-          <button class="btn magenta xs" onclick="highlightTexture(${selectedLayerIdx}, ${ti})">高亮定位</button>
+          <button class="btn magenta xs" onclick="highlightTexture(${selectedLayerIdx}, ${ti})">${tr('高亮定位', 'Highlight')}</button>
         </div>
       </td>
     </tr>`;
   });
 
   const optList = (defHash) => {
-    let s = '<option value="">(不替换此通道)</option>';
+    let s = `<option value="">${tr('(不替换此通道)', '(Skip this channel)')}</option>`;
     for (const t of L.textures) {
       const sel = (defHash && t.hash === defHash) ? 'selected' : '';
-      s += `<option value="${t.hash}" ${sel}>${esc(t.asset_name)} [${t.hash.slice(0,8)} · ${esc(t.role)}]</option>`;
+      const rNote = isZh() ? (t.role_zh || t.role) : (t.role_en || t.role);
+      s += `<option value="${t.hash}" ${sel}>${esc(t.asset_name)} [${t.hash.slice(0,8)} · ${esc(rNote)}]</option>`;
     }
     return s;
   };
 
   const qEnc = encodeURIComponent(L.cc0_query);
+  const cc0Hint = L.is_actor
+    ? tr(
+        `识别为 <b>${esc(layerCat)}</b>（角色/异刃贴图通常需按 UV 重绘或精修；若要叠加布料/金属细节，可搜关键词 <code>${esc(L.cc0_query)}</code>）：`,
+        `Detected as <b>${esc(layerCat)}</b> (character UVs are usually hand-edited; for fabric/metal detail references, search <code>${esc(L.cc0_query)}</code>):`
+      )
+    : tr(
+        `识别为 <b>${esc(layerCat)}</b>，推荐直接搜索关键词 <code>${esc(L.cc0_query)}</code> 并下载 <b>2K-PNG.zip</b>：`,
+        `Detected as <b>${esc(layerCat)}</b>. Search <code>${esc(L.cc0_query)}</code> and download a <b>2K-PNG.zip</b>:`
+      );
+
   document.getElementById('mainArea').innerHTML = `
   <div class="grid2">
     <div class="card">
       <div class="card-hdr">
-        <div><b>你点中的物体：层 #${L.layer}（${esc(L.cc0_category)}）</b> <span class="muted mono">fs=${esc(L.fs_hash)}</span></div>
-        <button class="btn magenta xs" onclick="highlightLayer(${selectedLayerIdx})">在游戏里品红高亮整层</button>
+        <div><b>${tr('你点中的物体：层', 'Picked Surface: Layer')} #${L.layer}（${esc(layerCat)}）</b> <span class="muted mono">fs=${esc(L.fs_hash)}</span></div>
+        <button class="btn magenta xs" onclick="highlightLayer(${selectedLayerIdx})">${tr('在游戏里品红高亮整层', 'Highlight Entire Layer')}</button>
       </div>
       ${warnHtml}
       <table>
-        <thead><tr><th style="width:66px;">原图</th><th>资产 & 通道</th><th style="width:240px;">跨地图影响</th><th style="width:140px;">状态 & 操作</th></tr></thead>
+        <thead><tr>
+          <th style="width:66px;">${tr('原图', 'Thumb')}</th>
+          <th>${tr('资产 & 通道', 'Asset & Channel')}</th>
+          <th style="width:240px;">${tr('跨地图影响', 'Impact Scope')}</th>
+          <th style="width:140px;">${tr('状态 & 操作', 'Status & Actions')}</th>
+        </tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>
 
     <div>
       <div class="card">
-        <div class="card-hdr"><b>① 去哪里找免费素材？（CC0 免版权）</b></div>
+        <div class="card-hdr"><b>${tr('① 去哪里找免费素材？（CC0 免版权）', '1) Find Free CC0 Textures')}</b></div>
         <div class="card-body">
-          <div class="muted">识别为 <b>${esc(L.cc0_category)}</b>，推荐直接搜索关键词 <code>${esc(L.cc0_query)}</code> 并下载 <b>2K-PNG.zip</b>：</div>
+          <div class="muted">${cc0Hint}</div>
           <div class="cc0-links">
-            <a class="btn primary" target="_blank" href="https://ambientcg.com/list?q=${qEnc}">去 ambientCG 找 ${esc(L.cc0_query)} ↗</a>
-            <a class="btn" target="_blank" href="https://polyhaven.com/textures?q=${qEnc}">去 Poly Haven 找 ${esc(L.cc0_query)} ↗</a>
+            <a class="btn primary" target="_blank" href="https://ambientcg.com/list?q=${qEnc}">${tr(`去 ambientCG 找 ${esc(L.cc0_query)} ↗`, `Search ambientCG: ${esc(L.cc0_query)} ↗`)}</a>
+            <a class="btn" target="_blank" href="https://polyhaven.com/textures?q=${qEnc}">${tr(`去 Poly Haven 找 ${esc(L.cc0_query)} ↗`, `Search Poly Haven: ${esc(L.cc0_query)} ↗`)}</a>
           </div>
         </div>
       </div>
 
       <div class="card">
         <div class="card-hdr">
-          <b>② 拖入 CC0 压缩包 (.zip) 一键替换并热重载</b>
-          <button class="btn danger xs" onclick="clearDraft()">清空草稿包</button>
+          <b>${tr('② 拖入 CC0 压缩包 (.zip) 或 PNG 一键替换并热重载', '2) Drop CC0 .zip / PNG to Convert & Hot Reload')}</b>
+          <button class="btn danger xs" onclick="clearDraft()">${tr('清空草稿包', 'Clear Draft Pack')}</button>
         </div>
         <div class="card-body">
-          <div class="form-row"><label>颜色贴图 (Albedo) 目标</label><select id="tAlb">${optList(albDef ? albDef.hash : '')}</select></div>
-          <div class="form-row"><label>法线贴图 (Normal，DX自动转GL) 目标</label><select id="tNrm">${optList(nrmDef ? nrmDef.hash : '')}</select></div>
-          <div class="form-row"><label>Early-Z / Alpha 镂空蒙版 (BC4) 目标</label><select id="tAlp">${optList(alpDef ? alpDef.hash : '')}</select></div>
-          <div class="form-row"><label>光泽/AO 贴图 (Roughness自动转Gloss) 目标</label><select id="tGls">${optList(glsDef ? glsDef.hash : '')}</select></div>
+          <div class="form-row"><label>${tr('颜色贴图 (Albedo) 目标', 'Albedo (Base Color) Target')}</label><select id="tAlb">${optList(albDef ? albDef.hash : '')}</select></div>
+          <div class="form-row"><label>${tr('法线贴图 (Normal，DX自动转GL) 目标', 'Normal Map (Auto DX -> GL) Target')}</label><select id="tNrm">${optList(nrmDef ? nrmDef.hash : '')}</select></div>
+          <div class="form-row"><label>${tr('Early-Z / Alpha 镂空蒙版 (BC4) 目标', 'Early-Z / Alpha Cutout Mask (BC4) Target')}</label><select id="tAlp">${optList(alpDef ? alpDef.hash : '')}</select></div>
+          <div class="form-row"><label>${tr('光泽/AO/参数贴图 (Roughness自动转Gloss) 目标', 'Gloss / AO / Param (Auto Roughness -> Gloss) Target')}</label><select id="tGls">${optList(glsDef ? glsDef.hash : '')}</select></div>
           <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;">
-            <div style="flex:1;"><label class="muted">输出分辨率</label>
-              <select id="tSize"><option value="2048" selected>2048 × 2048 (推荐 2K)</option><option value="1024">1024 × 1024 (轻量 1K)</option></select>
+            <div style="flex:1;"><label class="muted">${tr('输出分辨率', 'Output Resolution')}</label>
+              <select id="tSize"><option value="2048" selected>2048 × 2048 (${tr('推荐 2K', 'Recommended 2K')})</option><option value="1024">1024 × 1024 (${tr('轻量 1K', 'Light 1K')})</option></select>
             </div>
-            <label style="margin-top:14px;font-size:12px;"><input type="checkbox" id="tTone" checked /> 自动对齐原图色调</label>
+            <label style="margin-top:14px;font-size:12px;"><input type="checkbox" id="tTone" checked /> ${tr('自动对齐原图色调', 'Match Original Tone')}</label>
           </div>
           <div class="dropzone" id="dz" onclick="document.getElementById('fileIn').click()">
-            <b>把下载的 CC0 .zip 压缩包（或单张 PNG）拖到这里</b>
-            <div class="muted" style="margin-top:4px;">自动拆包 → 自动翻转 DX 法线 → 自动转 DDS → 自动热重载游戏</div>
+            <b>${tr('把下载的 CC0 .zip 压缩包（或单张 PNG）拖到这里', 'Drop a CC0 .zip bundle (or single PNG) here')}</b>
+            <div class="muted" style="margin-top:4px;">${tr('自动拆包 → 自动翻转 DX 法线 → 自动转 DDS → 自动热重载游戏', 'Auto-unpack -> Flip DX Normal -> Encode DDS -> Live Hot Reload')}</div>
           </div>
           <input type="file" id="fileIn" style="display:none;" accept=".zip,.png,.jpg,.jpeg,.tga" onchange="handleFiles(this.files)" />
           <div id="importLog" class="muted" style="margin-top:10px;"></div>
@@ -775,7 +1121,10 @@ async function handleFiles(files) {
   if (!files || !files.length) return;
   const f = files[0];
   const log = document.getElementById('importLog');
-  log.innerHTML = `正在转码并导入 <b>${esc(f.name)}</b>（2K BC7 编码需 2–8 秒，请稍候）...`;
+  log.innerHTML = tr(
+    `正在转码并导入 <b>${esc(f.name)}</b>（2K BC7 编码需 2–8 秒，请稍候）...`,
+    `Encoding & importing <b>${esc(f.name)}</b> (2K BC7 takes ~2-8 s, please wait)...`
+  );
   const buf = await f.arrayBuffer();
   const b64 = btoa(new Uint8Array(buf).reduce((s, b) => s + String.fromCharCode(b), ''));
   const targets = {
@@ -800,16 +1149,19 @@ async function handleFiles(files) {
     const lines = j.written.map(w => `✅ ${w.role}: ${w.file} (${w.fmt}, ${w.mb} MB)`).join('<br/>');
     const notes = (j.notes || []).map(n => `💡 ${esc(n)}`).join('<br/>');
     log.innerHTML = `<div style="color:var(--green);">${lines}</div><div style="margin-top:6px;">${notes}</div>`;
-    showToast(`导入成功（${j.written.length} 张 DDS），已通知游戏热重载！`);
+    showToast(tr(`导入成功（${j.written.length} 张 DDS），已通知游戏热重载！`, `Imported ${j.written.length} DDS file(s) & triggered hot reload!`));
     pollState(true);
   } else {
-    log.innerHTML = `<span style="color:var(--red);">未生成任何贴图：请确认目标槽位已选择，且压缩包内含 Color/Normal/Alpha PNG（识别到的通道：${esc((j.detected_channels||[]).join(', '))}）</span>`;
+    log.innerHTML = `<span style="color:var(--red);">${tr(
+      `未生成任何贴图：请确认目标槽位已选择，且压缩包内含 Color/Normal/Alpha PNG（识别到的通道：${esc((j.detected_channels||[]).join(', '))}）`,
+      `No textures generated: select target slots and verify the bundle contains Color/Normal/Alpha PNGs (detected: ${esc((j.detected_channels||[]).join(', '))})`
+    )}</span>`;
   }
 }
 
 async function clearDraft() {
   await fetch('/api/clear_draft', { method: 'POST' });
-  showToast('已清空工作台草稿包并通知游戏热重载');
+  showToast(tr('已清空工作台草稿包并通知游戏热重载', 'Cleared draft pack & triggered hot reload'));
   pollState(true);
 }
 
@@ -817,25 +1169,49 @@ async function pollState(force = false) {
   try {
     const r = await fetch('/api/state');
     const j = await r.json();
-    if (force || !stateData || j.mtime !== lastMtime) {
+    const idxChanged = !stateData || stateData.index_building !== j.index_building || stateData.hashes_count !== j.hashes_count;
+    if (force || !stateData || j.mtime !== lastMtime || idxChanged) {
       const isNewPick = stateData && j.mtime !== lastMtime && j.available;
       lastMtime = j.mtime || 0;
       stateData = j;
       if (isNewPick) {
         selectedLayerIdx = 0;
-        showToast(`收到游戏新拾取：${j.map_name}（${j.layers.length} 个穿透层）`);
+        showToast(tr(
+          `收到游戏新拾取：${j.map_name}（${j.layers.length} 个穿透层）`,
+          `New in-game pick: ${j.map_name} (${j.layers.length} layer(s))`
+        ));
       }
       render();
     }
   } catch (e) {}
 }
 
+applyStaticI18n();
 pollState(true);
 setInterval(() => pollState(false), 1200);
+window.addEventListener('pagehide', () => {
+  try { navigator.sendBeacon('/api/client_closed', '{}'); } catch (e) {}
+});
 </script>
 </body>
 </html>
 """
+
+
+_CLOSE_LOCK = threading.Lock()
+_CLOSE_DEADLINE: float = 0.0
+
+
+def _cancel_close_timer() -> None:
+    global _CLOSE_DEADLINE
+    with _CLOSE_LOCK:
+        _CLOSE_DEADLINE = 0.0
+
+
+def _arm_close_timer(delay_sec: float = 4.0) -> None:
+    global _CLOSE_DEADLINE
+    with _CLOSE_LOCK:
+        _CLOSE_DEADLINE = time.time() + delay_sec
 
 
 class WorkbenchHandler(BaseHTTPRequestHandler):
@@ -846,6 +1222,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -853,15 +1230,22 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path in ("/", "/index.html"):
+            _cancel_close_timer()
             raw = LIVE_UI_HTML.encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
             return
 
+        if parsed.path == "/api/ping":
+            self._send_json({"ok": True, "pid": os.getpid()})
+            return
+
         if parsed.path == "/api/state":
+            _cancel_close_timer()
             self._send_json(STATE.enrich_picked())
             return
 
@@ -891,6 +1275,16 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             data = json.loads(body.decode("utf-8"))
         except Exception:
             data = {}
+
+        if parsed.path == "/api/client_closed":
+            _arm_close_timer(4.0)
+            self._send_json({"ok": True})
+            return
+
+        if parsed.path == "/api/build_index":
+            ok, msg = STATE.start_build_index()
+            self._send_json({"ok": ok, "status": msg, "error": "" if ok else msg})
+            return
 
         if parsed.path == "/api/cmd":
             send_game_cmd(data)
@@ -925,28 +1319,142 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
 
+def _find_chromium_app_browser() -> str | None:
+    """Find Edge or Chrome executable for standalone --app window mode (zero extra deps)."""
+    if sys.platform == "win32":
+        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        local = os.environ.get("LOCALAPPDATA", "")
+        candidates = [
+            Path(pf86) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            Path(pf) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            Path(pf) / "Google" / "Chrome" / "Application" / "chrome.exe",
+            Path(pf86) / "Google" / "Chrome" / "Application" / "chrome.exe",
+        ]
+        if local:
+            candidates.append(Path(local) / "Google" / "Chrome" / "Application" / "chrome.exe")
+        for c in candidates:
+            if c.is_file():
+                return str(c)
+    for name in ("msedge", "chrome", "chromium", "google-chrome"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def open_workbench_ui(url: str, mode: str = "auto") -> str:
+    """Open the workbench in a clean standalone app window (Edge/Chrome --app), falling back to default browser."""
+    if mode in ("auto", "app"):
+        browser = _find_chromium_app_browser()
+        if browser:
+            try:
+                kwargs: dict = {}
+                if sys.platform == "win32":
+                    kwargs["creationflags"] = (
+                        getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                    )
+                subprocess.Popen(
+                    [browser, f"--app={url}", "--window-size=1040,860"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    **kwargs,
+                )
+                return f"app-window ({Path(browser).name})"
+            except Exception:
+                pass
+    webbrowser.open(url)
+    return "default-browser"
+
+
+def _write_alive(host: str, port: int, url: str) -> None:
+    try:
+        SCAN_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = ALIVE_PATH.with_suffix(".json.tmp")
+        payload = {
+            "pid": os.getpid(),
+            "host": host,
+            "port": port,
+            "url": url,
+            "started": int(time.time()),
+        }
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(ALIVE_PATH)
+    except Exception:
+        pass
+
+
+def _clear_alive() -> None:
+    try:
+        if ALIVE_PATH.exists():
+            data = json.loads(ALIVE_PATH.read_text(encoding="utf-8"))
+            if int(data.get("pid", -1)) == os.getpid():
+                ALIVE_PATH.unlink(missing_ok=True)
+    except Exception:
+        try:
+            ALIVE_PATH.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="XC2 PBR Live Workbench local HTTP server")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=17654)
     ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument(
+        "--browser-mode",
+        choices=("auto", "app", "tab"),
+        default="auto",
+        help="auto/app: standalone Edge/Chrome --app window (fallback to browser tab); tab: default browser tab",
+    )
     args = ap.parse_args()
 
     url = f"http://{args.host}:{args.port}/"
+    try:
+        srv = ThreadingHTTPServer((args.host, args.port), WorkbenchHandler)
+    except OSError as exc:
+        if exc.errno in (errno.EADDRINUSE, 10048):
+            print(f"XC2 PBR Live Workbench is already running at {url}")
+            if not args.no_browser:
+                opened = open_workbench_ui(url, args.browser_mode)
+                print(f"  Opened existing session via {opened}.")
+            return 0
+        raise
+
+    _write_alive(args.host, args.port, url)
     print(f"XC2 PBR Live Workbench running at {url}")
     print(f"  Dictionary : {HASH_DICT_PATH} ({len(STATE.hashes)} hashes, {len(STATE.map_labels)} map labels)")
     print(f"  Live Pick  : {PICKED_PATH}")
     print(f"  Game Bridge: {CMD_PATH}")
     print("Press Ctrl+C to stop.")
 
-    srv = ThreadingHTTPServer((args.host, args.port), WorkbenchHandler)
     if not args.no_browser:
-        webbrowser.open(url)
+        opened = open_workbench_ui(url, args.browser_mode)
+        print(f"  Window Mode: {opened}")
+
+    stop_watch = threading.Event()
+
+    def _watch_client_close() -> None:
+        while not stop_watch.wait(0.5):
+            with _CLOSE_LOCK:
+                dl = _CLOSE_DEADLINE
+            if dl > 0.0 and time.time() >= dl:
+                print("\nWorkbench window closed; shutting down local server cleanly.")
+                _clear_alive()
+                srv.shutdown()
+                return
+
+    threading.Thread(target=_watch_client_close, daemon=True).start()
+
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down workbench server.")
     finally:
+        stop_watch.set()
+        _clear_alive()
         STATE.ard.close()
         srv.server_close()
     return 0

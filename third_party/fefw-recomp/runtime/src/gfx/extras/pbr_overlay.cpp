@@ -23,6 +23,11 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
 #include "nxrt/config.h"
 #include "nxrt/extras.h"
 #include "nxrt/log.h"
@@ -88,6 +93,285 @@ std::filesystem::path default_presets_dir() {
 
 std::filesystem::path dir_config_path() {
     return default_presets_dir() / "preset_dir.txt";
+}
+
+// ---- Conditional PBR Live Workbench Launcher (both installed package & dev checkout, zero CMD black box) ---------------------------
+struct WorkbenchLauncherInfo {
+    bool available = false;
+    std::filesystem::path script_path;
+    std::filesystem::path cmd_path;
+    std::filesystem::path app_root;
+    std::filesystem::path alive_path;
+    std::filesystem::path log_path;
+    bool elevated = false;
+};
+
+const WorkbenchLauncherInfo& workbench_launcher_info() {
+    static const WorkbenchLauncherInfo info = [] {
+        WorkbenchLauncherInfo out;
+        std::error_code ec;
+        std::vector<std::filesystem::path> roots;
+        const std::string save_dir = config_get_str("fs", "save_dir", "");
+        if (!save_dir.empty()) {
+            std::filesystem::path sp(save_dir);
+            if (sp.has_parent_path()) {
+                std::filesystem::path work_dir = sp.parent_path();
+                if (!work_dir.empty() && work_dir != ".") {
+                    out.alive_path = work_dir / "scene_scan" / "workbench_alive.json";
+                    out.log_path = work_dir / "scene_scan" / "workbench_server.log";
+                    std::filesystem::path repo_cand = work_dir.parent_path();
+                    if (!repo_cand.empty()) roots.push_back(repo_cand);
+                }
+            }
+        }
+        {
+            std::filesystem::path cur = std::filesystem::current_path(ec);
+            for (int i = 0; i < 4 && !cur.empty(); ++i) {
+                roots.push_back(cur);
+                std::filesystem::path p = cur.parent_path();
+                if (p == cur) break;
+                cur = p;
+            }
+        }
+#ifdef _WIN32
+        {
+            wchar_t mod_buf[MAX_PATH] = {};
+            const DWORD n = GetModuleFileNameW(nullptr, mod_buf, MAX_PATH);
+            if (n > 0 && n < MAX_PATH) {
+                std::filesystem::path cur = std::filesystem::path(mod_buf).parent_path();
+                for (int i = 0; i < 5 && !cur.empty(); ++i) {
+                    roots.push_back(cur);
+                    std::filesystem::path p = cur.parent_path();
+                    if (p == cur) break;
+                    cur = p;
+                }
+            }
+            HANDLE tok = nullptr;
+            if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+                TOKEN_ELEVATION elev{};
+                DWORD ret_len = 0;
+                if (GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &ret_len)) {
+                    out.elevated = (elev.TokenIsElevated != 0);
+                }
+                CloseHandle(tok);
+            }
+        }
+#endif
+        for (const auto& r : roots) {
+            // 1. Installed release package layout: <install_root>/app/tools/pbr/workbench_server.py
+            // 2. Development repo layout:          <repo>/tools/pbr/workbench_server.py
+            const std::filesystem::path cands[2] = {
+                r / "app" / "tools" / "pbr" / "workbench_server.py",
+                r / "tools" / "pbr" / "workbench_server.py",
+            };
+            for (const auto& script : cands) {
+                if (std::filesystem::is_regular_file(script, ec)) {
+                    out.available = true;
+                    out.script_path = script;
+                    out.cmd_path = script.parent_path() / "launch-workbench.cmd";
+                    out.app_root = r;
+                    if (out.alive_path.empty()) {
+                        out.alive_path = r / "work" / "scene_scan" / "workbench_alive.json";
+                    }
+                    if (out.log_path.empty()) {
+                        out.log_path = r / "work" / "scene_scan" / "workbench_server.log";
+                    }
+                    break;
+                }
+            }
+            if (out.available) break;
+        }
+        return out;
+    }();
+    return info;
+}
+
+struct WorkbenchRuntimeStatus {
+    bool online = false;
+    bool starting = false;
+    bool launch_failed = false;
+    std::string url = "http://127.0.0.1:17654/";
+    std::chrono::steady_clock::time_point last_poll{};
+    std::chrono::steady_clock::time_point launch_until{};
+};
+
+WorkbenchRuntimeStatus& workbench_runtime_status() {
+    static WorkbenchRuntimeStatus st;
+    return st;
+}
+
+#ifdef _WIN32
+bool python_has_pil_and_numpy(const std::filesystem::path& py_exe) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(py_exe, ec)) return false;
+    // Fast path for bundled embeddable Python: check Lib/site-packages/PIL and numpy directly.
+    const auto site = py_exe.parent_path() / "Lib" / "site-packages";
+    if (std::filesystem::is_directory(site / "PIL", ec) && std::filesystem::is_directory(site / "numpy", ec)) {
+        return true;
+    }
+    // Fallback probe for external system/venv Python (silent, no console window).
+    std::wstring cmd = L"\"" + py_exe.wstring() + L"\" -B -c \"import PIL, numpy\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(py_exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    const DWORD wait_rc = WaitForSingleObject(pi.hProcess, 2500);
+    DWORD exit_code = 1;
+    if (wait_rc == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return exit_code == 0;
+}
+
+std::filesystem::path find_python_for_workbench(const WorkbenchLauncherInfo& info) {
+    std::vector<std::filesystem::path> cands;
+    // 1. Installed package bundled Python
+    cands.push_back(info.app_root / "app" / "tools" / "python" / "python.exe");
+    // 2. Explicit XC2_PYTHON env
+    if (const wchar_t* env_py = _wgetenv(L"XC2_PYTHON"); env_py && env_py[0]) {
+        cands.emplace_back(env_py);
+    }
+    // 3. Dev release-stage bundled Python
+    cands.push_back(info.app_root / "xc2" / "build" / "release" / "tools" / "python" / "python.exe");
+    // 4. python.exe on PATH
+    wchar_t path_buf[MAX_PATH] = {};
+    if (SearchPathW(nullptr, L"python.exe", nullptr, MAX_PATH, path_buf, nullptr) > 0) {
+        cands.emplace_back(path_buf);
+    }
+    for (const auto& c : cands) {
+        if (python_has_pil_and_numpy(c)) return c;
+    }
+    return {};
+}
+#endif
+
+bool workbench_poll_online(const WorkbenchLauncherInfo& info, std::string& out_url) {
+    out_url = "http://127.0.0.1:17654/";
+    if (!info.available || info.alive_path.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(info.alive_path, ec)) return false;
+    std::ifstream ifs(info.alive_path, std::ios::binary);
+    if (!ifs) return false;
+    std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    unsigned long pid = 0;
+    {
+        const size_t pos = body.find("\"pid\"");
+        if (pos != std::string::npos) {
+            const size_t col = body.find(':', pos + 5);
+            if (col != std::string::npos) {
+                const char* p = body.c_str() + col + 1;
+                while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
+                pid = std::strtoul(p, nullptr, 10);
+            }
+        }
+    }
+    {
+        const size_t pos = body.find("\"url\"");
+        if (pos != std::string::npos) {
+            const size_t q1 = body.find('"', body.find(':', pos + 5) + 1);
+            if (q1 != std::string::npos) {
+                const size_t q2 = body.find('"', q1 + 1);
+                if (q2 != std::string::npos && q2 > q1 + 1) {
+                    out_url = body.substr(q1 + 1, q2 - q1 - 1);
+                }
+            }
+        }
+    }
+    if (pid == 0) return false;
+#ifdef _WIN32
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (!h) return false;
+    DWORD code = 0;
+    const bool alive = (GetExitCodeProcess(h, &code) != 0) && (code == STILL_ACTIVE);
+    CloseHandle(h);
+    return alive;
+#else
+    return true;
+#endif
+}
+
+void workbench_open_or_launch(const WorkbenchLauncherInfo& info, WorkbenchRuntimeStatus& st) {
+#ifdef _WIN32
+    if (!info.available) return;
+    std::string live_url;
+    const bool online = workbench_poll_online(info, live_url);
+    st.online = online;
+    st.url = live_url;
+    st.launch_failed = false;
+    if (online) {
+        // Already running: open/focus in Edge/Chrome --app window if available, else default browser.
+        std::wstring wurl(live_url.begin(), live_url.end());
+        auto try_app_browser = [&](const std::filesystem::path& exe) -> bool {
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(exe, ec)) return false;
+            std::wstring args = L"--app=" + wurl + L" --window-size=1040,860";
+            HINSTANCE res = ShellExecuteW(nullptr, L"open", exe.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
+            return reinterpret_cast<intptr_t>(res) > 32;
+        };
+        const wchar_t* pf86 = _wgetenv(L"ProgramFiles(x86)");
+        const wchar_t* pf = _wgetenv(L"ProgramFiles");
+        const wchar_t* local = _wgetenv(L"LOCALAPPDATA");
+        bool opened = false;
+        if (pf86) opened = try_app_browser(std::filesystem::path(pf86) / L"Microsoft" / L"Edge" / L"Application" / L"msedge.exe");
+        if (!opened && pf) opened = try_app_browser(std::filesystem::path(pf) / L"Microsoft" / L"Edge" / L"Application" / L"msedge.exe");
+        if (!opened && pf) opened = try_app_browser(std::filesystem::path(pf) / L"Google" / L"Chrome" / L"Application" / L"chrome.exe");
+        if (!opened && pf86) opened = try_app_browser(std::filesystem::path(pf86) / L"Google" / L"Chrome" / L"Application" / L"chrome.exe");
+        if (!opened && local) opened = try_app_browser(std::filesystem::path(local) / L"Google" / L"Chrome" / L"Application" / L"chrome.exe");
+        if (!opened) {
+            ShellExecuteW(nullptr, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now < st.launch_until) return;  // prevent double-launch while server boots
+    const std::filesystem::path py_exe = find_python_for_workbench(info);
+    if (py_exe.empty()) {
+        st.launch_failed = true;
+        return;
+    }
+    st.launch_until = now + std::chrono::seconds(4);
+    st.starting = true;
+    std::error_code ec;
+    std::filesystem::create_directories(info.log_path.parent_path(), ec);
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hlog = CreateFileW(info.log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    BOOL inherit = FALSE;
+    if (hlog != INVALID_HANDLE_VALUE) {
+        si.dwFlags |= STARTF_USESTDHANDLES;
+        si.hStdOutput = hlog;
+        si.hStdError = hlog;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        inherit = TRUE;
+    }
+    std::wstring cmd = L"\"" + py_exe.wstring() + L"\" -B \"" + info.script_path.wstring() + L"\"";
+    PROCESS_INFORMATION pi{};
+    const DWORD flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    const BOOL ok = CreateProcessW(py_exe.c_str(), cmd.data(), nullptr, nullptr, inherit, flags,
+                                   nullptr, info.app_root.c_str(), &si, &pi);
+    if (hlog != INVALID_HANDLE_VALUE) CloseHandle(hlog);
+    if (ok) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    } else {
+        st.starting = false;
+        st.launch_failed = true;
+    }
+#else
+    (void)info;
+    (void)st;
+#endif
 }
 
 std::string trim_copy(const std::string& in) {
@@ -1696,32 +1980,98 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
                     ImVec2(bp0.x + btn_sz * 0.80f, bp0.y + btn_sz * 0.80f),
                     icon_col, 3.2f * s);
 
-        ImGui::SetCursorScreenPos(ImVec2(bp1.x + 12.0f * s, p0.y + 8.0f * s));
+        const WorkbenchLauncherInfo& wb_info = workbench_launcher_info();
+        const TexHighlightState hl_top = pbr_tex_highlight_state();
+        float right_reserved = 12.0f * s;
+        if (wb_info.available) right_reserved += 136.0f * s;
+        if (hl_top.active) right_reserved += 120.0f * s;
+
+        const float text_x0 = bp1.x + 12.0f * s;
+        const float text_x1 = std::max(text_x0 + 60.0f * s, p1.x - right_reserved);
+        ImGui::PushClipRect(ImVec2(text_x0, p0.y), ImVec2(text_x1, p1.y), true);
+        ImGui::SetCursorScreenPos(ImVec2(text_x0, p0.y + 8.0f * s));
         ImGui::BeginGroup();
         if (!look.enabled) {
             ImGui::TextColored(ImVec4(0.75f, 0.78f, 0.85f, 1.0f), "%s",
                                tr("画面点选取样 (需先开启顶部 PBR 总开关)", "Scene Click Picker (enable PBR Master Toggle first)"));
-            ImGui::TextDisabled("%s", tr("合并 G-Buffer 取样与 Deep Pick 穿透拾取，点击画面即可同步至本地工作台",
-                                         "Combines G-Buffer probe + Deep Pick and syncs to Live Workbench"));
+            ImGui::TextDisabled("%s", tr("G-Buffer + Deep Pick，点击画面同步至工作台",
+                                         "G-Buffer + Deep Pick; click to sync to Workbench"));
         } else if (armed) {
             ImGui::TextColored(ImVec4(0.40f, 0.96f, 1.00f, 1.0f), "%s",
-                               tr("点选取样已就绪 — 请在面板外左键点击目标草地 / 岩石 / 物体",
-                                  "Picker ARMED — left-click any surface outside this panel"));
-            ImGui::TextDisabled("%s", tr("单击取样同步到工作台；双击画面快速品红高亮 / 再双击取消高亮",
-                                         "Click: pick & sync to Workbench; Double-click: toggle magenta highlight"));
+                               tr("取样已就绪 — 在面板外左键点目标物体",
+                                  "Picker ARMED — left-click any surface outside panel"));
+            ImGui::TextDisabled("%s", tr("单击取样同步；双击画面快速品红高亮 / 取消",
+                                         "Click: pick & sync; Double-click: toggle magenta HL"));
         } else {
             ImGui::TextColored(ImVec4(0.92f, 0.96f, 1.00f, 1.0f), "%s",
-                               tr("点击左侧放大镜：开启画面左键点选取样 (自动联动 Deep Pick)",
-                                  "Click Magnifier: Arm Scene Left-Click Picker (Auto Deep Pick)"));
-            ImGui::TextDisabled("%s", tr("点一下画面即可抓出目标贴图并同步至本地工作台，未开启时零开销",
-                                         "Click any object in-game to inspect textures & sync to Live Workbench; zero idle cost"));
+                               tr("点击放大镜：开启画面左键点选取样 (自动 Deep Pick)",
+                                  "Click Magnifier: Arm Scene Picker (Auto Deep Pick)"));
+            ImGui::TextDisabled("%s", tr("点击画面抓贴图并同步至工作台，未开启时零开销",
+                                         "Click any object to inspect & sync; zero idle cost"));
         }
         ImGui::EndGroup();
+        ImGui::PopClipRect();
 
-        const TexHighlightState hl_top = pbr_tex_highlight_state();
+        float right_edge = p1.x - 10.0f * s;
+        if (wb_info.available) {
+            WorkbenchRuntimeStatus& wb_st = workbench_runtime_status();
+            const auto now = std::chrono::steady_clock::now();
+            if (now - wb_st.last_poll >= std::chrono::milliseconds(1000)) {
+                wb_st.last_poll = now;
+                wb_st.online = workbench_poll_online(wb_info, wb_st.url);
+                if (wb_st.online || now >= wb_st.launch_until) wb_st.starting = false;
+            }
+            const float wb_w = 128.0f * s;
+            right_edge -= wb_w;
+            ImGui::SetCursorScreenPos(ImVec2(right_edge, p0.y + 13.0f * s));
+            const ImVec4 wb_col = wb_st.online
+                ? ImVec4(0.10f, 0.50f, 0.36f, 0.95f)
+                : (wb_st.starting ? ImVec4(0.56f, 0.42f, 0.12f, 0.95f)
+                                  : ImVec4(0.18f, 0.32f, 0.50f, 0.95f));
+            const char* wb_lbl = wb_st.online
+                ? tr("工作台 [运行中]##top_wb", "Workbench [Live]##top_wb")
+                : (wb_st.starting ? tr("启动中...##top_wb", "Starting...##top_wb")
+                                  : tr("打开工作台##top_wb", "Open Workbench##top_wb"));
+            ImGui::PushStyleColor(ImGuiCol_Button, wb_col);
+            if (ImGui::Button(wb_lbl, ImVec2(wb_w, 28.0f * s))) {
+                workbench_open_or_launch(wb_info, wb_st);
+            }
+            ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::PushTextWrapPos(340.0f * s);
+                ImGui::TextUnformatted(tr(
+                    "启动或打开本地 PBR 实时联调工作台（独立窗口，零游戏内遮挡）。\n"
+                    "支持查看原图缩略图、跨图影响告警、CC0 导航与整包 .zip 拖入转 DDS 热重载。",
+                    "Launch or open the local PBR Live Workbench (standalone app window).\n"
+                    "View thumbnails, cross-map impact, CC0 links, and drag-and-drop .zip DDS hot-reload."));
+                ImGui::Separator();
+                ImGui::TextDisabled("%s: %s (%s)",
+                                    tr("当前状态", "Status"),
+                                    wb_st.online ? tr("运行中 — 点击直接打开窗口", "Running — click to open window")
+                                                 : (wb_st.starting ? tr("正在启动本地服务...", "Starting local server...")
+                                                                   : tr("未启动 — 点击后台拉起", "Stopped — click to launch")),
+                                    wb_st.url.c_str());
+                if (wb_st.launch_failed) {
+                    ImGui::TextColored(ImVec4(1.0f, 0.42f, 0.42f, 1.0f), "%s",
+                                       tr("启动失败：未检测到含 Pillow 与 numpy 的 Python，详见 work\\scene_scan\\workbench_server.log",
+                                          "Launch failed: no Python with Pillow + numpy found (see work\\scene_scan\\workbench_server.log)"));
+                }
+                if (wb_info.elevated) {
+                    ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "%s",
+                                       tr("提示：当前游戏以管理员权限运行，由此拉起的工作台可能无法从普通资源管理器拖入 .zip（建议手动双击 tools\\pbr\\launch-workbench.cmd）。",
+                                          "Note: Game is running elevated; Windows UIPI may block Explorer drag-and-drop into child windows (double-click tools\\pbr\\launch-workbench.cmd directly instead)."));
+                }
+                ImGui::PopTextWrapPos();
+                ImGui::EndTooltip();
+            }
+            right_edge -= 8.0f * s;
+        }
+
         if (hl_top.active) {
             const float clr_w = 112.0f * s;
-            ImGui::SetCursorScreenPos(ImVec2(p1.x - clr_w - 10.0f * s, p0.y + 13.0f * s));
+            right_edge -= clr_w;
+            ImGui::SetCursorScreenPos(ImVec2(right_edge, p0.y + 13.0f * s));
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.88f, 0.08f, 0.78f, 0.95f));
             if (ImGui::Button(tr("关闭品红高亮##top_hl", "Clear HL##top_hl"), ImVec2(clr_w, 28.0f * s))) {
                 pbr_tex_highlight_clear();

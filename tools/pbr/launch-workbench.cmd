@@ -8,6 +8,7 @@ set "PY="
 call :try_py "%XC2_PYTHON%"
 if not defined PY call :try_py "python"
 if not defined PY call :try_py "py"
+if not defined PY call :try_py "%REPO%\tools\python\python.exe"
 if not defined PY call :try_py "%REPO%\xc2\build\release\tools\python\python.exe"
 
 if not defined PY (

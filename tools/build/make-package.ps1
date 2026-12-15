@@ -176,7 +176,7 @@ if ($ffmpeg) {
 if (-not $SkipPython) {
     Need (Join-Path $py 'python.exe') 'the embeddable Python (pwsh tools\build\build-release.ps1)'
     CopyTree $py (Join-Path $Out 'tools\python')
-    Say ("python        {0:N1} MB  (capstone, lz4, zstandard, nxrecomp)" -f (Size (Join-Path $Out 'tools\python')))
+    Say ("python        {0:N1} MB  (capstone, lz4, zstandard, pillow, numpy, nxrecomp)" -f (Size (Join-Path $Out 'tools\python')))
 }
 $harness = Join-Path $root 'third_party\fefw-recomp\tools\shaders\build\publish\win-x64'
 if (-not $SkipHarness) {
@@ -316,7 +316,12 @@ New-Item -ItemType Directory -Force (Join-Path $Out 'tools\analysis') | Out-Null
 Copy-Item (Join-Path $root 'tools\analysis\nup_extract.py') (Join-Path $Out 'tools\analysis') -Force
 New-Item -ItemType Directory -Force (Join-Path $Out 'tools\mods') | Out-Null
 Copy-Item (Join-Path $root 'tools\mods\exefs_patch.py') (Join-Path $Out 'tools\mods') -Force
-Say 'engine        xc2_setup.py + the shader chain + nup_extract.py + exefs_patch.py'
+New-Item -ItemType Directory -Force (Join-Path $Out 'tools\pbr') | Out-Null
+foreach ($f in @('workbench_server.py', 'workbench_html.py', 'build_hash_dict.py', 'decode_scene_scan.py', 'mibl_thumb.py', 'dds_codec.py', 'launch-workbench.cmd')) {
+    $s = Join-Path $root ('tools\pbr\' + $f)
+    if (Test-Path $s) { Copy-Item $s (Join-Path $Out 'tools\pbr') -Force }
+}
+Say 'engine        xc2_setup.py + the shader chain + nup_extract.py + exefs_patch.py + tools/pbr'
 New-Item -ItemType Directory -Force (Join-Path $Out 'xc2\sites') | Out-Null
 Copy-Item (Join-Path $root 'xc2\sites\*.txt') (Join-Path $Out 'xc2\sites') -Force
 New-Item -ItemType Directory -Force (Join-Path $Out 'xc2\src') | Out-Null
@@ -361,7 +366,8 @@ Nothing here is derived from the game. The exe is built on your PC from your own
 translated from your own shaders. The runtime DLL and the tools below are our own code or third-party code.
 
 Bundled tools, each with its own licence:
-  tools/python         Python 3.13.17 (PSF) with capstone (BSD-3), lz4 (BSD-2), zstandard (BSD-3), nxrecomp (GPL-3.0)
+  tools/python         Python 3.13.17 (PSF) with capstone (BSD-3), lz4 (BSD-2), zstandard (BSD-3), pillow (MIT-CMU), numpy (BSD-3), nxrecomp (GPL-3.0)
+  tools/pbr            PBR Live Workbench & texture pack authoring helpers (GPL-3.0)
   tools/spirv_harness  Ryujinx's shader translator (MIT) in a self-contained .NET 10 runtime (MIT)
   tools/build/zig      Zig 0.17.0 (MIT); its bundled clang, lld and libc++ carry Apache-2.0 WITH LLVM-exception
   tools/cxxfilt        llvm-cxxfilt (Apache-2.0 WITH LLVM-exception): demangles the lift's symbol names for a dump

@@ -14,6 +14,9 @@ import zipfile
 def check_environment():
     import capstone
     import lz4.block
+    import numpy
+    import PIL
+    import PIL.Image
     import zstandard
     import nxrecomp  # noqa: F401
 
@@ -21,8 +24,13 @@ def check_environment():
         raise ValueError("expected 64-bit Python 3.13.17")
     site = Path(sys.executable).parent / "Lib/site-packages"
     lock = json.loads(Path(__file__).with_name("python-lock.json").read_text())
-    for module in (capstone, lz4, zstandard):
-        name = module.__name__
+    for name, module in (
+        ("capstone", capstone),
+        ("lz4", lz4),
+        ("zstandard", zstandard),
+        ("pillow", PIL),
+        ("numpy", numpy),
+    ):
         version = lock[name]["version"]
         runtime = lock[name].get("runtime", version)
         records = list(site.glob(name + "-*.dist-info"))
@@ -47,10 +55,13 @@ def check_environment():
     for codec in (lz4.block, zstandard):
         if codec.decompress(codec.compress(sample)) != sample:
             raise ValueError(f"{codec.__name__}: round trip failed")
+    arr = numpy.zeros((4, 4, 4), dtype=numpy.uint8)
+    if PIL.Image.fromarray(arr).size != (4, 4):
+        raise ValueError("pillow/numpy smoke test failed")
 
 
 def check_tree(root, version):
-    for rel in ("tools/report.py", "engine/xc2_setup.py", "xc2-launcher.exe", "runtime/xc2_rt.dll"):
+    for rel in ("tools/report.py", "tools/pbr/workbench_server.py", "engine/xc2_setup.py", "xc2-launcher.exe", "runtime/xc2_rt.dll"):
         if not (root / rel).is_file():
             raise ValueError("missing: " + rel)
     actual = (root / "PAYLOAD-VERSION").read_text().strip()
