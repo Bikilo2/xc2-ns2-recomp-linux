@@ -641,14 +641,32 @@ def cmd_convert(args: argparse.Namespace) -> int:
 
         lower = p.stem.lower()
         is_normal = any(tok in lower for tok in ("_normal", "_nrm", "_norm"))
-        is_linear = is_normal or any(tok in lower for tok in ("_ao", "_gloss", "_rough", "_mask", "_metal", "_packed", "_glow"))
+        is_cutout_or_ao = any(tok in lower for tok in ("_alp", "_alpha", "_ao", "_occ"))
+        is_linear = is_normal or is_cutout_or_ao or any(
+            tok in lower
+            for tok in (
+                "_gls",
+                "_gloss",
+                "_rgh",
+                "_rough",
+                "_mtl",
+                "_met",
+                "_metal",
+                "_msk",
+                "_mask",
+                "_prm",
+                "_packed",
+                "_glo_msk",
+                "_emi_msk",
+            )
+        )
 
         req = args.fmt.lower()
         if req == "auto":
             if is_normal:
                 # Safe default for unknown shader swizzle: BC7_UNORM (falls back to BC1_UNORM without texconv)
                 fmt = "bc7_unorm"
-            elif any(tok in lower for tok in ("_ao",)) and np.allclose(rgba[:, :, 0], rgba[:, :, 1], atol=2):
+            elif is_cutout_or_ao and np.allclose(rgba[:, :, 0], rgba[:, :, 1], atol=2) and np.allclose(rgba[:, :, 0], rgba[:, :, 2], atol=2):
                 fmt = "bc4_unorm"
             elif is_linear:
                 fmt = "bc7_unorm"
@@ -710,6 +728,55 @@ def main() -> int:
     p_conv.add_argument("--pack-name", default="", help="Optional pack.json display name to generate")
     p_conv.add_argument("--priority", type=int, default=0, help="Optional pack.json priority (higher overrides lower)")
     p_conv.set_defaults(func=cmd_convert)
+
+    def _cmd_validate(a) -> int:
+        import pack_spec
+
+        dp = Path(a.dict_path) if a.dict_path else (DEFAULT_HASH_DICT if DEFAULT_HASH_DICT.exists() else None)
+        rep = pack_spec.validate_pack(Path(a.pack_dir), dict_path=dp)
+        if a.json:
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+        else:
+            pack_spec._print_validate_report(rep)
+        return 0 if (rep.get("ok") and rep.get("summary", {}).get("fail", 0) == 0) else 1
+
+    p_val = sub.add_parser("validate", help="Run the 6-item XC2 PBR Spec audit on a texture pack directory")
+    p_val.add_argument("pack_dir", help="Path to a texture pack folder inside tex_override/")
+    p_val.add_argument("--dict", dest="dict_path", default="", help="Optional hash_dict.json path")
+    p_val.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_val.set_defaults(func=_cmd_validate)
+
+    def _cmd_export_ref(a) -> int:
+        import build_hash_dict
+        import mibl_thumb
+        import pack_spec
+
+        dp = Path(a.dict_path) if a.dict_path else DEFAULT_HASH_DICT
+        hdict = pack_spec._load_hash_dict(dp)
+        romfs = Path(a.romfs) if a.romfs else build_hash_dict.detect_default_romfs()
+        ard = mibl_thumb.ArdThumbnailExtractor(romfs, DEFAULT_SCAN_DIR / "thumbs")
+        texs = [{"hash": h.lower(), "slot": f"t{i}"} for i, h in enumerate(a.hashes)]
+        try:
+            res = pack_spec.export_reference_kit(
+                texs,
+                Path(a.out_dir),
+                ard_extractor=ard,
+                hash_dict=hdict,
+                export_dir=DEFAULT_EXPORT_DIR,
+                kit_title=a.title,
+            )
+        finally:
+            ard.close()
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    p_ref = sub.add_parser("export-ref", help="Export full-res vanilla PNG reference kit for 16-hex hash(es)")
+    p_ref.add_argument("hashes", nargs="+", help="One or more 16-hex texture hashes")
+    p_ref.add_argument("-o", "--out-dir", required=True, help="Destination directory for the reference kit")
+    p_ref.add_argument("--dict", dest="dict_path", default="", help="Path to hash_dict.json")
+    p_ref.add_argument("--romfs", default="", help="Path to romfs directory containing bf2.arh + bf2.ard")
+    p_ref.add_argument("--title", default="XC2 Reference Kit", help="Kit title for manifest/README")
+    p_ref.set_defaults(func=_cmd_export_ref)
 
     args = ap.parse_args()
     return args.func(args)

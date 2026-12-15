@@ -317,7 +317,7 @@ Copy-Item (Join-Path $root 'tools\analysis\nup_extract.py') (Join-Path $Out 'too
 New-Item -ItemType Directory -Force (Join-Path $Out 'tools\mods') | Out-Null
 Copy-Item (Join-Path $root 'tools\mods\exefs_patch.py') (Join-Path $Out 'tools\mods') -Force
 New-Item -ItemType Directory -Force (Join-Path $Out 'tools\pbr') | Out-Null
-foreach ($f in @('workbench_server.py', 'workbench_html.py', 'build_hash_dict.py', 'decode_scene_scan.py', 'mibl_thumb.py', 'dds_codec.py', 'launch-workbench.cmd')) {
+foreach ($f in @('workbench_server.py', 'workbench_html.py', 'build_hash_dict.py', 'decode_scene_scan.py', 'mibl_thumb.py', 'dds_codec.py', 'pack_spec.py', 'launch-workbench.cmd')) {
     $s = Join-Path $root ('tools\pbr\' + $f)
     if (Test-Path $s) { Copy-Item $s (Join-Path $Out 'tools\pbr') -Force }
 }

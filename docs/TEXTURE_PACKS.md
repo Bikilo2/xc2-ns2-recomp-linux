@@ -87,6 +87,11 @@ python tools/pbr/decode_scene_scan.py pack my_plan.json --format dds
 
 # 3. Convert an existing folder of override PNGs into a pre-mipped DDS pack
 python tools/pbr/decode_scene_scan.py convert work/tex_override --out-dir work/tex_override/01_uraya_2k --pack-name "Uraya 2K"
+
+# 4. Run the 6-point Spec audit on a pack before sharing
+python tools/pbr/pack_spec.py validate work/tex_override/01_uraya_2k
 ```
 
 In-game, press **`End` → `诊断与实验 / Diagnostics`** and click **`热重载材质 / Hot Reload Textures`** to rescan packs and hot-swap overrides live without restarting.
+
+For channel conventions (Standard PBR & Skyrim → XC2 migration), DCC export presets, Vanilla Reference Kit export, and the full 6-point Spec audit, see [PBR_AUTHORING_GUIDE.md](PBR_AUTHORING_GUIDE.md).

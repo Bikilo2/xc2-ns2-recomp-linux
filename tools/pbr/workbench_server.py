@@ -50,10 +50,12 @@ import build_hash_dict  # noqa: E402
 import dds_codec  # noqa: E402
 import decode_scene_scan  # noqa: E402
 import mibl_thumb  # noqa: E402
+import pack_spec  # noqa: E402
 import workbench_html  # noqa: E402
 
 SCAN_DIR = APP_ROOT / "work" / "scene_scan"
 EXPORT_DIR = APP_ROOT / "work" / "tex_export"
+REF_KIT_DIR = APP_ROOT / "work" / "ref_kits"
 OVERRIDE_DIR = (APP_ROOT / "tex_override") if IS_INSTALLED_LAYOUT else (APP_ROOT / "work" / "tex_override")
 DRAFT_PACK_DIR = OVERRIDE_DIR / "90_workbench_draft"
 HASH_DICT_PATH = SCAN_DIR / "hash_dict.json"
@@ -454,6 +456,57 @@ def send_game_cmd(payload: dict) -> None:
     os.replace(tmp, CMD_PATH)
 
 
+def list_override_packs() -> list[dict]:
+    """List texture pack folders under OVERRIDE_DIR (plus root loose overrides if present)."""
+    out: list[dict] = []
+    if not OVERRIDE_DIR.exists():
+        return out
+    root_dds = sum(1 for p in OVERRIDE_DIR.iterdir() if p.is_file() and p.suffix.lower() == ".dds")
+    root_png = sum(1 for p in OVERRIDE_DIR.iterdir() if p.is_file() and p.suffix.lower() == ".png")
+    if root_dds + root_png > 0:
+        out.append({
+            "folder": ".",
+            "name": "(root loose overrides)",
+            "dds_count": root_dds,
+            "png_count": root_png,
+            "path": str(OVERRIDE_DIR),
+        })
+    for d in sorted(OVERRIDE_DIR.iterdir()):
+        if not d.is_dir():
+            continue
+        dds_c = sum(1 for p in d.rglob("*") if p.is_file() and p.suffix.lower() == ".dds")
+        png_c = sum(1 for p in d.rglob("*") if p.is_file() and p.suffix.lower() == ".png")
+        pname = d.name
+        pj = d / "pack.json"
+        if pj.exists():
+            try:
+                meta = json.loads(pj.read_text(encoding="utf-8"))
+                if meta.get("name"):
+                    pname = str(meta["name"])
+            except Exception:
+                pass
+        out.append({
+            "folder": d.name,
+            "name": pname,
+            "dds_count": dds_c,
+            "png_count": png_c,
+            "path": str(d),
+        })
+    return out
+
+
+def _is_safe_open_dir(target: Path) -> bool:
+    try:
+        res = target.resolve()
+        for base in (REF_KIT_DIR, OVERRIDE_DIR):
+            b = base.resolve()
+            if res == b or b in res.parents:
+                return res.is_dir()
+    except Exception:
+        return False
+    return False
+
+
 def _load_image_bytes(data: bytes, size: int, is_rgb: bool) -> np.ndarray:
     im = Image.open(io.BytesIO(data)).resize((size, size), Image.LANCZOS)
     arr = np.array(im, dtype=np.float32)
@@ -726,6 +779,7 @@ LIVE_UI_HTML = r"""<!DOCTYPE html>
   </div>
   <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
     <button class="btn magenta" id="btnClearHl" style="display:none;" onclick="clearHighlight()">关闭品红高亮</button>
+    <button class="btn" id="btnValidator" onclick="toggleValidatorPanel()">材质包 Spec 体检</button>
     <button class="btn" id="btnScan" onclick="sendCmd({action:'scene_scan'}, tr('已通知游戏执行一次全场景扫描', 'Triggered in-game full scene scan'))">远程扫描当前视角</button>
     <button class="btn primary" id="btnReload" onclick="sendCmd({action:'reload'}, tr('已通知游戏热重载 tex_override 材质包', 'Triggered in-game tex_override hot reload'))">热重载游戏材质</button>
     <button class="btn magenta" id="btnLang" style="font-weight:700;" onclick="toggleLang()" title="Switch UI Language / 切换界面语言">EN / 中文</button>
@@ -736,7 +790,24 @@ LIVE_UI_HTML = r"""<!DOCTYPE html>
   <div class="banner info" id="guideBanner"></div>
   <div id="indexBanner" class="banner warn" style="display:none;"></div>
 
+  <div id="validatorPanel" class="card" style="display:none;">
+    <div class="card-hdr">
+      <b id="valPanelTitle">材质包 6 项 Spec 自动体检 (Texture Pack Spec Audit)</b>
+      <button class="btn xs" onclick="toggleValidatorPanel(false)" id="btnCloseVal">收起</button>
+    </div>
+    <div class="card-body">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
+        <select id="valPackSel" style="max-width:420px;"></select>
+        <button class="btn primary" id="btnRunVal" onclick="runPackValidation()">开始 6 项 Spec 体检</button>
+        <button class="btn" id="btnRefreshPacks" onclick="loadPacksForValidator()">刷新列表</button>
+        <button class="btn" id="btnOpenPackDir" onclick="openSelectedPackDir()">打开包目录</button>
+      </div>
+      <div id="valReportArea" class="muted"></div>
+    </div>
+  </div>
+
   <div id="hlAlert" class="banner warn" style="display:none;"></div>
+  <div id="refKitBanner" class="banner info" style="display:none;"></div>
   <div id="layerTabs" class="layer-tabs"></div>
   <div id="mainArea"></div>
 </div>
@@ -758,9 +829,20 @@ function applyStaticI18n() {
   document.title = tr('XC2 PBR 实时联调工作台 (Live Workbench)', 'XC2 PBR Live Workbench');
   document.getElementById('hdrTitle').textContent = tr('XC2 PBR 实时联调工作台 (Live Workbench)', 'XC2 PBR Live Workbench');
   document.getElementById('btnClearHl').textContent = tr('关闭品红高亮', 'Clear Magenta HL');
+  document.getElementById('btnValidator').textContent = tr('材质包 Spec 体检', 'Spec Audit (6-Point)');
   document.getElementById('btnScan').textContent = tr('远程扫描当前视角', 'Remote Scene Scan');
   document.getElementById('btnReload').textContent = tr('热重载游戏材质', 'Hot Reload Textures');
   document.getElementById('btnLang').textContent = isZh() ? 'EN / 中文 (当前: 中)' : 'EN / 中文 (Now: EN)';
+  const vpTitle = document.getElementById('valPanelTitle');
+  if (vpTitle) vpTitle.textContent = tr('材质包 6 项 Spec 自动体检 (Texture Pack Spec Audit)', '6-Point Texture Pack Spec Audit');
+  const bCloseVal = document.getElementById('btnCloseVal');
+  if (bCloseVal) bCloseVal.textContent = tr('收起', 'Close');
+  const bRunVal = document.getElementById('btnRunVal');
+  if (bRunVal) bRunVal.textContent = tr('开始 6 项 Spec 体检', 'Run 6-Point Spec Audit');
+  const bRefPacks = document.getElementById('btnRefreshPacks');
+  if (bRefPacks) bRefPacks.textContent = tr('刷新列表', 'Refresh');
+  const bOpenDir = document.getElementById('btnOpenPackDir');
+  if (bOpenDir) bOpenDir.textContent = tr('打开包目录', 'Open Folder');
   document.getElementById('guideBanner').innerHTML = isZh()
     ? `<b>快速 3 步上手：</b>
        ① 在运行中的游戏里按 <b>End</b> 打开诊断面板，点顶部放大镜后点击画面上想改的物体（Deep Pick 拾取）→ 这里会自动弹出它的全部贴图与影响范围；
@@ -777,6 +859,7 @@ function toggleLang() {
   localStorage.setItem('xc2_wb_lang', uiLang);
   applyStaticI18n();
   render();
+  if (lastValReport) renderValidationReport(lastValReport);
 }
 
 function setHlActive(key) {
@@ -1073,7 +1156,10 @@ function render() {
     <div class="card">
       <div class="card-hdr">
         <div><b>${tr('你点中的物体：层', 'Picked Surface: Layer')} #${L.layer}（${esc(layerCat)}）</b> <span class="muted mono">fs=${esc(L.fs_hash)}</span></div>
-        <button class="btn magenta xs" onclick="highlightLayer(${selectedLayerIdx})">${tr('在游戏里品红高亮整层', 'Highlight Entire Layer')}</button>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn xs" onclick="exportRefKit(${selectedLayerIdx})">${tr('导出原版参考套件', 'Export Vanilla Ref Kit')}</button>
+          <button class="btn magenta xs" onclick="highlightLayer(${selectedLayerIdx})">${tr('在游戏里品红高亮整层', 'Highlight Entire Layer')}</button>
+        </div>
       </div>
       ${warnHtml}
       <table>
@@ -1140,8 +1226,16 @@ async function handleFiles(files) {
     `正在转码并导入 <b>${esc(f.name)}</b>（2K BC7 编码需 2–8 秒，请稍候）...`,
     `Encoding & importing <b>${esc(f.name)}</b> (2K BC7 takes ~2-8 s, please wait)...`
   );
-  const buf = await f.arrayBuffer();
-  const b64 = btoa(new Uint8Array(buf).reduce((s, b) => s + String.fromCharCode(b), ''));
+  const b64 = await new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => {
+      const s = String(fr.result || '');
+      const idx = s.indexOf(',');
+      resolve(idx >= 0 ? s.slice(idx + 1) : s);
+    };
+    fr.onerror = () => reject(fr.error || new Error('File read failed'));
+    fr.readAsDataURL(f);
+  });
   const targets = {
     albedo: document.getElementById('tAlb').value,
     normal: document.getElementById('tNrm').value,
@@ -1178,6 +1272,137 @@ async function clearDraft() {
   await fetch('/api/clear_draft', { method: 'POST' });
   showToast(tr('已清空工作台草稿包并通知游戏热重载', 'Cleared draft pack & triggered hot reload'));
   pollState(true);
+}
+
+let cachedPacks = [];
+let lastValReport = null;
+
+function toggleValidatorPanel(forceOpen) {
+  const el = document.getElementById('validatorPanel');
+  const show = (typeof forceOpen === 'boolean') ? forceOpen : (el.style.display === 'none');
+  el.style.display = show ? 'block' : 'none';
+  if (show) loadPacksForValidator();
+}
+
+async function loadPacksForValidator() {
+  const sel = document.getElementById('valPackSel');
+  try {
+    const r = await fetch('/api/packs');
+    const j = await r.json();
+    cachedPacks = j.packs || [];
+    if (!cachedPacks.length) {
+      sel.innerHTML = `<option value="">${tr('(tex_override 下暂无材质包)', '(No packs found in tex_override)')}</option>`;
+      return;
+    }
+    sel.innerHTML = cachedPacks.map(p =>
+      `<option value="${esc(p.folder)}">${esc(p.folder)} — ${esc(p.name)} (${p.dds_count} DDS, ${p.png_count} PNG)</option>`
+    ).join('');
+  } catch (e) {
+    sel.innerHTML = `<option value="">${tr('加载失败', 'Failed to load')}</option>`;
+  }
+}
+
+async function runPackValidation() {
+  const folder = document.getElementById('valPackSel').value;
+  if (!folder) { showToast(tr('请先选择一个材质包', 'Please select a texture pack first')); return; }
+  const area = document.getElementById('valReportArea');
+  area.innerHTML = tr('正在执行 6 项 Spec 体检（含 DDS 载荷与像素抽检）...', 'Running 6-point Spec audit (DDS payload & pixel sanity)...');
+  const r = await fetch('/api/validate_pack', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ folder }),
+  });
+  const j = await r.json();
+  lastValReport = j;
+  renderValidationReport(j);
+}
+
+function renderValidationReport(rep) {
+  const area = document.getElementById('valReportArea');
+  if (!area || !rep) return;
+  if (!rep.ok) {
+    area.innerHTML = `<span style="color:var(--red);">${esc(rep.error || 'Audit failed')}</span>`;
+    return;
+  }
+  const s = rep.summary;
+  const stBadge = (st) => {
+    if (st === 'pass') return '<span class="badge b-green">PASS</span>';
+    if (st === 'warn') return '<span class="badge b-yellow">WARN</span>';
+    return '<span class="badge b-red">FAIL</span>';
+  };
+  let html = `<div style="margin-bottom:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+    <b>${esc(rep.pack_name)}</b>
+    <span class="badge b-gray">${s.files} ${tr('文件', 'files')} (${s.dds} DDS / ${s.png} PNG)</span>
+    <span class="badge b-blue">${tr('估算显存', 'Est. VRAM')}: ${s.est_vram_mb} MB</span>
+    <span class="badge b-green">PASS ${s.pass}</span>
+    ${s.warn ? `<span class="badge b-yellow">WARN ${s.warn}</span>` : ''}
+    ${s.fail ? `<span class="badge b-red">FAIL ${s.fail}</span>` : ''}
+  </div><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:10px;">`;
+  for (const c of rep.checks || []) {
+    const title = isZh() ? c.title_zh : c.title_en;
+    const sum = isZh() ? c.summary_zh : c.summary_en;
+    let issHtml = '';
+    if (c.issues && c.issues.length) {
+      const items = c.issues.slice(0, 12).map(x => {
+        const cls = x.level === 'fail' ? 'b-red' : (x.level === 'warn' ? 'b-yellow' : 'b-blue');
+        const msg = isZh() ? x.msg_zh : x.msg_en;
+        return `<li style="margin:4px 0;"><span class="badge ${cls}">${x.level.toUpperCase()}</span> <code>${esc(x.file)}</code> — ${esc(msg)}</li>`;
+      }).join('');
+      const more = c.issues.length > 12 ? `<div class="muted">... +${c.issues.length - 12} ${tr('条更多', 'more')}</div>` : '';
+      issHtml = `<details style="margin-top:6px;" ${c.status === 'fail' ? 'open' : ''}><summary style="cursor:pointer;font-weight:600;">${tr('查看明细', 'Details')} (${c.issues.length})</summary><ul style="padding-left:16px;margin:6px 0 0;">${items}</ul>${more}</details>`;
+    }
+    html += `<div style="background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+        <b>${esc(title)}</b>${stBadge(c.status)}
+      </div>
+      <div class="muted" style="margin-top:4px;">${esc(sum)}</div>
+      ${issHtml}
+    </div>`;
+  }
+  html += '</div>';
+  area.innerHTML = html;
+}
+
+async function openDir(pathStr) {
+  await fetch('/api/open_dir', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ path: pathStr }),
+  });
+}
+
+function openSelectedPackDir() {
+  const folder = document.getElementById('valPackSel').value;
+  const hit = cachedPacks.find(p => p.folder === folder);
+  if (hit && hit.path) openDir(hit.path);
+}
+
+async function exportRefKit(layerIdx) {
+  showToast(tr('正在从本机 bf2.ard 解码导出全分辨率原版参考套件...', 'Decoding full-res vanilla reference kit from local bf2.ard...'));
+  const r = await fetch('/api/export_ref_kit', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ layer_idx: layerIdx }),
+  });
+  const j = await r.json();
+  const banner = document.getElementById('refKitBanner');
+  if (j.ok) {
+    banner.style.display = 'block';
+    const escapedPath = JSON.stringify(j.out_dir);
+    banner.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+      <div>✅ <b>${tr('原版参考套件已导出', 'Vanilla Reference Kit Exported')}:</b>
+        ${tr(`共 ${j.exported_count} 张全分辨率 PNG + manifest.json + README.txt + pack_template/`, `${j.exported_count} full-res PNG(s) + manifest.json + README.txt + pack_template/`)}
+        <div class="muted mono" style="margin-top:2px;">${esc(j.out_dir)}</div>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button class="btn primary xs" onclick='openDir(${escapedPath})'>${tr('打开套件目录', 'Open Kit Folder')}</button>
+        <button class="btn xs" onclick="document.getElementById('refKitBanner').style.display='none'">${tr('关闭', 'Dismiss')}</button>
+      </div>
+    </div>`;
+    showToast(tr(`参考套件导出成功（${j.exported_count} 张原图）`, `Exported reference kit (${j.exported_count} PNGs)`));
+  } else {
+    showToast(j.error || tr('导出失败：请先确保已建立全图索引且本机 bf2.ard 可用', 'Export failed: ensure local asset index & bf2.ard are available'));
+  }
 }
 
 async function pollState(force = false) {
@@ -1264,6 +1489,11 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             self._send_json(STATE.enrich_picked())
             return
 
+        if parsed.path == "/api/packs":
+            _cancel_close_timer()
+            self._send_json({"ok": True, "override_dir": str(OVERRIDE_DIR), "packs": list_override_packs()})
+            return
+
         if parsed.path.startswith("/api/thumb/"):
             th = parsed.path[len("/api/thumb/") :].strip().lower()
             if re.fullmatch(r"[0-9a-f]{16}", th):
@@ -1329,6 +1559,58 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     fp.unlink(missing_ok=True)
             send_game_cmd({"action": "reload"})
             self._send_json({"ok": True})
+            return
+
+        if parsed.path == "/api/validate_pack":
+            folder = str(data.get("folder", "")).strip()
+            if folder == ".":
+                rep = pack_spec.validate_pack(OVERRIDE_DIR, hash_dict=STATE.hashes, is_root_loose=True)
+                self._send_json(rep)
+                return
+            if not folder or "/" in folder or "\\" in folder or folder in (".", ".."):
+                self._send_json({"ok": False, "error": "Invalid pack folder name"}, status=400)
+                return
+            target_dir = OVERRIDE_DIR / folder
+            rep = pack_spec.validate_pack(target_dir, hash_dict=STATE.hashes)
+            self._send_json(rep)
+            return
+
+        if parsed.path == "/api/export_ref_kit":
+            picked = STATE.enrich_picked()
+            layers = picked.get("layers", [])
+            layer_idx = int(data.get("layer_idx", 0))
+            if not picked.get("available") or layer_idx < 0 or layer_idx >= len(layers):
+                self._send_json({"ok": False, "error": "No picked layer available"}, status=400)
+                return
+            layer = layers[layer_idx]
+            map_res = str(picked.get("map_res") or "xc2")
+            first_name = layer["textures"][0]["asset_name"] if layer.get("textures") else f"layer{layer.get('layer', 0)}"
+            slug = pack_spec._safe_slug(first_name, f"layer{layer.get('layer', 0)}")
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            out_dir = REF_KIT_DIR / f"{map_res}_{slug}_{stamp}"
+            res = pack_spec.export_reference_kit(
+                layer.get("textures", []),
+                out_dir,
+                ard_extractor=STATE.ard,
+                hash_dict=STATE.hashes,
+                export_dir=EXPORT_DIR,
+                kit_title=f"{picked.get('map_name', map_res)} — {first_name}",
+                map_res=map_res,
+            )
+            self._send_json(res)
+            return
+
+        if parsed.path == "/api/open_dir":
+            target = Path(str(data.get("path", "")))
+            if not _is_safe_open_dir(target):
+                self._send_json({"ok": False, "error": "Directory not allowed"}, status=403)
+                return
+            try:
+                if sys.platform == "win32":
+                    os.startfile(str(target))  # type: ignore[attr-defined]
+                self._send_json({"ok": True})
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=500)
             return
 
         self.send_error(HTTPStatus.NOT_FOUND)
