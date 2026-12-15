@@ -6815,6 +6815,42 @@ void deep_pick_try_readback() {
     }
 
     extras::pbr_deep_pick_publish(res);
+    // Live workbench bridge: persist the latest clicked pixel's hit layers to work/scene_scan/picked_asset.json
+    if (res.valid) {
+        std::filesystem::path tex_work_subdir(const char* sub);
+        const auto dir = tex_work_subdir("scene_scan");
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        const auto tmp_path = dir / "picked_asset.json.tmp";
+        const auto out_path = dir / "picked_asset.json";
+        if (FILE* fp = std::fopen(tmp_path.string().c_str(), "wb")) {
+            std::fprintf(fp, "{\n  \"request_id\": %u,\n  \"map_id\": %d,\n  \"map_res\": \"%s\",\n  \"map_name\": \"%s\",\n  \"weather_id\": %d,\n  \"qx\": %.5f,\n  \"qy\": %.5f,\n  \"status\": \"%s\",\n  \"hits\": [\n",
+                         res.request_id, res.map_id, res.map_res, res.map_name, res.weather_id,
+                         res.qx, res.qy, res.status);
+            for (uint32_t i = 0; i < res.hit_count; ++i) {
+                const auto& d = res.hits[i];
+                std::fprintf(fp, "    {\"layer\": %u, \"pass_kind\": %u, \"draw_index\": %u, \"ncolor\": %u, \"blend\": %d, \"fs_hash\": \"%s\", \"vs_hash\": \"%s\", \"fs_frame_uses\": %u, \"rt_w\": %u, \"rt_h\": %u, \"textures\": [\n",
+                             i, static_cast<unsigned>(d.pass_kind), d.draw_index, static_cast<unsigned>(d.ncolor),
+                             d.blend_enabled ? 1 : 0, d.fs_hash, d.vs_hash, d.fs_frame_uses, d.rt_w, d.rt_h);
+                for (uint32_t ti = 0; ti < d.tex_count; ++ti) {
+                    const auto& t = d.tex[ti];
+                    std::fprintf(fp, "      {\"slot\": \"s%ub%u\", \"tex_id\": %u, \"width\": %u, \"height\": %u, \"fmt\": \"%s\", \"hash\": \"%016llx\", \"is_rt\": %s, \"frame_uses\": %u}%s\n",
+                                 static_cast<unsigned>(t.set), static_cast<unsigned>(t.binding), t.tex_id, t.width, t.height,
+                                 t.fmt, static_cast<unsigned long long>(t.content_hash),
+                                 t.is_rt ? "true" : "false", t.frame_uses,
+                                 (ti + 1 < d.tex_count) ? "," : "");
+                }
+                std::fprintf(fp, "    ]}%s\n", (i + 1 < res.hit_count) ? "," : "");
+            }
+            std::fprintf(fp, "  ]\n}\n");
+            std::fclose(fp);
+            std::filesystem::rename(tmp_path, out_path, ec);
+            if (ec) {
+                std::filesystem::copy_file(tmp_path, out_path, std::filesystem::copy_options::overwrite_existing, ec);
+                std::filesystem::remove(tmp_path, ec);
+            }
+        }
+    }
     deep_pick_reset_scratch();
 }
 
@@ -7975,12 +8011,95 @@ void tex_highlight_ensure_imgs(Frame& f) {
     }
 }
 
+uint32_t g_wb_cmd_poll_tick = 0;
+std::filesystem::file_time_type g_wb_cmd_last_mtime{};
+bool g_wb_cmd_has_mtime = false;
+
+void workbench_cmd_poll() {
+    if ((++g_wb_cmd_poll_tick % 12u) != 0u) return;
+    const auto cmd_path = tex_work_subdir("scene_scan") / "workbench_cmd.json";
+    std::error_code ec;
+    if (!std::filesystem::exists(cmd_path, ec)) return;
+    const auto mt = std::filesystem::last_write_time(cmd_path, ec);
+    if (ec) return;
+    if (g_wb_cmd_has_mtime && mt == g_wb_cmd_last_mtime) return;
+    g_wb_cmd_last_mtime = mt;
+    g_wb_cmd_has_mtime = true;
+
+    FILE* fp = std::fopen(cmd_path.string().c_str(), "rb");
+    if (!fp) return;
+    char buf[4096];
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);
+    std::fclose(fp);
+    buf[n] = '\0';
+    const std::string body(buf, n);
+
+    auto extract_str = [&](const char* key) -> std::string {
+        std::string pat = std::string("\"") + key + "\"";
+        size_t pos = body.find(pat);
+        if (pos == std::string::npos) return {};
+        pos = body.find(':', pos + pat.size());
+        if (pos == std::string::npos) return {};
+        pos = body.find('"', pos + 1);
+        if (pos == std::string::npos) return {};
+        size_t end = body.find('"', pos + 1);
+        if (end == std::string::npos) return {};
+        return body.substr(pos + 1, end - pos - 1);
+    };
+
+    const std::string action = extract_str("action");
+    if (action == "clear_highlight") {
+        extras::pbr_tex_highlight_clear();
+        NXLOG_I("nvn.tex", "workbench_cmd: clear_highlight");
+    } else if (action == "reload") {
+        extras::pbr_tex_override_request_reload();
+        NXLOG_I("nvn.tex", "workbench_cmd: reload tex_override");
+    } else if (action == "scene_scan") {
+        extras::pbr_scene_scan_request();
+        NXLOG_I("nvn.tex", "workbench_cmd: scene_scan");
+    } else if (action == "highlight") {
+        uint64_t hs[extras::PbrDeepPickDraw::kMaxTex] = {};
+        uint32_t hn = 0;
+        size_t pos = body.find("\"hashes\"");
+        if (pos != std::string::npos) {
+            size_t lb = body.find('[', pos);
+            size_t rb = (lb != std::string::npos) ? body.find(']', lb) : std::string::npos;
+            if (lb != std::string::npos && rb != std::string::npos) {
+                size_t cur = lb + 1;
+                while (cur < rb && hn < extras::PbrDeepPickDraw::kMaxTex) {
+                    size_t q1 = body.find('"', cur);
+                    if (q1 == std::string::npos || q1 >= rb) break;
+                    size_t q2 = body.find('"', q1 + 1);
+                    if (q2 == std::string::npos || q2 > rb) break;
+                    std::string hex = body.substr(q1 + 1, q2 - q1 - 1);
+                    if (hex.size() == 16) {
+                        char* endp = nullptr;
+                        uint64_t hv = std::strtoull(hex.c_str(), &endp, 16);
+                        if (endp && *endp == '\0' && hv != 0) hs[hn++] = hv;
+                    }
+                    cur = q2 + 1;
+                }
+            }
+        }
+        const std::string fs = extract_str("fs_hash");
+        if (hn > 0) {
+            extras::pbr_tex_highlight_set_group(fs.empty() ? nullptr : fs.c_str(), hs, hn);
+            NXLOG_I("nvn.tex", "workbench_cmd: highlight %u hash(es) (fs='%s')", hn, fs.c_str());
+        } else {
+            extras::pbr_tex_highlight_clear();
+        }
+    }
+}
+
 void tex_override_tick(Frame& f) {
     tex_override_reclaim_retired();
+    workbench_cmd_poll();
     const uint32_t hl_seq = extras::pbr_tex_highlight_seq();
     if (hl_seq != g_tex_hl_last_seq) {
         g_tex_hl_last_seq = hl_seq;
         g_tex_hl = extras::pbr_tex_highlight_state();
+        // Clear cached texture-id -> hash map so streamed-in high-mip textures always match freshly
+        g_tex_ovr_id_hash.clear();
     }
     if (g_tex_hl.active) {
         tex_highlight_ensure_imgs(f);
@@ -7988,6 +8107,7 @@ void tex_override_tick(Frame& f) {
     const uint32_t seq = extras::pbr_tex_override_reload_seq();
     if (seq != g_tex_ovr_last_seq) {
         g_tex_ovr_last_seq = seq;
+        g_tex_ovr_id_hash.clear();
         tex_override_scan(f.serial);
     }
     g_tex_ovr_active = extras::pbr_tex_override_enabled() && !g_tex_ovr_files.empty();

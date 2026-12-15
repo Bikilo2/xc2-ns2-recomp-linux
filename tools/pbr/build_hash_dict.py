@@ -8,9 +8,11 @@ Recomputes the exact 64-bit FNV-1a content hash used by nvn_replay.cpp
 translating 16-char hex hashes into official asset names and material names.
 
 Usage:
+  python tools/pbr/build_hash_dict.py --all-maps --include-chars
   python tools/pbr/build_hash_dict.py --maps ma07a ma05a
   python tools/pbr/build_hash_dict.py --maps ma07a ma05a --include-chars --out work/scene_scan/hash_dict.json
   python tools/pbr/build_hash_dict.py --maps ma07a ma05a --check-scan work/scene_scan/ma07a_w12.json
+  python tools/pbr/build_hash_dict.py --query 294c8916d7ed41ca
 """
 from __future__ import annotations
 
@@ -27,7 +29,22 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "tools" / "mods"))
 import arh_index  # noqa: E402
 
-DEFAULT_ROMFS = Path(os.environ.get("XC2_ROMFS", "")) if os.environ.get("XC2_ROMFS") else (REPO_ROOT / "xc2" / "game" / "romfs-301")
+def detect_default_romfs() -> Path:
+    env_dir = os.environ.get("XC2_ROMFS", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    candidates = [
+        REPO_ROOT / "xc2" / "game" / "romfs-301",
+        REPO_ROOT.parent / "data" / "romfs-301",
+        REPO_ROOT / "romfs",
+    ]
+    for cand in candidates:
+        if (cand / "bf2.arh").exists() and (cand / "bf2.ard").exists():
+            return cand
+    return candidates[0]
+
+
+DEFAULT_ROMFS = detect_default_romfs()
 DEFAULT_OUT = REPO_ROOT / "work" / "scene_scan" / "hash_dict.json"
 
 # NVNformat -> (block_w, block_h, bytes_per_block, name)
@@ -246,9 +263,17 @@ def record_entry(
     w: int,
     h_px: int,
     nvn_fmt: int,
+    owner_map: str = "",
+    owner_model: str = "",
 ) -> None:
     fmt_name = NVN_FMT_INFO.get(nvn_fmt, (0, 0, 0, f"0x{nvn_fmt:02x}"))[3]
     existing = out_hashes.get(h)
+    occ = {
+        "map": owner_map,
+        "model": owner_model,
+        "source": source,
+        "name": name,
+    }
     if existing is None:
         out_hashes[h] = {
             "name": name,
@@ -258,6 +283,9 @@ def record_entry(
             "width": w,
             "height": h_px,
             "fmt": fmt_name,
+            "maps": [owner_map] if owner_map else [],
+            "models": [owner_model] if owner_model else [],
+            "occurrences": [occ],
         }
     else:
         # Enrich existing entry if new info is more descriptive
@@ -266,8 +294,42 @@ def record_entry(
         if not existing["xbc1_path"] and xbc1_path:
             existing["xbc1_path"] = xbc1_path
         for m in materials:
-            if m not in existing["materials"] and len(existing["materials"]) < 10:
+            if m not in existing["materials"] and len(existing["materials"]) < 12:
                 existing["materials"].append(m)
+        maps_list = existing.setdefault("maps", [])
+        if owner_map and owner_map not in maps_list:
+            maps_list.append(owner_map)
+        models_list = existing.setdefault("models", [])
+        if owner_model and owner_model not in models_list and len(models_list) < 12:
+            models_list.append(owner_model)
+        occs = existing.setdefault("occurrences", [])
+        if len(occs) < 24 and not any(
+            o.get("source") == source and o.get("map") == owner_map and o.get("model") == owner_model
+            for o in occs
+        ):
+            occs.append(occ)
+
+
+def finalize_scopes(out_hashes: dict[str, dict]) -> None:
+    """Sort map/model lists and classify each hash's cross-map impact scope."""
+    for entry in out_hashes.values():
+        maps = sorted(set(entry.get("maps", [])))
+        models = sorted(set(entry.get("models", [])))
+        entry["maps"] = maps
+        entry["models"] = models
+        name_u = (entry.get("name") or "").upper()
+        xbc_l = (entry.get("xbc1_path") or "").lower()
+        is_global_hint = (
+            "MA00A_" in name_u
+            or "/monolib/" in xbc_l
+            or any(m.startswith("/monolib/") for m in models)
+        )
+        if is_global_hint or len(maps) >= 5 or (len(maps) >= 1 and len(models) >= 1):
+            entry["scope"] = "global"
+        elif len(maps) >= 2 or len(models) >= 2:
+            entry["scope"] = "shared"
+        else:
+            entry["scope"] = "exclusive"
 
 
 def index_map(
@@ -350,6 +412,7 @@ def index_map(
                         tw,
                         th,
                         tf,
+                        owner_map=map_res,
                     )
                     stats[tag] += 1
 
@@ -386,6 +449,7 @@ def index_map(
                 tw,
                 th,
                 tf,
+                owner_map=map_res,
             )
             stats["hi"] += 1
 
@@ -420,6 +484,7 @@ def index_map(
                     tw,
                     th,
                     tf,
+                    owner_map=map_res,
                 )
                 stats["low"] += 1
 
@@ -427,12 +492,18 @@ def index_map(
     prefix = f"/map/{map_res}_"
     for p, ent in ents.items():
         if p.startswith(prefix) and p.endswith(".wismt"):
-            stats["wismt"] += index_wismt(p, ent, ard_fp, out_hashes)
+            stats["wismt"] += index_wismt(p, ent, ard_fp, out_hashes, owner_map=map_res)
 
     return stats
 
 
-def index_wismt(path: str, ent: dict, ard_fp, out_hashes: dict[str, dict]) -> int:
+def index_wismt(
+    path: str,
+    ent: dict,
+    ard_fp,
+    out_hashes: dict[str, dict],
+    owner_map: str = "",
+) -> int:
     """Index textures inside a DRSM (.wismt) file (characters, blades, props, map objects)."""
     ard_fp.seek(ent["offset"])
     hdr_sz = min(ent["comp"], 0x10000) if ent["comp"] > 0 else 0x10000
@@ -509,6 +580,8 @@ def index_wismt(path: str, ent: dict, ard_fp, out_hashes: dict[str, dict]) -> in
                 tw,
                 th,
                 tf,
+                owner_map=owner_map,
+                owner_model="" if owner_map else path,
             )
             count += 1
     return count
@@ -540,16 +613,129 @@ def check_scan_coverage(scan_path: Path, hashes: dict[str, dict]) -> None:
         print(f"        unmatched: {h} ({t['width']}x{t['height']} {t['fmt']}, uses={t['frame_uses']})")
 
 
+def extract_map_labels(ents: dict[str, dict], ard_fp) -> dict[str, str]:
+    """
+    Dynamically read official CN + EN map display names from the user's own local
+    bf2.ard (`/bdat/common.bdat` + `/bdat/{cn,gb}/common_ms.bdat`).
+    Zero game text is stored in the repository.
+    """
+    try:
+        sys.path.insert(0, str(REPO_ROOT / "tools" / "voice"))
+        import extract_bdat_speakers as bds
+    except Exception:
+        return {}
+
+    def read_entry(path: str) -> bytes:
+        ent = ents.get(path)
+        if not ent:
+            return b""
+        ard_fp.seek(ent["offset"])
+        hdr = ard_fp.read(0x30)
+        if len(hdr) >= 0x30 and hdr[:4] == b"xbc1":
+            _unc, comp = struct.unpack_from("<II", hdr, 8)
+            return zlib.decompress(ard_fp.read(comp))
+        ard_fp.seek(ent["offset"])
+        return ard_fp.read(ent["unc"])
+
+    def load_ms_map(bdat_path: str, table_name: str) -> dict[int, str]:
+        blob = read_entry(bdat_path)
+        if not blob:
+            return {}
+        cont = bds.parse_bdat_container(blob)
+        if table_name not in cont:
+            return {}
+        d, base = cont[table_name]
+        top, cnt, cols, get_val = bds.read_table_rows(d, base)
+        if "name" not in cols:
+            return {}
+        return {top + i: str(get_val(i, "name")).strip() for i in range(cnt)}
+
+    try:
+        common_blob = read_entry("/bdat/common.bdat")
+        if not common_blob:
+            return {}
+        common = bds.parse_bdat_container(common_blob)
+        if "FLD_maplist" not in common:
+            return {}
+        cn_names = load_ms_map("/bdat/cn/common_ms.bdat", "fld_mapinfo")
+        gb_names = load_ms_map("/bdat/gb/common_ms.bdat", "fld_mapinfo")
+        d, base = common["FLD_maplist"]
+        top, cnt, cols, get_val = bds.read_table_rows(d, base)
+        if "resource" not in cols or "nameID" not in cols:
+            return {}
+        labels: dict[str, str] = {}
+        for i in range(cnt):
+            res = str(get_val(i, "resource")).strip()
+            nid = int(get_val(i, "nameID"))
+            if not res or nid <= 0 or res in labels:
+                continue
+            cn = cn_names.get(nid, "")
+            en = gb_names.get(nid, "")
+            if cn and en and cn != en:
+                labels[res] = f"{cn} ({en})"
+            elif cn or en:
+                labels[res] = cn or en
+        return labels
+    except Exception:
+        return {}
+
+
+def discover_all_maps(ents: dict[str, dict]) -> list[str]:
+    """Return sorted map resource names (e.g. ma01a, ma05a) that have both .wismhd and .wismda."""
+    out: list[str] = []
+    for p in ents:
+        if p.startswith("/map/") and p.endswith(".wismhd"):
+            stem = p[len("/map/") : -len(".wismhd")]
+            if f"/map/{stem}.wismda" in ents:
+                out.append(stem)
+    return sorted(out)
+
+
+def print_query(dict_path: Path, queries: list[str]) -> int:
+    if not dict_path.exists():
+        print(f"ERROR: dictionary not found: {dict_path}", file=sys.stderr)
+        return 1
+    raw = json.loads(dict_path.read_text(encoding="utf-8"))
+    hashes = raw.get("hashes", raw)
+    for q in queries:
+        ql = q.strip().lower()
+        ent = hashes.get(ql)
+        if not ent:
+            print(f"[query] {ql}: NOT FOUND in {dict_path.name}")
+            continue
+        maps = ent.get("maps", [])
+        models = ent.get("models", [])
+        print(
+            f"[query] {ql} | {ent.get('name', '?')} | {ent.get('width')}x{ent.get('height')} {ent.get('fmt')} "
+            f"| scope={ent.get('scope', '?')}"
+        )
+        print(f"        maps ({len(maps)}): {', '.join(maps) if maps else '-'}")
+        if models:
+            print(f"        models ({len(models)}): {', '.join(models)}")
+        if ent.get("materials"):
+            print(f"        materials: {', '.join(ent['materials'][:8])}")
+        for occ in ent.get("occurrences", [])[:12]:
+            loc = occ.get("map") or occ.get("model") or "?"
+            print(f"          - [{loc}] {occ.get('source')} -> {occ.get('name')}")
+    return 0
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Build offline XC2 texture hash -> official asset name dictionary")
-    ap.add_argument("--maps", nargs="+", required=True, help="Map resource names, e.g. ma07a ma05a")
+    ap = argparse.ArgumentParser(description="Build offline XC2 texture hash -> official asset & cross-map impact dictionary")
+    ap.add_argument("--maps", nargs="*", default=[], help="Map resource names, e.g. ma07a ma05a")
+    ap.add_argument("--all-maps", action="store_true", help="Automatically index ALL /map/*.wismhd maps in bf2.arh")
     ap.add_argument("--romfs", default=str(DEFAULT_ROMFS), help="Path to romfs dir containing bf2.arh and bf2.ard")
     ap.add_argument("--out", default=str(DEFAULT_OUT), help="Output JSON dictionary path")
     ap.add_argument("--include-chars", action="store_true", help="Also index /model/pc/ and /model/bl/ .wismt")
     ap.add_argument("--wismt-prefixes", nargs="*", default=[], help="Extra .wismt path prefixes to index")
     ap.add_argument("--merge", action="store_true", help="Merge into existing output JSON instead of overwriting")
     ap.add_argument("--check-scan", nargs="*", default=[], help="Scene scan JSON(s) to check translation coverage")
+    ap.add_argument("--query", nargs="*", default=[], help="Query one or more 16-hex hashes in existing --out dictionary")
     args = ap.parse_args()
+
+    out_path = Path(args.out)
+    if args.query:
+        return print_query(out_path, args.query)
 
     romfs = Path(args.romfs)
     arh_path = romfs / "bf2.arh"
@@ -560,7 +746,11 @@ def main() -> int:
 
     t0 = time.perf_counter()
     ents = {e["path"]: e for e in arh_index.load_arh_entries(arh_path)}
-    out_path = Path(args.out)
+
+    target_maps = list(args.maps)
+    if args.all_maps or (not target_maps and not args.wismt_prefixes and not args.include_chars):
+        target_maps = discover_all_maps(ents)
+        print(f"[all-maps] discovered {len(target_maps)} maps in {arh_path}")
 
     hashes: dict[str, dict] = {}
     maps_indexed: list[str] = []
@@ -569,9 +759,15 @@ def main() -> int:
         hashes.update(prev.get("hashes", {}))
         maps_indexed = list(prev.get("maps_indexed", []))
 
+    map_labels: dict[str, str] = {}
     with ard_path.open("rb") as ard_fp:
-        for m in args.maps:
-            st = index_map(m, ents, ard_fp, hashes)
+        map_labels = extract_map_labels(ents, ard_fp)
+        for m in target_maps:
+            try:
+                st = index_map(m, ents, ard_fp, hashes)
+            except Exception as exc:
+                print(f"[map] {m}: SKIP ({exc})", file=sys.stderr)
+                continue
             if m not in maps_indexed:
                 maps_indexed.append(m)
             print(
@@ -591,16 +787,28 @@ def main() -> int:
                     w_hashes += index_wismt(p, ent, ard_fp, hashes)
             print(f"[wismt] prefixes={prefixes}: {w_files} files -> {w_hashes} hashes")
 
+    finalize_scopes(hashes)
+    scope_counts = {"exclusive": 0, "shared": 0, "global": 0}
+    for ent in hashes.values():
+        sc = ent.get("scope", "exclusive")
+        scope_counts[sc] = scope_counts.get(sc, 0) + 1
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "version": 1,
+        "version": 2,
         "maps_indexed": sorted(maps_indexed),
+        "map_labels": map_labels,
         "total_hashes": len(hashes),
+        "scope_counts": scope_counts,
         "hashes": hashes,
     }
     out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     dt = time.perf_counter() - t0
-    print(f"[done] {len(hashes)} unique hashes -> {out_path} ({dt:.2f}s)")
+    print(
+        f"[done] {len(hashes)} unique hashes "
+        f"(exclusive={scope_counts['exclusive']}, shared={scope_counts['shared']}, global={scope_counts['global']}) "
+        f"-> {out_path} ({dt:.2f}s)"
+    )
 
     for sp in args.check_scan:
         check_scan_coverage(Path(sp), hashes)

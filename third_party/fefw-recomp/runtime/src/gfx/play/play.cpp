@@ -1861,6 +1861,11 @@ bool overlay_blocks_game() {
     return st.started && st.overlay && st.overlay->blocks_game();
 }
 
+bool overlay_wants_cursor() {
+    const G& st = g();
+    return st.started && st.overlay && st.overlay->wants_cursor();
+}
+
 void set_hud_callback(std::function<void(const gfx::HudCanvas&)> fn) {
     G& st = g();
     if (st.overlay) st.overlay->set_hud_callback(std::move(fn));

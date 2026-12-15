@@ -730,7 +730,8 @@ struct SavedProbeEntry {
 
 struct ProbeUiState {
     bool armed = false;
-    bool auto_deep_pick = false;
+    bool auto_deep_pick = true;
+    bool pending_dblclick_hl = false;
     int edit_rule = 0;
     int selected_layer = 0;
     int selected_pin = -1;
@@ -1648,6 +1649,88 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
         "21 Eye mask"
     };
 
+    // ---- Top Hero Bar: Big Magnifier One-Click Scene Picker (G-Buffer + Deep Pick) ----
+    {
+        ProbeUiState& pui = probe_ui();
+        if (!look.enabled) pui.armed = false;
+        const bool armed = pui.armed && look.enabled;
+        const float bar_h = 54.0f * s;
+        const float avail_w = ImGui::GetContentRegionAvail().x;
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        const ImVec2 p1(p0.x + avail_w, p0.y + bar_h);
+        const ImU32 bg_col = armed
+            ? ImGui::ColorConvertFloat4ToU32(ImVec4(0.08f, 0.28f, 0.34f, 0.92f * alpha))
+            : ImGui::ColorConvertFloat4ToU32(ImVec4(0.11f, 0.14f, 0.20f, 0.90f * alpha));
+        const ImU32 bd_col = armed
+            ? ImGui::ColorConvertFloat4ToU32(ImVec4(0.28f, 0.88f, 0.98f, 0.95f))
+            : ImGui::ColorConvertFloat4ToU32(ImVec4(0.28f, 0.36f, 0.48f, 0.75f));
+        dl->AddRectFilled(p0, p1, bg_col, 8.0f * s);
+        dl->AddRect(p0, p1, bd_col, 8.0f * s, 0, armed ? 2.0f * s : 1.0f * s);
+
+        ImGui::SetCursorScreenPos(ImVec2(p0.x + 8.0f * s, p0.y + 5.0f * s));
+        const float btn_sz = 44.0f * s;
+        const ImVec2 bp0 = ImGui::GetCursorScreenPos();
+        const ImVec2 bp1(bp0.x + btn_sz, bp0.y + btn_sz);
+        if (!look.enabled) ImGui::BeginDisabled();
+        if (ImGui::InvisibleButton("##top_magnifier_pick", ImVec2(btn_sz, btn_sz))) {
+            pui.armed = !pui.armed;
+            pui.auto_deep_pick = true;
+        }
+        const bool hov = ImGui::IsItemHovered();
+        if (!look.enabled) ImGui::EndDisabled();
+
+        const ImU32 btn_bg = armed
+            ? ImGui::ColorConvertFloat4ToU32(ImVec4(0.18f, 0.78f, 0.90f, 0.95f))
+            : (hov ? ImGui::ColorConvertFloat4ToU32(ImVec4(0.22f, 0.30f, 0.44f, 0.95f))
+                   : ImGui::ColorConvertFloat4ToU32(ImVec4(0.16f, 0.21f, 0.31f, 0.95f)));
+        dl->AddRectFilled(bp0, bp1, btn_bg, 8.0f * s);
+        // Vector magnifying glass icon (sharp at any DPI, zero glyph dependency)
+        const ImVec2 ctr(bp0.x + btn_sz * 0.44f, bp0.y + btn_sz * 0.43f);
+        const float rad = btn_sz * 0.23f;
+        const ImU32 icon_col = armed
+            ? ImGui::ColorConvertFloat4ToU32(ImVec4(0.04f, 0.10f, 0.14f, 1.0f))
+            : ImGui::ColorConvertFloat4ToU32(ImVec4(0.86f, 0.93f, 1.00f, 1.0f));
+        dl->AddCircle(ctr, rad, icon_col, 24, 2.6f * s);
+        dl->AddLine(ImVec2(ctr.x + rad * 0.72f, ctr.y + rad * 0.72f),
+                    ImVec2(bp0.x + btn_sz * 0.80f, bp0.y + btn_sz * 0.80f),
+                    icon_col, 3.2f * s);
+
+        ImGui::SetCursorScreenPos(ImVec2(bp1.x + 12.0f * s, p0.y + 8.0f * s));
+        ImGui::BeginGroup();
+        if (!look.enabled) {
+            ImGui::TextColored(ImVec4(0.75f, 0.78f, 0.85f, 1.0f), "%s",
+                               tr("画面点选取样 (需先开启顶部 PBR 总开关)", "Scene Click Picker (enable PBR Master Toggle first)"));
+            ImGui::TextDisabled("%s", tr("合并 G-Buffer 取样与 Deep Pick 穿透拾取，点击画面即可同步至本地工作台",
+                                         "Combines G-Buffer probe + Deep Pick and syncs to Live Workbench"));
+        } else if (armed) {
+            ImGui::TextColored(ImVec4(0.40f, 0.96f, 1.00f, 1.0f), "%s",
+                               tr("点选取样已就绪 — 请在面板外左键点击目标草地 / 岩石 / 物体",
+                                  "Picker ARMED — left-click any surface outside this panel"));
+            ImGui::TextDisabled("%s", tr("单击取样同步到工作台；双击画面快速品红高亮 / 再双击取消高亮",
+                                         "Click: pick & sync to Workbench; Double-click: toggle magenta highlight"));
+        } else {
+            ImGui::TextColored(ImVec4(0.92f, 0.96f, 1.00f, 1.0f), "%s",
+                               tr("点击左侧放大镜：开启画面左键点选取样 (自动联动 Deep Pick)",
+                                  "Click Magnifier: Arm Scene Left-Click Picker (Auto Deep Pick)"));
+            ImGui::TextDisabled("%s", tr("点一下画面即可抓出目标贴图并同步至本地工作台，未开启时零开销",
+                                         "Click any object in-game to inspect textures & sync to Live Workbench; zero idle cost"));
+        }
+        ImGui::EndGroup();
+
+        const TexHighlightState hl_top = pbr_tex_highlight_state();
+        if (hl_top.active) {
+            const float clr_w = 112.0f * s;
+            ImGui::SetCursorScreenPos(ImVec2(p1.x - clr_w - 10.0f * s, p0.y + 13.0f * s));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.88f, 0.08f, 0.78f, 0.95f));
+            if (ImGui::Button(tr("关闭品红高亮##top_hl", "Clear HL##top_hl"), ImVec2(clr_w, 28.0f * s))) {
+                pbr_tex_highlight_clear();
+            }
+            ImGui::PopStyleColor();
+        }
+        ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y + 8.0f * s));
+    }
+
     CardGrid grid;
     grid.begin(s);
 
@@ -1879,11 +1962,13 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
                                          "Enable the top PBR Master Toggle to capture G-Buffer"));
             pui.armed = false;
         } else {
-            ue_toggle("probe_arm", tr("启用画面左键点选取样 (点击面板外画面)", "Arm Left-Click Picking (click outside panel)"), &pui.armed);
-            ue_toggle("probe_auto_dp", tr("左键取样时自动联动 Deep Pick (微闪 1 帧)", "Auto-trigger Deep Pick on click (1-frame flash)"), &pui.auto_deep_pick);
+            if (ue_toggle("probe_arm", tr("画面左键点选取样 (自动联动 Deep Pick，微闪 1 帧)", "Left-Click Scene Picker (Auto Deep Pick, 1-frame flash)"), &pui.armed)) {
+                pui.auto_deep_pick = true;
+            }
             if (pui.armed) {
                 ImGui::TextColored(ImVec4(0.35f, 0.92f, 1.0f, 1.0f), "%s",
-                                   tr("已就绪：在面板外左键点击目标表面取样", "Armed: left-click any surface outside this panel"));
+                                   tr("已就绪：在面板外左键点击目标表面取样（也可点顶部大放大镜开关）",
+                                      "Armed: left-click any surface outside this panel (or toggle via top magnifier)"));
             }
         }
 
@@ -2020,6 +2105,9 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
                 if (sel.tex_count == 0) {
                     ImGui::TextDisabled("  %s", tr("(无采样纹理绑定)", "(no sampled textures)"));
                 } else {
+                    ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.45f, 1.0f), "%s",
+                                       tr("提示：法线/Gloss/AO/BC4 蒙版单张品红无明显紫红效果，请优先高亮颜色(Albedo)贴图或使用本地工作台自动联动高亮。",
+                                          "Tip: Normal/Gloss/AO/BC4 mask textures won't turn magenta alone; highlight Albedo or use Live Workbench."));
                     for (uint32_t ti = 0; ti < sel.tex_count; ++ti) {
                         const PbrDeepPickTex& t = sel.tex[ti];
                         if (t.is_rt) {
@@ -2335,6 +2423,8 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
                         pbr_request_tex_export(sg.tex[ti].tex_id, sg.tex[ti].content_hash);
                     }
                 }
+                ImGui::TextDisabled("%s", tr("注：单张高亮法线/标量/BC4蒙版不会呈紫红色，属正常现象；整组高亮或高亮 Albedo 可见明显品红。",
+                                             "Note: Highlighting Normal/Scalar/BC4 alone will not show magenta; use Group HL or Albedo."));
                 const uint64_t hl_single = pbr_tex_highlight_hash();
                 for (uint32_t ti = 0; ti < sg.tex_count; ++ti) {
                     const PbrDeepPickTex& t = sg.tex[ti];
@@ -2630,18 +2720,63 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
         ProbeUiState& pui = probe_ui();
         if (!keep_open) {
             pui.armed = false;
+            pui.pending_dblclick_hl = false;
         } else {
             const ImGuiIO& io = ImGui::GetIO();
-            if (pui.armed && !io.WantCaptureMouse && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-                const float dw = io.DisplaySize.x > 0.0f ? io.DisplaySize.x : static_cast<float>(viewport_w);
-                const float dh = io.DisplaySize.y > 0.0f ? io.DisplaySize.y : static_cast<float>(viewport_h);
-                if (dw > 1.0f && dh > 1.0f) {
-                    const float qx = io.MousePos.x / dw;
-                    const float qy = io.MousePos.y / dh;
-                    if (qx >= 0.0f && qx < 1.0f && qy >= 0.0f && qy < 1.0f) {
-                        pbr_probe_request(qx, qy);
-                        if (pui.auto_deep_pick) {
-                            pbr_deep_pick_request(qx, qy);
+            auto apply_first_layer_hl = [](const PbrDeepPickResult& dp_res) -> bool {
+                if (!dp_res.valid || dp_res.hit_count == 0) return false;
+                for (uint32_t li = 0; li < dp_res.hit_count; ++li) {
+                    const PbrDeepPickDraw& d = dp_res.hits[li];
+                    uint64_t hs[PbrDeepPickDraw::kMaxTex] = {};
+                    uint32_t hn = 0;
+                    for (uint32_t ti = 0; ti < d.tex_count && ti < PbrDeepPickDraw::kMaxTex; ++ti) {
+                        if (!d.tex[ti].is_rt && d.tex[ti].content_hash != 0) {
+                            hs[hn++] = d.tex[ti].content_hash;
+                        }
+                    }
+                    if (hn > 0) {
+                        pbr_tex_highlight_set_group(nullptr, hs, hn);
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            if (pui.pending_dblclick_hl) {
+                const PbrDeepPickResult dp_now = pbr_deep_pick_result();
+                if (!dp_now.pending && dp_now.valid && dp_now.hit_count > 0) {
+                    apply_first_layer_hl(dp_now);
+                    pui.pending_dblclick_hl = false;
+                }
+            }
+
+            if (pui.armed && !io.WantCaptureMouse) {
+                const bool is_dbl = ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+                const bool is_clk = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+                if (is_dbl) {
+                    if (pbr_tex_highlight_state().active) {
+                        pbr_tex_highlight_clear();
+                        pui.pending_dblclick_hl = false;
+                    } else {
+                        const PbrDeepPickResult dp_now = pbr_deep_pick_result();
+                        if (!dp_now.pending && dp_now.valid && dp_now.hit_count > 0) {
+                            apply_first_layer_hl(dp_now);
+                            pui.pending_dblclick_hl = false;
+                        } else {
+                            pui.pending_dblclick_hl = true;
+                        }
+                    }
+                } else if (is_clk) {
+                    const float dw = io.DisplaySize.x > 0.0f ? io.DisplaySize.x : static_cast<float>(viewport_w);
+                    const float dh = io.DisplaySize.y > 0.0f ? io.DisplaySize.y : static_cast<float>(viewport_h);
+                    if (dw > 1.0f && dh > 1.0f) {
+                        const float qx = io.MousePos.x / dw;
+                        const float qy = io.MousePos.y / dh;
+                        if (qx >= 0.0f && qx < 1.0f && qy >= 0.0f && qy < 1.0f) {
+                            pbr_probe_request(qx, qy);
+                            if (pui.auto_deep_pick) {
+                                pbr_deep_pick_request(qx, qy);
+                            }
                         }
                     }
                 }

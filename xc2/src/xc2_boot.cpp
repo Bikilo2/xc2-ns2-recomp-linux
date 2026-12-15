@@ -581,7 +581,8 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     // The gain is the F1 page's [mouse] stick_scale (controls.ini), read live so its slider needs no restart.
     static const bool mouse_invert_y = nxrt::config_get_bool("xc2", "mouse_invert_y", false);
     static bool mouse_held = false;
-    const bool want_mouse = mouse_cam && own != nullptr && focused && !menu_blocked;
+    const bool cursor_wanted = nxrt::play::overlay_wants_cursor();
+    const bool want_mouse = mouse_cam && own != nullptr && focused && !menu_blocked && !cursor_wanted;
     if (want_mouse != mouse_held) {
         mouse_held = want_mouse;
         nxrt::play::set_external_mouse_capture(mouse_held);

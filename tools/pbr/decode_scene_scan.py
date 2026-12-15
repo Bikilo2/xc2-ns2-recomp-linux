@@ -66,14 +66,19 @@ def load_flags_tsv(path: Path) -> dict[str, dict]:
     return out
 
 
-def load_hash_dict(path: Path | None) -> dict[str, dict]:
+def load_hash_dict_raw(path: Path | None) -> dict:
     if not path or not path.exists():
         return {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw.get("hashes", raw) if isinstance(raw, dict) else {}
+        return raw if isinstance(raw, dict) else {}
     except Exception:
         return {}
+
+
+def load_hash_dict(path: Path | None) -> dict[str, dict]:
+    raw = load_hash_dict_raw(path)
+    return raw.get("hashes", raw) if isinstance(raw, dict) else {}
 
 
 def resolve_scan_inputs(inputs: list[str], scan_dir: Path = DEFAULT_SCAN_DIR) -> list[Path]:
@@ -338,7 +343,8 @@ def cmd_decode(args: argparse.Namespace) -> int:
     flags_path = Path(args.flags_tsv) if args.flags_tsv else None
     flags_map = load_flags_tsv(flags_path) if flags_path else {}
     dict_path = Path(args.dict) if args.dict else DEFAULT_HASH_DICT
-    hash_dict = load_hash_dict(dict_path)
+    hash_dict_raw = load_hash_dict_raw(dict_path)
+    hash_dict = hash_dict_raw.get("hashes", hash_dict_raw) if isinstance(hash_dict_raw, dict) else {}
     if hash_dict:
         print(f"Loaded hash dictionary: {len(hash_dict)} entries ({dict_path.name})")
 
@@ -370,8 +376,8 @@ def cmd_decode(args: argparse.Namespace) -> int:
         md_lines.append(
             f"## #{g['rank']} `fs={fs}` — {g['draw_count']} draws (score={g['score']}{cam_tag}, {mat_tag})"
         )
-        md_lines.append("| Slot | Hash | Official Asset / Material | Size | Uses | Shader Swizzle | Inferred Role | Exported Mean RGB |")
-        md_lines.append("|---|---|---|---|---:|---|---|---|")
+        md_lines.append("| Slot | Hash | Official Asset / Material | Size | Uses | Shader Swizzle | Inferred Role | Affected Maps | Exported Mean RGB |")
+        md_lines.append("|---|---|---|---|---:|---|---|---|---|")
 
         dec_tex = []
         for t in g.get("textures", []):
@@ -385,14 +391,20 @@ def cmd_decode(args: argparse.Namespace) -> int:
                 asset_name = dinfo.get("name", "")
                 asset_mats = dinfo.get("materials", [])
                 asset_src = dinfo.get("source", "")
+                asset_maps = dinfo.get("maps", [])
+                asset_scope = dinfo.get("scope", "exclusive")
             elif t.get("fmt", "") in RT_LIKE_FMTS:
                 asset_name = "[Runtime RT/LUT]"
                 asset_mats = []
                 asset_src = "runtime"
+                asset_maps = []
+                asset_scope = "runtime"
             else:
                 asset_name = "?"
                 asset_mats = []
                 asset_src = ""
+                asset_maps = []
+                asset_scope = "unknown"
 
             dec_tex.append(
                 {
@@ -400,6 +412,8 @@ def cmd_decode(args: argparse.Namespace) -> int:
                     "asset_name": asset_name,
                     "materials": asset_mats,
                     "asset_source": asset_src,
+                    "maps": asset_maps,
+                    "scope": asset_scope,
                     "swizzles": sws,
                     "samples": sw_info.get("sample_count", 0),
                     **cls,
@@ -409,18 +423,46 @@ def cmd_decode(args: argparse.Namespace) -> int:
             sw_str = ",".join(sws) if sws else "-"
             if sw_info.get("sample_count", 0) >= 4:
                 sw_str += f" (x{sw_info['sample_count']})"
+            if asset_maps:
+                other = [m for m in asset_maps if m != data.get("map_res", "")]
+                impact_str = (
+                    "exclusive"
+                    if not other
+                    else f"{asset_scope} (+{len(other)}: {', '.join(other[:4])}{'...' if len(other) > 4 else ''})"
+                )
+            else:
+                impact_str = asset_scope
             md_lines.append(
-                f"| `{slot}` | `{th}` | `{asset_name}` | {t['width']}x{t['height']} | {t['frame_uses']} | `{sw_str}` | {cls['role']} | {mean_str} |"
+                f"| `{slot}` | `{th}` | `{asset_name}` | {t['width']}x{t['height']} | {t['frame_uses']} | `{sw_str}` | {cls['role']} | {impact_str} | {mean_str} |"
             )
         md_lines.append("")
         out_groups.append({**g, "flags": finfo, "textures": dec_tex})
 
     out_md = out_stem.with_suffix(".blueprint.md")
     out_json = out_stem.with_suffix(".blueprint.json")
+    blueprint_data = {**data, "groups": out_groups}
     out_md.write_text("\n".join(md_lines), encoding="utf-8")
-    out_json.write_text(json.dumps({**data, "groups": out_groups}, indent=2, ensure_ascii=False), encoding="utf-8")
+    out_json.write_text(json.dumps(blueprint_data, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"Blueprint Markdown : {out_md}")
     print(f"Blueprint JSON     : {out_json}")
+
+    if not getattr(args, "no_html", False):
+        import workbench_html
+
+        out_html = out_stem.with_suffix(".workbench.html")
+        payload = workbench_html.write_workbench_html(
+            out_html,
+            blueprint_data,
+            hash_dict_raw,
+            export_dir=export_dir,
+            override_dir=Path(args.override_dir),
+        )
+        st = payload["stats"]
+        print(
+            f"Workbench HTML     : {out_html} "
+            f"(unique={st['total_unique']}, overridden={st['overridden']}, "
+            f"exclusive={st['exclusive']}, shared={st['shared']}, global={st['global']})"
+        )
     return 0
 
 
@@ -643,6 +685,8 @@ def main() -> int:
     p_dec.add_argument("--export-dir", default=str(DEFAULT_EXPORT_DIR))
     p_dec.add_argument("--scan-dir", default=str(DEFAULT_SCAN_DIR))
     p_dec.add_argument("--dict", default=str(DEFAULT_HASH_DICT), help="Offline hash_dict.json from Module C")
+    p_dec.add_argument("--override-dir", default=str(DEFAULT_OVERRIDE_DIR), help="tex_override directory to inspect active replacements")
+    p_dec.add_argument("--no-html", action="store_true", help="Skip generating interactive .workbench.html")
     p_dec.add_argument("--flags-tsv", default=os.environ.get("XC2_FLAGS_TSV", ""))
     p_dec.set_defaults(func=cmd_decode)
 
