@@ -385,6 +385,7 @@ gfx::Renderer* renderer();
 FrameLimiter* limiter();
 PresentPass* present_pass();
 Ref<Texture> take_scene_depth(int* out_depth_mode);
+bool take_scene_camera(float out_vp[16], bool consume = true);
 extras::OutputPass* output_pass();
 bool keep_aspect();
 

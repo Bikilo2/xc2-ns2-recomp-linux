@@ -13,6 +13,7 @@
 #include <mutex>
 #include <cstdio>
 #include <chrono>
+#include <cmath>
 #include <ctime>
 #include <cstdlib>
 #include <cstring>
@@ -3025,6 +3026,66 @@ VkImageView tex_override_lookup(Texture* t); // T3 hash texture hot-replace load
 Ref<Texture> g_tsr_depth;                   // temporal upscaling: the depth target of the G-buffer draw that gave this frame's camera
 Ref<Texture> g_scene_depth;                 // latest 3D G-buffer depth target for read-only overlay occlusion (nav ribbon)
 int g_scene_depth_mode = 0;                 // 0=fwd [0,1], 1=rev [0,1], 2=fwd [-1,1], 3=rev [-1,1]
+bool g_scene_vp_valid = false;              // render-thread same-frame unjittered scene VP for 3D nav overlay
+bool g_scene_vp_captured = false;
+uint32_t g_scene_vp_w = 0, g_scene_vp_h = 0;
+float g_scene_vp[16] = {};
+
+// Parse XC2's G-buffer scene camera UBO (vp_c3: 3x4 row-major V + 4x4 row-major P + 4x4 row-major VP) into an
+// unjittered column-major VP matrix matching GLSL mat4 / gf::util::getScreenPos.
+bool try_extract_scene_vp(const uint32_t* words, size_t n_words, float out_vp[16]) {
+    if (!words || n_words < 44) return false;
+    float f[44];
+    std::memcpy(f, words, sizeof f);
+    for (int i = 0; i < 44; ++i) {
+        if (!std::isfinite(f[i])) return false;
+    }
+    for (int r = 0; r < 3; ++r) {
+        const double len = static_cast<double>(f[r * 4 + 0]) * f[r * 4 + 0] +
+                           static_cast<double>(f[r * 4 + 1]) * f[r * 4 + 1] +
+                           static_cast<double>(f[r * 4 + 2]) * f[r * 4 + 2];
+        if (std::fabs(len - 1.0) > 0.02) return false;
+    }
+    const double d01 = static_cast<double>(f[0]) * f[4] + static_cast<double>(f[1]) * f[5] + static_cast<double>(f[2]) * f[6];
+    const double d02 = static_cast<double>(f[0]) * f[8] + static_cast<double>(f[1]) * f[9] + static_cast<double>(f[2]) * f[10];
+    const double d12 = static_cast<double>(f[4]) * f[8] + static_cast<double>(f[5]) * f[9] + static_cast<double>(f[6]) * f[10];
+    if (std::fabs(d01) > 0.02 || std::fabs(d02) > 0.02 || std::fabs(d12) > 0.02) return false;
+
+    const auto pat = [&](int r, int c) -> double { return static_cast<double>(f[12 + r * 4 + c]); };
+    const double s32 = pat(3, 2);
+    const bool proj_ok =
+        std::fabs(std::fabs(s32) - 1.0) < 0.01 &&
+        std::fabs(pat(0, 0)) >= 0.2 && std::fabs(pat(0, 0)) <= 8.0 &&
+        std::fabs(pat(1, 1)) >= 0.2 && std::fabs(pat(1, 1)) <= 8.0 &&
+        std::fabs(pat(0, 1)) < 1e-3 && std::fabs(pat(0, 3)) < 1e-3 &&
+        std::fabs(pat(1, 0)) < 1e-3 && std::fabs(pat(1, 3)) < 1e-3 &&
+        std::fabs(pat(2, 0)) < 1e-3 && std::fabs(pat(2, 1)) < 1e-3 &&
+        std::fabs(pat(3, 0)) < 1e-3 && std::fabs(pat(3, 1)) < 1e-3 &&
+        std::fabs(pat(3, 3)) < 1e-3;
+    if (!proj_ok) return false;
+
+    if (std::fabs(static_cast<double>(f[40]) - s32 * f[8])  >= 0.02 ||
+        std::fabs(static_cast<double>(f[41]) - s32 * f[9])  >= 0.02 ||
+        std::fabs(static_cast<double>(f[42]) - s32 * f[10]) >= 0.02 ||
+        std::fabs(static_cast<double>(f[43]) - s32 * f[11]) >= 0.05) {
+        return false;
+    }
+
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            out_vp[c * 4 + r] = f[28 + r * 4 + c];
+        }
+    }
+    const float j02 = f[14];
+    const float j12 = f[18];
+    if (std::fabs(j02) < 0.05f && std::fabs(j12) < 0.05f) {
+        for (int c = 0; c < 4; ++c) {
+            out_vp[c * 4 + 0] -= j02 * f[8 + c];
+            out_vp[c * 4 + 1] -= j12 * f[8 + c];
+        }
+    }
+    return true;
+}
 Ref<Texture> g_pbr_col, g_pbr_etc, g_pbr_nom, g_pbr_vel, g_pbr_depth;
 Ref<Texture> g_pbr_shadow_mask;
 Ref<Texture> g_pbr_csm_tex[4];
@@ -5407,6 +5468,24 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         const int dfn = effective_depth_func();
         const bool rev = (dfn == NVN_DEPTH_FUNC_GREATER || dfn == NVN_DEPTH_FUNC_GEQUAL);
         g_scene_depth_mode = (neg1 ? 2 : 0) + (rev ? 1 : 0);
+        const uint32_t dw = S.depth_tex->b.width;
+        const uint32_t dh = S.depth_tex->b.height;
+        if (!g_scene_vp_captured || dw > g_scene_vp_w || dh > g_scene_vp_h) {
+            for (uint32_t bi = 0; bi < 16; ++bi) {
+                const GState::Bind& u = S.ubo[kVertex][bi];
+                if (u.addr && u.size >= 176) {
+                    if (const void* hp = host_ptr(u.addr)) {
+                        if (try_extract_scene_vp(reinterpret_cast<const uint32_t*>(hp), u.size / 4, g_scene_vp)) {
+                            g_scene_vp_valid = true;
+                            g_scene_vp_captured = true;
+                            g_scene_vp_w = dw;
+                            g_scene_vp_h = dh;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
     if (extras::pbr_lighting_wanted()) {
         // XC2 Cloud Sea composite. Only trust late depth when this draw writes
@@ -10786,6 +10865,10 @@ void replay_shutdown() {
     g_vol3d_use.clear();
     g_vol3d.clear();
     g_scene_depth = Ref<Texture>{};
+    g_scene_vp_valid = false;
+    g_scene_vp_captured = false;
+    g_scene_vp_w = 0;
+    g_scene_vp_h = 0;
     g_pbr_col = Ref<Texture>{};
     g_pbr_etc = Ref<Texture>{};
     g_pbr_nom = Ref<Texture>{};
@@ -10836,6 +10919,29 @@ Ref<Texture> take_scene_depth(int* out_depth_mode) {
     g_vanilla_bloom_pending = false;
     if (out_depth_mode) *out_depth_mode = g_scene_depth_mode;
     return g_scene_depth;
+}
+
+bool take_scene_camera(float out_vp[16], bool consume) {
+    if (!out_vp) return false;
+    if (g_scene_vp_captured) {
+        std::memcpy(out_vp, g_scene_vp, sizeof g_scene_vp);
+        if (consume) {
+            g_scene_vp_captured = false;
+            g_scene_vp_w = 0;
+            g_scene_vp_h = 0;
+        }
+        return true;
+    }
+    if (!consume && g_scene_vp_valid) {
+        std::memcpy(out_vp, g_scene_vp, sizeof g_scene_vp);
+        return true;
+    }
+    if (consume) {
+        g_scene_vp_valid = false;
+        g_scene_vp_w = 0;
+        g_scene_vp_h = 0;
+    }
+    return false;
 }
 
 }  // namespace nxrt::nvn::be::gpu
