@@ -18,6 +18,7 @@ When the `tex_override/` directory is empty or missing, the loader has **zero ru
 
 ```text
 tex_override/                         # <install_root>/tex_override/ (or work/tex_override/ in dev)
+├── _order.json                       # Optional launcher-managed load order & enable/disable state
 ├── <16hex>_optional_label.dds        # Root loose overrides (HIGHEST priority — dev iteration)
 ├── 01_characters_2k/                 # Pack directory (arbitrary nested subfolders allowed)
 │   ├── pack.json                     # Optional metadata (enabled, priority, name, ...)
@@ -32,11 +33,12 @@ tex_override/                         # <install_root>/tex_override/ (or work/te
 
 ### Resolution Rules (Deterministic)
 
-1. **Disabling a pack**: A pack directory is skipped if its name starts with `.`, ends with `_disabled` or `.disabled`, or its `pack.json` sets `"enabled": false`.
-2. **Pack layering**: Enabled packs are sorted by `(priority ascending, folder_name ascending)`. Higher `priority` (or later alphabetical folder name at equal priority) overrides earlier packs.
-3. **Root overrides**: Loose files directly in `work/tex_override/` always override all pack folders.
-4. **Format preference**: Within the same priority layer, `.dds` always beats `.png` for the same 16-hex hash.
-5. **Filename rule**: The filename stem must start with 16 hex digits (`0-9a-fA-F`), optionally followed by `_`, `-`, or `.` and a human-readable label (e.g. `8738cbe4a02a1088_uraya_rock_albedo.dds`).
+1. **Launcher `_order.json` (optional)**: Managed automatically by the Launcher's **Texture Packs** page (`{"order": ["top_pack", ...], "disabled": ["off_pack", ...]}`). Index `0` in `order` has the **highest priority** among packs (top of list wins conflicts, matching the Mods page). Any folder in `disabled` is skipped without modifying its `pack.json`.
+2. **Disabling a pack**: A pack directory is skipped if its name starts with `.`, ends with `_disabled` or `.disabled`, appears in `_order.json`'s `disabled` list, or (when not listed in `_order.json`) its `pack.json` sets `"enabled": false`.
+3. **Pack layering**: Packs listed in `_order.json` override unlisted packs; unlisted packs fall back to `(priority ascending, folder_name ascending)` where higher `priority` (or later alphabetical folder name) wins.
+4. **Root overrides**: Loose files directly in `tex_override/` always override all pack folders.
+5. **Format preference**: Within the same priority layer, `.dds` always beats `.png` for the same 16-hex hash.
+6. **Filename rule**: The filename stem must start with 16 hex digits (`0-9a-fA-F`), optionally followed by `_`, `-`, or `.` and a human-readable label (e.g. `8738cbe4a02a1088_uraya_rock_albedo.dds`).
 
 ### Optional `pack.json`
 

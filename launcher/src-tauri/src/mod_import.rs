@@ -38,7 +38,7 @@ fn temp_stage_dir(tag: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
-fn sanitize_mod_name(raw: &str) -> String {
+pub(crate) fn sanitize_mod_name(raw: &str) -> String {
     let mut s: String = raw
         .trim()
         .chars()
@@ -263,7 +263,7 @@ pub fn extract_zip(archive: &Path, dst: &Path) -> Result<(), String> {
     extract_zip_entries(archive, dst, None)
 }
 
-fn extract_7z_via_tar(archive: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn extract_7z_via_tar(archive: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("cannot create staging dir: {e}"))?;
     let mut cmd = Command::new("tar");
     cmd.arg("-xf").arg(archive).arg("-C").arg(dst);
@@ -285,7 +285,7 @@ fn extract_7z_via_tar(archive: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_dir_merge(src: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn copy_dir_merge(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
     for entry in fs::read_dir(src).map_err(|e| format!("cannot read {}: {e}", src.display()))? {
         let entry = entry.map_err(|e| e.to_string())?;

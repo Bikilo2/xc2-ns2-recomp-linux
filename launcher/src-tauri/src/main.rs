@@ -17,6 +17,7 @@ mod settings;
 mod setup;
 mod steam;
 mod streamline;
+mod tex_packs;
 mod update;
 
 use serde::{Deserialize, Serialize};
@@ -1213,6 +1214,109 @@ fn read_mod_log(app: AppHandle) -> Result<mods::ModLogView, String> {
     mods::read_last_mod_log(&game_dir)
 }
 
+fn tex_packs_dir_for(repo: &Path, game_dir: &Path) -> PathBuf {
+    let local_tex = game_dir.join("tex_override");
+    if package_tools().is_some() || local_tex.is_dir() {
+        local_tex
+    } else {
+        let dev_tex = repo.join("work").join("tex_override");
+        if dev_tex.is_dir() {
+            dev_tex
+        } else {
+            local_tex
+        }
+    }
+}
+
+fn tex_packs_context(app: &AppHandle, state: &State<play::PlayState>) -> Result<(PathBuf, PathBuf, bool), String> {
+    let cfg = load_config(app);
+    let repo = need_repo(&cfg)?;
+    let game_dir = game_dir_of(&cfg, &repo);
+    let tex_dir = tex_packs_dir_for(&repo, &game_dir);
+    let running = state.0.lock().map(|s| s.state == "running").unwrap_or(false);
+    Ok((game_dir, tex_dir, running))
+}
+
+#[tauri::command]
+fn list_tex_packs(app: AppHandle, state: State<play::PlayState>) -> Result<tex_packs::TexPacksSnapshot, String> {
+    let (game_dir, tex_dir, running) = tex_packs_context(&app, &state)?;
+    Ok(tex_packs::scan_tex_packs(&game_dir, &tex_dir, running))
+}
+
+#[tauri::command]
+fn save_tex_packs_state(
+    app: AppHandle,
+    state: State<play::PlayState>,
+    input: tex_packs::SaveTexPacksStateInput,
+) -> Result<tex_packs::TexPacksSnapshot, String> {
+    let (game_dir, tex_dir, running) = tex_packs_context(&app, &state)?;
+    tex_packs::save_tex_packs_state(&game_dir, &tex_dir, input, running)
+}
+
+#[tauri::command]
+fn import_tex_pack(
+    app: AppHandle,
+    state: State<play::PlayState>,
+    source_path: String,
+) -> Result<tex_packs::ImportTexPackResult, String> {
+    let (game_dir, tex_dir, running) = tex_packs_context(&app, &state)?;
+    tex_packs::import_tex_pack(&game_dir, &tex_dir, Path::new(source_path.trim()), running)
+}
+
+#[tauri::command]
+fn delete_tex_pack(
+    app: AppHandle,
+    state: State<play::PlayState>,
+    name: String,
+) -> Result<tex_packs::DeleteTexPackResult, String> {
+    let (game_dir, tex_dir, running) = tex_packs_context(&app, &state)?;
+    tex_packs::delete_tex_pack(&game_dir, &tex_dir, &name, running)
+}
+
+#[tauri::command]
+fn open_tex_packs_dir(app: AppHandle) -> Result<(), String> {
+    let cfg = load_config(&app);
+    let repo = need_repo(&cfg)?;
+    let game_dir = game_dir_of(&cfg, &repo);
+    let dir = tex_packs_dir_for(&repo, &game_dir);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    play::open_with_shell(&dir)
+}
+
+#[tauri::command]
+fn open_tex_pack_folder(app: AppHandle, name: String) -> Result<(), String> {
+    let clean = name.trim();
+    if clean.is_empty() || clean.starts_with('.') || clean.contains('/') || clean.contains('\\') || clean.contains(':') || clean == ".." {
+        return Err(format!("Invalid texture pack folder name: '{name}'"));
+    }
+    let cfg = load_config(&app);
+    let repo = need_repo(&cfg)?;
+    let game_dir = game_dir_of(&cfg, &repo);
+    let dir = tex_packs_dir_for(&repo, &game_dir).join(clean);
+    if !dir.is_dir() {
+        return Err(format!("Texture pack folder not found: {clean}"));
+    }
+    play::open_with_shell(&dir)
+}
+
+#[tauri::command]
+async fn pick_tex_pack_file(app: AppHandle, title: String) -> Option<String> {
+    app.dialog()
+        .file()
+        .set_title(title)
+        .add_filter("Texture Pack Archive (.zip, .7z)", &["zip", "7z"])
+        .blocking_pick_file()
+        .and_then(|p| p.into_path().ok())
+        .map(|p| dump::fwd(&p))
+}
+
+#[tauri::command]
+fn read_tex_pack_log(app: AppHandle) -> Result<tex_packs::TexPackLogView, String> {
+    let cfg = load_config(&app);
+    let game_dir = game_dir_of(&cfg, &need_repo(&cfg)?);
+    tex_packs::read_last_tex_pack_log(&game_dir)
+}
+
 #[tauri::command]
 fn open_setup_log(app: AppHandle) -> Result<(), String> {
     let cfg = load_config(&app);
@@ -1550,6 +1654,14 @@ fn main() {
             install_mod_folder,
             delete_mod,
             read_mod_log,
+            list_tex_packs,
+            save_tex_packs_state,
+            import_tex_pack,
+            delete_tex_pack,
+            open_tex_packs_dir,
+            open_tex_pack_folder,
+            pick_tex_pack_file,
+            read_tex_pack_log,
             voice_subtitles_status,
             pick_voice_subtitle_file,
             import_voice_subtitles,

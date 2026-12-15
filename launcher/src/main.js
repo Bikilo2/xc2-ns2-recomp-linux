@@ -6,6 +6,7 @@ import { api, esc, icon, refreshIcons, errText, toast } from './util.js';
 import { t, initLang, getLang, setLang } from './i18n.js';
 import * as play from './pages/play.js';
 import * as mods from './pages/mods.js';
+import * as textures from './pages/textures.js';
 import * as settings from './pages/settings.js';
 import * as setup from './pages/setup.js';
 import * as about from './pages/about.js';
@@ -14,6 +15,7 @@ import { upd, notify, checkNow, available } from './update.js';
 const PAGES = {
   play: { mod: play, key: 'nav.play', icon: 'play' },
   mods: { mod: mods, key: 'nav.mods', icon: 'package' },
+  textures: { mod: textures, key: 'nav.textures', icon: 'layers' },
   setup: { mod: setup, key: 'nav.setup', icon: 'hammer' },
   settings: { mod: settings, key: 'nav.settings', icon: 'settings' },
   about: { mod: about, key: 'nav.about', icon: 'info' },

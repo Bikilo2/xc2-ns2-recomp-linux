@@ -327,4 +327,73 @@ inline void parse_pack_meta(const std::string& json_text, PackMeta* out) {
     }
 }
 
+// Lightweight _order.json parser (supports "order": ["top_pack", ...], "disabled": ["off_pack", ...]).
+// Index 0 in "order" is highest priority (MO2 / Mods convention: top of list wins conflicts).
+struct OrderConfig {
+    bool present = false;
+    std::vector<std::string> order;
+    std::vector<std::string> disabled;
+};
+
+inline void parse_order_json(const std::string& json_text, OrderConfig* out) {
+    if (!out || json_text.empty()) return;
+    out->present = true;
+    out->order.clear();
+    out->disabled.clear();
+
+    auto parse_string_array = [&](const char* key, std::vector<std::string>* dst) {
+        const std::string needle = std::string("\"") + key + "\"";
+        size_t pos = json_text.find(needle);
+        while (pos != std::string::npos) {
+            size_t p = pos + needle.size();
+            while (p < json_text.size() && std::isspace(static_cast<unsigned char>(json_text[p]))) ++p;
+            if (p < json_text.size() && json_text[p] == ':') {
+                ++p;
+                while (p < json_text.size() && std::isspace(static_cast<unsigned char>(json_text[p]))) ++p;
+                if (p < json_text.size() && json_text[p] == '[') {
+                    ++p;
+                    while (p < json_text.size()) {
+                        while (p < json_text.size() &&
+                               (std::isspace(static_cast<unsigned char>(json_text[p])) || json_text[p] == ',')) {
+                            ++p;
+                        }
+                        if (p >= json_text.size() || json_text[p] == ']') break;
+                        if (json_text[p] != '"') {
+                            // Skip unexpected token until next delimiter.
+                            while (p < json_text.size() && json_text[p] != ',' && json_text[p] != ']') ++p;
+                            continue;
+                        }
+                        ++p;
+                        std::string item;
+                        while (p < json_text.size() && json_text[p] != '"') {
+                            if (json_text[p] == '\\' && p + 1 < json_text.size()) {
+                                ++p;
+                                switch (json_text[p]) {
+                                    case '"': item.push_back('"'); break;
+                                    case '\\': item.push_back('\\'); break;
+                                    case '/': item.push_back('/'); break;
+                                    case 'n': item.push_back('\n'); break;
+                                    case 'r': item.push_back('\r'); break;
+                                    case 't': item.push_back('\t'); break;
+                                    default: item.push_back(json_text[p]); break;
+                                }
+                                ++p;
+                            } else {
+                                item.push_back(json_text[p++]);
+                            }
+                        }
+                        if (p < json_text.size() && json_text[p] == '"') ++p;
+                        if (!item.empty()) dst->push_back(std::move(item));
+                    }
+                    return;
+                }
+            }
+            pos = json_text.find(needle, pos + 1);
+        }
+    };
+
+    parse_string_array("order", &out->order);
+    parse_string_array("disabled", &out->disabled);
+}
+
 }  // namespace nxrt::nvn::dds

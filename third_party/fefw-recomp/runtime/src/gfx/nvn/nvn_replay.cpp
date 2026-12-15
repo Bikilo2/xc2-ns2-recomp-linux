@@ -7430,10 +7430,29 @@ void tex_override_scan(uint64_t retire_serial) {
     };
 
     if (std::filesystem::exists(dir, ec) && std::filesystem::is_directory(dir, ec)) {
+        // Optional launcher-managed _order.json: {"order": ["top_wins", ...], "disabled": ["off_pack", ...]}.
+        dds::OrderConfig order_cfg{};
+        const std::filesystem::path order_path = dir / "_order.json";
+        if (std::filesystem::is_regular_file(order_path, ec)) {
+            std::ifstream oifs(order_path, std::ios::binary);
+            if (oifs) {
+                std::string otxt((std::istreambuf_iterator<char>(oifs)), std::istreambuf_iterator<char>());
+                dds::parse_order_json(otxt, &order_cfg);
+            }
+        }
+        std::unordered_map<std::string, int> order_rank;
+        if (order_cfg.present) {
+            for (size_t i = 0; i < order_cfg.order.size(); ++i) {
+                order_rank.emplace(order_cfg.order[i], static_cast<int>(i));
+            }
+        }
+        std::unordered_set<std::string> disabled_set(order_cfg.disabled.begin(), order_cfg.disabled.end());
+
         struct PackDir {
             std::filesystem::path path;
             std::string dir_name;
             dds::PackMeta meta;
+            int order_idx = -1;  // >=0 when listed in _order.json (0 = highest priority)
         };
         std::vector<PackDir> packs;
         std::vector<std::filesystem::path> root_files;
@@ -7459,19 +7478,35 @@ void tex_override_scan(uint64_t retire_serial) {
                     dds::parse_pack_meta(txt, &meta);
                 }
             }
-            if (!meta.enabled) continue;
-            packs.push_back({p, dname, std::move(meta)});
+            int oidx = -1;
+            if (order_cfg.present) {
+                if (disabled_set.count(dname)) continue;
+                auto oit = order_rank.find(dname);
+                if (oit != order_rank.end()) {
+                    oidx = oit->second;
+                } else if (!meta.enabled) {
+                    continue;
+                }
+            } else if (!meta.enabled) {
+                continue;
+            }
+            packs.push_back({p, dname, std::move(meta), oidx});
         }
 
-        // Deterministic pack load order: ascending (priority, dir_name) so higher priority / later name wins.
+        // Deterministic pack load order (lowest priority first, highest priority last so higher layer_order wins):
+        // - Unlisted packs load first in ascending (priority, dir_name) order.
+        // - Packs listed in _order.json load after unlisted packs in reverse order index (index 0 loads last and wins).
         std::sort(packs.begin(), packs.end(), [](const PackDir& a, const PackDir& b) {
+            const bool a_ord = a.order_idx >= 0;
+            const bool b_ord = b.order_idx >= 0;
+            if (a_ord != b_ord) return !a_ord;  // unlisted before ordered
+            if (a_ord) return a.order_idx > b.order_idx;  // larger index first, index 0 last (highest priority)
             if (a.meta.priority != b.meta.priority) return a.meta.priority < b.meta.priority;
             return a.dir_name < b.dir_name;
         });
 
         int layer_order = 1;
         for (const auto& pk : packs) {
-            const size_t before_cnt = g_tex_ovr_files.size();
             std::vector<std::filesystem::path> pk_files;
             std::error_code rec_ec;
             for (const auto& ent : std::filesystem::recursive_directory_iterator(
@@ -7479,11 +7514,21 @@ void tex_override_scan(uint64_t retire_serial) {
                 if (ent.is_regular_file(rec_ec)) pk_files.push_back(ent.path());
             }
             std::sort(pk_files.begin(), pk_files.end());
+            uint32_t pk_dds = 0, pk_png = 0;
             for (const auto& f : pk_files) {
+                std::string ext = f.extension().string();
+                for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                uint64_t h = 0;
+                if ((ext == ".dds" || ext == ".png") && parse_hex16_prefix(f.stem().string(), &h)) {
+                    if (ext == ".dds") ++pk_dds;
+                    else ++pk_png;
+                }
                 register_candidate(f, layer_order, pk.meta.name);
             }
-            if (!pk_files.empty() || g_tex_ovr_files.size() > before_cnt) {
+            if (pk_dds > 0 || pk_png > 0) {
                 ++g_tex_ovr_pack_count;
+                NXLOG_I("nvn.tex", "T3 tex_override: pack %s: %u file(s) (%u DDS, %u PNG)",
+                        pk.dir_name.c_str(), pk_dds + pk_png, pk_dds, pk_png);
             }
             ++layer_order;
         }
