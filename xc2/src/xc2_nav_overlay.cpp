@@ -2131,6 +2131,9 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     if (!mb) return;
 
     // 1. Read camera view-projection matrix + camera pos/target.
+    // Keep kGfInfoViewProj as the initialized-gameplay gate (zero during title / boot / movie),
+    // but prefer the render-thread same-frame G-buffer VP (native render rate, zero frame lag)
+    // so beacons and the 3D ribbon stay locked to the rendered world at 60/90/120 fps.
     float vp[16] = {};
     Vec3 cam_pos{}, cam_tgt{};
     if (!safe_read_bytes(mb + off301::kGfInfoViewProj, vp, sizeof vp)) return;
@@ -2144,6 +2147,14 @@ void draw(const nxrt::gfx::HudCanvas& c) {
         vp_norm += std::fabs(vp[i]);
     }
     if (vp_norm < 1e-3f) return;
+
+    if (c.has_scene_vp) {
+        bool scene_vp_ok = true;
+        for (int i = 0; i < 16; ++i) {
+            if (!std::isfinite(c.scene_vp[i])) { scene_vp_ok = false; break; }
+        }
+        if (scene_vp_ok) std::memcpy(vp, c.scene_vp, sizeof vp);
+    }
 
     // 2. Read current map ID, player 3D position, and combat/cutscene auto-hide state.
     uint32_t map_id = 0;
