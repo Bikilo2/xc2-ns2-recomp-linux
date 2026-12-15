@@ -2,6 +2,7 @@
 // Pure decision/serialization helpers for XC2 weapon transmog (header-only, zero runtime dependencies).
 #pragma once
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <string>
@@ -29,9 +30,12 @@ struct BladeEntry {
     uint8_t wpn_type = 0;
     uint16_t def_r = 0;
     uint16_t def_l = 0;
-    std::string name;
-    std::string wpn_type_name;
-    std::string def_wpn_name;
+    std::string name_zh;
+    std::string name_en;
+    std::string wpn_type_zh;
+    std::string wpn_type_en;
+    std::string def_wpn_zh;
+    std::string def_wpn_en;
 };
 
 struct SkinEntry {
@@ -39,8 +43,16 @@ struct SkinEntry {
     uint16_t rsc_l = 0;
     uint8_t wpn_type = 0;
     uint8_t is_exclusive = 0;
-    std::string label;
-    std::string label_cross;
+    std::string label_zh;
+    std::string label_en;
+    std::string label_cross_zh;
+    std::string label_cross_en;
+};
+
+enum class BladeClass : uint8_t {
+    Skip = 0,
+    Common = 1,
+    Unique = 2,
 };
 
 inline constexpr bool is_offhand_rva(uint64_t rva) {
@@ -108,6 +120,101 @@ inline std::string sanitize_bdat_name(std::string_view raw) {
     }
     while (!out.empty() && out.back() == ' ') out.pop_back();
     return out;
+}
+
+inline bool contains_japanese_kana(std::string_view s) {
+    for (size_t i = 0; i + 2 < s.size(); ++i) {
+        const unsigned char b0 = static_cast<unsigned char>(s[i]);
+        if ((b0 & 0xF0u) != 0xE0u) continue;
+        const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+        const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) continue;
+        const uint32_t cp =
+            (static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
+            (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
+            static_cast<uint32_t>(b2 & 0x3Fu);
+        if ((cp >= 0x3040u && cp <= 0x309Fu) ||  // Hiragana
+            (cp >= 0x30A0u && cp <= 0x30FFu) ||  // Katakana
+            (cp >= 0xFF65u && cp <= 0xFF9Fu)) {  // Halfwidth Katakana
+            return true;
+        }
+        i += 2;
+    }
+    return false;
+}
+
+inline constexpr BladeClass classify_blade_row(bool has_sort_order, uint32_t name_id,
+                                               bool has_ml_tag, uint32_t flag,
+                                               bool has_kana_zh, bool has_kana_en,
+                                               bool has_private_wpn) {
+    if (has_sort_order) {
+        return has_kana_zh ? BladeClass::Skip : BladeClass::Unique;
+    }
+    if (has_ml_tag && flag == 3u) return BladeClass::Unique;
+    if (!has_private_wpn && (name_id == 0u || (has_kana_zh && has_kana_en))) return BladeClass::Common;
+    return BladeClass::Skip;
+}
+
+inline bool is_usable_weapon_row(uint32_t wpn_type, uint32_t rsc_r, uint32_t rsc_l,
+                                 uint32_t name_id, bool referenced_by_blade_or_chip,
+                                 std::string_view name_zh, std::string_view name_en) {
+    if (wpn_type == 0u || wpn_type > 255u) return false;
+    if ((rsc_r == 0u && rsc_l == 0u) || rsc_r > 0xFFFFu || rsc_l > 0xFFFFu) return false;
+    if (name_id == 0u || !referenced_by_blade_or_chip) return false;
+    if (name_zh.empty() && name_en.empty()) return false;
+    if (contains_japanese_kana(name_zh) || contains_japanese_kana(name_en)) return false;
+    return true;
+}
+
+inline std::string def_wpn_display_name(const BladeEntry& b, bool lang_zh) {
+    const std::string_view primary = lang_zh ? std::string_view(b.def_wpn_zh) : std::string_view(b.def_wpn_en);
+    if (!primary.empty()) return std::string(primary);
+    const std::string_view fallback = lang_zh ? std::string_view(b.def_wpn_en) : std::string_view(b.def_wpn_zh);
+    if (!fallback.empty()) return std::string(fallback);
+    return lang_zh ? "默认武器" : "Default Weapon";
+}
+
+inline std::string wpn_type_display_name(const BladeEntry& b, bool lang_zh) {
+    const std::string_view primary = lang_zh ? std::string_view(b.wpn_type_zh) : std::string_view(b.wpn_type_en);
+    if (!primary.empty()) return std::string(primary);
+    const std::string_view fallback = lang_zh ? std::string_view(b.wpn_type_en) : std::string_view(b.wpn_type_zh);
+    if (!fallback.empty()) return std::string(fallback);
+    return std::string(lang_zh ? "类型 #" : "Type #") + std::to_string(b.wpn_type);
+}
+
+inline std::string blade_display_name(const BladeEntry& b, bool lang_zh) {
+    const std::string_view primary = lang_zh ? std::string_view(b.name_zh) : std::string_view(b.name_en);
+    if (!primary.empty()) return std::string(primary);
+    const std::string_view fallback = lang_zh ? std::string_view(b.name_en) : std::string_view(b.name_zh);
+    if (!fallback.empty()) return std::string(fallback);
+    if (b.is_unique) {
+        return def_wpn_display_name(b, lang_zh) + " (#" + std::to_string(b.id) + ")";
+    }
+    return std::string(lang_zh ? "普通异刃 #" : "Common Blade #") + std::to_string(b.id);
+}
+
+inline std::string skin_display_label(const SkinEntry& sk, bool lang_zh, bool cross_type) {
+    const std::string_view primary = cross_type
+        ? (lang_zh ? std::string_view(sk.label_cross_zh) : std::string_view(sk.label_cross_en))
+        : (lang_zh ? std::string_view(sk.label_zh) : std::string_view(sk.label_en));
+    if (!primary.empty()) return std::string(primary);
+    const std::string_view fallback = cross_type
+        ? (lang_zh ? std::string_view(sk.label_cross_en) : std::string_view(sk.label_cross_zh))
+        : (lang_zh ? std::string_view(sk.label_en) : std::string_view(sk.label_zh));
+    return std::string(fallback);
+}
+
+inline constexpr uint16_t resolve_party_display_blade_id(uint32_t driver_id, uint16_t blade_id,
+                                                         bool mythra_active_on_rex) {
+    if (driver_id == 1u && blade_id == 1001u && mythra_active_on_rex) return 1002u;
+    return blade_id;
+}
+
+inline constexpr int clamp_blade_selection(int selected_idx, size_t blade_count) {
+    if (blade_count == 0) return -1;
+    if (selected_idx < 0) return 0;
+    const size_t max_idx = blade_count - 1u;
+    return (static_cast<size_t>(selected_idx) > max_idx) ? static_cast<int>(max_idx) : selected_idx;
 }
 
 inline bool contains_icase(std::string_view haystack, std::string_view needle) {

@@ -195,6 +195,8 @@ bool load_arh_index(const std::filesystem::path& romfs_dir, ArhIndex& out) {
                              full.find("_climbing.lvb") != std::string::npos ||
                              full.find("_elv.lvb") != std::string::npos);
         const bool is_gmk = (full == "/bdat/common_gmk.bdat");
+        const bool is_common_ms = (full == "/bdat/cn/common_ms.bdat" || full == "/bdat/tw/common_ms.bdat" ||
+                                   full == "/bdat/gb/common_ms.bdat" || full == "/bdat/us/common_ms.bdat");
         // mnu_face.wilay is the BC7 menu face atlas: the Expansion Pass and Switch 2 Edition blades have no
         // portrait in face.wilay, so the voice cards need it too.
         const bool is_face = (full == "/menu/image/face.wilay" || full == "/menu/image/dlc3_btl_face.wilay" ||
@@ -204,7 +206,7 @@ bool load_arh_index(const std::filesystem::path& romfs_dir, ArhIndex& out) {
                                 full == "/menu/image/mnu032_button_icon.wilay" ||
                                 full == "/menu/image/mnu032_button_push_main.wilay" ||
                                 full == "/menu/image/mnu314_special_base01.wilay");
-        if (!is_nav && !is_lvb && !is_gmk && !is_face && !is_prompt) continue;
+        if (!is_nav && !is_lvb && !is_gmk && !is_common_ms && !is_face && !is_prompt) continue;
 
         const uint8_t* ep = ents + static_cast<size_t>(entry_idx) * 24;
         ArhEntry ae;
