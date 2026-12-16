@@ -42,6 +42,25 @@ void test_resolve_override_bounds() {
     assert(resolve_override_rsc(true, 1001, false, nullptr, 0) == 0);
 }
 
+void test_blade_id_aliases() {
+    assert(canonical_blade_id(1074u) == 1003u);  // Pneuma event row
+    assert(canonical_blade_id(1075u) == 1001u);  // Pyra event row
+    assert(canonical_blade_id(1001u) == 1001u);
+    assert(canonical_blade_id(1003u) == 1003u);
+    assert(canonical_blade_id(1076u) == 1076u);
+
+    std::vector<TransmogSlot> slots(kBladeSlotCount, TransmogSlot{0, 0});
+    slots[1001u - kBladeIdMin] = TransmogSlot{33, 44};
+    slots[1003u - kBladeIdMin] = TransmogSlot{11, 22};
+    // A stale direct slot at the duplicate id must not shadow the canonical slot.
+    slots[1074u - kBladeIdMin] = TransmogSlot{55, 66};
+    slots[1075u - kBladeIdMin] = TransmogSlot{77, 88};
+    assert(resolve_override_rsc(true, 1074u, false, slots.data(), slots.size()) == 11);
+    assert(resolve_override_rsc(true, 1074u, true, slots.data(), slots.size()) == 22);
+    assert(resolve_override_rsc(true, 1075u, false, slots.data(), slots.size()) == 33);
+    assert(resolve_override_rsc(true, 1075u, true, slots.data(), slots.size()) == 44);
+}
+
 void test_compute_blade_default_rsc() {
     uint16_t r = 99, l = 99;
     // Prefer PrivateWpnR/L over DefWeapon R/L when present (matches Pyra / KOS-MOS / etc.)
@@ -132,8 +151,17 @@ void test_bilingual_display_and_helpers() {
     pneuma.def_r = 3;
     pneuma.def_wpn_zh = "第三之剑";
     pneuma.def_wpn_en = "Tertiary Sword";
-    assert(blade_display_name(pneuma, true) == "第三之剑 (#1003)");
-    assert(blade_display_name(pneuma, false) == "Tertiary Sword (#1003)");
+    assert(blade_display_name(pneuma, true) == "灵");
+    assert(blade_display_name(pneuma, false) == "Pneuma");
+
+    // Any other unique row with no localized name gets a neutral id label, not its default weapon's name.
+    BladeEntry unnamed;
+    unnamed.id = 1099;
+    unnamed.is_unique = 1;
+    unnamed.def_wpn_zh = "初始战斧";
+    unnamed.def_wpn_en = "Primitive Axe";
+    assert(blade_display_name(unnamed, true) == "异刃 #1099");
+    assert(blade_display_name(unnamed, false) == "Blade #1099");
 
     // Common Blade dynamic fallback
     BladeEntry common;
@@ -215,6 +243,7 @@ int main() {
     test_offhand_rvas();
     test_pack_unpack_roundtrip();
     test_resolve_override_bounds();
+    test_blade_id_aliases();
     test_compute_blade_default_rsc();
     test_sanitize_bdat_name_and_icase();
     test_japanese_kana_detection();

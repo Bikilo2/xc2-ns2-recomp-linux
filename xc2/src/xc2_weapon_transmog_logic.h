@@ -13,6 +13,20 @@ namespace xc2::weapon_transmog {
 
 inline constexpr uint32_t kBladeIdMin = 1001u;
 inline constexpr size_t kBladeSlotCount = 256u;
+inline constexpr uint32_t kPyraBladeId = 1001u;
+inline constexpr uint32_t kMythraBladeId = 1002u;
+inline constexpr uint32_t kPneumaBladeId = 1003u;
+
+// Event/story duplicate rows alias the canonical clickable Blade: CHR_Bl 1074 is the Flag=1 Pneuma row and 1075
+// the Flag=1 Pyra row (with sortCN/GB == 0, so the F1 catalog lists only 1003/1001). The party/model-build path
+// can still hand us the duplicate ID, so normalize before indexing the override slots.
+inline constexpr uint32_t canonical_blade_id(uint32_t blade_id) {
+    switch (blade_id) {
+        case 1074u: return kPneumaBladeId;
+        case 1075u: return kPyraBladeId;
+        default: return blade_id;
+    }
+}
 
 inline constexpr uint64_t kRvaBladeMainR = 0x578ba0ull;
 inline constexpr uint64_t kRvaDriverMainR = 0x578ca4ull;
@@ -73,6 +87,7 @@ inline constexpr TransmogSlot unpack_slot(uint32_t packed) {
 inline uint16_t resolve_override_rsc(bool enabled, uint32_t blade_id, bool is_left,
                                      const TransmogSlot* slots, size_t slot_count) {
     if (!enabled || !slots || blade_id < kBladeIdMin) return 0;
+    blade_id = canonical_blade_id(blade_id);
     const size_t idx = static_cast<size_t>(blade_id - kBladeIdMin);
     if (idx >= slot_count) return 0;
     return is_left ? slots[idx].l : slots[idx].r;
@@ -187,8 +202,11 @@ inline std::string blade_display_name(const BladeEntry& b, bool lang_zh) {
     if (!primary.empty()) return std::string(primary);
     const std::string_view fallback = lang_zh ? std::string_view(b.name_en) : std::string_view(b.name_zh);
     if (!fallback.empty()) return std::string(fallback);
+    // CHR_Bl Name=3 is the [ML:HomuriName ] macro; the game substitutes Pneuma's display name at runtime. Keep
+    // the project's existing naming (xc2_wardrobe_logic.h) instead of falling back to the default weapon name.
+    if (b.id == kPneumaBladeId) return lang_zh ? "灵" : "Pneuma";
     if (b.is_unique) {
-        return def_wpn_display_name(b, lang_zh) + " (#" + std::to_string(b.id) + ")";
+        return (lang_zh ? "异刃 #" : "Blade #") + std::to_string(b.id);
     }
     return std::string(lang_zh ? "普通异刃 #" : "Common Blade #") + std::to_string(b.id);
 }

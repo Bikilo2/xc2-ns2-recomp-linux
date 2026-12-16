@@ -77,6 +77,7 @@ UiState& ui() {
 }
 
 void request_blade_reload(uint16_t blade_id) {
+    blade_id = static_cast<uint16_t>(canonical_blade_id(blade_id));
     if (blade_id < kBladeIdMin) return;
     const size_t idx = static_cast<size_t>(blade_id - kBladeIdMin);
     if (idx >= kBladeSlotCount) return;
@@ -571,6 +572,13 @@ bool load_catalog_from_bdat(uint64_t main_base,
         if (entry.is_unique) {
             entry.name_zh = sanitize_bdat_name(raw_zh);
             entry.name_en = sanitize_bdat_name(raw_en);
+            if (entry.id == kPneumaBladeId && entry.name_zh.empty() && entry.name_en.empty()) {
+                // CHR_Bl Name=3 holds the [ML:HomuriName ] macro (the text engine substitutes Pneuma's name at
+                // runtime). Use the project's existing Pneuma naming so the list and search box do not show the
+                // default weapon's name as the Blade name.
+                entry.name_zh = "灵";
+                entry.name_en = "Pneuma";
+            }
             ++unique_count;
             if (pr != 0u || pl != 0u) {
                 priv_skins.push_back(PendingPrivSkin{
@@ -709,7 +717,7 @@ bool load_catalog_from_bdat(uint64_t main_base,
 
 void hook_weapon_rsc(::Ctx* c, uint64_t, void* user) {
     if (!c || !g_enabled.load(std::memory_order_relaxed)) return;
-    const uint32_t bid = static_cast<uint32_t>(c->x[20]);
+    const uint32_t bid = canonical_blade_id(static_cast<uint32_t>(c->x[20]));
     if (bid < kBladeIdMin) return;
     const size_t idx = static_cast<size_t>(bid - kBladeIdMin);
     if (idx >= kBladeSlotCount) return;
@@ -736,13 +744,6 @@ void apply_dirty(::Ctx* c) {
         *c = saved;
         return;  // Keep pending until battle ends
     }
-    if (mode.ira) {
-        g_reload_pending.store(false, std::memory_order_relaxed);
-        g_reload_force.store(false, std::memory_order_relaxed);
-        for (auto& w : g_dirty_blades) w.store(0, std::memory_order_relaxed);
-        *c = saved;
-        return;
-    }
 
     // Claim pending flags atomically only once we know we are free in the main-game field.
     g_reload_pending.store(false, std::memory_order_seq_cst);
@@ -751,6 +752,13 @@ void apply_dirty(::Ctx* c) {
     for (size_t i = 0; i < 4; ++i) {
         dirty[i] = g_dirty_blades[i].exchange(0, std::memory_order_acq_rel);
     }
+
+    auto is_dirty = [&](uint32_t id) {
+        id = canonical_blade_id(id);
+        if (id < kBladeIdMin) return false;
+        const size_t idx = static_cast<size_t>(id - kBladeIdMin);
+        return idx < kBladeSlotCount && (dirty[idx >> 6] & (1ull << (idx & 63u))) != 0ull;
+    };
 
     bool should_reload = force;
     if (!should_reload) {
@@ -765,15 +773,17 @@ void apply_dirty(::Ctx* c) {
                 uint16_t blade = 0;
                 read_guest(slot + 8ull + static_cast<uint64_t>(b) * 2ull, blade);
                 const uint16_t disp = resolve_party_display_blade_id(driver, blade, mythra_active);
-                for (uint16_t cand : {blade, disp}) {
-                    if (cand < kBladeIdMin) continue;
-                    const size_t idx = static_cast<size_t>(cand - kBladeIdMin);
-                    if (idx < kBladeSlotCount && (dirty[idx >> 6] & (1ull << (idx & 63u))) != 0ull) {
-                        should_reload = true;
-                        break;
-                    }
+                if (is_dirty(blade) || is_dirty(disp)) {
+                    should_reload = true;
+                    break;
                 }
-                if (should_reload) break;
+                // fillFromCurrentParty stores 1001 on Rex for all Aegis forms, so a Pneuma (1003/1074) slot
+                // change is not visible in the raw request; the Pneuma model load still needs the reload.
+                if (driver == 1u && blade == kPyraBladeId &&
+                    (is_dirty(kMythraBladeId) || is_dirty(kPneumaBladeId))) {
+                    should_reload = true;
+                    break;
+                }
             }
         }
     }
@@ -784,8 +794,8 @@ void apply_dirty(::Ctx* c) {
         nxrt::dispatch_call(c, mb + 0x31c420ull);  // keep the party's positions
         c->x[0] = req;
         nxrt::dispatch_call(c, mb + 0x63ddb0ull);  // enqueuePartyChange(req)
-        NXLOG_I("wpn_transmog", "party weapon reload queued (task=%u, force=%d)",
-                static_cast<unsigned>(c->x[0]), force ? 1 : 0);
+        NXLOG_I("wpn_transmog", "party weapon reload queued (task=%u, force=%d, torna=%d)",
+                static_cast<unsigned>(c->x[0]), force ? 1 : 0, mode.ira ? 1 : 0);
     }
     *c = saved;
 }
