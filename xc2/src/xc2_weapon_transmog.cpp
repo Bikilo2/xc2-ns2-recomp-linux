@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -22,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -90,6 +92,14 @@ void request_reload_all() {
     g_reload_pending.store(true, std::memory_order_seq_cst);
 }
 
+bool debug_hook_log() {
+    static const bool on = [] {
+        const char* v = std::getenv("NXRT_XC2_WPN_TRANSMOG_DEBUG");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 uint16_t rd_u16(const uint8_t* p) {
     uint16_t v = 0;
     std::memcpy(&v, p, sizeof(v));
@@ -136,6 +146,7 @@ struct HostMsTable {
 
 struct HostMsBundle {
     HostMsTable chr_bl;
+    HostMsTable chr_dr;
     HostMsTable itm_wpn;
     HostMsTable itm_wt;
     bool valid = false;
@@ -247,9 +258,10 @@ HostMsBundle load_host_ms_bundle(const char* primary_path, const char* fallback_
 
         auto slice_tbl = [&]() { return std::vector<uint8_t>(raw.begin() + off, raw.begin() + end); };
         if (!out.chr_bl.valid && parse_host_ms_table(slice_tbl(), "chr_bl_ms", out.chr_bl)) continue;
+        if (!out.chr_dr.valid && parse_host_ms_table(slice_tbl(), "chr_dr_ms", out.chr_dr)) continue;
         if (!out.itm_wpn.valid && parse_host_ms_table(slice_tbl(), "itm_pcwpn_ms", out.itm_wpn)) continue;
         if (!out.itm_wt.valid && parse_host_ms_table(slice_tbl(), "itm_pcwpntype_ms", out.itm_wt)) continue;
-        if (out.chr_bl.valid && out.itm_wpn.valid && out.itm_wt.valid) break;
+        if (out.chr_bl.valid && out.chr_dr.valid && out.itm_wpn.valid && out.itm_wt.valid) break;
     }
     out.valid = out.chr_bl.valid && out.itm_wpn.valid && out.itm_wt.valid;
     return out;
@@ -432,10 +444,12 @@ bool load_catalog_from_bdat(uint64_t main_base,
 
     const BdatView itm_chip = open_bdat_view(find_bdat_table(main_base, "ITM_PcWpnChip"));
     const BdatView guest_bl_ms = open_bdat_view(find_bdat_table(main_base, "chr_bl_ms"));
+    const BdatView guest_dr_ms = open_bdat_view(find_bdat_table(main_base, "chr_dr_ms"));
     const BdatView guest_wpn_ms = open_bdat_view(find_bdat_table(main_base, "itm_pcwpn_ms"));
     const BdatView guest_wt_ms = open_bdat_view(find_bdat_table(main_base, "itm_pcwpntype_ms"));
 
     const BdatCol ms_bl_col = find_bdat_col(guest_bl_ms, "name");
+    const BdatCol ms_dr_col = find_bdat_col(guest_dr_ms, "name");
     const BdatCol ms_wpn_col = find_bdat_col(guest_wpn_ms, "name");
     const BdatCol ms_wt_col = find_bdat_col(guest_wt_ms, "name");
 
@@ -468,6 +482,34 @@ bool load_catalog_from_bdat(uint64_t main_base,
             sanitize_bdat_name(lookup_ms_raw(host_en.itm_wpn, guest_wpn_ms, ms_wpn_col, mid)),
         };
     };
+
+    // Torna (Ira) has no CHR_Bl of its own for the nine playable heroes: CHR_Dr rows 17..25 (IraParam != 0) point
+    // at their weapon rows through DefBlade1 (1124..1132). Those rows carry the placeholder name Utsuro in base
+    // data, so classify them from CHR_Dr and display the driver's localized name (Jin, Lora, Haze, ...).
+    std::unordered_map<uint32_t, std::pair<std::string, std::string>> torna_blade_names;
+    std::unordered_set<uint32_t> torna_blade_ids;
+    const BdatView chr_dr = open_bdat_view(find_bdat_table(main_base, "CHR_Dr"));
+    if (chr_dr.valid) {
+        const BdatCol dr_nm = find_bdat_col(chr_dr, "Name");
+        const BdatCol dr_db1 = find_bdat_col(chr_dr, "DefBlade1");
+        const BdatCol dr_ira = find_bdat_col(chr_dr, "IraParam");
+        if (dr_nm.valid && dr_db1.valid && dr_ira.valid) {
+            for (uint32_t i = 0; i < chr_dr.row_cnt; ++i) {
+                const uint32_t did = static_cast<uint32_t>(chr_dr.id_top) + i;
+                if (read_bdat_uint(chr_dr, dr_ira, did) == 0u) continue;
+                const uint32_t bid = read_bdat_uint(chr_dr, dr_db1, did);
+                if (bid < kBladeIdMin || (bid - kBladeIdMin) >= kBladeSlotCount) continue;
+                const uint32_t name_id = read_bdat_uint(chr_dr, dr_nm, did);
+                std::string zh = sanitize_bdat_name(
+                    lookup_ms_raw(host_zh.chr_dr, guest_dr_ms, ms_dr_col, name_id));
+                std::string en = sanitize_bdat_name(
+                    lookup_ms_raw(host_en.chr_dr, guest_dr_ms, ms_dr_col, name_id));
+                if (zh.empty() && en.empty()) continue;
+                torna_blade_names[bid] = {std::move(zh), std::move(en)};
+                torna_blade_ids.insert(bid);
+            }
+        }
+    }
 
     // 1. Collect all ITM_PcWpn IDs created by Core Chips (excludes unused/enemy/unlocalized rows).
     std::unordered_set<uint32_t> usable_wpn_ids;
@@ -519,6 +561,7 @@ bool load_catalog_from_bdat(uint64_t main_base,
 
     size_t unique_count = 0;
     size_t common_count = 0;
+    size_t torna_count = 0;
     const bool has_sort_cols = bl_sort_cn.valid || bl_sort_gb.valid;
 
     for (uint32_t i = 0; i < chr_bl.row_cnt; ++i) {
@@ -537,15 +580,24 @@ bool load_catalog_from_bdat(uint64_t main_base,
                (bl_sort_gb.valid && read_bdat_uint(chr_bl, bl_sort_gb, bid) != 0u))
             : (nm_id != 0u);
 
-        const std::string raw_zh = lookup_ms_raw(host_zh.chr_bl, guest_bl_ms, ms_bl_col, nm_id);
-        const std::string raw_en = lookup_ms_raw(host_en.chr_bl, guest_bl_ms, ms_bl_col, nm_id);
-        const bool has_ml = (raw_zh.find("[ML:") != std::string::npos) ||
-                            (raw_en.find("[ML:") != std::string::npos);
-
-        const BladeClass cls = classify_blade_row(
-            has_sort, nm_id, has_ml, flag,
-            contains_japanese_kana(raw_zh), contains_japanese_kana(raw_en),
-            pr != 0u || pl != 0u);
+        const auto torna_it = torna_blade_names.find(bid);
+        const bool is_torna = (torna_it != torna_blade_names.end());
+        std::string raw_zh;
+        std::string raw_en;
+        BladeClass cls = BladeClass::Unique;
+        if (is_torna) {
+            raw_zh = torna_it->second.first;
+            raw_en = torna_it->second.second;
+        } else {
+            raw_zh = lookup_ms_raw(host_zh.chr_bl, guest_bl_ms, ms_bl_col, nm_id);
+            raw_en = lookup_ms_raw(host_en.chr_bl, guest_bl_ms, ms_bl_col, nm_id);
+            const bool has_ml = (raw_zh.find("[ML:") != std::string::npos) ||
+                                (raw_en.find("[ML:") != std::string::npos);
+            cls = classify_blade_row(
+                has_sort, nm_id, has_ml, flag,
+                contains_japanese_kana(raw_zh), contains_japanese_kana(raw_en),
+                pr != 0u || pl != 0u);
+        }
         if (cls == BladeClass::Skip) continue;
 
         if (dw_id != 0u) usable_wpn_ids.insert(dw_id);
@@ -580,6 +632,7 @@ bool load_catalog_from_bdat(uint64_t main_base,
                 entry.name_en = "Pneuma";
             }
             ++unique_count;
+            if (is_torna) ++torna_count;
             if (pr != 0u || pl != 0u) {
                 priv_skins.push_back(PendingPrivSkin{
                     static_cast<uint8_t>(wt),
@@ -600,6 +653,21 @@ bool load_catalog_from_bdat(uint64_t main_base,
     }
 
     // Disambiguate rare duplicate unique Blade rows (e.g. Dagas 1022/1050, Sever 1042/1049, Corvin 1108/1112).
+    if (!torna_blade_ids.empty()) {
+        std::unordered_set<std::string> other_zh;
+        std::unordered_set<std::string> other_en;
+        for (const BladeEntry& b : out_blades) {
+            if (torna_blade_ids.count(b.id)) continue;
+            if (!b.name_zh.empty()) other_zh.insert(b.name_zh);
+            if (!b.name_en.empty()) other_en.insert(b.name_en);
+        }
+        for (BladeEntry& b : out_blades) {
+            if (!torna_blade_ids.count(b.id)) continue;
+            // Mythra/Brighid/Aegaeon also have base-game rows: mark the Torna copy instead of suffixing both.
+            if (other_zh.count(b.name_zh)) b.name_zh += "（伊拉）";
+            if (other_en.count(b.name_en)) b.name_en += " (Torna)";
+        }
+    }
     std::map<std::string, int> blade_zh_counts;
     std::map<std::string, int> blade_en_counts;
     for (const BladeEntry& b : out_blades) {
@@ -709,8 +777,8 @@ bool load_catalog_from_bdat(uint64_t main_base,
     });
 
     NXLOG_I("wpn_transmog",
-            "loaded %zu blade(s) (%zu unique, %zu common) and %zu weapon skin(s) (arh_zh=%d, arh_en=%d)",
-            out_blades.size(), unique_count, common_count, out_skins.size(),
+            "loaded %zu blade(s) (%zu unique, %zu common, %zu torna) and %zu weapon skin(s) (arh_zh=%d, arh_en=%d)",
+            out_blades.size(), unique_count, common_count, torna_count, out_skins.size(),
             host_zh.valid ? 1 : 0, host_en.valid ? 1 : 0);
     return !out_blades.empty() && !out_skins.empty();
 }
@@ -724,7 +792,13 @@ void hook_weapon_rsc(::Ctx* c, uint64_t, void* user) {
     const TransmogSlot slot = unpack_slot(g_atomic_slots[idx].load(std::memory_order_relaxed));
     const bool is_left = (user != nullptr);
     const uint16_t ov = is_left ? slot.l : slot.r;
-    if (ov != 0) c->x[1] = static_cast<uint64_t>(ov);
+    if (ov != 0) {
+        c->x[1] = static_cast<uint64_t>(ov);
+        if (debug_hook_log()) {
+            NXLOG_I("wpn_transmog", "hook applied: blade=%u %s -> rsc %u",
+                    static_cast<unsigned>(bid), is_left ? "L" : "R", static_cast<unsigned>(ov));
+        }
+    }
 }
 
 // Safely queues a field party model reload so weapon changes appear immediately without depending on party_switch.
@@ -760,7 +834,10 @@ void apply_dirty(::Ctx* c) {
         return idx < kBladeSlotCount && (dirty[idx >> 6] & (1ull << (idx & 63u))) != 0ull;
     };
 
-    bool should_reload = force;
+    // Torna (Ira) queues the same party reload: the CHR_Dr-driven Torna party fills the same request and its
+    // DefBlade1 rows (1124..1132) are in the catalog. Don't clear the request there; match the dirty set on the
+    // party if possible, and otherwise reload the Torna party on any pending change.
+    bool should_reload = force || mode.ira;
     if (!should_reload) {
         game::fill_party_request(c, req);
         for (int s = 0; s < 3 && !should_reload; ++s) {
@@ -789,7 +866,21 @@ void apply_dirty(::Ctx* c) {
     }
 
     if (should_reload) {
-        if (force) game::fill_party_request(c, req);
+        if (force || mode.ira) game::fill_party_request(c, req);
+        if (debug_hook_log() && mode.ira) {
+            for (int s = 0; s < 3; ++s) {
+                const uint64_t slot = req + static_cast<uint64_t>(s) * 20ull;
+                uint32_t drv = 0;
+                uint16_t b0 = 0, b1 = 0, b2 = 0;
+                read_guest(slot, drv);
+                read_guest(slot + 8ull, b0);
+                read_guest(slot + 10ull, b1);
+                read_guest(slot + 12ull, b2);
+                NXLOG_I("wpn_transmog", "torna request slot %d: driver=%u blades=%u,%u,%u",
+                        s, static_cast<unsigned>(drv), static_cast<unsigned>(b0),
+                        static_cast<unsigned>(b1), static_cast<unsigned>(b2));
+            }
+        }
         c->x[0] = req + 0x120ull;
         nxrt::dispatch_call(c, mb + 0x31c420ull);  // keep the party's positions
         c->x[0] = req;
