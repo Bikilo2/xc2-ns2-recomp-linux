@@ -17,13 +17,19 @@ inline constexpr uint32_t kPyraBladeId = 1001u;
 inline constexpr uint32_t kMythraBladeId = 1002u;
 inline constexpr uint32_t kPneumaBladeId = 1003u;
 
-// Event/story duplicate rows alias the canonical clickable Blade: CHR_Bl 1074 is the Flag=1 Pneuma row and 1075
-// the Flag=1 Pyra row (with sortCN/GB == 0, so the F1 catalog lists only 1003/1001). The party/model-build path
-// can still hand us the duplicate ID, so normalize before indexing the override slots.
+// Duplicate CHR_Bl rows alias the canonical playable Blade so the F1 catalog lists each Blade once and
+// hook/party lookups always hit the same override slot:
+// - 1074 -> 1003 (Flag=1 Pneuma event row), 1075 -> 1001 (Flag=1 Pyra event row)
+// - 1050 -> 1022 (Dagas post-quest strong row "クビラ2・強"; identical weapon to pre-quest 1022 "クビラ1・弱")
+// - 1042 -> 1049 (Sever enemy/story row "ザンテツ" -> playable NG+ ally row "ザンテツ（仲間）", WeaponType=26)
+// - 1112 -> 1108 (Corvin Flag=1 unused placeholder row bl400202 -> playable DLC Corvin 1108 bl400201)
 inline constexpr uint32_t canonical_blade_id(uint32_t blade_id) {
     switch (blade_id) {
         case 1074u: return kPneumaBladeId;
         case 1075u: return kPyraBladeId;
+        case 1050u: return 1022u;
+        case 1042u: return 1049u;
+        case 1112u: return 1108u;
         default: return blade_id;
     }
 }
@@ -224,6 +230,7 @@ inline std::string skin_display_label(const SkinEntry& sk, bool lang_zh, bool cr
 
 inline constexpr uint16_t resolve_party_display_blade_id(uint32_t driver_id, uint16_t blade_id,
                                                          bool mythra_active_on_rex) {
+    blade_id = static_cast<uint16_t>(canonical_blade_id(blade_id));
     if (driver_id == 1u && blade_id == 1001u && mythra_active_on_rex) return 1002u;
     return blade_id;
 }
@@ -297,6 +304,7 @@ inline size_t parse_slots(std::string_view text, TransmogSlot* slots, size_t slo
         }
         if (id < kBladeIdMin || r > 0xFFFFu || l > 0xFFFFu) continue;
         if (r == 0 && l == 0) continue;
+        id = canonical_blade_id(id);
         const size_t idx = static_cast<size_t>(id - kBladeIdMin);
         if (idx >= slot_count) continue;
         if (slots[idx].r == 0 && slots[idx].l == 0) ++count;

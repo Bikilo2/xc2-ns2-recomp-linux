@@ -45,20 +45,35 @@ void test_resolve_override_bounds() {
 void test_blade_id_aliases() {
     assert(canonical_blade_id(1074u) == 1003u);  // Pneuma event row
     assert(canonical_blade_id(1075u) == 1001u);  // Pyra event row
+    assert(canonical_blade_id(1050u) == 1022u);  // Dagas post-quest strong row
+    assert(canonical_blade_id(1042u) == 1049u);  // Sever enemy row -> playable NG+ ally row
+    assert(canonical_blade_id(1112u) == 1108u);  // Corvin Flag=1 placeholder row
     assert(canonical_blade_id(1001u) == 1001u);
     assert(canonical_blade_id(1003u) == 1003u);
+    assert(canonical_blade_id(1022u) == 1022u);
+    assert(canonical_blade_id(1049u) == 1049u);
+    assert(canonical_blade_id(1108u) == 1108u);
     assert(canonical_blade_id(1076u) == 1076u);
 
     std::vector<TransmogSlot> slots(kBladeSlotCount, TransmogSlot{0, 0});
     slots[1001u - kBladeIdMin] = TransmogSlot{33, 44};
     slots[1003u - kBladeIdMin] = TransmogSlot{11, 22};
+    slots[1022u - kBladeIdMin] = TransmogSlot{219, 0};
+    slots[1049u - kBladeIdMin] = TransmogSlot{367, 0};
+    slots[1108u - kBladeIdMin] = TransmogSlot{384, 0};
     // A stale direct slot at the duplicate id must not shadow the canonical slot.
     slots[1074u - kBladeIdMin] = TransmogSlot{55, 66};
     slots[1075u - kBladeIdMin] = TransmogSlot{77, 88};
+    slots[1050u - kBladeIdMin] = TransmogSlot{99, 100};
+    slots[1042u - kBladeIdMin] = TransmogSlot{101, 102};
+    slots[1112u - kBladeIdMin] = TransmogSlot{103, 104};
     assert(resolve_override_rsc(true, 1074u, false, slots.data(), slots.size()) == 11);
     assert(resolve_override_rsc(true, 1074u, true, slots.data(), slots.size()) == 22);
     assert(resolve_override_rsc(true, 1075u, false, slots.data(), slots.size()) == 33);
     assert(resolve_override_rsc(true, 1075u, true, slots.data(), slots.size()) == 44);
+    assert(resolve_override_rsc(true, 1050u, false, slots.data(), slots.size()) == 219);
+    assert(resolve_override_rsc(true, 1042u, false, slots.data(), slots.size()) == 367);
+    assert(resolve_override_rsc(true, 1112u, false, slots.data(), slots.size()) == 384);
 }
 
 void test_compute_blade_default_rsc() {
@@ -186,10 +201,12 @@ void test_bilingual_display_and_helpers() {
     assert(skin_display_label(sk, true, true) == "[莫纳德] 莫纳德");
     assert(skin_display_label(sk, false, true) == "[Monado] Monado");
 
-    // Party Mythra active resolution & selection clamp
+    // Party Mythra active resolution, alias canonicalization, and selection clamp
     assert(resolve_party_display_blade_id(1, 1001, true) == 1002);
     assert(resolve_party_display_blade_id(1, 1001, false) == 1001);
+    assert(resolve_party_display_blade_id(1, 1075, true) == 1002);
     assert(resolve_party_display_blade_id(2, 1001, true) == 1001);
+    assert(resolve_party_display_blade_id(2, 1050, false) == 1022);
     assert(resolve_party_display_blade_id(1, 1011, true) == 1011);
 
     assert(clamp_blade_selection(-1, 0) == -1);
@@ -210,6 +227,11 @@ void test_parse_and_format_slots_roundtrip() {
 
     const std::string encoded = format_slots(slots.data(), slots.size());
     assert(encoded == "1001:3,0;1007:65535,100;1107:383,382");
+
+    // Alias IDs saved in ini migrate onto their canonical Blade slot.
+    const size_t migrated = parse_slots("1050:12,0; 1042:34,0; 1112:56,0", slots.data(), slots.size());
+    assert(migrated == 3);
+    assert(format_slots(slots.data(), slots.size()) == "1022:12,0;1049:34,0;1108:56,0");
 }
 
 void test_apply_lock_unique_defaults() {

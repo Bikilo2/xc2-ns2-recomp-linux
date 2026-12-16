@@ -558,6 +558,7 @@ bool load_catalog_from_bdat(uint64_t main_base,
     for (uint32_t i = 0; i < chr_bl.row_cnt; ++i) {
         const uint32_t bid = static_cast<uint32_t>(chr_bl.id_top) + i;
         if (bid < kBladeIdMin || (bid - kBladeIdMin) >= kBladeSlotCount) continue;
+        if (canonical_blade_id(bid) != bid) continue;
         const uint32_t wt = read_bdat_uint(chr_bl, bl_wt, bid);
         if (wt == 0 || wt > 255u) continue;
 
@@ -643,7 +644,7 @@ bool load_catalog_from_bdat(uint64_t main_base,
         out_blades.push_back(std::move(entry));
     }
 
-    // Disambiguate rare duplicate unique Blade rows (e.g. Dagas 1022/1050, Sever 1042/1049, Corvin 1108/1112).
+    // Mark Torna Blade names that collide with base-game rows, and keep fallback (#id) disambiguation for mods.
     if (!torna_blade_ids.empty()) {
         std::unordered_set<std::string> other_zh;
         std::unordered_set<std::string> other_en;
