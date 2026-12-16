@@ -6,16 +6,28 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import numpy as np
-from PIL import Image
+# NumPy and Pillow are bundled in the release (tools/build/python-lock.json) and installed by CI, but a bare
+# dev/runner Python may not have them. Keep the rest of the tool test suite discoverable by skipping this module
+# when they are absent instead of failing test discovery.
+try:
+    import numpy as np
+    from PIL import Image
+except ImportError as _exc:  # pragma: no cover - depends on the interpreter
+    np = None
+    Image = None
+    _MISSING_DEPS = str(_exc)
+else:
+    _MISSING_DEPS = ""
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "pbr"))
 
-import dds_codec  # noqa: E402
-import pack_spec  # noqa: E402
+if not _MISSING_DEPS:
+    import dds_codec  # noqa: E402
+    import pack_spec  # noqa: E402
 
 
+@unittest.skipIf(_MISSING_DEPS, f"PBR test dependencies missing: {_MISSING_DEPS}")
 class PbrPackSpecTests(unittest.TestCase):
     def _make_clean_pack(self, root: Path) -> Path:
         pack = root / "01_clean_pack"

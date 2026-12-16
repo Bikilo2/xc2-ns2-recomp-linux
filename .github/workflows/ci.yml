@@ -28,6 +28,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+      # The PBR Spec tool tests need the same NumPy + Pillow versions the package bundles (tools/build/python-lock.json).
+      # Use the bundled Python's minor version so the pinned wheels resolve on the runner; the test skips cleanly if an
+      # older runner image lacks them anyway.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install PBR tool test dependencies
+        run: python -m pip install --disable-pip-version-check numpy==2.5.5 pillow==13.0.0
       - name: No game data, keys or builds in the tree
         run: |
           set -eu
@@ -48,9 +56,9 @@ jobs:
       - name: The settings reference matches its table
         run: |
           set -eu
-          python3 tools/ci/config_table.py --check
-          python3 tools/ci/check_play_settings.py
-          python3 tools/ci/check_install_template.py
+          python tools/ci/config_table.py --check
+          python tools/ci/check_play_settings.py
+          python tools/ci/check_install_template.py
 
       - name: No personal paths
         run: |
@@ -87,7 +95,7 @@ jobs:
       - name: Markdown links resolve
         run: |
           set -eu
-          python3 tools/ci/check_links.py
+          python tools/ci/check_links.py
 
       - name: No private path is tracked
         run: |
@@ -99,12 +107,12 @@ jobs:
           if [ -n "$bad" ]; then
             echo "these paths must never be published:"; echo "$bad"; exit 1
           fi
-          python3 tools/ci/check_invariants.py --hook
+          python tools/ci/check_invariants.py --hook
 
       - name: Run Python tool unit tests
         run: |
           set -eu
-          python3 -m unittest discover -s tools/tests -p "test_*.py" -v
+          python -m unittest discover -s tools/tests -p "test_*.py" -v
 
       - name: No loose ExeFS under xc2/game
         run: |
@@ -237,4 +245,3 @@ jobs:
         run: |
           cmake --build build/ci-xc2-rt --target xc2_rt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-

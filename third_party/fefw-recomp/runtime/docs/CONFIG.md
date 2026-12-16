@@ -440,6 +440,17 @@ Rules:
 | `xc2` | `lod_affect_shadow` | `false` | `NXRT_XC2_LOD_AFFECT_SHADOW` | `xc2/src/xc2_gfx_enhance.cpp` | Also apply `lod_dist_mult` to the `ScnObjMap` shadow-cascade pass (heavy GPU/CPU cost in towns). |
 | `xc2` | `npc_dist_mult` | `1.0` | `NXRT_XC2_NPC_DIST_MULT` | `xc2/src/xc2_gfx_enhance.cpp` | NPC, crowd, and `GfObjPop*` spawn/despawn distance multiplier when `[pbr] world` (or legacy `[xc2] draw_distance`) is enabled (`1.0..4.0`). Defaults to `1.0` (stock) because scaling field-entity spawn/despawn radii can exhaust XC2's fixed actor pool and prevent quest NPCs, Unique Monsters, or quest enemy waves from spawning (#223, #225, #227). |
 | `xc2` | `npc_pool_guard` | `true` | `NXRT_XC2_NPC_POOL_GUARD` | `xc2/src/xc2_gfx_enhance.cpp` | When `[xc2] npc_dist_mult > 1.0`, keep field entities/enemies/Unique Monsters (`GfObjPop*`) at stock `1.0x` and cap background crowd NPCs at `1.25x` while allowing named NPCs up to `npc_dist_mult`, preventing actor-pool exhaustion (#223, #225, #227). |
+| `xc2` | `weapon_transmog` | `false` | `NXRT_XC2_WEAPON_TRANSMOG` | `xc2/src/xc2_weapon_transmog.cpp` | Enable live per-Blade weapon skin overrides (reads decrypted guest BDAT tables for Blade names and weapon models; purely visual, never edits Core Chips or saves). Default off; F1 > Gameplay toggles live and reveals the dual-pane Blade/weapon selector. |
+| `xc2` | `weapon_transmog_slots` | empty | `NXRT_XC2_WEAPON_TRANSMOG_SLOTS` | `xc2/src/xc2_weapon_transmog.cpp` | Saved per-Blade weapon transmog overrides (`<blade_id>:<rsc_r>,<rsc_l>;...`) written by the F1 > Gameplay Weapon Transmog selector while `[xc2] weapon_transmog` is enabled. |
+<<<<<<< HEAD
+=======
+| `xc2` | `shadow_enhance` | `false` | `NXRT_XC2_SHADOW_ENHANCE` | `xc2/src/xc2_gfx_enhance.cpp` | Master toggle for cascaded environment shadow (up to 4K when enabled at boot), dedicated character shadow (up to 4K live), and full-res screen-space shadow enhancements (3.0.1). Default off. |
+| `xc2` | `shadow_res_mode` | `2` | `NXRT_XC2_SHADOW_RES_MODE` | `xc2/src/xc2_gfx_enhance.cpp` | Environment CSM resolution preset when `[xc2] shadow_enhance` was enabled at boot: `0` vanilla, `1` 2048/2048/2048, `2` 4096/2048/2048, `3` 4096/4096/4096. |
+| `xc2` | `char_shadow_mode` | `2` | `NXRT_XC2_CHAR_SHADOW_MODE` | `xc2/src/xc2_gfx_enhance.cpp` | Dedicated character shadow map (`CharShadowMgr`) resolution preset (`0` vanilla, `1` all-2048, `2` player 4096 / others 2048, `3` all-4096); rebuilds live without restart. |
+| `xc2` | `shadow_full_res` | `true` | `NXRT_XC2_SHADOW_FULL_RES` | `xc2/src/xc2_gfx_enhance.cpp` | Clear the half-resolution screen-space shadow flag (`[env+0x60c] = 0`) when `[xc2] shadow_enhance` is active. |
+| `xc2` | `weapon_transmog` | `false` | `NXRT_XC2_WEAPON_TRANSMOG` | `xc2/src/xc2_weapon_transmog.cpp` | Enable live per-Blade weapon skin overrides (reads decrypted guest BDAT tables for Blade names and weapon models; purely visual, never edits Core Chips or saves). Default off; F1 > Gameplay toggles live and reveals the dual-pane Blade/weapon selector. |
+| `xc2` | `weapon_transmog_slots` | empty | `NXRT_XC2_WEAPON_TRANSMOG_SLOTS` | `xc2/src/xc2_weapon_transmog.cpp` | Saved per-Blade weapon transmog overrides (`<blade_id>:<rsc_r>,<rsc_l>;...`) written by the F1 > Gameplay Weapon Transmog selector while `[xc2] weapon_transmog` is enabled. |
+>>>>>>> 95b9dcf (feat(xc2): add runtime-BDAT dual-pane weapon transmog in F1 Gameplay)
 
 ### Audio notes
 
