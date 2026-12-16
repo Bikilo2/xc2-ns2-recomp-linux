@@ -85,8 +85,8 @@ Most modern 3D tools (Substance 3D Painter, Blender Principled BSDF, Quixel, amb
   - **Early-Z `_ALP` Mask**: `BC4 (Linear)` + **Generate Mip Maps**
 - If converting a DirectX normal map in Photoshop: select the **Green** channel in the Channels panel and press `Ctrl+I` (Invert).
 
-### CC0 Material Bundles (ambientCG / Poly Haven)
-- Download the **2K-PNG.zip** bundle directly from ambientCG or Poly Haven.
+### CC0 Material Bundles (3Dassets.one / ambientCG / Poly Haven / CGBookcase / TextureCan / ShareTextures)
+- Download a **2K-PNG.zip** (or standard PBR `.zip`) bundle directly from any CC0 source — **3Dassets.one** searches across all major CC0 texture sites at once.
 - Drag and drop the `.zip` into the **PBR Live Workbench** right-hand dropzone: it automatically unpacks, flips `NormalDX → NormalGL`, converts `Roughness → Glossiness`, optionally matches vanilla Albedo tone, encodes pre-mipped DDS into `90_workbench_draft/`, and triggers live in-game Hot Reload.
 
 ---
@@ -152,6 +152,7 @@ Before uploading your texture pack as a `.zip` or `.7z`:
 ---
 ---
 
+<a id="中文"></a>
 # XC2 PBR 材质包专业创作指南
 
 > **适用对象：** 材质美术师、Substance 3D Painter / Blender / Photoshop 创作者、CC0 材质打包作者，以及从其他 PC Mod 生态（包括《上古卷轴5 / Skyrim》、ENB、Community Shaders）迁移而来的 Mod 作者。
@@ -239,8 +240,8 @@ Before uploading your texture pack as a `.zip` or `.7z`:
   - **Early-Z `_ALP` 蒙版**：`BC4 (Linear)` + 勾选 **Generate Mip Maps**
 - 在 PS 中将 DirectX 法线转为 OpenGL：在「通道」面板单选 **绿 (Green)** 通道，按 `Ctrl+I` 反相即可。
 
-### CC0 素材站（ambientCG / Poly Haven）
-- 直接下载 **2K-PNG.zip** 压缩包，拖入 **PBR 实时工作台**右侧拖拽区即可：工作台会自动拆包、翻转 `NormalDX → NormalGL`、反转 `Roughness → Glossiness`、自动对齐原图色调、生成带 Mipmap 的 DDS 写入 `90_workbench_draft/`，并通知游戏热重载。
+### CC0 素材站（3Dassets.one / ambientCG / Poly Haven / CGBookcase / TextureCan / ShareTextures）
+- 推荐通过 **3Dassets.one** 一站式聚合搜索，或直接前往 ambientCG、Poly Haven、CGBookcase、TextureCan、ShareTextures 下载 **2K-PNG.zip** 压缩包，拖入 **PBR 实时工作台**右侧拖拽区即可：工作台会自动拆包、翻转 `NormalDX → NormalGL`、反转 `Roughness → Glossiness`、自动对齐原图色调、生成带 Mipmap 的 DDS 写入 `90_workbench_draft/`，并通知游戏热重载。
 
 ---
 

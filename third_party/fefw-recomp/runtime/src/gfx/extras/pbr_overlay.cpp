@@ -306,27 +306,9 @@ void workbench_open_or_launch(const WorkbenchLauncherInfo& info, WorkbenchRuntim
     st.url = live_url;
     st.launch_failed = false;
     if (online) {
-        // Already running: open/focus in Edge/Chrome --app window if available, else default browser.
+        // Already running: respect the user's system default browser (avoid forcing Edge when Chrome/Firefox is default).
         std::wstring wurl(live_url.begin(), live_url.end());
-        auto try_app_browser = [&](const std::filesystem::path& exe) -> bool {
-            std::error_code ec;
-            if (!std::filesystem::is_regular_file(exe, ec)) return false;
-            std::wstring args = L"--app=" + wurl + L" --window-size=1040,860";
-            HINSTANCE res = ShellExecuteW(nullptr, L"open", exe.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
-            return reinterpret_cast<intptr_t>(res) > 32;
-        };
-        const wchar_t* pf86 = _wgetenv(L"ProgramFiles(x86)");
-        const wchar_t* pf = _wgetenv(L"ProgramFiles");
-        const wchar_t* local = _wgetenv(L"LOCALAPPDATA");
-        bool opened = false;
-        if (pf86) opened = try_app_browser(std::filesystem::path(pf86) / L"Microsoft" / L"Edge" / L"Application" / L"msedge.exe");
-        if (!opened && pf) opened = try_app_browser(std::filesystem::path(pf) / L"Microsoft" / L"Edge" / L"Application" / L"msedge.exe");
-        if (!opened && pf) opened = try_app_browser(std::filesystem::path(pf) / L"Google" / L"Chrome" / L"Application" / L"chrome.exe");
-        if (!opened && pf86) opened = try_app_browser(std::filesystem::path(pf86) / L"Google" / L"Chrome" / L"Application" / L"chrome.exe");
-        if (!opened && local) opened = try_app_browser(std::filesystem::path(local) / L"Google" / L"Chrome" / L"Application" / L"chrome.exe");
-        if (!opened) {
-            ShellExecuteW(nullptr, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        }
+        ShellExecuteW(nullptr, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
     const auto now = std::chrono::steady_clock::now();
@@ -1603,7 +1585,7 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
         ImGui::Separator();
         if (ue_slider("g2wd_cs_rel", tr("云海层次立体感", "Cloud Sea Volume Relief"), &g2wd.cloud_sea_relief, 0.0f, 1.5f, 0.55f, "%.2f")) g2wd_chg = true;
         if (ue_slider("g2wd_cs_trn", tr("云海阳光透射 / 银边", "Cloud Sea Sun Transmittance"), &g2wd.cloud_sea_transmittance, 0.0f, 1.5f, 0.65f, "%.2f")) g2wd_chg = true;
-        if (ue_slider("g2wd_cs_shf", tr("云海海岸软雾漫溢融合", "Cloud Sea Coastal Soft-Fog Spill"), &g2wd.cloud_sea_shore_fog, 0.0f, 1.5f, 0.65f, "%.2f")) g2wd_chg = true;
+        if (ue_slider("g2wd_cs_shf", tr("云海海岸软雾漫溢融合", "Cloud Sea Coastal Soft-Fog Spill"), &g2wd.cloud_sea_shore_fog, 0.0f, 1.5f, 0.0f, "%.2f")) g2wd_chg = true;
         ImGui::Separator();
         if (ue_slider("g2wd_rk_tri", tr("岩石/悬崖三平面微法线", "Rock / Cliff Triplanar Micro-Normal"), &g2wd.rock_triplanar_strength, 0.0f, 1.5f, 0.65f, "%.2f")) g2wd_chg = true;
         if (ue_slider("g2wd_rk_slp", tr("岩崖顶面/陡坡苔藓与湿润", "Cliff Ledge / Slope Weathering"), &g2wd.rock_slope_detail, 0.0f, 1.5f, 0.50f, "%.2f")) g2wd_chg = true;

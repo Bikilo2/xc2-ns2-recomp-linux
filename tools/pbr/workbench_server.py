@@ -53,16 +53,43 @@ import mibl_thumb  # noqa: E402
 import pack_spec  # noqa: E402
 import workbench_html  # noqa: E402
 
-SCAN_DIR = APP_ROOT / "work" / "scene_scan"
-EXPORT_DIR = APP_ROOT / "work" / "tex_export"
-REF_KIT_DIR = APP_ROOT / "work" / "ref_kits"
-OVERRIDE_DIR = (APP_ROOT / "tex_override") if IS_INSTALLED_LAYOUT else (APP_ROOT / "work" / "tex_override")
+# Installed layout: save_dir is <install_root>/save, so C++ tex_work_subdir() resolves to
+# <install_root>/{scene_scan,tex_export,tex_override} (not <install_root>/work/...).
+WORK_BASE = APP_ROOT if IS_INSTALLED_LAYOUT else (APP_ROOT / "work")
+SCAN_DIR = WORK_BASE / "scene_scan"
+EXPORT_DIR = WORK_BASE / "tex_export"
+REF_KIT_DIR = WORK_BASE / "ref_kits"
+OVERRIDE_DIR = WORK_BASE / "tex_override"
 DRAFT_PACK_DIR = OVERRIDE_DIR / "90_workbench_draft"
 HASH_DICT_PATH = SCAN_DIR / "hash_dict.json"
 PICKED_PATH = SCAN_DIR / "picked_asset.json"
 CMD_PATH = SCAN_DIR / "workbench_cmd.json"
 ALIVE_PATH = SCAN_DIR / "workbench_alive.json"
 THUMB_DIR = SCAN_DIR / "thumbs"
+
+
+def _detect_workbench_version() -> str:
+    """Read version from PAYLOAD-VERSION (installed) or launcher tauri.conf.json (dev)."""
+    try:
+        pv = APP_ROOT / "PAYLOAD-VERSION"
+        if pv.is_file():
+            txt = pv.read_text(encoding="utf-8", errors="ignore").strip()
+            if txt:
+                return txt
+    except Exception:
+        pass
+    try:
+        tc = APP_ROOT / "launcher" / "src-tauri" / "tauri.conf.json"
+        if tc.is_file():
+            ver = str(json.loads(tc.read_text(encoding="utf-8")).get("version", "")).strip()
+            if ver:
+                return ver
+    except Exception:
+        pass
+    return "dev"
+
+
+WORKBENCH_VERSION = _detect_workbench_version()
 
 
 def _detect_romfs_for_layout() -> Path:
@@ -501,7 +528,7 @@ def _is_safe_open_dir(target: Path) -> bool:
         for base in (REF_KIT_DIR, OVERRIDE_DIR):
             b = base.resolve()
             if res == b or b in res.parents:
-                return res.is_dir()
+                return True
     except Exception:
         return False
     return False
@@ -573,19 +600,19 @@ def import_cc0_bundle(
                 if not bl.endswith((".png", ".jpg", ".jpeg", ".tga", ".webp")):
                     continue
                 raw = zf.read(info)
-                if any(k in bl for k in ("color", "albedo", "diff", "basecolor", "col.")):
+                if any(k in bl for k in ("color", "albedo", "diff", "basecolor", "col.", "_col", "-col")):
                     channels.setdefault("color", (bn, raw))
-                elif "normalgl" in bl or "norm_gl" in bl:
+                elif any(k in bl for k in ("normalgl", "norm_gl", "nor_gl", "nrm_gl")):
                     channels["normal_gl"] = (bn, raw)
-                elif "normaldx" in bl or "norm_dx" in bl:
+                elif any(k in bl for k in ("normaldx", "norm_dx", "nor_dx", "nrm_dx")):
                     channels.setdefault("normal_dx", (bn, raw))
-                elif "normal" in bl or "_nrm" in bl or "_nor" in bl:
+                elif any(k in bl for k in ("normal", "_nrm", "-nrm", "_nor", "-nor")):
                     channels.setdefault("normal_gl", (bn, raw))
-                elif "rough" in bl:
+                elif any(k in bl for k in ("rough", "_rgh", "-rgh")):
                     channels.setdefault("roughness", (bn, raw))
-                elif "ambientocclusion" in bl or "_ao" in bl or "occlusion" in bl:
+                elif any(k in bl for k in ("ambientocclusion", "_ao", "-ao", "occlusion")):
                     channels.setdefault("ao", (bn, raw))
-                elif "opacity" in bl or "alpha" in bl or "mask" in bl:
+                elif any(k in bl for k in ("opacity", "alpha", "mask")):
                     channels.setdefault("alpha", (bn, raw))
     else:
         # Single image upload -> bind to the primary target provided
@@ -774,8 +801,11 @@ LIVE_UI_HTML = r"""<!DOCTYPE html>
 <body>
 <header>
   <div>
-    <h1 id="hdrTitle">XC2 PBR 实时联调工作台 (Live Workbench)</h1>
-    <div class="sub" id="hdrSub">正在连接游戏实时拾取数据 (work/scene_scan/picked_asset.json)...</div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <h1 id="hdrTitle">XC2 PBR 实时联调工作台 (Live Workbench)</h1>
+      <span class="badge ok" id="hdrVer">v__WB_VERSION__</span>
+    </div>
+    <div class="sub" id="hdrSub">正在连接游戏实时拾取数据 (scene_scan/picked_asset.json)...</div>
   </div>
   <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
     <button class="btn magenta" id="btnClearHl" style="display:none;" onclick="clearHighlight()">关闭品红高亮</button>
@@ -826,7 +856,7 @@ function tr(zh, en) { return isZh() ? zh : en; }
 
 function applyStaticI18n() {
   document.documentElement.lang = isZh() ? 'zh-CN' : 'en';
-  document.title = tr('XC2 PBR 实时联调工作台 (Live Workbench)', 'XC2 PBR Live Workbench');
+  document.title = tr('XC2 PBR 实时联调工作台 (Live Workbench)', 'XC2 PBR Live Workbench') + ' v__WB_VERSION__';
   document.getElementById('hdrTitle').textContent = tr('XC2 PBR 实时联调工作台 (Live Workbench)', 'XC2 PBR Live Workbench');
   document.getElementById('btnClearHl').textContent = tr('关闭品红高亮', 'Clear Magenta HL');
   document.getElementById('btnValidator').textContent = tr('材质包 Spec 体检', 'Spec Audit (6-Point)');
@@ -844,14 +874,16 @@ function applyStaticI18n() {
   const bOpenDir = document.getElementById('btnOpenPackDir');
   if (bOpenDir) bOpenDir.textContent = tr('打开包目录', 'Open Folder');
   document.getElementById('guideBanner').innerHTML = isZh()
-    ? `<b>快速 3 步上手：</b>
+    ? `<b>快速上手：</b>
        ① 在运行中的游戏里按 <b>End</b> 打开诊断面板，点顶部放大镜后点击画面上想改的物体（Deep Pick 拾取）→ 这里会自动弹出它的全部贴图与影响范围；
        ② 点「高亮定位」或双击列表行在游戏里确认位置（非颜色贴图会自动联动高亮同组 Albedo 并提示）；
-       ③ 从右侧推荐站点下载免费 CC0 素材 <code>.zip</code>（或拖入自制 PNG），<b>直接拖进右侧框内</b>，自动转 DDS 并热重载进游戏看效果！`
-    : `<b>Quick 3-Step Guide:</b>
+       ③ 从右侧推荐站点下载免费 CC0 素材 <code>.zip</code>（或拖入自制 PNG），<b>直接拖进右侧框内</b>，自动转 DDS 并热重载进游戏看效果；
+       ④ <b>材质包 Spec 体检：</b>做好或导入材质包后，点右上角「<b>材质包 Spec 体检</b>」→ 选择目标包 → 点「开始 6 项 Spec 体检」，可一键检查命名、DDS 格式、法线方向（OpenGL +Y）、Mipmap 与显存占用，全部 PASS 即可打包分享。`
+    : `<b>Quick Guide:</b>
        1) Press <b>End</b> in-game to open Diagnostics, click the top Magnifier, and left-click any surface (Deep Pick) — all bound textures & impact scope appear here automatically;
        2) Click <b>Highlight</b> (or double-click any row) to locate it in-game (non-color maps auto-link to sibling Albedo with a tip);
-       3) Download a free CC0 <code>.zip</code> (or prepare a PNG) and <b>drop it into the box on the right</b> to auto-convert to DDS and hot-reload live!`;
+       3) Download a free CC0 <code>.zip</code> (or prepare a PNG) and <b>drop it into the box on the right</b> to auto-convert to DDS and hot-reload live;
+       4) <b>Spec Audit (6-Point):</b> When your pack is ready, click <b>Spec Audit (6-Point)</b> in the top bar -> pick a pack -> <b>Run 6-Point Spec Audit</b> to check filenames, DDS format, OpenGL +Y normals, mipmaps, and VRAM budget before sharing.`;
 }
 
 function toggleLang() {
@@ -1140,7 +1172,7 @@ function render() {
     return s;
   };
 
-  const qEnc = encodeURIComponent(L.cc0_query);
+  const qEnc = encodeURIComponent((L.cc0_query || '').toLowerCase());
   const cc0Hint = L.is_actor
     ? tr(
         `识别为 <b>${esc(layerCat)}</b>（角色/异刃贴图通常需按 UV 重绘或精修；若要叠加布料/金属细节，可搜关键词 <code>${esc(L.cc0_query)}</code>）：`,
@@ -1179,8 +1211,12 @@ function render() {
         <div class="card-body">
           <div class="muted">${cc0Hint}</div>
           <div class="cc0-links">
-            <a class="btn primary" target="_blank" href="https://ambientcg.com/list?q=${qEnc}">${tr(`去 ambientCG 找 ${esc(L.cc0_query)} ↗`, `Search ambientCG: ${esc(L.cc0_query)} ↗`)}</a>
-            <a class="btn" target="_blank" href="https://polyhaven.com/textures?q=${qEnc}">${tr(`去 Poly Haven 找 ${esc(L.cc0_query)} ↗`, `Search Poly Haven: ${esc(L.cc0_query)} ↗`)}</a>
+            <a class="btn primary" target="_blank" rel="noopener" href="https://3dassets.one/?q=${qEnc}&license=cc0">${tr(`3Dassets.one 全站聚合搜 ${esc(L.cc0_query)} ↗`, `3Dassets.one (All-in-One): ${esc(L.cc0_query)} ↗`)}</a>
+            <a class="btn" target="_blank" rel="noopener" href="https://ambientcg.com/list?q=${qEnc}">${tr(`ambientCG 搜 ${esc(L.cc0_query)} ↗`, `ambientCG: ${esc(L.cc0_query)} ↗`)}</a>
+            <a class="btn" target="_blank" rel="noopener" href="https://polyhaven.com/textures?q=${qEnc}">${tr(`Poly Haven 搜 ${esc(L.cc0_query)} ↗`, `Poly Haven: ${esc(L.cc0_query)} ↗`)}</a>
+            <a class="btn" target="_blank" rel="noopener" href="https://www.cgbookcase.com/textures?search=${qEnc}">${tr(`CGBookcase 搜 ${esc(L.cc0_query)} ↗`, `CGBookcase: ${esc(L.cc0_query)} ↗`)}</a>
+            <a class="btn" target="_blank" rel="noopener" href="https://www.texturecan.com/">${tr('TextureCan 分类库 ↗', 'TextureCan Library ↗')}</a>
+            <a class="btn" target="_blank" rel="noopener" href="https://www.sharetextures.com/">${tr('ShareTextures 分类库 ↗', 'ShareTextures Library ↗')}</a>
           </div>
         </div>
       </div>
@@ -1364,17 +1400,27 @@ function renderValidationReport(rep) {
 }
 
 async function openDir(pathStr) {
-  await fetch('/api/open_dir', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ path: pathStr }),
-  });
+  try {
+    const r = await fetch('/api/open_dir', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ path: pathStr || '' }),
+    });
+    const j = await r.json();
+    if (!j.ok) {
+      showToast(tr(`打开目录失败：${j.error || r.status}`, `Failed to open folder: ${j.error || r.status}`));
+    } else if (j.path) {
+      showToast(tr(`已打开目录：${j.path}`, `Opened folder: ${j.path}`));
+    }
+  } catch (e) {
+    showToast(tr(`打开目录异常：${e}`, `Open folder error: ${e}`));
+  }
 }
 
 function openSelectedPackDir() {
   const folder = document.getElementById('valPackSel').value;
   const hit = cachedPacks.find(p => p.folder === folder);
-  if (hit && hit.path) openDir(hit.path);
+  openDir(hit && hit.path ? hit.path : '');
 }
 
 async function exportRefKit(layerIdx) {
@@ -1429,9 +1475,11 @@ async function pollState(force = false) {
 applyStaticI18n();
 pollState(true);
 setInterval(() => pollState(false), 1200);
-window.addEventListener('pagehide', () => {
+const _sendCloseBeacon = () => {
   try { navigator.sendBeacon('/api/client_closed', '{}'); } catch (e) {}
-});
+};
+window.addEventListener('pagehide', _sendCloseBeacon);
+window.addEventListener('beforeunload', _sendCloseBeacon);
 </script>
 </body>
 </html>
@@ -1440,12 +1488,15 @@ window.addEventListener('pagehide', () => {
 
 _CLOSE_LOCK = threading.Lock()
 _CLOSE_DEADLINE: float = 0.0
+_LAST_CLIENT_SEEN: float = 0.0
+_IDLE_SHUTDOWN_SEC: float = 15.0
 
 
 def _cancel_close_timer() -> None:
-    global _CLOSE_DEADLINE
+    global _CLOSE_DEADLINE, _LAST_CLIENT_SEEN
     with _CLOSE_LOCK:
         _CLOSE_DEADLINE = 0.0
+        _LAST_CLIENT_SEEN = time.time()
 
 
 def _arm_close_timer(delay_sec: float = 4.0) -> None:
@@ -1471,7 +1522,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path in ("/", "/index.html"):
             _cancel_close_timer()
-            raw = LIVE_UI_HTML.encode("utf-8")
+            raw = LIVE_UI_HTML.replace("__WB_VERSION__", WORKBENCH_VERSION).encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -1481,7 +1532,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/ping":
-            self._send_json({"ok": True, "pid": os.getpid()})
+            self._send_json({"ok": True, "pid": os.getpid(), "version": WORKBENCH_VERSION})
             return
 
         if parsed.path == "/api/state":
@@ -1601,14 +1652,20 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/open_dir":
-            target = Path(str(data.get("path", "")))
+            raw_path = str(data.get("path", "")).strip()
+            target = Path(raw_path) if raw_path else OVERRIDE_DIR
             if not _is_safe_open_dir(target):
                 self._send_json({"ok": False, "error": "Directory not allowed"}, status=403)
                 return
             try:
+                target.mkdir(parents=True, exist_ok=True)
+                norm = os.path.normpath(str(target.resolve()))
                 if sys.platform == "win32":
-                    os.startfile(str(target))  # type: ignore[attr-defined]
-                self._send_json({"ok": True})
+                    try:
+                        subprocess.Popen(["explorer.exe", norm])
+                    except Exception:
+                        os.startfile(norm)  # type: ignore[attr-defined]
+                self._send_json({"ok": True, "path": norm})
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=500)
             return
@@ -1616,34 +1673,98 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
 
-def _find_chromium_app_browser() -> str | None:
-    """Find Edge or Chrome executable for standalone --app window mode (zero extra deps)."""
+_CHROMIUM_EXE_NAMES = {
+    "chrome.exe",
+    "msedge.exe",
+    "brave.exe",
+    "vivaldi.exe",
+    "chromium.exe",
+    "centbrowser.exe",
+    "360chrome.exe",
+    "360chromex.exe",
+}
+
+
+def _find_windows_default_browser() -> str | None:
+    """Resolve the user's Windows default HTTP browser executable from UserChoice."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import shlex
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice",
+        ) as k:
+            prog_id, _ = winreg.QueryValueEx(k, "ProgId")
+        if not prog_id:
+            return None
+        cmd = ""
+        for hive, sub in (
+            (winreg.HKEY_CURRENT_USER, rf"Software\Classes\{prog_id}\shell\open\command"),
+            (winreg.HKEY_CLASSES_ROOT, rf"{prog_id}\shell\open\command"),
+        ):
+            try:
+                with winreg.OpenKey(hive, sub) as ck:
+                    cmd, _ = winreg.QueryValueEx(ck, "")
+                if cmd:
+                    break
+            except OSError:
+                continue
+        if not cmd:
+            return None
+        parts = shlex.split(cmd, posix=False)
+        if not parts:
+            return None
+        exe = parts[0].strip().strip('"')
+        if Path(exe).is_file():
+            return exe
+    except Exception:
+        return None
+    return None
+
+
+def _find_chromium_app_browser() -> tuple[str | None, bool]:
+    """Return (chromium_exe, used_default_browser).
+
+    Respects the user's system default browser first:
+    - If the default browser is Chromium-based (Chrome, Edge, Brave, Vivaldi, etc.),
+      return it so --app opens in their preferred browser.
+    - If the default browser is non-Chromium (e.g. Firefox), return (None, True) so
+      open_workbench_ui falls back to webbrowser.open() instead of forcing Edge.
+    """
     if sys.platform == "win32":
+        default_exe = _find_windows_default_browser()
+        if default_exe:
+            if Path(default_exe).name.lower() in _CHROMIUM_EXE_NAMES:
+                return (default_exe, True)
+            return (None, True)
         pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
         pf = os.environ.get("ProgramFiles", r"C:\Program Files")
         local = os.environ.get("LOCALAPPDATA", "")
         candidates = [
-            Path(pf86) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-            Path(pf) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
             Path(pf) / "Google" / "Chrome" / "Application" / "chrome.exe",
             Path(pf86) / "Google" / "Chrome" / "Application" / "chrome.exe",
+            Path(pf86) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            Path(pf) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
         ]
         if local:
-            candidates.append(Path(local) / "Google" / "Chrome" / "Application" / "chrome.exe")
+            candidates.insert(2, Path(local) / "Google" / "Chrome" / "Application" / "chrome.exe")
         for c in candidates:
             if c.is_file():
-                return str(c)
-    for name in ("msedge", "chrome", "chromium", "google-chrome"):
+                return (str(c), False)
+    for name in ("chrome", "google-chrome", "msedge", "chromium"):
         found = shutil.which(name)
         if found:
-            return found
-    return None
+            return (found, False)
+    return (None, False)
 
 
 def open_workbench_ui(url: str, mode: str = "auto") -> str:
-    """Open the workbench in a clean standalone app window (Edge/Chrome --app), falling back to default browser."""
+    """Open the workbench in the user's default browser (--app if Chromium, otherwise tab)."""
     if mode in ("auto", "app"):
-        browser = _find_chromium_app_browser()
+        browser, _ = _find_chromium_app_browser()
         if browser:
             try:
                 kwargs: dict = {}
@@ -1735,9 +1856,17 @@ def main() -> int:
 
     def _watch_client_close() -> None:
         while not stop_watch.wait(0.5):
+            now = time.time()
             with _CLOSE_LOCK:
                 dl = _CLOSE_DEADLINE
-            if dl > 0.0 and time.time() >= dl:
+                last_seen = _LAST_CLIENT_SEEN
+            beacon_expired = (dl > 0.0 and now >= dl)
+            idle_expired = (
+                last_seen > 0.0
+                and (now - last_seen) >= _IDLE_SHUTDOWN_SEC
+                and not STATE.index_building
+            )
+            if beacon_expired or idle_expired:
                 print("\nWorkbench window closed; shutting down local server cleanly.")
                 _clear_alive()
                 srv.shutdown()

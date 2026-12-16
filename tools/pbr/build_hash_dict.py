@@ -25,7 +25,10 @@ import time
 import zlib
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+_PBR_DIR = Path(__file__).resolve().parent
+REPO_ROOT = _PBR_DIR.parents[1]
+IS_INSTALLED_LAYOUT = REPO_ROOT.name.lower() == "app" and (REPO_ROOT.parent / "xc2_boot.exe").exists()
+INSTALL_ROOT = REPO_ROOT.parent if IS_INSTALLED_LAYOUT else REPO_ROOT
 sys.path.insert(0, str(REPO_ROOT / "tools" / "mods"))
 import arh_index  # noqa: E402
 
@@ -34,6 +37,7 @@ def detect_default_romfs() -> Path:
     if env_dir:
         return Path(env_dir)
     candidates = [
+        INSTALL_ROOT / "romfs",
         REPO_ROOT / "xc2" / "game" / "romfs-301",
         REPO_ROOT.parent / "data" / "romfs-301",
         REPO_ROOT / "romfs",
@@ -45,7 +49,7 @@ def detect_default_romfs() -> Path:
 
 
 DEFAULT_ROMFS = detect_default_romfs()
-DEFAULT_OUT = REPO_ROOT / "work" / "scene_scan" / "hash_dict.json"
+DEFAULT_OUT = (INSTALL_ROOT / "scene_scan" / "hash_dict.json") if IS_INSTALLED_LAYOUT else (REPO_ROOT / "work" / "scene_scan" / "hash_dict.json")
 
 # NVNformat -> (block_w, block_h, bytes_per_block, name)
 # Matches third_party/fefw-recomp/runtime/src/gfx/nvn/third_party/nvn/nvn.h

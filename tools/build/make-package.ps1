@@ -316,6 +316,9 @@ New-Item -ItemType Directory -Force (Join-Path $Out 'tools\analysis') | Out-Null
 Copy-Item (Join-Path $root 'tools\analysis\nup_extract.py') (Join-Path $Out 'tools\analysis') -Force
 New-Item -ItemType Directory -Force (Join-Path $Out 'tools\mods') | Out-Null
 Copy-Item (Join-Path $root 'tools\mods\exefs_patch.py') (Join-Path $Out 'tools\mods') -Force
+Copy-Item (Join-Path $root 'tools\mods\arh_index.py') (Join-Path $Out 'tools\mods') -Force
+New-Item -ItemType Directory -Force (Join-Path $Out 'tools\voice') | Out-Null
+Copy-Item (Join-Path $root 'tools\voice\extract_bdat_speakers.py') (Join-Path $Out 'tools\voice') -Force
 New-Item -ItemType Directory -Force (Join-Path $Out 'tools\pbr') | Out-Null
 foreach ($f in @('workbench_server.py', 'workbench_html.py', 'build_hash_dict.py', 'decode_scene_scan.py', 'mibl_thumb.py', 'dds_codec.py', 'pack_spec.py', 'launch-workbench.cmd')) {
     $s = Join-Path $root ('tools\pbr\' + $f)

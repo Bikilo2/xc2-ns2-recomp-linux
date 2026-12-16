@@ -26,11 +26,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_SPV_DIR = REPO_ROOT / "xc2" / "build" / "boot" / "shader_cache" / "spirv"
-DEFAULT_EXPORT_DIR = REPO_ROOT / "work" / "tex_export"
-DEFAULT_OVERRIDE_DIR = REPO_ROOT / "work" / "tex_override"
-DEFAULT_SCAN_DIR = REPO_ROOT / "work" / "scene_scan"
+_PBR_DIR = Path(__file__).resolve().parent
+REPO_ROOT = _PBR_DIR.parents[1]
+IS_INSTALLED_LAYOUT = REPO_ROOT.name.lower() == "app" and (REPO_ROOT.parent / "xc2_boot.exe").exists()
+INSTALL_ROOT = REPO_ROOT.parent if IS_INSTALLED_LAYOUT else REPO_ROOT
+WORK_BASE = INSTALL_ROOT if IS_INSTALLED_LAYOUT else (REPO_ROOT / "work")
+DEFAULT_SPV_DIR = (INSTALL_ROOT / "shader_cache" / "spirv") if IS_INSTALLED_LAYOUT else (REPO_ROOT / "xc2" / "build" / "boot" / "shader_cache" / "spirv")
+DEFAULT_EXPORT_DIR = WORK_BASE / "tex_export"
+DEFAULT_OVERRIDE_DIR = WORK_BASE / "tex_override"
+DEFAULT_SCAN_DIR = WORK_BASE / "scene_scan"
 DEFAULT_HASH_DICT = DEFAULT_SCAN_DIR / "hash_dict.json"
 
 RT_LIKE_FMTS = {"DEPTH16", "DEPTH24", "DEPTH32F", "DEPTH24_STENCIL8", "DEPTH32F_STENCIL8", "RGBA16F", "R11G11B10F", "R32F"}

@@ -8097,8 +8097,9 @@ void workbench_cmd_poll() {
         extras::pbr_tex_highlight_clear();
         NXLOG_I("nvn.tex", "workbench_cmd: clear_highlight");
     } else if (action == "reload") {
+        extras::pbr_tex_override_set_enabled(true);
         extras::pbr_tex_override_request_reload();
-        NXLOG_I("nvn.tex", "workbench_cmd: reload tex_override");
+        NXLOG_I("nvn.tex", "workbench_cmd: reload tex_override (auto-enabled T3)");
     } else if (action == "scene_scan") {
         extras::pbr_scene_scan_request();
         NXLOG_I("nvn.tex", "workbench_cmd: scene_scan");
