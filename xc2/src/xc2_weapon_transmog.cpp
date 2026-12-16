@@ -15,7 +15,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -90,14 +89,6 @@ void request_blade_reload(uint16_t blade_id) {
 void request_reload_all() {
     g_reload_force.store(true, std::memory_order_acq_rel);
     g_reload_pending.store(true, std::memory_order_seq_cst);
-}
-
-bool debug_hook_log() {
-    static const bool on = [] {
-        const char* v = std::getenv("NXRT_XC2_WPN_TRANSMOG_DEBUG");
-        return v && *v && std::strcmp(v, "0") != 0;
-    }();
-    return on;
 }
 
 uint16_t rd_u16(const uint8_t* p) {
@@ -792,13 +783,7 @@ void hook_weapon_rsc(::Ctx* c, uint64_t, void* user) {
     const TransmogSlot slot = unpack_slot(g_atomic_slots[idx].load(std::memory_order_relaxed));
     const bool is_left = (user != nullptr);
     const uint16_t ov = is_left ? slot.l : slot.r;
-    if (ov != 0) {
-        c->x[1] = static_cast<uint64_t>(ov);
-        if (debug_hook_log()) {
-            NXLOG_I("wpn_transmog", "hook applied: blade=%u %s -> rsc %u",
-                    static_cast<unsigned>(bid), is_left ? "L" : "R", static_cast<unsigned>(ov));
-        }
-    }
+    if (ov != 0) c->x[1] = static_cast<uint64_t>(ov);
 }
 
 // Safely queues a field party model reload so weapon changes appear immediately without depending on party_switch.
@@ -834,9 +819,9 @@ void apply_dirty(::Ctx* c) {
         return idx < kBladeSlotCount && (dirty[idx >> 6] & (1ull << (idx & 63u))) != 0ull;
     };
 
-    // Torna (Ira) queues the same party reload: the CHR_Dr-driven Torna party fills the same request and its
-    // DefBlade1 rows (1124..1132) are in the catalog. Don't clear the request there; match the dirty set on the
-    // party if possible, and otherwise reload the Torna party on any pending change.
+    // Torna (Ira): the nine playable heroes are CHR_Dr 17..25 and their DefBlade1 weapon rows are catalogued.
+    // On retail Torna fillFromCurrentParty produces an empty request, yet enqueuePartyChange still rebuilds the
+    // current models (verified live), so reload on any pending Torna change instead of matching party Blade slots.
     bool should_reload = force || mode.ira;
     if (!should_reload) {
         game::fill_party_request(c, req);
@@ -867,20 +852,6 @@ void apply_dirty(::Ctx* c) {
 
     if (should_reload) {
         if (force || mode.ira) game::fill_party_request(c, req);
-        if (debug_hook_log() && mode.ira) {
-            for (int s = 0; s < 3; ++s) {
-                const uint64_t slot = req + static_cast<uint64_t>(s) * 20ull;
-                uint32_t drv = 0;
-                uint16_t b0 = 0, b1 = 0, b2 = 0;
-                read_guest(slot, drv);
-                read_guest(slot + 8ull, b0);
-                read_guest(slot + 10ull, b1);
-                read_guest(slot + 12ull, b2);
-                NXLOG_I("wpn_transmog", "torna request slot %d: driver=%u blades=%u,%u,%u",
-                        s, static_cast<unsigned>(drv), static_cast<unsigned>(b0),
-                        static_cast<unsigned>(b1), static_cast<unsigned>(b2));
-            }
-        }
         c->x[0] = req + 0x120ull;
         nxrt::dispatch_call(c, mb + 0x31c420ull);  // keep the party's positions
         c->x[0] = req;
