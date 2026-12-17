@@ -265,6 +265,7 @@ export const en = {
     'setup.unpackingNupFile': 'Unpacking the .nup: {pct}% ({file})',
     'setup.toolsTitle': 'Build tools on this PC',
     'setup.toolsIntro': 'Setup compiles the game on your PC from your own dump, so it needs a C++ toolchain. ',
+    'setup.linuxNote': 'On Linux the game is built by hand for now (docs/BUILD.md, section 7); the steps below are the Windows build. Play starts a native xc2_boot found in the run folder.',
     'setup.toolsMissingOne': '1 missing: install it, then come back.',
     'setup.toolsMissingMany': '{count} missing: install them, then come back.',
     'setup.toolsAllFound': 'Everything was found.',

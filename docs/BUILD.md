@@ -315,3 +315,9 @@ accepting Microsoft's licence terms; keep `<dir>` outside the checkout.
   (linked from the lifted libraries by `tools/build/build-release.ps1`) was not cross-built, so a runnable Windows game is not produced from Linux yet.
   There are no CMake presets; the commands above are the whole recipe.
 * The Tauri launcher is not built by CMake; it stays on `cargo tauri build`.
+
+### Launcher on Linux
+
+Play starts a native ELF `xc2_boot` found in the run folder (the launcher's game folder; a symbolic link to a build kept elsewhere works), the
+way `tools/run/play-linux.sh` does: working directory is the run folder, `launch.env` and `nxrt.ini` come from it, the exefs is `<run>/exefs` or
+`XC2_EXEFS`. Without an ELF it falls back to `xc2_boot.exe` through Proton or Wine.

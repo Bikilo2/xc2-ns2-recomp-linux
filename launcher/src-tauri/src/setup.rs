@@ -111,8 +111,8 @@ impl Paths {
     }
     pub fn exe(&self) -> PathBuf {
         match &self.package {
-            Some(_) => self.in_game(&["xc2_boot.exe"]),
-            None => exe_path(&self.repo),
+            Some(_) => resolve_exe(&self.game_dir, self.in_game(&["xc2_boot.exe"])),
+            None => resolve_exe(&self.game_dir, exe_path(&self.repo)),
         }
     }
     pub fn harness(&self) -> PathBuf {
@@ -198,6 +198,36 @@ pub(crate) fn package_python(tools: &Path) -> PathBuf {
         return bundled;
     }
     which("python3").unwrap_or(bundled)
+}
+
+/// True when `p` starts with the ELF magic: a native Linux program, which needs no Proton or Wine.
+pub fn is_native_elf(p: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic == *b"\x7fELF"
+}
+
+/// On Linux a native `xc2_boot` next to the Windows `xc2_boot.exe` wins when it is a real ELF file; elsewhere `exe` as given.
+pub fn native_sibling(exe: &Path) -> PathBuf {
+    if cfg!(unix) && !cfg!(target_os = "macos") {
+        let native = exe.with_extension("");
+        if native != exe && is_native_elf(&native) {
+            return native;
+        }
+    }
+    exe.to_path_buf()
+}
+
+/// The game executable: on Linux an ELF `xc2_boot` in the run folder `game` wins (it may be a link to a build kept elsewhere),
+/// then the sibling of `default`; otherwise `default`.
+pub fn resolve_exe(game: &Path, default: PathBuf) -> PathBuf {
+    if cfg!(unix) && !cfg!(target_os = "macos") {
+        let native = game.join("xc2_boot");
+        if is_native_elf(&native) {
+            return native;
+        }
+    }
+    native_sibling(&default)
 }
 
 pub fn exe_path(repo: &Path) -> PathBuf {
@@ -847,6 +877,9 @@ pub fn check_tools(package: bool) -> Vec<Tool> {
     if package {
         return vec![]; // everything the release package needs is in it
     }
+    if cfg!(target_os = "linux") {
+        return linux_tools();
+    }
     let pf = |rel: &str| PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into())).join(rel);
     let pf86 = |rel: &str| PathBuf::from(std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into())).join(rel);
     let llvm = std::env::var("NX_LLVM").ok().map(|d| PathBuf::from(d).join("clang-cl.exe"));
@@ -881,6 +914,29 @@ pub fn check_tools(package: bool) -> Vec<Tool> {
         );
     }
     out
+}
+
+/// What the native Linux build (docs/BUILD.md, section 7) needs, each checked on PATH or, for libraries, through pkg-config.
+fn linux_tools() -> Vec<Tool> {
+    let pkg = |name: &str| -> Option<PathBuf> {
+        Command::new("pkg-config").args(["--exists", name]).status().ok().filter(|s| s.success()).map(|_| PathBuf::from(format!("pkg-config: {name}")))
+    };
+    let items: Vec<(&str, Option<PathBuf>, &str)> = vec![
+        ("clang", find_tool(&["clang++", "clang"], &[]), "sudo dnf install clang (apt: clang)"),
+        ("CMake", find_tool(&["cmake"], &[]), "sudo dnf install cmake (3.25 or newer)"),
+        ("Ninja", find_tool(&["ninja", "ninja-build"], &[]), "sudo dnf install ninja-build"),
+        ("Git", find_tool(&["git"], &[]), "sudo dnf install git"),
+        ("pkg-config", find_tool(&["pkg-config", "pkgconf"], &[]), "sudo dnf install pkgconf-pkg-config"),
+        ("SDL3", pkg("sdl3"), "sudo dnf install SDL3-devel"),
+        ("Vulkan", pkg("vulkan"), "sudo dnf install vulkan-headers vulkan-loader-devel"),
+        ("dav1d", pkg("dav1d"), "sudo dnf install libdav1d-devel"),
+        ("Vorbis", pkg("vorbis"), "sudo dnf install libvorbis-devel libogg-devel"),
+        ("vpx", pkg("vpx"), "sudo dnf install libvpx-devel"),
+    ];
+    items
+        .into_iter()
+        .map(|(name, p, hint)| Tool { name: name.into(), ok: p.is_some(), found: p.map(|p| crate::dump::fwd(&p)).unwrap_or_default(), hint: hint.into() })
+        .collect()
 }
 
 /// The Ryujinx source tree the shader translator is built from (MIT). `RYUBING_DIR`, else `<repo>/work/refs/ryubing`, cloned on

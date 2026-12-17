@@ -49,10 +49,12 @@ function toolsHtml(tools) {
     : missing.length === 1
       ? t('setup.toolsMissingOne')
       : t('setup.toolsMissingMany', { count: missing.length });
+  const linux = /linux/i.test(navigator.platform || '') ? `<p class="dim">${esc(t('setup.linuxNote'))}</p>` : '';
   return `
     <div class="card">
       <h2>${icon('list-checks')}${esc(t('setup.toolsTitle'))}</h2>
       <p class="dim">${esc(t('setup.toolsIntro') + tail)}</p>
+      ${linux}
       <div class="tools">
         ${tools.map((tool) => `<span class="${tool.ok ? 'ok' : 'bad'}">${icon(tool.ok ? 'circle-check' : 'circle-x')} ${esc(toolText(tool.name))}</span><span class="${tool.ok ? 'faint' : 'dim'}">${esc(tool.ok ? tool.found : toolHint(tool.hint))}</span>`).join('')}
       </div>

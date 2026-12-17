@@ -264,6 +264,7 @@ export const zh = {
     'setup.unpackingNupFile': '正在解包 .nup：{pct}%（{file}）',
     'setup.toolsTitle': '本机的构建工具',
     'setup.toolsIntro': '构建会在这台电脑上用你自己的 dump 编译游戏，因此需要 C++ 工具链。',
+    'setup.linuxNote': '目前在 Linux 上需要手动构建游戏（docs/BUILD.md 第 7 节）；下面的步骤是 Windows 构建。“开始游戏”会启动运行文件夹中的原生 xc2_boot。',
     'setup.toolsMissingOne': '缺 1 项：安装后回来。',
     'setup.toolsMissingMany': '缺 {count} 项：安装后回来。',
     'setup.toolsAllFound': '全部已找到。',

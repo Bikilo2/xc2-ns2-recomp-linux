@@ -74,7 +74,7 @@ pub fn runner(custom: &str) -> Result<Vec<String>, String> {
         }
     }
     Err("xc2_boot.exe is a Windows program: on Linux it runs through Proton or Wine. Install Steam and its Proton (Library, Tools, Proton Experimental), umu-launcher (umu-run) or \
-         Wine, or set the runner in Settings."
+         Wine, set the runner in Settings, or build the native Linux xc2_boot (xc2/release/linux) and place it next to xc2_boot.exe."
         .into())
 }
 
@@ -271,11 +271,31 @@ pub fn report_inputs(dir: &Path, launcher: &Path) -> Result<String, String> {
     serde_json::to_string(&(exefs, env)).map_err(|e| e.to_string())
 }
 
+/// Start a native Linux `xc2_boot` the way tools/run/play-linux.sh does: in the run folder, with `launch.env` and `nxrt.ini` from it, and the
+/// game's folders from that ini (the package layout's romfs/save overrides do not apply to a hand-built run folder). The exefs is
+/// `<run>/exefs`, else `XC2_EXEFS` (launch.env, then the launcher's environment).
+fn native_command(dir: &Path, exe: &Path) -> Command {
+    let logs = dir.join("work").join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    let envs = read_launch_env(dir);
+    let exefs = if dir.join("exefs").is_dir() {
+        dir.join("exefs")
+    } else {
+        envs.iter().find(|(k, _)| k == "XC2_EXEFS").map(|(_, v)| PathBuf::from(v)).or_else(|| std::env::var_os("XC2_EXEFS").map(PathBuf::from)).unwrap_or_else(|| dir.join("exefs"))
+    };
+    let mut c = Command::new(exe);
+    c.current_dir(dir).envs(envs).env("NXRT_INI", dir.join("nxrt.ini")).arg("--exefs").arg(exefs).args(["--link", "host", "--gfx", "window", "--log"]).arg("boot.log");
+    if let Ok(f) = std::fs::File::create(logs.join("play-native.err.txt")) {
+        c.stderr(f);
+    }
+    c
+}
+
 /// Start the package's own xc2_boot.exe: no script, no file outside the install, every path under it. `app` is the payload
 /// root (<install>/app): the game itself reads nothing from there - its exe, its DLLs and every file it opens stay in `dir`,
 /// the install root - but the runtime DLL it loads is synced out of `app/runtime` first. `NXRT_LAUNCHER_DIR` is set in
 /// `start()` and stays the install root, where upscalers/ and fonts/ are.
-fn package_command(app: &Path, dir: &Path, exe: &Path) -> Command {
+fn package_command(app: &Path, dir: &Path, exe: &Path, _native: bool) -> Command {
     refresh_runtime_dll(app, dir);
     let logs = dir.join("work").join("logs");
     let _ = std::fs::create_dir_all(&logs);
@@ -324,7 +344,9 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
     }
     let package = p.package.is_some();
     let repo = p.repo.clone();
-    let runner = runner(runner_setting)?;
+    // a native Linux build (an ELF file) starts directly: no Proton, no Wine, no container mounts
+    let native = crate::setup::is_native_elf(&exe);
+    let runner = if native { vec![] } else { runner(runner_setting)? };
     let app2 = app.clone();
     // A package starts the game itself: the switches come from <install>\launch.env (written by the setup engine), every
     // path from the install folder, and nothing is looked up outside it - walking up from the exe for a script is what
@@ -332,9 +354,9 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
     // already knows instead of by searching the ancestors of the exe.
     let dir = p.game_dir.clone();
     let payload = p.app.clone();
-    let script = (!package).then(|| repo.join("tools").join("run").join("play-301.cmd"));
+    let script = (!package && !native).then(|| repo.join("tools").join("run").join("play-301.cmd"));
     let launcher_dir = launcher_dir.to_path_buf();
-    set_status(app, Status { state: "running".into(), message: "Starting xc2_boot.exe...".into(), ..Default::default() });
+    set_status(app, Status { state: "running".into(), message: if native { "Starting xc2_boot...".into() } else { "Starting xc2_boot.exe...".into() }, ..Default::default() });
     std::thread::spawn(move || {
         // leading NAME=value words are environment variables, as in a shell (there is none in between here)
         let n = runner.iter().take_while(|w| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && !k.contains('/'))).count();
@@ -346,7 +368,8 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
                 c.args(["/d", "/c"]).arg(script).arg(fps_flag);
                 c
             }
-            None => package_command(&payload, &dir, &exe),
+            None if native => native_command(&dir, &exe),
+            None => package_command(&payload, &dir, &exe, false),
         };
         crate::setup::host_env(&mut cmd);
         if safe_mode {
@@ -355,7 +378,7 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
         }
         cmd.envs(assign.iter().filter_map(|w| w.split_once('=')));
         // Steam's Proton (and umu-run) run in a container that does not see a dump outside the home folder, /mnt and /media (#142)
-        if !cfg!(windows) && std::env::var_os("STEAM_COMPAT_MOUNTS").is_none() && !assign.iter().any(|w| w.starts_with("STEAM_COMPAT_MOUNTS=")) {
+        if !cfg!(windows) && !native && std::env::var_os("STEAM_COMPAT_MOUNTS").is_none() && !assign.iter().any(|w| w.starts_with("STEAM_COMPAT_MOUNTS=")) {
             let home = std::env::var_os("HOME").map(PathBuf::from);
             if let Some(m) = container_mounts(&ini_dirs(&dir), home.as_deref()) {
                 cmd.env("STEAM_COMPAT_MOUNTS", m);
@@ -369,7 +392,7 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
         cmd.current_dir(&dir);
         // the upscaler DLLs ship next to the launcher (upscalers/fsr, upscalers/streamline), which need not be the run folder
         // (on Linux as xc2_boot.exe sees it under Wine: Z:/...)
-        if cfg!(windows) {
+        if cfg!(windows) || native {
             cmd.env("NXRT_LAUNCHER_DIR", &launcher_dir);
         } else {
             cmd.env("NXRT_LAUNCHER_DIR", crate::dump::game_path(&launcher_dir));
@@ -704,7 +727,7 @@ mod tests {
         std::fs::write(root.join("shader_cache/spirv.preload.pack"), b"pack").unwrap();
         std::fs::write(root.join("shader_cache/spirv.preload.pack.new"), b"a killed prefill").unwrap();
         let app = root.join("app");
-        let _ = package_command(&app, &root, &root.join("xc2_boot.exe"));
+        let _ = package_command(&app, &root, &root.join("xc2_boot.exe"), false);
         assert!(!root.join("shader_cache/spirv.preload.pack").exists(), "a pack older than a replaced shader hides it");
         assert!(!root.join("shader_cache/spirv.preload.pack.new").exists(), "a killed prefill leaves a 48 MB half file");
         let _ = std::fs::remove_dir_all(&root);
@@ -717,7 +740,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let app = root.join("app");
-        let cmd = package_command(&app, &root, &root.join("xc2_boot.exe"));
+        let cmd = package_command(&app, &root, &root.join("xc2_boot.exe"), false);
         let mut env_log = None;
         for (k, v) in cmd.get_envs() {
             if k.to_string_lossy() == "NXRT_LOG" {
@@ -751,6 +774,45 @@ mod tests {
             assert_eq!(spec[1]["NXRT_SYSTEM_LANGUAGE"], "ja");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_native_elf_next_to_the_exe_is_preferred() {
+        let root = std::env::temp_dir().join(format!("xc2-native-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let exe = root.join("xc2_boot.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        assert_eq!(crate::setup::native_sibling(&exe), exe);
+        std::fs::write(root.join("xc2_boot"), b"not elf").unwrap();
+        assert_eq!(crate::setup::native_sibling(&exe), exe, "a file without the ELF magic is ignored");
+        std::fs::write(root.join("xc2_boot"), b"\x7fELF\x02\x01").unwrap();
+        assert_eq!(crate::setup::native_sibling(&exe), root.join("xc2_boot"));
+        assert!(crate::setup::is_native_elf(&root.join("xc2_boot")) && !crate::setup::is_native_elf(&exe));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_run_folder_native_binary_is_found_and_started_like_play_linux() {
+        let root = std::env::temp_dir().join(format!("xc2-native2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("exefs")).unwrap();
+        std::fs::write(root.join("xc2_boot"), b"\x7fELF\x02\x01").unwrap();
+        std::fs::write(root.join("launch.env"), "# c\nNXRT_XC2_FPS=60\n").unwrap();
+        let default = root.join("elsewhere").join("xc2_boot.exe");
+        assert_eq!(crate::setup::resolve_exe(&root, default.clone()), root.join("xc2_boot"));
+        let cmd = native_command(&root, &root.join("xc2_boot"));
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().to_string()).collect();
+        assert_eq!(args[0], "--exefs");
+        assert_eq!(&args[2..], ["--link", "host", "--gfx", "window", "--log", "boot.log"]);
+        let env: Vec<_> = cmd.get_envs().map(|(k, v)| (k.to_string_lossy().to_string(), v.map(|v| v.to_string_lossy().to_string()))).collect();
+        assert!(env.iter().any(|(k, v)| k == "NXRT_XC2_FPS" && v.as_deref() == Some("60")));
+        assert!(env.iter().any(|(k, _)| k == "NXRT_INI") && !env.iter().any(|(k, _)| k == "NXRT_FS_ROMFS"));
+        std::fs::remove_file(root.join("xc2_boot")).unwrap();
+        assert_eq!(crate::setup::resolve_exe(&root, default.clone()), default);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
