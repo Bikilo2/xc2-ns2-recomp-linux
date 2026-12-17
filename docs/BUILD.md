@@ -341,8 +341,8 @@ folder next to the checkout (`XC2_RELEASE_WORK` changes it) so nothing lands in 
 * On start the AppImage adds itself to the desktop's application menu (`~/.local/share/applications/xc2-ns2-recomp.desktop` and its icon, with a "Play directly" action that
   sets `XC2_PLAY=1`); the entry follows the file when it is moved. `XC2_NO_DESKTOP_ENTRY=1` turns this off.
 * Updates: the launcher checks the GitHub releases of the repository it was built for. `--update-repo <owner/name>` sets it (default: the upstream project) and `--tag <tag>`
-  names the release the build is published as, so any other latest tag counts as a newer version: `--update-repo Bikilo2/xc2-ns2-recomp-linux --tag v0.4.1-linux.3`
-  (`XC2_UPDATE_REPO` / `XC2_BUILD_TAG` do the same). A Linux AppImage only shows the new release and its notes; the player downloads it from the page.
+  names the release the build is published as, so any other latest tag counts as a newer version: `--update-repo Bikilo2/xc2-ns2-recomp-linux --tag v0.4.1-linux.5`
+  (`XC2_UPDATE_REPO` / `XC2_BUILD_TAG` do the same). A Linux AppImage updates itself: the About page offers the release's `XC2-launcher-<version>-linux-x86_64.AppImage`, downloads it beside the running file, checks GitHub's sha256 of it and renames it over the old one (restart to use it; Set up then relinks the game against the new runtime). A release without that file is only shown, with a link.
 * Running an AppImage needs FUSE 2 on the player's machine, or `--appimage-extract-and-run` (the `APPIMAGE_EXTRACT_AND_RUN=1` variable) without it.
 * A checkout without the bundled tools still works as in 7.1: Set up then uses the clang, CMake and .NET it finds (`tools/setup/install-deps-linux.sh`).
 
