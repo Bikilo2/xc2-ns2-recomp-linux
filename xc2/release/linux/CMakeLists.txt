@@ -19,7 +19,10 @@ endif()
 get_filename_component(XC2_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
 set(FEFW "${XC2_ROOT}/third_party/fefw-recomp")
 set(XC2_LIFT_DIR "" CACHE PATH "Directory holding the lifted module sources (main sdk subsdk0 subsdk1 subsdk2 subsdk3 rtld)")
-if(NOT XC2_LIFT_DIR OR NOT IS_DIRECTORY "${XC2_LIFT_DIR}/main")
+# The release split, as on Windows (xc2/release/CMakeLists.txt): libxc2_rt.so holds the runtime and the boot code, and the player's exe is the
+# small xc2/src/xc2_stub.cpp plus the lifted code, which Set up compiles with the zig that travels in the AppImage. Nothing lifted is built here.
+option(XC2_SPLIT_RT "build libxc2_rt.so (runtime + boot code) instead of the all-in-one xc2_boot" OFF)
+if(NOT XC2_SPLIT_RT AND (NOT XC2_LIFT_DIR OR NOT IS_DIRECTORY "${XC2_LIFT_DIR}/main"))
     message(FATAL_ERROR "pass -DXC2_LIFT_DIR=<dir with main, sdk, subsdk0..3, rtld>: the lifted sources of your own dump")
 endif()
 
@@ -38,7 +41,44 @@ set(NXRT_BUILD_GAMES ON CACHE BOOL "" FORCE)
 set(NXRT_GAMES "xc2ns2" CACHE STRING "" FORCE)
 set(NXRT_TEST_GAME "xc2ns2" CACHE STRING "" FORCE)
 set(NXRT_RECOMP_INCLUDE "${FEFW}/recomp/include" CACHE PATH "")
+if(XC2_SPLIT_RT)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)   # everything below ends up inside a shared object
+endif()
 add_subdirectory("${FEFW}/runtime" runtime)
+
+if(XC2_SPLIT_RT)
+    set(X "${XC2_ROOT}/xc2/src")
+    add_library(xc2_rt SHARED
+        "${X}/xc2_boot.cpp" "${X}/x2_opus301.cpp" "${X}/x2_audio301.cpp" "${X}/xc2_nav_overlay.cpp" "${X}/xc2_nav_mesh.cpp"
+        "${X}/xc2_party_overlay.cpp" "${X}/xc2_game_state.cpp" "${X}/xc2_party_switch.cpp" "${X}/xc2_wardrobe.cpp"
+        "${X}/xc2_weapon_transmog.cpp" "${X}/xc2_gfx_enhance.cpp" "${X}/xc2_prompts.cpp" "${X}/xc2_toon_grad.cpp"
+        "${X}/voice/xc2_voice_db.cpp" "${X}/voice/xc2_voice_director.cpp" "${X}/voice/xc2_voice_renderer.cpp"
+        "${X}/voice/xc2_voice_hooks.cpp" "${X}/voice/xc2_voice_overlay.cpp")
+    target_include_directories(xc2_rt BEFORE PRIVATE "${FEFW}/runtime/src/os/posix/include")
+    target_include_directories(xc2_rt PRIVATE "${FEFW}/recomp/include" "${FEFW}/runtime/include" "${FEFW}/runtime/games"
+                                              "${FEFW}/runtime/src/gfx/play" "${X}")
+    FetchContent_GetProperties(sdl3)
+    if(sdl3_SOURCE_DIR)
+        target_include_directories(xc2_rt SYSTEM PRIVATE "${sdl3_SOURCE_DIR}/include")
+    endif()
+    target_compile_definitions(xc2_rt PRIVATE XC2_RT_DLL=1 XC2_MODULES_7=1 NXRT_LINUX=1 NOMINMAX WIN32_LEAN_AND_MEAN
+                                              XC2_BUILD_STAMP="${XC2_BUILD_STAMP}")
+    target_compile_options(xc2_rt PRIVATE -fno-strict-aliasing -ffp-contract=off -mcx16 -mfma -fPIC -fno-omit-frame-pointer -fms-extensions
+                           -Wno-unused-parameter -Wno-missing-field-initializers -Wno-unknown-pragmas -Wno-deprecated-declarations
+                           "SHELL:-include ${FEFW}/runtime/src/os/posix/include/nxrt_crt_compat.h")
+    target_link_libraries(xc2_rt PRIVATE nxrt_game_xc2ns2_core nxrt_gfx nxrt)
+    # The lifted code in the player's exe imports what src/xc2_rt.def lists on Windows. Those functions sit in static archives nothing in the
+    # library itself references, so the linker would drop them: -u keeps each one, and a shared object exports everything it keeps.
+    file(STRINGS "${XC2_ROOT}/xc2/release/src/xc2_rt.def" _def_lines)
+    foreach(_l ${_def_lines})
+        if(_l MATCHES "^[ \t]+([A-Za-z_][A-Za-z0-9_]*)([ \t]+DATA)?[ \t]*$")
+            target_link_options(xc2_rt PRIVATE "LINKER:-u,${CMAKE_MATCH_1}")
+        endif()
+    endforeach()
+    # the host frames in a crash dump are named through dladdr
+    target_link_options(xc2_rt PRIVATE -rdynamic)
+    return()
+endif()
 
 # ---- the lifted modules ------------------------------------------------------------------------------------------------------
 # The flags the Windows release build uses (tools/build/build-release.ps1), minus the Windows target and Zig's -mcpu.
