@@ -296,6 +296,22 @@ POSIX code under `third_party/fefw-recomp/runtime/src/os/posix/` (selected by `N
   files of the current folder (pad d-pad and A/B, arrow keys and Enter/Esc, or the mouse). The chosen file is read at that moment. A single
   file is used without asking, `[amiibo] pick = 0` always takes the newest file below the folder, and `[amiibo] bin = <file>` fixes one file.
   The game gets the figure's UID and public model fields; encrypted save data is not decrypted. The same works on Windows when no Bluetooth reader is found.
+* Menu language: the F1 menu and the Graphics Tuner are Chinese, English or German (`[fps] menu_lang = zh | en | de` in `controls.ini`; the language button in
+  the menu cycles them). German is looked up by the English text in `runtime/src/gfx/menu_i18n.cpp`; a text without an entry shows in English. The FPS counter
+  and the game-specific panels (transmog, wardrobe, party, voice) stay Chinese/English.
+
+### 7.1 Launcher on Linux
+
+* Build: install Rust (rustup) and the Tauri packages (Fedora: `webkit2gtk4.1-devel openssl-devel curl wget file libappindicator-gtk3-devel librsvg2-devel
+  libxdo-devel`, plus the `c-development` group and the media libraries above). Then, in `launcher/`, run `npm ci` and `cargo tauri build`, or `cargo check` in
+  `launcher/src-tauri` with `CARGO_TARGET_DIR` outside the checkout. The launcher finds the repository next to its binary; a build elsewhere needs the
+  repository folder in Settings (or `repo_dir` in its `launcher.json`).
+* Play starts a native ELF `xc2_boot` found in the run folder (the launcher's game folder; a symbolic link to a build kept elsewhere works), the way
+  `tools/run/play-linux.sh` does: the working directory is the run folder, `launch.env` and `nxrt.ini` come from it, and the exefs is `<run>/exefs` or
+  `XC2_EXEFS`. Without an ELF it falls back to `xc2_boot.exe` through Proton or Wine (the Runner setting).
+* The Setup page lists the tools the native build needs (clang, CMake, Ninja, Git, pkg-config, SDL3, Vulkan, dav1d, Vorbis, vpx) and ticks the ones it finds.
+  Set up itself is the Windows pipeline: on Linux the game is still built by hand as described above.
+* Look and languages: dark theme by default; English, German and Simplified Chinese are built in (Settings, or the corner button).
 
 ## 8. Windows build from Linux (cross-compile, experimental)
 
@@ -314,10 +330,4 @@ accepting Microsoft's licence terms; keep `<dir>` outside the checkout.
   (`llvm-readobj --file-headers --coff-imports`). They cannot be run on Linux, so nothing here is tested at run time. The stub `xc2_boot.exe`
   (linked from the lifted libraries by `tools/build/build-release.ps1`) was not cross-built, so a runnable Windows game is not produced from Linux yet.
   There are no CMake presets; the commands above are the whole recipe.
-* The Tauri launcher is not built by CMake; it stays on `cargo tauri build`.
-
-### Launcher on Linux
-
-Play starts a native ELF `xc2_boot` found in the run folder (the launcher's game folder; a symbolic link to a build kept elsewhere works), the
-way `tools/run/play-linux.sh` does: working directory is the run folder, `launch.env` and `nxrt.ini` come from it, the exefs is `<run>/exefs` or
-`XC2_EXEFS`. Without an ELF it falls back to `xc2_boot.exe` through Proton or Wine.
+* The Tauri launcher is not built by CMake; it stays on `cargo tauri build` (section 7.1).
