@@ -340,6 +340,9 @@ folder next to the checkout (`XC2_RELEASE_WORK` changes it) so nothing lands in 
   uncommitted changes to tracked files (test builds only).
 * On start the AppImage adds itself to the desktop's application menu (`~/.local/share/applications/xc2-ns2-recomp.desktop` and its icon, with a "Play directly" action that
   sets `XC2_PLAY=1`); the entry follows the file when it is moved. `XC2_NO_DESKTOP_ENTRY=1` turns this off.
+* Updates: the launcher checks the GitHub releases of the repository it was built for. `--update-repo <owner/name>` sets it (default: the upstream project) and `--tag <tag>`
+  names the release the build is published as, so any other latest tag counts as a newer version: `--update-repo Bikilo2/xc2-ns2-recomp-linux --tag v0.4.1-linux.3`
+  (`XC2_UPDATE_REPO` / `XC2_BUILD_TAG` do the same). A Linux AppImage only shows the new release and its notes; the player downloads it from the page.
 * Running an AppImage needs FUSE 2 on the player's machine, or `--appimage-extract-and-run` (the `APPIMAGE_EXTRACT_AND_RUN=1` variable) without it.
 * A checkout without the bundled tools still works as in 7.1: Set up then uses the clang, CMake and .NET it finds (`tools/setup/install-deps-linux.sh`).
 

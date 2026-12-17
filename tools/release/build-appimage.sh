@@ -11,6 +11,9 @@
 #   tools/release/build-appimage.sh --out <folder>      where the .AppImage and its .sha256 go
 #   tools/release/build-appimage.sh --container [image] compile the runtime and the launcher inside a podman container (default debian:12), so
 #                                                       the AppImage runs on older distributions than the one you build on (glibc is the floor)
+#   tools/release/build-appimage.sh --update-repo <owner/name> --tag <tag>
+#                                                       the launcher checks that GitHub repository's releases for updates, and counts any
+#                                                       other latest release tag than <tag> (this build's own) as newer (XC2_UPDATE_REPO, XC2_BUILD_TAG)
 #   tools/release/build-appimage.sh --worktree          include uncommitted changes of tracked files (a test build, not a release)
 #
 # Build machine needs: git, curl, tar, xz, node + npm, a Rust toolchain, the .NET 10 SDK (shader translator), and either the packages of
@@ -25,12 +28,16 @@ out="$work/dist"
 container=""
 ref="HEAD"
 image="debian:12"
+update_repo="${XC2_UPDATE_REPO:-}"
+build_tag="${XC2_BUILD_TAG:-}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) out="$(realpath -m "$2")"; shift 2 ;;
         --container) container=1; if [ $# -gt 1 ] && [[ "$2" != --* ]]; then image="$2"; shift; fi; shift ;;
+        --update-repo) update_repo="$2"; shift 2 ;;
+        --tag) build_tag="$2"; shift 2 ;;
         --worktree) ref="$(git -C "$repo" stash create || true)"; ref="${ref:-HEAD}"; shift ;;
-        -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -122,6 +129,9 @@ build_launcher() {
     export CARGO_TARGET_DIR="$work/target"
     # linuxdeploy's bundled strip cannot read the newer ELF sections some distributions ship; the files are fine unstripped.
     export NO_STRIP=true
+    # the launcher follows this repository's releases (update.rs reads both at compile time); unset: the upstream project
+    [ -z "$update_repo" ] || export FEFW_UPDATE_REPO="$update_repo"
+    [ -z "$build_tag" ] || export FEFW_BUILD_ID="$build_tag"
     # run linuxdeploy / appimagetool without FUSE (containers, CI)
     export APPIMAGE_EXTRACT_AND_RUN=1
     cat > "$stage/bundle.json" <<JSON
@@ -160,7 +170,7 @@ if [ -n "$container" ]; then
         . "$HOME/.cargo/env"
         cd '"$work"'
         '"$(declare -f build_runtime build_launcher)"'
-        work='"$work"'; stage='"$stage"'; payload='"$payload"'; out='"$out"'; version='"$version"'; stamp='"$stamp"'
+        work='"$work"'; stage='"$stage"'; payload='"$payload"'; out='"$out"'; version='"$version"'; stamp='"$stamp"'; update_repo='"$update_repo"'; build_tag='"$build_tag"'
         build_runtime
         build_launcher'
 else

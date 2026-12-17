@@ -19,6 +19,7 @@
 #include "nxrt/extras.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/movie_vdec.h"
 #include "nxrt/services.h"
 
 namespace xc2::nav {
@@ -38,6 +39,7 @@ constexpr uint64_t kObjManagerSingleton  = 0x11b3f70;  // ptr -> +0x420228 bitma
 constexpr uint64_t kMenuLocationSingleton = 0x11ac248; // ptr -> cat 4 (+0x18..+0x2C), cat 0..3 (+0x48 + cat*0x430)
 constexpr uint64_t kGmkManagerSingleton   = 0x1070978; // ptr -> +0xF358/+0xF360 GmkSet* vector -> +0x1B8 GmkList*[] ('LDMK')
 constexpr uint64_t kBattleSingleton       = 0x10708e8; // ptr -> +0x148 u8 bit 1 = GfGameBattle::isBattle()
+constexpr uint64_t kRtCutsceneFlag        = 0xedf1a0;  // u8 bit 0 = a real-time cutscene is running (the frame limiter reads the same byte)
 constexpr uint64_t kEventSingleton        = 0x11a8db8; // ptr -> +0x78  u32 bit 1 = GfGameEvent::isEvent() (cutscenes/events)
 constexpr uint64_t kDataBdatSingleton     = 0x0f2d290; // ptr -> +0x10 + idx*8 decrypted BDAT table pointers (526 entries)
 constexpr uint32_t kBdatIdxFldMapList     = 93u;       // [93]  (0x05d) FLD_maplist ("resource" -> "ma05a", etc.)
@@ -445,6 +447,15 @@ bool read_in_event(uint64_t mb) {
     if (!safe_read(mb + off301::kEventSingleton, ptr) || !ptr) return false;
     if (!safe_read(ptr + 0x78ull, flags)) return false;
     return (flags & 2u) != 0u;
+}
+
+// A cutscene is on screen: GfGameEvent::isEvent(), the real-time cutscene flag, or a movie. isEvent() alone misses some real-time
+// sequences (the markers then stayed over them), so the other two signals hide the markers as well.
+bool read_in_cutscene(uint64_t mb) {
+    if (read_in_event(mb)) return true;
+    uint8_t flag = 0;
+    if (safe_read(mb + off301::kRtCutsceneFlag, flag) && (flag & 1u) != 0u) return true;
+    return nxrt::media::is_movie_playing();
 }
 
 void collect_locators(uint64_t mb, uint32_t current_map_id, std::vector<NavMarker>& out, OffMapTarget& out_offmap) {
@@ -2162,7 +2173,7 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     if (!read_current_map_id(mb, map_id)) return;
 
     const bool in_battle = read_in_battle(mb);
-    const bool in_event = read_in_event(mb);
+    const bool in_event = read_in_cutscene(mb);
     // The main menu is drawn by the game over the field: its waypoint markers belong to the field view, not to the menu.
     const bool hide_now = in_battle || in_event || xc2::party::main_menu_open();
     static float s_vis_alpha = 1.0f;
