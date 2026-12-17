@@ -420,7 +420,7 @@ def prepare_patched_exefs(r, repo, install):
                     stale_file.unlink()
                 except FileNotFoundError:
                     pass
-        for exe_cand in (install / "xc2_boot.exe", repo / "xc2" / "build" / "301" / "boot" / "xc2_boot.exe"):
+        for exe_cand in (install / EXE_NAME, repo / "xc2" / "build" / "301" / "boot" / "xc2_boot.exe"):
             try:
                 exe_cand.unlink()
             except FileNotFoundError:
@@ -718,6 +718,15 @@ def _rollback_layout(app, repo, moved):
 # be sys.executable - a package run was started from <root>/tools/python/python.exe and ensure_app_layout has just
 # moved that folder to <root>/app/tools/python, so the string sys.executable carries names a path that is gone.
 PYTHON_EXE = None
+# What the Linux engine (xc2_setup_linux.py) changes: the native program is xc2_boot (an ELF, no .exe), and the shader translator
+# is published by `dotnet publish` into the install's build folder instead of shipping in the package.
+EXE_NAME = "xc2_boot.exe"
+HARNESS_DIR = None    # a folder with the published translator; None = <repo>/tools/spirv_harness
+HARNESS_NAME = "spirv_harness.exe"
+
+
+def harness_dir(repo):
+    return Path(HARNESS_DIR) if HARNESS_DIR else Path(repo) / "tools" / "spirv_harness"
 
 
 def resolve_python(payload):
@@ -1234,7 +1243,7 @@ def shader_inputs_hash(repo, install):
     repo = Path(repo)
     install = Path(install)
     pairs = []
-    hdir = repo / "tools" / "spirv_harness"
+    hdir = harness_dir(repo)
     if hdir.is_dir():
         # Include all top-level translator binaries/config (Spv.Generator.dll, AmpereDecoder.dll, Gommon.dll,
         # Ryujinx*.dll, spirv_harness.dll/.exe/.json) while ignoring debug-symbol .pdb files.
@@ -1244,7 +1253,7 @@ def shader_inputs_hash(repo, install):
             n = f.name.lower()
             if n.endswith(".pdb"):
                 continue
-            if n.endswith((".dll", ".exe", ".json")):
+            if n.endswith((".dll", ".exe", ".json")) or f.name == HARNESS_NAME:
                 pairs.append(("harness/" + f.name, f))
     for sdir in (repo / "tools" / "shader-cache", repo / "tools" / "shader" / "cache"):
         if sdir.is_dir():
@@ -1744,7 +1753,7 @@ def install_runtime_signature(install, payload=None):
     """
     install = Path(install)
     payload = install if payload is None else Path(payload)
-    for candidate in (install / "xc2_rt.dll", payload / "runtime" / "xc2_rt.dll"):
+    for candidate in (install / "xc2_rt.dll", payload / "runtime" / "xc2_rt.dll", install / "xc2_boot"):
         if candidate.is_file():
             return runtime_signature(candidate)
     return None
@@ -2015,6 +2024,15 @@ def junction(link, target, r):
     if r.dry:
         return 0
     link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            if link.is_symlink():
+                link.unlink()
+            os.symlink(str(target), str(link), target_is_directory=True)
+            return 0
+        except OSError as exc:
+            r.log("  could not link %s: %s" % (link, exc))
+            return 1
     return subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
 
@@ -2324,7 +2342,7 @@ def step_shaders_package(r, repo, install, py, jobs):
     """
     started = r.step("shaders")
     spirv = install / "shader_cache" / "spirv"
-    harness = repo / "tools" / "spirv_harness" / "spirv_harness.exe"
+    harness = harness_dir(repo) / HARNESS_NAME
     # Two halves, two markers: results.tsv says the archive was walked, "prefilled" says the headless run named what no
     # file contains. They are separate on purpose - a setup that dies between them used to look finished (12,132 in the
     # cache, 5 missing, black title) and every later setup skipped the step entirely.
@@ -2457,7 +2475,7 @@ def step_shaders_package(r, repo, install, py, jobs):
     if not r.dry and sig is not None:
         prefill_stamp.parent.mkdir(parents=True, exist_ok=True)
         prefill_stamp.write_text(json.dumps(sig), encoding="utf-8")
-    exe = install / "xc2_boot.exe"
+    exe = install / EXE_NAME
     if exe.is_file() and programs.is_file():
         patched = install / "build" / "exefs-patched"
         exefs_dir = patched if (patched / "m3_state.json").is_file() and (patched / "main").is_file() else install / "exefs"
@@ -2620,9 +2638,9 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
     can never be complete on its own (measured: 12,154 from the archive, 5 more that exist nowhere). The runtime
     already knows which blocks it is missing, so one short headless run collects exactly those.
     """
-    exe = install / "xc2_boot.exe"
+    exe = install / EXE_NAME
     if not exe.is_file():
-        r.log("  prefill: no xc2_boot.exe yet, skipping")
+        r.log("  prefill: no %s yet, skipping" % EXE_NAME)
         return "no executable for prefill"
     missing = install / "build" / "missing"
     if missing.is_dir():
