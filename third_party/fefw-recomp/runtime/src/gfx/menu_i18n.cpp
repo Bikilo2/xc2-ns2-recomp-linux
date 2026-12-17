@@ -774,6 +774,7 @@ const Entry kTable[] = {
     {"Write failed", "Schreiben fehlgeschlagen"},
     {"Xbox", "Xbox"},
     {"XeGTAO Ambient Occlusion", "XeGTAO Ambient Occlusion"},
+    {"Xenoblade Chronicles 2  ·  Settings", "Xenoblade Chronicles 2  ·  Einstellungen"},
     {"[Bark/Trunk] ", "[Rinde/Stamm] "},
     {"[Building/Ruin] ", "[Gebäude/Ruine] "},
     {"[Char/Blade] ", "[Figur/Klinge] "},
@@ -830,6 +831,9 @@ const Entry kTable[] = {
     {"very deep", "sehr tief"},
     {"very strong", "sehr stark"},
     {"vivid", "lebhaft"},
+    {"● Applies after restart", "● Gilt nach Neustart"},
+    {"● Applies live", "● Gilt sofort"},
+    {"● Unsaved changes (click Apply & Save)", "● Ungespeicherte Änderungen (auf „Übernehmen & Speichern“ klicken)"},
 };
 
 }  // namespace

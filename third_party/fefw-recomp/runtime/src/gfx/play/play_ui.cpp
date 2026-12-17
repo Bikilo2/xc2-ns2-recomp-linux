@@ -62,9 +62,12 @@ const ImU32 kColGrey = IM_COL32(105, 120, 136, 255);
 bool g_zh = true;   // Chinese
 bool g_de = false;  // German (g_zh is false then); English when both are false
 const char* tr(const char* zh, const char* en) { return g_de ? menu_de(en) : (g_zh ? zh : en); }
+int g_lang_epoch = 0;   // bumped when the language changes: the description pane keeps copies of its text, which are then stale
 void set_menu_lang(const std::string& l) {
-    g_de = (l == "de");
-    g_zh = (l != "en" && l != "de");
+    const bool de = (l == "de"), zh = (l != "en" && l != "de");
+    if (de != g_de || zh != g_zh) ++g_lang_epoch;
+    g_de = de;
+    g_zh = zh;
 }
 const char* menu_lang_name() { return g_de ? "de" : (g_zh ? "zh" : "en"); }
 
@@ -270,6 +273,11 @@ std::string pretty_input(const InputId& id) {
     return input_name(id);
 }
 float px(float v) { return v * ImGui::GetFontSize() / 18.0f; }
+
+// A button as wide as its label needs (German runs longer than English), never narrower than min_px.
+float fit_btn(const char* label, float min_px) {
+    return std::max(px(min_px), ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2.0f + px(10.0f));
+}
 
 void stop_rebind(UiHost& host, Page& p) {
     if (p.rebind >= 0 && host.capturing()) host.cancel_capture();
@@ -528,6 +536,11 @@ void record_desc(const char* title, const char* body, bool restart, bool live, b
 
 void pane_begin(const char* id, float bottom_reserve) {
     g_pane.bottom_reserve = bottom_reserve;
+    static int seen_epoch = 0;
+    if (seen_epoch != g_lang_epoch) {
+        seen_epoch = g_lang_epoch;
+        g_pane.shown.valid = false;   // re-read from the cards below, in the new language
+    }
     g_pane.hover.valid = false;
     g_pane.focus.valid = false;
     g_pane.first.valid = false;
@@ -2153,7 +2166,7 @@ void draw_settings_page(UiHost& host) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.50f, 0.46f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18f, 0.64f, 0.58f, 1.0f));
     }
-    if (ImGui::Button(tr("应用并保存", "Apply & Save"), ImVec2(px(138.0f), px(34.0f))) ||
+    if (ImGui::Button(tr("应用并保存", "Apply & Save"), ImVec2(fit_btn(tr("应用并保存", "Apply & Save"), 138.0f), px(34.0f))) ||
         (!host.capturing() && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup) && ImGui::IsKeyPressed(ImGuiKey_GamepadR2, false)))
         apply_now(host, p);
     const ImGuiID apply_id = ImGui::GetItemID();
@@ -2161,10 +2174,10 @@ void draw_settings_page(UiHost& host) {
     if (was_dirty) ImGui::PopStyleColor(2);
 
     ImGui::SameLine();
-    if (ImGui::Button(tr("放弃修改", "Revert"), ImVec2(px(108.0f), px(34.0f)))) revert_to_saved(host, p);
+    if (ImGui::Button(tr("放弃修改", "Revert"), ImVec2(fit_btn(tr("放弃修改", "Revert"), 108.0f), px(34.0f)))) revert_to_saved(host, p);
     const bool revert_foc = ImGui::IsItemFocused();
     ImGui::SameLine();
-    if (ImGui::Button(tr("恢复默认", "Defaults"), ImVec2(px(108.0f), px(34.0f)))) load_factory(host, p);
+    if (ImGui::Button(tr("恢复默认", "Defaults"), ImVec2(fit_btn(tr("恢复默认", "Defaults"), 108.0f), px(34.0f)))) load_factory(host, p);
     const bool defaults_foc = ImGui::IsItemFocused();
     bool ftr_foc = apply_foc || revert_foc || defaults_foc;
     if (g_pane.focus_footer && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup)) {
@@ -2246,9 +2259,12 @@ void draw_settings_menu(UiHost& host, gfx::Overlay& ov) {
         ImGui::TextUnformatted(tr("异度神剑 2  ·  系统设置", "Xenoblade Chronicles 2  ·  Settings"));
         ImGui::PopStyleColor();
 
-        const float close_w = px(92.0f);
-        const float lang_w = px(96.0f);
-        const float quit_w = px(104.0f);
+        // A button is as wide as its label needs (German is longer than English), never narrower than the old fixed width.
+        const auto fit = fit_btn;
+        const char* lang_label = g_de ? "DE > 中文" : (g_zh ? "中文 > EN" : "EN > DE");
+        const float close_w = fit(tr("关闭 (F1)", "Close (F1)"), 92.0f);
+        const float lang_w = fit(lang_label, 96.0f);
+        const float quit_w = fit(tr("退出游戏", "Quit game"), 104.0f);
         const float right_x = ImGui::GetWindowContentRegionMax().x;
         ImGui::SameLine(std::max(px(260.0f), right_x - close_w - lang_w - quit_w - px(18.0f)));
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.46f, 0.14f, 0.16f, 1.0f));
@@ -2278,7 +2294,7 @@ void draw_settings_menu(UiHost& host, gfx::Overlay& ov) {
             ImGui::EndPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button(g_de ? "DE > 中文" : (g_zh ? "中文 > EN" : "EN > DE"), ImVec2(lang_w, 0.0f))) {
+        if (ImGui::Button(lang_label, ImVec2(lang_w, 0.0f))) {
             set_menu_lang(g_de ? "zh" : (g_zh ? "en" : "de"));
             FpsSettings f = host.settings().fps;
             f.menu_lang = menu_lang_name();

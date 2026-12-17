@@ -776,6 +776,13 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
+            "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
+            // plain TrueType faces: the variable Noto CJK above is CFF2, which ImGui's stb_truetype cannot read, so on a
+            // machine with only that package the first entry loads nothing and the Chinese menu drew as '?'
+            "/usr/share/fonts/google-droid-sans-fonts/DroidSansFallbackFull.ttf",
+            "/usr/share/fonts/droid/DroidSansFallbackFull.ttf",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
 #else
             "C:\\Windows\\Fonts\\msyh.ttc",
             "C:\\Windows\\Fonts\\Deng.ttf",
