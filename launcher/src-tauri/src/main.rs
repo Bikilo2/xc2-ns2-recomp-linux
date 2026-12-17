@@ -373,12 +373,13 @@ fn repo_of(cfg: &Config) -> Option<PathBuf> {
         // xc2_setup.py into checkout mode instead of package mode (#58). Since #92 phase 2 that root is <install>/app.
         return Some(payload_root(&exe_dir()));
     }
+    // an AppImage is self-contained: its own tree wins over a repository folder a checkout build saved in the shared config
+    if let Some(r) = appimage_repo() {
+        return Some(r);
+    }
     if !cfg.repo_dir.trim().is_empty() {
         let p = PathBuf::from(cfg.repo_dir.trim());
         return is_repo(&p).then_some(p);
-    }
-    if let Some(r) = appimage_repo() {
-        return Some(r);
     }
     let exe = std::env::current_exe().ok()?;
     exe.ancestors().skip(1).take(8).find(|d| is_repo(d)).map(|d| d.to_path_buf())
@@ -594,7 +595,7 @@ async fn import_nup(app: AppHandle, state: State<'_, Arc<setup::Shared>>, path: 
     }
     let cfg = load_config(&app);
     let repo = need_repo(&cfg)?;
-    let out = if package_tools().is_some() { game_dir_of(&cfg, &repo).join("nup_dump") } else { repo.join("game").join("nup_dump") };
+    let out = if package_tools().is_some() || appimage_payload().is_some() { game_dir_of(&cfg, &repo).join("nup_dump") } else { repo.join("game").join("nup_dump") };
     let src = PathBuf::from(path.trim());
     let emitter = app.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
