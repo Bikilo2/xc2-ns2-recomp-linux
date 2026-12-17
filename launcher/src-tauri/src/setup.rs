@@ -84,6 +84,11 @@ impl Paths {
         if let Some(t) = &self.package {
             return package_python(t);
         }
+        // an AppImage's own interpreter, with the recompiler's packages in it
+        let own = self.repo.join("tools").join("python").join("bin").join("python3");
+        if cfg!(unix) && own.is_file() {
+            return own;
+        }
         if let Some(p) = std::env::var_os("XC2_PYTHON") {
             return PathBuf::from(p);
         }
@@ -886,6 +891,10 @@ pub fn check_tools(package: bool) -> Vec<Tool> {
         return vec![]; // everything the release package needs is in it
     }
     if cfg!(target_os = "linux") {
+        // an AppImage carries its compiler, Python and shader translator: nothing to check, nothing to install
+        if std::env::var_os("APPDIR").is_some_and(|d| PathBuf::from(d).join("usr/share/xc2-ns2-recomp/repo/tools/zig/zig").is_file()) {
+            return vec![];
+        }
         return linux_tools();
     }
     let pf = |rel: &str| PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into())).join(rel);

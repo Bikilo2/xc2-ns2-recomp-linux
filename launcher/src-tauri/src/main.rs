@@ -377,14 +377,43 @@ fn repo_of(cfg: &Config) -> Option<PathBuf> {
         let p = PathBuf::from(cfg.repo_dir.trim());
         return is_repo(&p).then_some(p);
     }
+    if let Some(r) = appimage_repo() {
+        return Some(r);
+    }
     let exe = std::env::current_exe().ok()?;
     exe.ancestors().skip(1).take(8).find(|d| is_repo(d)).map(|d| d.to_path_buf())
+}
+
+/// Where an AppImage keeps what it writes: `$XDG_DATA_HOME/xc2-ns2-recomp`, else `~/.local/share/xc2-ns2-recomp`.
+fn app_data_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).or_else(|| {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
+    })?;
+    Some(base.join("xc2-ns2-recomp"))
+}
+
+/// The source tree an AppImage carries (read-only, and at a new /tmp/.mount_* path on every start).
+fn appimage_payload() -> Option<PathBuf> {
+    let appdir = std::env::var_os("APPDIR").map(PathBuf::from)?;
+    let p = appdir.join("usr").join("share").join("xc2-ns2-recomp").join("repo");
+    is_repo(&p).then_some(p)
+}
+
+/// The AppImage carries everything Set up needs (zig, Python, the shader translator, the prebuilt runtime) in that tree, and Set up only
+/// writes into the run folder, so the tree is used where it is: nothing is extracted or copied.
+fn appimage_repo() -> Option<PathBuf> {
+    appimage_payload()
 }
 
 fn game_dir_of(cfg: &Config, repo: &Path) -> PathBuf {
     if cfg.game_dir.trim().is_empty() {
         if package_tools().is_some() {
             return exe_dir();
+        }
+        if appimage_payload().is_some() {
+            if let Some(d) = app_data_dir() {
+                return d.join("play");
+            }
         }
         repo.join("work").join("play")
     } else {
@@ -1580,6 +1609,47 @@ fn safe_mode_on_start(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>
     play_on_start(args.iter()) && args.iter().any(|arg| arg.as_ref() == "--safe-mode")
 }
 
+/// Linux AppImage: put the launcher into the desktop's application menu (a .desktop file and the icon under ~/.local/share, pointing at
+/// this AppImage file), and keep it current when the AppImage is moved or replaced. XC2_NO_DESKTOP_ENTRY=1 turns it off.
+fn install_desktop_entry() {
+    if !cfg!(target_os = "linux") || env_flag("XC2_NO_DESKTOP_ENTRY") {
+        return;
+    }
+    let (Some(appimage), Some(appdir), Some(home)) = (
+        std::env::var_os("APPIMAGE").map(PathBuf::from),
+        std::env::var_os("APPDIR").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+    ) else {
+        return;
+    };
+    let share = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".local").join("share"));
+    let icon_dst = share.join("icons").join("hicolor").join("128x128").join("apps").join("xc2-ns2-recomp.png");
+    let icon_src = appdir.join("xc2-launcher.png");
+    if icon_src.is_file() && !icon_dst.is_file() {
+        if let Some(d) = icon_dst.parent() {
+            let _ = fs::create_dir_all(d);
+        }
+        let _ = fs::copy(&icon_src, &icon_dst);
+    }
+    // an Exec argument is quoted, with the characters the Desktop Entry spec escapes
+    let quoted = {
+        let raw = appimage.to_string_lossy().replace('\\', "\\\\\\\\").replace('"', "\\\\\"").replace('`', "\\\\`").replace('$', "\\\\$").replace('%', "%%");
+        format!("\"{raw}\"")
+    };
+    let text = format!(
+        "[Desktop Entry]\nType=Application\nName=Xenoblade Chronicles 2 (recomp)\nComment=Launcher for the XC2 NS2 recompilation\nExec={quoted}\nIcon=xc2-ns2-recomp\nTerminal=false\nCategories=Game;\nStartupWMClass=xc2-launcher\nActions=Play;\n\n[Desktop Action Play]\nName=Play directly\nExec=env XC2_PLAY=1 {quoted}\n"
+    );
+    let apps = share.join("applications");
+    let file = apps.join("xc2-ns2-recomp.desktop");
+    if fs::read_to_string(&file).ok().as_deref() == Some(text.as_str()) {
+        return;
+    }
+    if fs::create_dir_all(&apps).is_ok() && fs::write(&file, &text).is_ok() {
+        // menus pick the file up on their own; the cache refresh is a courtesy where the tool exists
+        let _ = std::process::Command::new("update-desktop-database").arg(&apps).status();
+    }
+}
+
 /// An environment switch is on when it is set to anything but "", "0", "false" or "no".
 fn env_flag(name: &str) -> bool {
     std::env::var(name).map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "no")).unwrap_or(false)
@@ -1589,6 +1659,7 @@ fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     // `--play` (or XC2_PLAY=1 in the environment, e.g. `XC2_PLAY=1 ./xc2-launcher`) starts the game at once and closes the launcher with it;
     // `--safe-mode` / XC2_SAFE_MODE=1 add "without mods". Setup has to be finished; otherwise an error dialog says so.
+    install_desktop_entry();
     let play_on_start = cfg!(any(windows, target_os = "linux")) && (play_on_start(&args) || env_flag("XC2_PLAY"));
     let safe_mode = play_on_start && (safe_mode_on_start(["--play"].into_iter().chain(args.iter().filter_map(|a| a.to_str()))) || env_flag("XC2_SAFE_MODE"));
     // #92 phase 2: a package install keeps its program files in <install>/app. An install from before that (or a zip
