@@ -365,7 +365,7 @@ void watchdog_start(const WatchdogOptions& opt) {
     c.threshold_s = secs;
     c.poll_ms = opt.poll_ms ? opt.poll_ms : 1;
     c.report_path = opt.report_path ? std::string(opt.report_path) : default_report_path(exe);
-    c.request_path = exe_dir(exe) + "\\dump_threads";
+    c.request_path = exe_dir(exe) + "/dump_threads";
     c.on_fire = opt.on_fire;
     c.user = opt.user;
     {

@@ -54,10 +54,21 @@ bool slept_at_least(double ms_elapsed, double want_ms) { return ms_elapsed >= wa
 
 // Joins host threads, but no longer than 20 s overall. A deadlock ends the whole run with exit code 3 instead of hanging CTest.
 void join_host(const char* test, std::vector<std::thread>& ts) {
+#ifdef NXRT_LINUX
+    std::atomic<bool> joined{false};   // no waitable handle for a std::thread here: a watchdog thread ends the process instead
+    std::thread dog([&] {
+        for (int waited = 0; waited < 20000 && !joined.load(); waited += 10) Sleep(10);
+        if (!joined.load()) watchdog_abort(test);
+    });
+    for (auto& t : ts) t.join();
+    joined = true;
+    dog.join();
+#else
     std::vector<HANDLE> hs;
     for (auto& t : ts) hs.push_back(static_cast<HANDLE>(t.native_handle()));
     if (!hs.empty() && WaitForMultipleObjects(static_cast<DWORD>(hs.size()), hs.data(), TRUE, 20000) == WAIT_TIMEOUT) watchdog_abort(test);
     for (auto& t : ts) t.join();
+#endif
 }
 
 void join_guest(const char* test, uint32_t handle) {
@@ -1046,6 +1057,7 @@ NXTEST(exclusion_twice_after_reset) {
 // 8-thread mutex. They need tens of thousands of thread switches; unless the tests run above normal priority (begin()), each switch
 // waits for a scheduler quantum and the 20 s watchdog fires.
 
+#ifndef NXRT_LINUX
 NXTEST_CHILD(kernel_sync_hog) {
     const double seconds = argc > 1 ? std::atof(argv[1]) : 60.0;
     if (argc > 0) {
@@ -1060,10 +1072,20 @@ NXTEST_CHILD(kernel_sync_hog) {
         for (int i = 0; i < 100000; i++) sink = sink + 1;
     return 0;
 }
+#endif
 
 namespace {
 
 // CPU-bound child processes at normal priority, pinned to the console cores' host processors. A job object ends them with the test.
+
+#ifdef NXRT_LINUX
+// Load generators are Windows job-object children pinned to the test's cores. Not reproduced here: the contended workload runs unloaded.
+class Hogs {
+public:
+    bool start() { return true; }
+    void stop() {}
+};
+#else
 class Hogs {
 public:
     ~Hogs() { stop(); }
@@ -1122,6 +1144,7 @@ private:
     HANDLE job_ = nullptr;
     int started_ = 0;
 };
+#endif
 
 }  // namespace
 

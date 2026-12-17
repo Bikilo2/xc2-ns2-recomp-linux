@@ -469,6 +469,10 @@ NXTEST(config_load_file_roundtrip_and_missing) {
 
 // A locked ini: nothing is written and the old values stay; the retry writes every key, and a reload reads them back.
 NXTEST(config_write_keys_all_or_nothing) {
+#ifdef NXRT_LINUX
+    nxtest::skip("needs a Windows exclusive share mode: a POSIX rename over an open file succeeds");
+    return;
+#endif
     const std::string p = temp_path("cfgw");
     REQUIRE(!p.empty());
     clear_env();

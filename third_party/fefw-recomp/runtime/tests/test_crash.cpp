@@ -10,6 +10,7 @@
 #include "nxrt/symbols.h"
 
 #include <windows.h>
+#include "nxrt/seh.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -76,28 +77,28 @@ extern "C" __declspec(noinline) void crash_test_fake_guest_fn(::Ctx* c) {
 // Filter-expression helper: the report is built while the exception context is still live.
 __declspec(noinline) void crash_test_capture(EXCEPTION_POINTERS* ep) { g_report = nxrt::crash_build_report(ep); }
 
-// The __try functions hold no C++ objects.
+// The NXRT_TRY functions hold no C++ objects.
 __declspec(noinline) void run_fake_guest_guarded(::Ctx* c) {
-    __try {
+    NXRT_TRY {
         crash_test_fake_guest_fn(c);
-    } __except (crash_test_capture(GetExceptionInformation()), EXCEPTION_EXECUTE_HANDLER) {
+    } NXRT_EXCEPT (crash_test_capture(GetExceptionInformation()), EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
 __declspec(noinline) void raise_guarded(DWORD code) {
-    __try {
+    NXRT_TRY {
         RaiseException(code, 0, 0, nullptr);
-    } __except (crash_test_capture(GetExceptionInformation()), EXCEPTION_EXECUTE_HANDLER) {
+    } NXRT_EXCEPT (crash_test_capture(GetExceptionInformation()), EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
-// The fault sits in a called function: without /EHa, clang-cl does not catch a fault in the __try body itself.
+// The fault sits in a called function: without /EHa, clang-cl does not catch a fault in the NXRT_TRY body itself.
 __declspec(noinline) void crash_test_null_write() { *g_null_int = 1; }
 
 __declspec(noinline) void null_write_guarded() {
-    __try {
+    NXRT_TRY {
         crash_test_null_write();
-    } __except (crash_test_capture(GetExceptionInformation()), EXCEPTION_EXECUTE_HANDLER) {
+    } NXRT_EXCEPT (crash_test_capture(GetExceptionInformation()), EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 

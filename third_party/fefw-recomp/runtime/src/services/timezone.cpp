@@ -17,6 +17,10 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <time.h>
+#include <unistd.h>
+#include <cstdlib>
 #endif
 
 namespace nxrt::services::tz {
@@ -339,9 +343,15 @@ int64_t resolve_systemtime(const SYSTEMTIME& st, int year) {
     return (first + day_of_month - 1) * kSecondsPerDay + st.wHour * 3600 + st.wMinute * 60 + st.wSecond;
 }
 
+#endif  // _WIN32 helpers
+
 // Builds the rule from the host's dynamic zone: for each year 1970..2037 the DST transitions of GetTimeZoneInformationForYear.
 // Returns false when anything cannot be read or does not fit a rule.
 bool build_host_rule(RuleImage& img, std::string& name) {
+    std::vector<HostType> types;
+    std::vector<HostTransition> trans;
+    int std_1970 = -1;
+#ifdef _WIN32
     DYNAMIC_TIME_ZONE_INFORMATION dtzi{};
     if (GetDynamicTimeZoneInformation(&dtzi) == TIME_ZONE_ID_INVALID) return false;
     const std::string key = wide_to_utf8(dtzi.TimeZoneKeyName);
@@ -354,9 +364,6 @@ bool build_host_rule(RuleImage& img, std::string& name) {
         return isdst ? map->dst_abbr : map->std_abbr;
     };
 
-    std::vector<HostType> types;
-    std::vector<HostTransition> trans;
-    int std_1970 = -1;
     for (int year = 1970; year <= 2037; ++year) {
         TIME_ZONE_INFORMATION tzi{};
         if (!GetTimeZoneInformationForYear(static_cast<USHORT>(year), &dtzi, &tzi)) return false;
@@ -372,8 +379,46 @@ bool build_host_rule(RuleImage& img, std::string& name) {
         trans.push_back({start, std_ty, dst_ty});
         trans.push_back({end, dst_ty, std_ty});
     }
-    if (std_1970 < 0) return false;
 
+#else
+    tzset();
+    // The C library's view of the local zone (TZ, or /etc/localtime): sample the offset once a day from 1970 to 2037 and bisect each change
+    // to the second, which yields the same transition table the Windows path builds from GetTimeZoneInformationForYear.
+    struct Sample { int32_t off; bool dst; std::string abbr; bool operator==(const Sample& o) const { return off == o.off && dst == o.dst && abbr == o.abbr; } };
+    auto sample = [](int64_t t) {
+        time_t tt = static_cast<time_t>(t);
+        struct tm tmv{};
+        localtime_r(&tt, &tmv);
+        return Sample{static_cast<int32_t>(tmv.tm_gmtoff), tmv.tm_isdst > 0, tmv.tm_zone ? tmv.tm_zone : ""};
+    };
+    {
+        const char* tz = std::getenv("TZ");
+        char link[512] = {};
+        const ssize_t n = readlink("/etc/localtime", link, sizeof link - 1);
+        std::string id = tz ? tz : (n > 0 ? std::string(link, static_cast<size_t>(n)) : std::string());
+        const size_t z = id.find("zoneinfo/");
+        if (z != std::string::npos) id = id.substr(z + 9);
+        if (!id.empty() && id[0] == ':') id.erase(0, 1);
+        name = id.empty() ? "UTC" : id;
+    }
+    const int64_t kEnd = 2145916800;   // 2038-01-01
+    Sample prev = sample(0);
+    std_1970 = find_or_add(types, prev.off, prev.dst, prev.abbr);
+    for (int64_t t = kSecondsPerDay; t < kEnd; t += kSecondsPerDay) {
+        const Sample cur = sample(t);
+        if (cur == prev) continue;
+        int64_t lo = t - kSecondsPerDay, hi = t;   // prev holds at lo, cur at hi
+        while (hi - lo > 1) {
+            const int64_t mid = lo + (hi - lo) / 2;
+            if (sample(mid) == prev) lo = mid; else hi = mid;
+        }
+        const int b = find_or_add(types, prev.off, prev.dst, prev.abbr);
+        const int a = find_or_add(types, cur.off, cur.dst, cur.abbr);
+        trans.push_back({hi, b, a});
+        prev = cur;
+    }
+#endif
+    if (std_1970 < 0) return false;
     std::sort(trans.begin(), trans.end(), [](const HostTransition& a, const HostTransition& b) { return a.at < b.at; });
 
     // The type in effect before the first transition is the table's default; it must be type 0.
@@ -435,7 +480,6 @@ bool build_host_rule(RuleImage& img, std::string& name) {
     img.defaulttype = 0;
     return valid_rule(img);
 }
-#endif
 
 }  // namespace
 
@@ -453,7 +497,6 @@ void make_utc_rule(uint8_t* out) {
 }
 
 bool make_host_rule(uint8_t* out, std::string* name_out) {
-#ifdef _WIN32
     auto img = std::make_unique<RuleImage>();
     std::string name;
     if (build_host_rule(*img, name)) {
@@ -461,7 +504,6 @@ bool make_host_rule(uint8_t* out, std::string* name_out) {
         if (name_out) *name_out = name;
         return true;
     }
-#endif
     make_utc_rule(out);
     if (name_out) *name_out = "UTC";
     return false;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // S34: gauges, the soak sampler, and the per-thread cache of the indirect-call dispatch.
 #include <windows.h>
+#include "nxrt/seh.h"
 
 #include <atomic>
 #include <chrono>
@@ -33,9 +34,9 @@ int64_t find_gauge(const char* name, bool* found = nullptr) {
 // SEH helper (no C++ objects in the frame): the exception code a guest call to `addr` raises, or 0 when it returns.
 DWORD call_and_catch(uint64_t addr) {
     ::Ctx c{};
-    __try {
+    NXRT_TRY {
         nxrt::dispatch_call(&c, addr);
-    } __except (GetExceptionCode() == 0xE0000001u || GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+    } NXRT_EXCEPT (GetExceptionCode() == 0xE0000001u || GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         return GetExceptionCode();
     }
     return 0;

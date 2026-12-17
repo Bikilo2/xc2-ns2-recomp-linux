@@ -12,6 +12,9 @@
 // Every command in a table has a handler: accepted-and-ignored (logged at Debug), an error result, or a real answer. No table command
 // falls through to kStubService. Two services have no table in the sources read, so their commands do fall through: pcm, and the IUser
 // that nfc:mf:u hands out. "banana" is a StubService by design.
+#ifdef NXRT_LINUX
+#include "../os/posix/win32_shim.h"
+#endif
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -386,6 +389,10 @@ static std::string aoc_romfs_of_id(uint64_t id) {
 
 static std::filesystem::path aoc_path_from_str(const std::string& p) {
     if (p.empty()) return {};
+#ifdef NXRT_LINUX
+    // A dump keeps its data ids in upper case; the runtime asks for lower case. Windows folds the case, so the host path is resolved here.
+    return std::filesystem::path(nxrt::posix::host_path(p, false));
+#endif
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p.data(), static_cast<int>(p.size()), nullptr, 0);
     UINT cp = CP_UTF8;
     DWORD flags = MB_ERR_INVALID_CHARS;
@@ -485,7 +492,7 @@ static const std::vector<uint32_t>& aoc_indices() {
                 if (ec) { ec.clear(); continue; }
                 std::error_code dec;
                 if (!e.is_directory(dec) || dec) continue;
-                const auto& name = e.path().filename().native();
+                const auto name = e.path().filename().native();   // a copy: filename() is a temporary
                 if (name.size() != 16) continue;
                 uint64_t id = 0;
                 bool hex = true;
@@ -883,7 +890,7 @@ struct NfpSession {
             tag = std::move(scanned);
             device = NfpDeviceState::Found;
             activate.signal();
-            NXLOG_I("nfp", "Scanned an amiibo from the Bluetooth Pro Controller");
+            NXLOG_I("nfp", "Scanned an amiibo");
         });
         return 0;
     }
@@ -1296,7 +1303,13 @@ void register_misc() {
     add("nfc:mf:u", [] { return make_user_manager("nn::nfc::mifare::detail::IUserManager", &make_mifare_user); });
     add("nfp:user", [] {
         return make_user_manager("nn::nfp::detail::IUserManager", [] {
-            return amiibo::make_nfp_user(amiibo::find_controller, amiibo::scan);
+            // A Bluetooth reader wins; otherwise a configured .bin dump ([amiibo] bin / dir) is presented as a tag.
+            return amiibo::make_nfp_user(
+                [] { auto hw = amiibo::find_controller(); return hw.empty() ? amiibo::find_bin_source() : hw; },
+                [](const std::wstring& path, std::stop_token stop) -> std::optional<amiibo::Tag> {
+                    if (amiibo::is_bin_source(path)) return amiibo::scan_bin(stop);
+                    return amiibo::scan(path, stop);
+                });
         });
     });
     add("ectx:aw", [] { return make_ectx(); });

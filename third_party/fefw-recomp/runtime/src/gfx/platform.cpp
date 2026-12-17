@@ -403,7 +403,33 @@ void* native_hinstance() {
 
 void* native_hwnd() {
     if (!g_window) return nullptr;
+#ifdef NXRT_LINUX
+    return g_window;   // no HWND: the SDL window pointer stands in, and GetForegroundWindow answers with the same one
+#endif
     return SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+}
+
+bool desktop_size(int* w, int* h) {
+    const SDL_DisplayID d = SDL_GetPrimaryDisplay();
+    const SDL_DisplayMode* m = d ? SDL_GetDesktopDisplayMode(d) : nullptr;
+    if (!m) return false;
+    if (w) *w = m->w;
+    if (h) *h = m->h;
+    return true;
+}
+
+bool mouse_client(int* x, int* y, int* w, int* h, bool* left) {
+    if (!g_window) return false;
+    float fx = 0, fy = 0;
+    const SDL_MouseButtonFlags f = SDL_GetMouseState(&fx, &fy);
+    int cw = 0, ch = 0;
+    SDL_GetWindowSize(g_window, &cw, &ch);
+    if (x) *x = static_cast<int>(fx);
+    if (y) *y = static_cast<int>(fy);
+    if (w) *w = cw;
+    if (h) *h = ch;
+    if (left) *left = (f & SDL_BUTTON_LMASK) != 0;
+    return true;
 }
 
 void set_window_title(const char* title) {

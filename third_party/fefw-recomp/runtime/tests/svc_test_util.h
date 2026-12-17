@@ -28,7 +28,39 @@
 #include "nxrt/svc.h"
 #include "test_framework.h"
 
+#ifdef NXRT_LINUX
+#include <sys/mman.h>
+#endif
+
 namespace nxsvc {
+
+#ifdef NXRT_LINUX
+// HIPC buffer descriptors carry 39-bit addresses, but the stack and heap of a Linux process sit near 2^47 (the Windows test build keeps host
+// allocations low with /HIGHENTROPYVA:NO). A request therefore bounces its buffers through an arena below 2^39 and copies the result back.
+class LowArena {
+public:
+    static LowArena& get() { static LowArena a; return a; }
+    uint8_t* alloc(size_t n) {
+        n = (n + 63) & ~size_t(63);
+        if (!base_ || off_ + n > kSize) return nullptr;
+        uint8_t* p = base_ + off_;
+        off_ += n;
+        return p;
+    }
+    void reset() { off_ = 0; }
+private:
+    static constexpr size_t kSize = 64u << 20;
+    LowArena() {
+        for (uint64_t hint = 0x6000000000ull; hint > 0x1000000000ull && !base_; hint -= 0x200000000ull) {
+            void* p = mmap(reinterpret_cast<void*>(hint), kSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+            if (p != MAP_FAILED) base_ = static_cast<uint8_t*>(p);
+        }
+    }
+    uint8_t* base_ = nullptr;
+    size_t off_ = 0;
+};
+constexpr uint64_t kHipcLimit = 1ull << 39;
+#endif
 
 constexpr uint32_t kSfci = 0x49434653u;
 constexpr uint32_t kSfco = 0x4F434653u;
@@ -123,8 +155,33 @@ public:
     }
 
     // One CMIF request (message type 4) on this session. In domain mode the request goes to `object_id` (default: object 1).
-    Reply call(uint32_t cmd, const Args& args = {}, uint32_t object_id = 1, size_t domain_out_size = 0) {
+    Reply call(uint32_t cmd, const Args& args_in = {}, uint32_t object_id = 1, size_t domain_out_size = 0) {
         using namespace nxrt;
+#ifdef NXRT_LINUX
+        Args args = args_in;
+        struct Back { uint64_t orig; uint8_t* low; uint64_t n; };
+        std::vector<Back> back;
+        LowArena::get().reset();
+        auto bounce = [&](uint64_t& addr, uint64_t n, bool out) {
+            if (addr < kHipcLimit || n == 0) return;
+            uint8_t* low = LowArena::get().alloc(n);
+            if (!low) return;
+            std::memcpy(low, reinterpret_cast<const void*>(addr), n);
+            if (out) back.push_back({addr, low, n});
+            addr = reinterpret_cast<uint64_t>(low);
+        };
+        for (auto& d : args.a) bounce(d.addr, d.size, false);
+        for (auto& d : args.b) bounce(d.addr, d.size, true);
+        for (auto& d : args.w) bounce(d.addr, d.size, true);
+        for (auto& d : args.x) bounce(d.addr, d.size, false);
+        for (auto& d : args.c) bounce(d.addr, d.size, true);
+        struct Restore {
+            std::vector<Back>& b;
+            ~Restore() { for (auto& e : b) std::memcpy(reinterpret_cast<void*>(e.orig), e.low, e.n); }
+        } restore{back};
+#else
+        const Args& args = args_in;
+#endif
         Reply rep;
         MsgBuf mb;
         hipc::Message m;

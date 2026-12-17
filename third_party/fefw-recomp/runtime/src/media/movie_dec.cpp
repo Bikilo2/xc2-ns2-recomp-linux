@@ -166,7 +166,11 @@ void dec_start(::Ctx* c) {
         if (dav1d_open(&d->av1, &d->cfg) < 0) { d->av1 = nullptr; d->errors++; }
     }
 #endif
+#if NXRT_HAVE_DAV1D
     if (g_log) NXLOG_I(kTag, "Decoder: Start (%s)", d->av1 ? "AV1 on dav1d" : "no AV1 decoder");
+#else
+    if (g_log) NXLOG_I(kTag, "Decoder: Start (no AV1 decoder in this build)");
+#endif
     RET(0);
 }
 void dec_stop(::Ctx* c) {

@@ -14,8 +14,20 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_C_STANDARD 11)
 
-if(NOT WIN32)
-    message(FATAL_ERROR "nxrt targets native Windows x64 only")
+if(NOT WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "nxrt targets Windows x64 and Linux x86-64 only")
+endif()
+# Linux port: a clang-cl style command line only on Windows. NXRT_LINUX selects the POSIX platform layer (src/os/posix) and puts
+# its stand-in Win32 headers (src/os/posix/include: windows.h and friends) on the include path of everything that links nxrt.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(NXRT_LINUX ON)
+else()
+    set(NXRT_LINUX OFF)
+endif()
+if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    set(NXRT_MSVC_CLI ON)
+else()
+    set(NXRT_MSVC_CLI OFF)
 endif()
 
 option(NXRT_BUILD_TESTS "Build the nxrt_tests executable and register its CTest entries" ON)
@@ -28,11 +40,20 @@ if(NOT EXISTS "${NXRT_RECOMP_INCLUDE}/nxrecomp/ctx.h" AND EXISTS "${CMAKE_CURREN
     set(NXRT_RECOMP_INCLUDE "${_nxrt_ri}" CACHE PATH "Directory that holds nxrecomp/" FORCE)
 endif()
 
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+if(NXRT_MSVC_CLI)
     add_compile_options(/W3 -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type-mismatch
                         -Wno-cast-function-type-strict -Wno-language-extension-token)
 endif()
-add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+if(NXRT_LINUX)
+    # The lifted code and the runtime agree on these with the Windows build (setup.log: -fno-strict-aliasing -ffp-contract=off -mcx16 -mfma).
+    add_compile_options(-fno-strict-aliasing -ffp-contract=off -mcx16 -mfma -fPIC -fno-omit-frame-pointer -Wno-unused-parameter -Wno-missing-field-initializers
+                        -Wno-unknown-pragmas -Wno-deprecated-declarations -Wno-nonportable-include-path -Wno-microsoft-anon-tag -fms-extensions)
+    add_compile_definitions(NXRT_LINUX=1 NOMINMAX WIN32_LEAN_AND_MEAN)
+    include_directories(BEFORE SYSTEM "${CMAKE_CURRENT_SOURCE_DIR}/src/os/posix/include")
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/src/os/posix/include/nxrt_crt_compat.h>")
+else()
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
+endif()
 
 option(NXRT_BUILD_GFX "Build the graphics shell (SDL3 + Vulkan + NVN front end, src/gfx, cmake/gfx.cmake)" ON)
 # Game modules (games/<id>/, docs/GAME_BOUNDARY.md): the title-specific code a game exe links. The test executables register one of them, so
@@ -46,12 +67,23 @@ endif()
 
 file(GLOB_RECURSE NXRT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/gfx/")   # the graphics shell is its own library (cmake/gfx.cmake)
+if(NXRT_LINUX)
+    # Windows-only back ends (Media Foundation movies, XAudio2 output, D3D11/NVDEC video): the Linux build has its own or none.
+    list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/media/movie_mf[.]cpp$|/src/services/audio_xaudio2[.]cpp$|/src/media/video_nvdec[.]cpp$|/src/diag/symbols[.]cpp$|/src/services/audio_devices[.]cpp$|/src/services/amiibo[.]cpp$")
+else()
+    list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/os/posix/")
+endif()
 add_library(nxrt STATIC ${NXRT_SOURCES})
 target_include_directories(nxrt PUBLIC include)
 if(EXISTS "${NXRT_RECOMP_INCLUDE}")
     target_include_directories(nxrt PUBLIC "${NXRT_RECOMP_INCLUDE}")
 endif()
-target_link_libraries(nxrt PUBLIC psapi)
+if(NXRT_LINUX)
+    find_package(Threads REQUIRED)
+    target_link_libraries(nxrt PUBLIC Threads::Threads ${CMAKE_DL_LIBS} rt)
+else()
+    target_link_libraries(nxrt PUBLIC psapi)
+endif()
 # FFmpeg as the hardware movie decoder (src/media/video_ffmpeg.cpp): the emulators do it this way - libavcodec with
 # D3D11VA on NVIDIA and Vulkan elsewhere. Off unless a build of FFmpeg is pointed at.
 set(NXRT_FFMPEG_DIR "" CACHE PATH "FFmpeg shared build (include/, lib/avcodec.lib) for the hardware movie decoder")
@@ -66,6 +98,9 @@ include(cmake/media_deps.cmake)   # libvpx for the Switch 2 video decoders (opti
 if(NXRT_BUILD_TESTS)
     enable_testing()
     file(GLOB NXRT_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp")
+    if(NXRT_LINUX)   # tests of Windows-only back ends (Media Foundation movies)
+        list(FILTER NXRT_TEST_SOURCES EXCLUDE REGEX "/tests/test_movie_mf[.]cpp$")
+    endif()
     # The tests of the test game's own runtime-side code (games/<id>/tests/core) run in the same executable.
     if(NXRT_TEST_GAME)
         file(GLOB NXRT_GAME_CORE_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/games/${NXRT_TEST_GAME}/tests/core/*.cpp")
@@ -78,7 +113,11 @@ if(NXRT_BUILD_TESTS)
     target_compile_definitions(nxrt_tests PRIVATE NXRT_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
     # A linker map next to the exe: the crash handler and the watchdog name host code from it. Keep host allocations low
     # (HIGHENTROPYVA:NO) so the guest ranges at 0x71_0000_0000 and up are free; a 64 MiB main stack.
-    target_link_options(nxrt_tests PRIVATE /MAP /STACK:67108864 /HIGHENTROPYVA:NO /DEBUG)
+    if(NXRT_MSVC_CLI)
+        target_link_options(nxrt_tests PRIVATE /MAP /STACK:67108864 /HIGHENTROPYVA:NO /DEBUG)
+    elseif(NXRT_LINUX)
+        target_link_options(nxrt_tests PRIVATE -rdynamic)   # host frames are named through dladdr (src/os/posix/symbols_posix.cpp)
+    endif()
 
     # One CTest entry per test group; the group names are listed by `nxrt_tests --list`. The list is read at configure
     # time from the NXTEST_GROUP lines of the test sources so that CMake needs no edit when a group is added.

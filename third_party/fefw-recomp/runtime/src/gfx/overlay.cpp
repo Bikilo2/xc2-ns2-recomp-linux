@@ -503,6 +503,7 @@ struct Overlay::Impl {
     std::mutex kb_mu;
     std::atomic<bool> kb_open{false};
     std::atomic<bool> kb_by_label{false};
+    std::atomic<bool> ch_south_confirms{true};   // [prompts] confirm = south
     uint64_t kb_id = 0;                   // the question on screen, 0 = none
     uint64_t kb_answered = 0;             // the last question this keyboard answered (ids only grow): never reopened
     services::swkbdui::Request kb_req;
@@ -515,6 +516,14 @@ struct Overlay::Impl {
     std::atomic<uint64_t> pad_held{0}, pad_new{0};
     uint64_t pad_prev = 0, pad_mask = 0;  // set_keyboard_pad only
 
+    // The list question (services_api.h choiceui, the amiibo file picker): shares the keyboard's pad and key interception. kb_mu guards it.
+    uint64_t ch_id = 0, ch_answered = 0;
+    services::choiceui::Request ch_req;
+    int ch_sel = 0;
+    bool ch_poll();                       // follows choiceui::pending() like kb_poll; true while open
+    bool ch_finish(int index);            // kb_mu held
+    void draw_choice(double now_s);       // kb_mu and mu held, inside an ImGui frame
+    bool kb_poll_text();
     bool kb_poll();                       // follows swkbdui::pending(): opens a new question, drops one answered elsewhere; true while open
     bool kb_finish(bool ok);              // kb_mu held: answers the question; false when there is none or OK is not allowed yet (min_len)
     void kb_insert(const std::u32string& t);   // kb_mu held: at the caret, control characters dropped, up to max_len
@@ -760,9 +769,18 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
         bool font_loaded = false;
         std::error_code ec;
         static const char* const kCjkFonts[] = {
+#ifdef NXRT_LINUX
+            "/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+#else
             "C:\\Windows\\Fonts\\msyh.ttc",
             "C:\\Windows\\Fonts\\Deng.ttf",
             "C:\\Windows\\Fonts\\simhei.ttf",
+#endif
         };
         for (const char* path : kCjkFonts) {
             if (std::filesystem::exists(path, ec) && !ec) {
@@ -811,8 +829,12 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
         // into the same ImFont: a glyph the first font has still wins, and MergeMode only fills the gaps.
         if (font_loaded) {
             static const char* const kMergeFonts[] = {
+#ifdef NXRT_LINUX
+                "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",   // Greek / Cyrillic and the punctuation the CJK faces lack
+#else
                 "C:\\Windows\\Fonts\\malgun.ttf",   // Hangul (Korean)
                 "C:\\Windows\\Fonts\\segoeui.ttf",  // Greek / Cyrillic and the punctuation the CJK faces lack
+#endif
             };
             for (const char* path : kMergeFonts) {
                 if (!std::filesystem::exists(path, ec) || ec) continue;
@@ -968,6 +990,46 @@ bool imgui_wants(std::mutex& mu, ImGuiContext* ctx, bool mouse, bool keyboard) {
 }  // namespace
 
 bool Overlay::Impl::kb_poll() {
+    const bool text = kb_poll_text();
+    const bool list = ch_poll();
+    return text || list;
+}
+
+bool Overlay::Impl::ch_poll() {
+    namespace cu = services::choiceui;
+    const uint64_t id = cu::pending(nullptr);
+    {
+        std::lock_guard<std::mutex> lk(kb_mu);
+        if (id == ch_id || (id && id <= ch_answered)) return ch_id != 0;
+    }
+    cu::Request r;
+    uint64_t now_id = cu::pending(&r);
+    std::lock_guard<std::mutex> lk(kb_mu);
+    if (now_id && now_id <= ch_answered) now_id = 0;
+    if (now_id == ch_id) return ch_id != 0;
+    ch_id = now_id;
+    if (now_id) {
+        ch_req = std::move(r);
+        for (std::string* t : {&ch_req.title, &ch_req.header}) *t = fold_punct(*t);
+        ch_sel = 0;
+        for (double& t : kb_rep) t = DBL_MAX;
+        pad_new.store(0);
+        NXLOG_I(kTag, "choice list: question %llu (%zu entries)", static_cast<unsigned long long>(now_id), ch_req.items.size());
+    }
+    return ch_id != 0;
+}
+
+bool Overlay::Impl::ch_finish(int index) {
+    if (!ch_id) return false;
+    const uint64_t id = ch_id;
+    ch_answered = id;
+    ch_id = 0;
+    NXLOG_I(kTag, "choice list: question %llu %s", static_cast<unsigned long long>(id), index >= 0 ? "answered" : "cancelled");
+    services::choiceui::answer(id, index);
+    return true;
+}
+
+bool Overlay::Impl::kb_poll_text() {
     namespace sk = services::swkbdui;
     const uint64_t id = sk::pending(nullptr);
     {
@@ -1044,7 +1106,20 @@ bool Overlay::Impl::kb_key_event(const input::Event& e) {
     bool closed = false;
     {
         std::lock_guard<std::mutex> lk(kb_mu);
-        if (e.type == input::EventType::Text) {
+        if (ch_id) {
+            if (e.type == input::EventType::KeyDown && !ch_req.items.empty()) {
+                const int n = static_cast<int>(ch_req.items.size());
+                const bool rep = (e.flags & input::kFlagRepeat) != 0;
+                switch (e.u.key.scancode) {
+                    case SDL_SCANCODE_UP: ch_sel = (ch_sel + n - 1) % n; break;
+                    case SDL_SCANCODE_DOWN: ch_sel = (ch_sel + 1) % n; break;
+                    case SDL_SCANCODE_RETURN:
+                    case SDL_SCANCODE_KP_ENTER: if (!rep) closed = ch_finish(ch_sel); break;
+                    case SDL_SCANCODE_ESCAPE: if (!rep) closed = ch_finish(-1); break;
+                    default: break;
+                }
+            }
+        } else if (e.type == input::EventType::Text) {
             kb_insert(utf8_to_u32(e.u.text.utf8));
         } else if (e.type == input::EventType::KeyDown && kb_id) {
             const bool rep = (e.flags & input::kFlagRepeat) != 0;
@@ -1077,8 +1152,69 @@ bool Overlay::Impl::kb_key_event(const input::Event& e) {
     return true;
 }
 
+void Overlay::Impl::draw_choice(double now_s) {
+    const int n = static_cast<int>(ch_req.items.size());
+    if (n == 0) { ch_finish(-1); return; }
+    const uint64_t held = pad_held.load(), fresh = pad_new.exchange(0);
+    auto fired = [&](int slot, uint64_t bits) {
+        bool f = false;
+        if (fresh & bits) { f = true; kb_rep[slot] = now_s + kKbRepeatDelay; }
+        else if ((held & bits) && now_s >= kb_rep[slot]) { f = true; kb_rep[slot] = now_s + kKbRepeatEvery; }
+        if (!(held & bits)) kb_rep[slot] = DBL_MAX;
+        return f;
+    };
+    bool moved = false;
+    if (fired(0, kKbDirBits[0])) { ch_sel = (ch_sel + n - 1) % n; moved = true; }
+    if (fired(1, kKbDirBits[1])) { ch_sel = (ch_sel + 1) % n; moved = true; }
+    // The confirm button is the physical south or east button, as outside battle in the game. Which hid bit that is depends on label_abxy
+    // (position mapping: south is hid B, east is hid A).
+    const bool lab = kb_by_label.load(std::memory_order_relaxed);
+    const bool south = ch_south_confirms.load(std::memory_order_relaxed);
+    const uint64_t south_bit = hid::btn(lab ? hid::kBtnA : hid::kBtnB), east_bit = hid::btn(lab ? hid::kBtnB : hid::kBtnA);
+    const uint64_t ok_bit = south ? south_bit : east_bit, back_bit = south ? east_bit : south_bit;
+    int pick = -2;
+    if (fresh & ok_bit) pick = ch_sel;
+    else if (fresh & back_bit) pick = -1;
+    if (pick != -2 && ch_finish(pick)) {
+        clear_imgui_input(imgui);
+        return;
+    }
+    const ImVec2 disp = ImGui::GetIO().DisplaySize;
+    const float k = ui_scale > 0.f ? ui_scale : 1.f;
+    const float w = std::max(320.f, std::min(640.f * k, disp.x - 32.f * k));
+    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), disp, IM_COL32(0, 0, 0, 110));
+    ImGui::SetNextWindowPos(ImVec2(disp.x * 0.5f, disp.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(w, 0), ImGuiCond_Always);
+    const std::string title = (ch_req.title.empty() ? std::string("Choose") : ch_req.title) + "###nxrt_choice";
+    const ImGuiWindowFlags wf = ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
+                                ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoScrollbar;
+    int clicked = -2;
+    if (ImGui::Begin(title.c_str(), nullptr, wf)) {
+        if (!ch_req.header.empty()) {
+            ImGui::PushTextWrapPos(0.f);
+            ImGui::TextUnformatted(ch_req.header.c_str());
+            ImGui::PopTextWrapPos();
+        }
+        const float row_h = ImGui::GetTextLineHeightWithSpacing();
+        const float list_h = std::min(row_h * static_cast<float>(std::min(n, 14)) + 8.f * k, disp.y * 0.6f);
+        if (ImGui::BeginChild("##nxrt_choice_list", ImVec2(0, list_h), true)) {
+            for (int i = 0; i < n; ++i) {
+                const bool sel = i == ch_sel;
+                if (ImGui::Selectable((fold_punct(ch_req.items[i]) + "##c" + std::to_string(i)).c_str(), sel)) { ch_sel = i; clicked = i; }
+                if (sel && moved) ImGui::SetScrollHereY();
+            }
+        }
+        ImGui::EndChild();
+        ImGui::TextDisabled("%s", south ? "Up/Down: move   bottom button / Enter / click: select   right button / Esc: back"
+                                        : "Up/Down: move   right button / Enter / click: select   bottom button / Esc: back");
+    }
+    ImGui::End();
+    if (clicked >= 0 && ch_finish(clicked)) clear_imgui_input(imgui);
+}
+
 void Overlay::Impl::draw_keyboard(double now_s) {
     std::lock_guard<std::mutex> lk(kb_mu);
+    if (ch_id) { draw_choice(now_s); return; }
     if (!kb_id) return;
     const auto& rows = kb_rows();
     const int nrows = static_cast<int>(rows.size());
@@ -1233,6 +1369,10 @@ void Overlay::Impl::draw_keyboard(double now_s) {
 bool Overlay::keyboard_open() const { return impl_->kb_poll(); }
 bool Overlay::blocks_game() const { return impl_->visible || impl_->picker_open.load(std::memory_order_relaxed) || impl_->kb_poll(); }
 void Overlay::set_keyboard_abxy(bool by_label) { impl_->kb_by_label.store(by_label, std::memory_order_relaxed); }
+void Overlay::set_choice_confirm(bool south_confirms, bool by_label) {
+    impl_->ch_south_confirms.store(south_confirms, std::memory_order_relaxed);
+    impl_->kb_by_label.store(by_label, std::memory_order_relaxed);
+}
 
 uint64_t Overlay::set_keyboard_pad(uint64_t buttons, int lx, int ly) {
     Impl& s = *impl_;

@@ -168,6 +168,11 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     mai.allocationSize = size;
     mai.memoryTypeIndex = ty;
     const auto tm1 = std::chrono::steady_clock::now();
+#ifdef NXRT_LINUX
+    // The NVIDIA Linux driver pins the pages for write and refuses a read-only page (-2); the write tracker keeps tracked pages read-only.
+    // Hold them writable for the import (the pin outlives the protection; a later CPU write still faults into the tracker).
+    const mem::ww::OsWriteScope import_ws(import_ptr, size);
+#endif
     { NXFT("pool.alloc"); r = vkAllocateMemory(dev.device(), &mai, nullptr, &c.mem); }
     const auto tm2 = std::chrono::steady_clock::now();
     if (r == VK_ERROR_INVALID_EXTERNAL_HANDLE && on_render_thread()) {

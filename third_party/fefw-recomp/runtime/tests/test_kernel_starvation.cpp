@@ -54,6 +54,10 @@ void begin() {
 }  // namespace
 
 NXTEST(boosts_a_lowest_band_thread_that_other_programs_starve) {
+#ifdef NXRT_LINUX
+    nxtest::skip("Windows priority starvation: the Linux scheduler does not starve a nice-0 thread and the shim leaves priorities alone");
+    return;
+#endif
     begin();
     nxrt::config_set("sched", "affinity", "strict");   // the pinned placement of [sched] affinity = strict
     k::sched_reset_for_tests();

@@ -8,6 +8,7 @@
 #include "nxrt/svc.h"
 
 #include <windows.h>
+#include "nxrt/seh.h"
 
 #include <cstdint>
 #include <cstring>
@@ -66,7 +67,7 @@ MemInfo query(uint64_t addr) {
 }
 
 // The access itself lives in a non-inlined callee: clang-cl's SEH only models faults at call sites (without
-// -fasync-exceptions), so a plain store inside the __try block would not reliably reach the handler.
+// -fasync-exceptions), so a plain store inside the NXRT_TRY block would not reliably reach the handler.
 // A write probe stores back the byte it read, so the contents are unchanged.
 __declspec(noinline) void access_byte(uint64_t addr, bool write) {
     if (write) {
@@ -82,9 +83,9 @@ __declspec(noinline) void access_byte(uint64_t addr, bool write) {
 // 1 when one byte at addr can be read (write = false) or written (write = true), 0 when it raises an access violation.
 __declspec(noinline) int touch(uint64_t addr, bool write) {
     int ok = 1;
-    __try {
+    NXRT_TRY {
         access_byte(addr, write);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } NXRT_EXCEPT (EXCEPTION_EXECUTE_HANDLER) {
         ok = 0;
     }
     return ok;

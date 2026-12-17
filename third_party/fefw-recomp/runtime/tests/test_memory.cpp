@@ -5,6 +5,7 @@
 #include "nxrt/memory.h"
 
 #include <windows.h>
+#include "nxrt/seh.h"
 
 #include <algorithm>
 #include <chrono>
@@ -32,7 +33,7 @@ constexpr uint32_t kFree = static_cast<uint32_t>(mem::kMemFree);
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
 // The access itself lives in a non-inlined callee: clang-cl's SEH only models faults at call sites (without
-// -fasync-exceptions), so a plain store inside the __try block would not reliably reach the handler.
+// -fasync-exceptions), so a plain store inside the NXRT_TRY block would not reliably reach the handler.
 __declspec(noinline) void access_byte(uint64_t addr, bool write) {
     if (write) {
         *reinterpret_cast<volatile uint8_t*>(addr) = 0x5A;
@@ -43,12 +44,12 @@ __declspec(noinline) void access_byte(uint64_t addr, bool write) {
 }
 
 // 1 when one byte at addr can be read (write = false) or written (write = true), 0 when it raises an access violation.
-// Kept free of C++ objects so that the __try block is legal.
+// Kept free of C++ objects so that the NXRT_TRY block is legal.
 __declspec(noinline) int touch(uint64_t addr, bool write) {
     int ok = 1;
-    __try {
+    NXRT_TRY {
         access_byte(addr, write);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } NXRT_EXCEPT (EXCEPTION_EXECUTE_HANDLER) {
         ok = 0;
     }
     return ok;

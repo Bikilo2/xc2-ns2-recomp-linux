@@ -4,6 +4,7 @@
 // lost its keys under Wine/Proton (issue #29), and a pop-up does not get focus in gamescope at all.
 #include <condition_variable>
 #include <mutex>
+#include <stop_token>
 
 #include "nxrt/services_api.h"
 
@@ -57,3 +58,59 @@ void answer(uint64_t id, bool ok, const std::string& text) {
 }
 
 }  // namespace nxrt::services::swkbdui
+
+namespace nxrt::services::choiceui {
+
+namespace {
+struct Question {
+    std::mutex mu;
+    std::condition_variable_any cv;
+    uint64_t id = 0;
+    uint64_t next = 1;
+    Request req;
+    int index = -1;
+};
+Question& q() {
+    static Question s;
+    return s;
+}
+}  // namespace
+
+int ask(const Request& r, std::stop_token stop) {
+    if (!swkbdui::prompt_enabled() || r.items.empty()) return -1;
+    Question& s = q();
+    std::unique_lock<std::mutex> lk(s.mu);
+    if (!s.cv.wait(lk, stop, [&] { return s.id == 0; })) return -1;
+    const uint64_t id = s.next++;
+    s.id = id;
+    s.req = r;
+    s.index = -1;
+    s.cv.wait(lk, stop, [&] { return s.id != id; });
+    if (s.id == id) {      // stopped before an answer: withdraw the question
+        s.id = 0;
+        lk.unlock();
+        s.cv.notify_all();
+        return -1;
+    }
+    return s.index;
+}
+
+uint64_t pending(Request* r) {
+    Question& s = q();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (s.id && r) *r = s.req;
+    return s.id;
+}
+
+void answer(uint64_t id, int index) {
+    Question& s = q();
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (s.id != id || id == 0) return;
+        s.index = index;
+        s.id = 0;
+    }
+    s.cv.notify_all();
+}
+
+}  // namespace nxrt::services::choiceui

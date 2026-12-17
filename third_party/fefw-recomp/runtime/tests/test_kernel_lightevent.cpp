@@ -142,6 +142,28 @@ void auto_round_trips(const char* name, int waiters, int rounds) {
     }
     stop = true;
     for (int i = 0; i < waiters; i++) signal_auto(e);                    // release every waiter for the exit check
+#ifdef NXRT_LINUX
+    {   // the exit wake-ups coalesce: keep signalling from a helper thread until every waiter has returned, bounded like the Windows loop
+        std::atomic<bool> all_joined{false};
+        std::atomic<bool> gave_up{false};
+        std::thread pump([&] {
+            for (int tries = 0; tries < 2000 && !all_joined.load(); tries++) { signal_auto(e); Sleep(10); }
+            if (!all_joined.load()) gave_up = true;
+        });
+        for (auto& t : ts) {
+            while (!gave_up.load() && !t.joinable()) Sleep(1);
+            if (gave_up.load()) break;
+            t.join();
+        }
+        all_joined = true;
+        pump.join();
+        if (gave_up.load()) give_up(name);
+        CHECK_EQ(consumed.load(), rounds);
+        CHECK_EQ(g_protocol_errors.load(), 0);
+        CHECK_MSG(g_kernel_wakes.load() > 0, "no wait ever slept in the kernel: the test did not exercise the wake-up path");
+        return;
+    }
+#else
     std::vector<HANDLE> hs;
     for (auto& t : ts) hs.push_back(static_cast<HANDLE>(t.native_handle()));
     bool joined = true;
@@ -152,6 +174,7 @@ void auto_round_trips(const char* name, int waiters, int rounds) {
     }
     if (!joined) give_up(name);
     for (auto& t : ts) t.join();
+#endif
     CHECK_EQ(consumed.load(), rounds);
     CHECK_EQ(g_protocol_errors.load(), 0);
     CHECK_MSG(g_kernel_wakes.load() > 0, "no wait ever slept in the kernel: the test did not exercise the wake-up path");

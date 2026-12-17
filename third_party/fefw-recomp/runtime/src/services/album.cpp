@@ -18,7 +18,9 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -28,10 +30,12 @@
 #include "services_internal.h"
 
 #include <windows.h>
+#ifndef NXRT_LINUX
 #include <wincodec.h>
 
 #pragma comment(lib, "windowscodecs")
 #pragma comment(lib, "ole32")
+#endif
 
 namespace nxrt::services {
 
@@ -68,6 +72,68 @@ std::filesystem::path album_dir() {
     return d.is_absolute() ? d : exe_dir() / d;
 }
 
+#ifdef NXRT_LINUX
+// PNG without a codec library: 8-bit RGB, one stored (uncompressed) deflate block per 64 KiB.
+uint32_t png_crc(const uint8_t* d, size_t n, uint32_t crc = 0xFFFFFFFFu) {
+    static uint32_t table[256];
+    if (!table[1]) {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+    }
+    for (size_t i = 0; i < n; ++i) crc = table[(crc ^ d[i]) & 0xFF] ^ (crc >> 8);
+    return crc;
+}
+void png_chunk(std::vector<uint8_t>& out, const char* type, const std::vector<uint8_t>& data) {
+    auto be32 = [&out](uint32_t v) { for (int s = 24; s >= 0; s -= 8) out.push_back(static_cast<uint8_t>(v >> s)); };
+    be32(static_cast<uint32_t>(data.size()));
+    const size_t start = out.size();
+    out.insert(out.end(), type, type + 4);
+    out.insert(out.end(), data.begin(), data.end());
+    be32(png_crc(out.data() + start, out.size() - start) ^ 0xFFFFFFFFu);
+}
+bool album_write_png(const std::filesystem::path& file, const uint8_t* rgba, uint32_t width, uint32_t height, std::string* err) {
+    std::vector<uint8_t> raw;
+    raw.reserve((static_cast<size_t>(width) * 3 + 1) * height);
+    for (uint32_t y = 0; y < height; ++y) {
+        raw.push_back(0);   // filter: none
+        for (uint32_t x = 0; x < width; ++x) {
+            const uint8_t* p = rgba + (static_cast<size_t>(y) * width + x) * 4;
+            raw.push_back(p[0]); raw.push_back(p[1]); raw.push_back(p[2]);
+        }
+    }
+    std::vector<uint8_t> z = {0x78, 0x01};
+    uint32_t a = 1, b = 0;
+    for (uint8_t c : raw) { a = (a + c) % 65521; b = (b + a) % 65521; }
+    for (size_t off = 0; off < raw.size() || off == 0;) {
+        const size_t n = std::min<size_t>(raw.size() - off, 65535);
+        const bool last = off + n >= raw.size();
+        z.push_back(last ? 1 : 0);
+        z.push_back(static_cast<uint8_t>(n)); z.push_back(static_cast<uint8_t>(n >> 8));
+        z.push_back(static_cast<uint8_t>(~n)); z.push_back(static_cast<uint8_t>((~n) >> 8));
+        z.insert(z.end(), raw.begin() + off, raw.begin() + off + n);
+        off += n;
+        if (last) break;
+    }
+    const uint32_t ad = (b << 16) | a;
+    for (int s = 24; s >= 0; s -= 8) z.push_back(static_cast<uint8_t>(ad >> s));
+    std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    std::vector<uint8_t> ihdr;
+    for (uint32_t v : {width, height}) for (int s = 24; s >= 0; s -= 8) ihdr.push_back(static_cast<uint8_t>(v >> s));
+    ihdr.insert(ihdr.end(), {8, 2, 0, 0, 0});
+    png_chunk(png, "IHDR", ihdr);
+    png_chunk(png, "IDAT", z);
+    png_chunk(png, "IEND", {});
+    std::ofstream out(file, std::ios::binary);
+    if (!out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()))) {
+        if (err) *err = "cannot write " + file.string();
+        return false;
+    }
+    return true;
+}
+#else
 bool album_write_png(const std::filesystem::path& file, const uint8_t* rgba, uint32_t width, uint32_t height, std::string* err) {
     // 24-bit BGR rows (the album keeps no alpha; the game's alpha channel is whatever its render target held).
     const size_t stride = static_cast<size_t>(width) * 3;
@@ -119,6 +185,7 @@ bool album_write_png(const std::filesystem::path& file, const uint8_t* rgba, uin
     }
     return true;
 }
+#endif
 
 namespace {
 

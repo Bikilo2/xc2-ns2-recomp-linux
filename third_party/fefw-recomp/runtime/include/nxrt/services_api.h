@@ -2,6 +2,8 @@
 // Cross-service and host-facing entry points of the service library (S3c): what one service asks of another, and what the PC
 // layers (window focus, settings UI) call to change console state. Implemented in the .cpp of the service named in each comment.
 #pragma once
+#include <vector>
+#include <stop_token>
 #include <cstdint>
 #include <string>
 
@@ -59,6 +61,19 @@ bool ask(const Request& r, std::string* text);
 uint64_t pending(Request* r);
 void answer(uint64_t id, bool ok, const std::string& text);
 }  // namespace swkbdui
+
+// A list question for the player (the amiibo file picker): the overlay draws the list over the game, the pad, keyboard or mouse choose.
+// ask() posts it and waits; the index chosen, or -1 on cancel, when no overlay is there (swkbdui::prompt_enabled() is false) or when the
+// stop token fires first (the question is withdrawn). Any thread but the one drawing.
+namespace choiceui {
+struct Request {
+    std::string title, header;
+    std::vector<std::string> items;   // UTF-8
+};
+int ask(const Request& r, std::stop_token stop);
+uint64_t pending(Request* r);
+void answer(uint64_t id, int index);
+}  // namespace choiceui
 
 // ---- vi (vi_nv.cpp)----------------------------------------------------------------------------------------------------------------
 namespace viapi {

@@ -187,7 +187,7 @@ void init(uint64_t main_base) {
             candidates.push_back((exe_dir / "assets" / "voice_subtitles" / (stem + ".json")).string());
         }
         candidates.push_back("voice_subtitles\\" + stem + ".json");
-        candidates.push_back("assets\\voice_subtitles\\" + stem + ".json");
+        candidates.push_back("assets/voice_subtitles/" + stem + ".json");
     }
     bool loaded_ext = false;
     for (const auto& p : candidates) {

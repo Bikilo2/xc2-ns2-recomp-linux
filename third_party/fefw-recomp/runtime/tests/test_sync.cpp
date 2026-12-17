@@ -40,6 +40,21 @@ void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms
 // Joins every thread, but no longer than 20 s overall. On timeout the whole test process is ended with exit code 3, so a
 // deadlock fails the run instead of hanging CTest.
 void join_watched(const char* test, Threads& ts) {
+#ifdef NXRT_LINUX
+    // No waitable handle for a std::thread here: a watchdog thread ends the process when the joins take too long.
+    std::atomic<bool> joined{false};
+    std::thread dog([&] {
+        for (DWORD waited = 0; waited < kWatchdogMs && !joined.load(); waited += 10) Sleep(10);
+        if (joined.load()) return;
+        std::printf("    WATCHDOG: %s did not finish within 20 s; aborting the test run\n", test);
+        std::fflush(stdout);
+        std::_Exit(3);
+    });
+    for (auto& t : ts) t.join();
+    joined = true;
+    dog.join();
+    return;
+#else
     std::vector<HANDLE> handles;
     for (auto& t : ts) handles.push_back(static_cast<HANDLE>(t.native_handle()));
     if (!handles.empty() &&
@@ -49,6 +64,7 @@ void join_watched(const char* test, Threads& ts) {
         std::_Exit(3);
     }
     for (auto& t : ts) t.join();
+#endif
 }
 
 // Waits (on the test thread, bounded to 5 s) until pred() holds. Returns the final pred() value.

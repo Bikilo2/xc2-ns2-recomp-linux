@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "xc2_nav_overlay.h"
 #include "xc2_nav_mesh.h"
+#include "xc2_party_switch.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2162,7 +2163,8 @@ void draw(const nxrt::gfx::HudCanvas& c) {
 
     const bool in_battle = read_in_battle(mb);
     const bool in_event = read_in_event(mb);
-    const bool hide_now = in_battle || in_event;
+    // The main menu is drawn by the game over the field: its waypoint markers belong to the field view, not to the menu.
+    const bool hide_now = in_battle || in_event || xc2::party::main_menu_open();
     static float s_vis_alpha = 1.0f;
     static int64_t s_last_vis_ms = 0;
     const int64_t cur_ms = now_ms();

@@ -539,7 +539,7 @@ void LiveInput::write_raw_frame() {
     }
     CreateDirectoryA("shots_raw", nullptr);
     char path[64];
-    std::snprintf(path, sizeof path, "shots_raw\\frame_%04u.bin", shot_raw_idx++);
+    std::snprintf(path, sizeof path, "shots_raw/frame_%04u.bin", shot_raw_idx++);
     if (FILE* f = std::fopen(path, "wb")) {
         const uint32_t head[2] = {w, h};
         std::fwrite(head, sizeof head, 1, f);
@@ -799,7 +799,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             CreateDirectoryA("shots_manual", nullptr);
             char path[64];
             do {
-                std::snprintf(path, sizeof path, "shots_manual\\shot_%04u.png", ++shots);
+                std::snprintf(path, sizeof path, "shots_manual/shot_%04u.png", ++shots);
             } while (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES && shots < 99999u);
             g_renderer->request_screenshot(path);
             if (--f12_left == 0) NXLOG_I("input", "F12: wrote %s", path);
@@ -834,11 +834,20 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     // XC2_NO_TOUCH=1 turns it off.
     static const bool touch_off = std::getenv("XC2_NO_TOUCH") != nullptr;
     if (!touch_off && focused && own && !menu_blocked) {
+#ifdef NXRT_LINUX
+        POINT pt{};
+        int cw = 0, ch = 0, mx = 0, my = 0;
+        bool lmb = false;
+        if (nxrt::platform::mouse_client(&mx, &my, &cw, &ch, &lmb)) {
+            pt.x = mx;
+            pt.y = my;
+#else
         POINT pt{};
         RECT rc{};
         if (::GetCursorPos(&pt) && ::ScreenToClient(own, &pt) && ::GetClientRect(own, &rc)) {
             const int cw = rc.right - rc.left, ch = rc.bottom - rc.top;
             const bool lmb = (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+#endif
             if (lmb && cw > 0 && ch > 0) {
                 int tx = static_cast<int>(static_cast<long long>(pt.x) * 1280 / cw);
                 int ty = static_cast<int>(static_cast<long long>(pt.y) * 720 / ch);
@@ -3401,7 +3410,7 @@ static void arm_frame_rate(uint64_t main_base) {
     // [xc2] fps_interval (default 2): the game's "vsyncs per frame". 2 with period 1/(2 fps) is the shipping arrangement;
     // 1 makes the period 1/fps itself, as the NS1 patch page does (frame_rate.c interval_store), which also changes what
     // the code that counts vsyncs (present requests, lip sync) sees.
-    const int64_t nvsync = (std::max)(1LL, nxrt::config_get_int("xc2", "fps_interval", 2));
+    const int64_t nvsync = (std::max<int64_t>)(1, nxrt::config_get_int("xc2", "fps_interval", 2));
     const float period = static_cast<float>(1.0 / (static_cast<double>(nvsync) * static_cast<double>(fps)));
     if (!nxrt::mem::protect(period_addr, 4, nxrt::mem::Prot::RW)) {
         NXLOG_W("xc2", "frame rate: cannot make the vsync period writable: the game keeps its own 30 fps step");
@@ -5696,8 +5705,14 @@ int main(int argc, char **argv) {
             size_src = "controls.ini";
         }
         if (start_fullscreen || win_w <= 0 || win_h <= 0) {
+#ifdef NXRT_LINUX
+            win_w = 0;
+            win_h = 0;
+            nxrt::platform::desktop_size(&win_w, &win_h);
+#else
             win_w = ::GetSystemMetrics(SM_CXSCREEN);
             win_h = ::GetSystemMetrics(SM_CYSCREEN);
+#endif
             if (win_w < 320 || win_h < 240) { win_w = 1280; win_h = 720; }   // no desktop mode to ask (session 0)
             // Cap default windowed size at 1440p preserving aspect ratio so 4K desktops stay sharp without blowing VRAM at first boot.
             if (!start_fullscreen && win_h > 1440) {
@@ -5714,6 +5729,7 @@ int main(int argc, char **argv) {
         if (!nxrt::platform::create_window(wd)) die("cannot create the window");
         // Paint the window background black immediately and apply a custom local .ico (if present) for the
         // taskbar, Alt+Tab switcher and title bar before entering fullscreen and creating the swapchain.
+#ifndef NXRT_LINUX   // Win32 window icon and background brush
         if (HWND hwnd = static_cast<HWND>(nxrt::platform::native_hwnd())) {
             ::SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, reinterpret_cast<LONG_PTR>(::GetStockObject(BLACK_BRUSH)));
             const int big_cx = ::GetSystemMetrics(SM_CXICON);
@@ -5761,6 +5777,7 @@ int main(int argc, char **argv) {
                 ::ReleaseDC(hwnd, hdc);
             }
         }
+#endif
     } else {
         const int hw = static_cast<int>(nxrt::config_get_int("gfx", "window_width", 0));
         const int hh = static_cast<int>(nxrt::config_get_int("gfx", "window_height", 0));
@@ -5965,7 +5982,7 @@ int main(int argc, char **argv) {
 
     // 1+2. map and register
     for (const ModEntry &g : module_table()) {
-        const std::string path = exefs + "\\" + g.file;
+        const std::string path = exefs + "/" + g.file;
         if (!file_exists(path)) die("module file not found: %s", path.c_str());
         nxrt::LoadOptions lo;
         lo.name = g.file;

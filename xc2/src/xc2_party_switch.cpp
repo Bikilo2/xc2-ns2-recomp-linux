@@ -20,6 +20,7 @@
 #include "nxrt/services_api.h"
 
 #include "xc2_prompts.h"
+#include "xc2_nav_overlay.h"
 
 namespace xc2::party {
 namespace {
@@ -995,9 +996,9 @@ void wrap_game_applet_update(::Ctx* c) {
     g_restore_pending.store(next_restore_pending(g_was_enabled, feature_on, g_restore_pending.load(std::memory_order_relaxed)),
                             std::memory_order_relaxed);
     g_was_enabled = feature_on;
-    // The keyboard/mouse prompt style also needs the menu state: it is what decides whether the binding context is Menu or Play, and that
+    // The waypoint overlay also needs it (it hides while the menu is open). The keyboard/mouse prompt style also needs the menu state: it is what decides whether the binding context is Menu or Play, and that
     // is what lets one physical key mean "select" in a menu and "move" in the field. Gamepad styles do not ask, so they pay nothing.
-    if (c && (feature_on || g_restore_pending.load(std::memory_order_relaxed) || xc2::prompts::keyboard_style_active())) {
+    if (c && (feature_on || g_restore_pending.load(std::memory_order_relaxed) || xc2::prompts::keyboard_style_active() || xc2::nav::enabled())) {
         // What this costs, measured: two guest calls per frame. Logged every 300 frames (~5 s at 60 fps) so the number is not a guess.
         const auto t0 = std::chrono::steady_clock::now();
         update_game_menu_state(c);

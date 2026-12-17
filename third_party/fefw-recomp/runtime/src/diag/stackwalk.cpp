@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Pattern from smo-recomp runtime/core/hostrt.c crash_filter (RtlVirtualUnwind loop).
 #include "stackwalk.h"
+#ifdef NXRT_LINUX
+#include "../os/posix/win32_shim.h"
+#endif
 
 namespace nxrt::detail {
 
@@ -21,6 +24,24 @@ bool stack_readable(DWORD64 addr, size_t bytes) {
 
 }  // namespace
 
+#ifdef NXRT_LINUX
+// No unwind tables are walked here: the build keeps frame pointers (-fno-omit-frame-pointer), so the chain of saved rbp values is followed
+// with fault-free reads. A frame the walk cannot follow ends the trace.
+size_t capture_stack(const CONTEXT* ctx, uint64_t* frames, size_t max) {
+    if (!ctx || !frames || max == 0) return 0;
+    uint64_t rip = ctx->Rip, rbp = ctx->Rbp;
+    size_t n = 0;
+    while (n < max && rip) {
+        frames[n++] = rip;
+        uint64_t link[2];
+        if (rbp < 0x10000 || (rbp & 7) || nxrt::posix::safe_read(reinterpret_cast<const void*>(rbp), link, sizeof link) != sizeof link) break;
+        if (link[0] <= rbp && n > 1) break;   // the chain must climb
+        rbp = link[0];
+        rip = link[1];
+    }
+    return n;
+}
+#else
 size_t capture_stack(const CONTEXT* ctx, uint64_t* frames, size_t max) {
     if (!ctx || !frames || max == 0) return 0;
     CONTEXT c = *ctx;
@@ -47,5 +68,6 @@ size_t capture_stack(const CONTEXT* ctx, uint64_t* frames, size_t max) {
     }
     return n;
 }
+#endif
 
 }  // namespace nxrt::detail

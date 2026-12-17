@@ -9,6 +9,9 @@
 // and its protection change together as seen by everybody else (no page ends up read-only without its bit, or armed and writable). Regions are
 // published in a fixed table; a reader counts itself in g_busy while it looks at a region, and region_destroy waits for that count to
 // drop after taking the region out of the table.
+#ifdef NXRT_LINUX
+#include "../os/posix/win32_shim.h"
+#endif
 #include "nxrt/write_watch.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -928,6 +931,9 @@ void before_os_read(const void* p, uint64_t n) {
 }
 
 void before_os_write(const void* p, uint64_t n) {
+#ifdef NXRT_LINUX
+    nxrt::posix::vm_make_dirty(reinterpret_cast<uintptr_t>(p), static_cast<size_t>(n));   // the emulated Win32 write watch keeps clean pages read-only
+#endif
     // guarded pages first: their owner makes them current (the write may cover only part of a page), outside the region locks
     if (n && g_live.load(std::memory_order_acquire) != 0) {
         const uint64_t lo = reinterpret_cast<uint64_t>(p) & ~(kPage - 1), hi = reinterpret_cast<uint64_t>(p) + n;

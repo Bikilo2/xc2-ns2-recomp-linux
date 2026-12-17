@@ -3,6 +3,7 @@
 #include "nvn_texprep.h"
 
 #include <windows.h>
+#include "nxrt/seh.h"
 
 #include <algorithm>
 #include <atomic>
@@ -84,9 +85,9 @@ const bool g_hitch_registered = (nxrt::hitch_add_counter("texprep_staged_kb", []
 State& S() { return *g_state; }
 
 bool prepare_guarded(const Texture& t, const TexCaps& caps, PreparedTexture& out, bool& crashed) {
-    __try {
+    NXRT_TRY {
         return prepare_texture(t, caps, out);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } NXRT_EXCEPT (EXCEPTION_EXECUTE_HANDLER) {
         crashed = true;
         return false;
     }
@@ -94,13 +95,13 @@ bool prepare_guarded(const Texture& t, const TexCaps& caps, PreparedTexture& out
 
 // Reads the storage under SEH: a page the game unmapped must not take the process down.
 bool hash_guarded(const Texture& t, uint64_t& h) {
-    __try {
+    NXRT_TRY {
         if (t.mem) {
             h = hash_bytes(t.mem, static_cast<size_t>(t.storage_size));
             return true;
         }
         return texture_hash_virtual(t, h);       // a sparse texture: the mapped tiles, hashed where they are
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } NXRT_EXCEPT (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
 }

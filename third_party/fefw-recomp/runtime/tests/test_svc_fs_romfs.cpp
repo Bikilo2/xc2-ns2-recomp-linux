@@ -6,7 +6,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#ifndef NXRT_LINUX
 #include <winioctl.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -72,6 +74,9 @@ std::string utf8(const std::filesystem::path& p) {
 
 // Host paths of 240 characters or more get the extended-length prefix.
 std::filesystem::path long_path(const std::filesystem::path& p) {
+#ifdef NXRT_LINUX
+    return p;   // no extended-length form
+#endif
     const std::wstring w = p.wstring();
     if (w.size() < 240 || w.compare(0, 4, L"\\\\?\\") == 0) return p;
     if (w.compare(0, 2, L"\\\\") == 0) return std::filesystem::path(L"\\\\?\\UNC\\" + w.substr(2));
@@ -84,10 +89,14 @@ struct TempTree {
     TempTree() {
         static std::atomic<unsigned> seq{0};
         std::error_code ec;
+#ifdef NXRT_LINUX
+        root = std::filesystem::temp_directory_path(ec) / ("nxrt_romfs_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(seq++));
+#else
         std::wstring base = std::filesystem::temp_directory_path(ec).wstring();
         while (!base.empty() && base.back() == L'\\') base.pop_back();   // the temp path ends with a separator
         root = std::filesystem::path(L"\\\\?\\" + base + L"\\nxrt_romfs_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
                                      std::to_wstring(seq++));
+#endif
         std::filesystem::create_directories(root, ec);
     }
     ~TempTree() {
@@ -618,7 +627,12 @@ NXTEST(romfs_file_over_4gib) {
     }
     // sparse, so that the 5 GiB take no disk space; without sparse support the test is skipped rather than filling the volume
     DWORD ret = 0;
+#ifdef NXRT_LINUX
+    const bool sparse = true;   // Linux file systems make a file sparse by truncating it past its end (SetEndOfFile below)
+    (void)ret;
+#else
     const bool sparse = DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &ret, nullptr) != 0;
+#endif
     LARGE_INTEGER len{};
     len.QuadPart = static_cast<LONGLONG>(kBig);
     const bool sized = sparse && SetFilePointerEx(h, len, nullptr, FILE_BEGIN) && SetEndOfFile(h);

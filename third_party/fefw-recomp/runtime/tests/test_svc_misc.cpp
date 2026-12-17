@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <span>
 #include <thread>
@@ -171,8 +172,10 @@ NXTEST(misc_aoc_skips_non_hex_unicode_entries_without_throwing) {
     std::filesystem::create_directories(dir / "0100e95004039001" / "romfs", ec);
     // Non-ASCII folder name and an unpaired surrogate UTF-16 folder name (issue #25).
     std::filesystem::create_directories(dir / L"\u4e2d\u6587\u76ee\u5f55", ec);
+#ifndef NXRT_LINUX   // a Linux file name is bytes: there is no unpaired surrogate to create
     const std::wstring bad_utf16 = std::wstring(L"dlc_") + static_cast<wchar_t>(0xD800) + L"_folder";
     std::filesystem::create_directories(dir / bad_utf16, ec);
+#endif
     config_set("process", "program_id", "0x0100E95004038000");
     config_set("aoc", "dir", dir.string().c_str());
     config_set("aoc", "list", "1");
@@ -428,6 +431,50 @@ NXTEST(misc_nfp_scan_mount_unmount) {
     CHECK(!deactivate->signaled());
     REQUIRE(nfp.call(19) == 0);
     CHECK_EQ(nfp.value(), 0u);
+}
+
+// The registered nfp:user service presents a configured .bin dump: ListDevices reports one device, a scan finds the tag, GetTagInfo returns its UID.
+NXTEST(misc_nfp_user_bin_file) {
+    nxsvc::Env env;
+    const auto path = std::filesystem::temp_directory_path() / "nxrt_nfp_bin_test.bin";
+    {
+        std::array<uint8_t, 540> d{};
+        const uint8_t uid[7] = {0x04, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
+        std::copy_n(uid, 3, d.begin());
+        d[3] = static_cast<uint8_t>(0x88 ^ uid[0] ^ uid[1] ^ uid[2]);
+        std::copy_n(uid + 3, 4, d.begin() + 4);
+        d[8] = static_cast<uint8_t>(uid[3] ^ uid[4] ^ uid[5] ^ uid[6]);
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(d.data()), d.size());
+    }
+    config_set("amiibo", "bin", path.string().c_str());
+    nxsvc::Session s = nxsvc::connect("nfp:user");
+    REQUIRE(s.valid());
+    nxsvc::Reply user = s.call(0);
+    REQUIRE(user.ok());
+    nxsvc::Session u = s.sub(user);
+    REQUIRE(u.valid());
+    REQUIRE(u.call(0).ok());
+    uint8_t arr[0x40] = {};
+    nxsvc::Reply list = u.call(2, nxsvc::Args().buf_b(arr, sizeof arr));
+    REQUIRE(list.ok());
+    CHECK_EQ(list.get<int32_t>(0), 1);
+    REQUIRE(u.call(3, nxsvc::Args().u64(1)).ok());
+    bool found = false;
+    for (int i = 0; i < 2000 && !found; ++i) {
+        nxsvc::Reply st = u.call(20, nxsvc::Args().u64(1));
+        found = st.ok() && st.get<uint32_t>(0) == 2;
+        if (!found) std::this_thread::sleep_for(1ms);
+    }
+    REQUIRE(found);
+    uint8_t info[0x58] = {};
+    REQUIRE(u.call(13, nxsvc::Args().u64(1).buf_b(info, sizeof info)).ok());
+    CHECK_EQ(info[0], 0x04u);
+    CHECK_EQ(info[3], 0x0cu);   // UID byte 3 comes from the second page
+    CHECK_EQ(info[0xa], 7u);
+    u.call(1);
+    config_set("amiibo", "bin", "");
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
 }
 
 NXTEST(misc_ectx_accepts_context) {

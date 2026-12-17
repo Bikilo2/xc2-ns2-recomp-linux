@@ -30,6 +30,9 @@
 #include "nxrt/log.h"
 #include "nxrt/nup.h"
 #include "nxrt/write_watch.h"
+#ifdef NXRT_LINUX
+#include "../os/posix/win32_shim.h"
+#endif
 
 namespace nxrt::services::fs {
 namespace {
@@ -94,12 +97,17 @@ bool to_wide(const std::string& s, std::wstring& out) {
 }
 
 // Host paths that may exceed MAX_PATH get the extended-length prefix. The input must already use backslashes.
+#ifdef NXRT_LINUX
+std::wstring long_path(std::wstring p) { return p; }   // no path-length limit, and the separator stays '/'
+std::wstring long_path(const std::filesystem::path& p) { return p.wstring(); }
+#else
 std::wstring long_path(std::wstring p) {
     std::replace(p.begin(), p.end(), L'/', L'\\');
     if (p.size() < kLongPath || p.compare(0, 4, L"\\\\?\\") == 0) return p;
     if (p.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + p.substr(2);
     return L"\\\\?\\" + p;
 }
+#endif
 
 // One folder or file of the host tree. Layout fields are filled in once the tree is complete.
 struct Node {
@@ -201,7 +209,7 @@ std::map<std::string, std::vector<std::string>> read_mod_layers(const std::files
     std::error_code ec;
     const std::filesystem::path p = mods_dir / ".mod_layers.tsv";
     if (!std::filesystem::is_regular_file(p, ec)) return out;
-    std::ifstream in(long_path(p), std::ios::binary);
+    std::ifstream in(p, std::ios::binary);
     if (!in) return out;
     std::string line;
     while (std::getline(in, line)) {
@@ -1550,7 +1558,13 @@ struct Layout {
 };
 
 // Lays out the host folder: entries sorted by full path in each table, file data in that order, 16-byte aligned.
-bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
+bool make_layout(const std::string& host_dir_in, Layout& L, std::string* err) {
+#ifdef NXRT_LINUX
+    // Windows folds the case of a folder name; a dump keeps data ids in upper case, so resolve the spelling here.
+    const std::string host_dir = nxrt::posix::host_path(host_dir_in, false);
+#else
+    const std::string& host_dir = host_dir_in;
+#endif
     std::string msg;
     std::wstring wdir;
     const bool packaged = nup::is_nup(host_dir);
@@ -2095,17 +2109,17 @@ struct RomfsImage::Impl {
         };
         while (len > 0) {
             if (at < 0x30ull) {
-                const uint64_t n = std::min(len, 0x30ull - at);
+                const uint64_t n = std::min<uint64_t>(len, 0x30ull - at);
                 std::memcpy(dst, sl.xbc1_hdr.data() + at, static_cast<size_t>(n));
                 dst += n; at += n; len -= n;
             } else if (at < blocks_start) {
-                const uint64_t n = std::min(len, blocks_start - at);
+                const uint64_t n = std::min<uint64_t>(len, blocks_start - at);
                 std::memcpy(dst, zhdr + (at - 0x30ull), static_cast<size_t>(n));
                 dst += n; at += n; len -= n;
             } else if (at < trailer_start) {
                 const uint64_t rel = at - blocks_start;
                 constexpr uint64_t kFullBlock = 5ull + 65535ull;
-                const uint64_t bi = std::min(rel / kFullBlock, blocks - 1ull);
+                const uint64_t bi = std::min<uint64_t>(rel / kFullBlock, blocks - 1ull);
                 const uint64_t b_start = bi * kFullBlock;
                 const uint64_t raw_off = bi * 65535ull;
                 const uint16_t blen = static_cast<uint16_t>(std::min<uint64_t>(65535ull, sl.raw_size - raw_off));
@@ -2117,7 +2131,7 @@ struct RomfsImage::Impl {
                 };
                 const uint64_t in_b = rel - b_start;
                 if (in_b < 5ull) {
-                    const uint64_t n = std::min(len, 5ull - in_b);
+                    const uint64_t n = std::min<uint64_t>(len, 5ull - in_b);
                     std::memcpy(dst, bhdr + in_b, static_cast<size_t>(n));
                     dst += n; at += n; len -= n;
                 } else {

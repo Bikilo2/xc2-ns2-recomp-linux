@@ -18,6 +18,12 @@
 
 NXTEST_GROUP(symbols)
 
+#ifdef NXRT_LINUX   // the Windows build reads MSVC linker maps; the Linux build names host frames through dladdr (src/os/posix/symbols_posix.cpp)
+#define NXRT_SKIP_LINUX_MAP() do { nxtest::skip("linker-map symbolisation is the Windows build's"); return; } while (0)
+#else
+#define NXRT_SKIP_LINUX_MAP() do {} while (0)
+#endif
+
 // Marker resolved by the real-map case. extern "C" keeps its name undecorated in the map.
 extern "C" __declspec(noinline) int nxrt_symtest_marker(volatile int* p) {
     *p += 1;
@@ -112,6 +118,7 @@ std::string make_map(const std::vector<Sym>& publics, const std::vector<Sym>& st
 }  // namespace
 
 NXTEST(fabricated_map_counts_and_exact_lookups) {
+    NXRT_SKIP_LINUX_MAP();
     const uint64_t f0 = fn_addr(&symtest_f0), f1 = fn_addr(&symtest_f1), f2 = fn_addr(&symtest_f2);
     const uint64_t f3 = fn_addr(&symtest_f3), f4 = fn_addr(&symtest_f4);
     // Deliberately unsorted; symtest_f4 sits in the Static symbols table.
@@ -144,6 +151,7 @@ NXTEST(fabricated_map_counts_and_exact_lookups) {
 }
 
 NXTEST(undecorates_msvc_names) {
+    NXRT_SKIP_LINUX_MAP();
     nxrt::symbols_load_map_text(make_map({{kFailMangled, fn_addr(&symtest_f0)}}));
     auto s = nxrt::symbols_lookup(fn_addr(&symtest_f0));
     CHECK(s.symbol.find("nxtest::fail") != std::string::npos);
@@ -174,6 +182,7 @@ NXTEST(real_map_resolves_marker) {
 }
 
 NXTEST(kernel32_address_reports_module_without_symbol) {
+    NXRT_SKIP_LINUX_MAP();
     HMODULE k = GetModuleHandleA("kernel32.dll");
     REQUIRE(k != nullptr);
     FARPROC p = GetProcAddress(k, "Sleep");
@@ -195,6 +204,7 @@ NXTEST(null_and_top_addresses_report_unknown_module) {
 }
 
 NXTEST(missing_map_file_gives_zero_and_module_offset_only) {
+    NXRT_SKIP_LINUX_MAP();
     CHECK_EQ(nxrt::symbols_load_map("Z:\\nxrt-no-such-dir\\nope.map"), 0u);
     CHECK_EQ(nxrt::symbols_count(), 0u);
     const uint64_t a = fn_addr(&nxrt_symtest_marker);
@@ -206,6 +216,7 @@ NXTEST(missing_map_file_gives_zero_and_module_offset_only) {
 }
 
 NXTEST(concurrent_lookup_during_reload) {
+    NXRT_SKIP_LINUX_MAP();
     const uint64_t a = fn_addr(&nxrt_symtest_marker);
     const std::string text = make_map({{"nxrt_symtest_marker", a}});
     nxrt::symbols_load_map_text(text);
@@ -231,6 +242,7 @@ NXTEST(concurrent_lookup_during_reload) {
 }
 
 NXTEST(describe_format) {
+    NXRT_SKIP_LINUX_MAP();
     const uint64_t a = fn_addr(&nxrt_symtest_marker);
     nxrt::symbols_load_map_text(make_map({{"nxrt_symtest_marker", a}}));
     char want[256];
@@ -241,6 +253,7 @@ NXTEST(describe_format) {
 }
 
 NXTEST(describe_truncates_long_names) {
+    NXRT_SKIP_LINUX_MAP();
     const std::string long_name = "nxrt_symtest_" + std::string(200, 'a');
     const uint64_t a = fn_addr(&nxrt_symtest_marker);
     nxrt::symbols_load_map_text(make_map({{long_name, a}}));
@@ -250,6 +263,7 @@ NXTEST(describe_truncates_long_names) {
 }
 
 NXTEST(guest_names_rename_the_maps_lifted_entries) {
+    NXRT_SKIP_LINUX_MAP();
     const uint64_t a = fn_addr(&nxrt_symtest_marker);
     char lifted[32];
     std::snprintf(lifted, sizeof lifted, "f_%llx", 0x7100001234ull);
@@ -280,6 +294,7 @@ NXTEST(guest_names_rename_the_maps_lifted_entries) {
 // a real module at a real address, with a map a test can fabricate.
 
 NXTEST(image_map_names_frames_in_another_module) {
+    NXRT_SKIP_LINUX_MAP();
     HMODULE k = GetModuleHandleA("kernel32.dll");
     REQUIRE(k != nullptr);
     FARPROC p = GetProcAddress(k, "Sleep");
@@ -311,6 +326,7 @@ NXTEST(image_map_names_frames_in_another_module) {
 }
 
 NXTEST(image_map_leaves_the_exe_table_alone) {
+    NXRT_SKIP_LINUX_MAP();
     const uint64_t a = fn_addr(&nxrt_symtest_marker);
     nxrt::symbols_load_map_text(make_map({{"nxrt_symtest_marker", a}}));
     HMODULE k = GetModuleHandleA("kernel32.dll");
@@ -333,6 +349,7 @@ NXTEST(image_map_leaves_the_exe_table_alone) {
 }
 
 NXTEST(image_map_of_another_build_is_refused) {
+    NXRT_SKIP_LINUX_MAP();
     HMODULE k = GetModuleHandleA("kernel32.dll");
     REQUIRE(k != nullptr);
     if (GetFileAttributesA(map_path().c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -349,6 +366,7 @@ NXTEST(image_map_of_another_build_is_refused) {
 }
 
 NXTEST(image_map_missing_file_leaves_module_unnamed) {
+    NXRT_SKIP_LINUX_MAP();
     HMODULE k = GetModuleHandleA("kernel32.dll");
     REQUIRE(k != nullptr);
     CHECK_EQ(nxrt::symbols_load_image_map(k, "Z:\\nxrt-no-such-dir\\nope.map"), 0u);
@@ -356,6 +374,7 @@ NXTEST(image_map_missing_file_leaves_module_unnamed) {
 }
 
 NXTEST(self_check_names_a_function_of_this_module) {
+    NXRT_SKIP_LINUX_MAP();
     const uint64_t a = fn_addr(&nxrt::symbols_load_map);
     nxrt::symbols_load_map_text(make_map({{"nxrt::symbols_load_map", a}}));
     CHECK(nxrt::symbols_self_check().find("(nxrt::symbols_load_map+0x0)") != std::string::npos);

@@ -1091,6 +1091,7 @@ void poll_pads(uint64_t now) {
     const uint64_t raw_buttons = pf.buttons;
     if (st.overlay) {
         st.overlay->set_keyboard_abxy(st.settings.pad.label_abxy);
+        st.overlay->set_choice_confirm(st.settings.prompts.confirm == ConfirmButton::South, st.settings.pad.label_abxy);
         pf.buttons &= ~st.overlay->set_keyboard_pad(pf.buttons, pf.left.x, pf.left.y);
         // the menu's pad chord and its gamepad navigation; the press that opens or closes it stays away from the game until released
         pf.buttons &= ~st.overlay->set_menu_pad(pf.buttons, pf.left.x, pf.left.y);
@@ -1408,6 +1409,7 @@ void keyboard_service() {
         // and forward game vibration to connected SDL pads safely on the main thread.
         if (st.overlay) {
             st.overlay->set_keyboard_abxy(st.settings.pad.label_abxy);
+            st.overlay->set_choice_confirm(st.settings.prompts.confirm == ConfirmButton::South, st.settings.pad.label_abxy);
             const uint64_t eb = st.ext_pad_buttons.load(std::memory_order_relaxed);
             const int elx = st.ext_pad_lx.load(std::memory_order_relaxed);
             const int ely = st.ext_pad_ly.load(std::memory_order_relaxed);

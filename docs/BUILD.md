@@ -279,3 +279,20 @@ Logs go to `work/logs/play-301-<time>.log`.
   hashes and let `tools/build/patch-shaders.ps1` (or `tools/shader/cache/build_cache.py`) replace those entries.
 * The single-instance rule: `xc2_boot.exe` maps its data files exclusively — after killing it, wait ~25 s before
   starting it again, and close the game before linking.
+
+## 7. Linux (x86-64, experimental)
+
+The runtime also builds natively on Linux (Fedora 45 with clang and Ninja was used). The Windows API is replaced by stand-in headers and
+POSIX code under `third_party/fefw-recomp/runtime/src/os/posix/` (selected by `NXRT_LINUX`); the lifted code compiles unchanged.
+
+* Packages: `clang ninja-build cmake SDL3-devel vulkan-headers vulkan-loader-devel libdav1d-devel libvorbis-devel libogg-devel libvpx-devel`.
+* Runtime and tests: configure `third_party/fefw-recomp/runtime` with `-DNXRT_GAMES=xc2ns2 -DNXRT_TEST_GAME=xc2ns2`, outside the checkout. Run the
+  tests with `LC_ALL=en_US.UTF-8` (the language defaults follow the locale).
+* Game: `xc2/release/linux/CMakeLists.txt` builds one static `xc2_boot` from your own lifted sources (`-DXC2_LIFT_DIR=<lift output>`).
+* Run: `tools/run/play-linux.sh` (reads `XC2_LINUX_BIN`, `XC2_LINUX_RUN`, `XC2_EXEFS`). Keep a separate copy of the shader cache for Linux.
+* Not available on Linux: Media Foundation, NVDEC, DLSS/Streamline. Audio goes through SDL3. Folder names in a dump are matched case-insensitively.
+* Amiibo: put `.bin` dumps (532, 540 or 572 bytes) in an `amiibo` folder next to the working directory (`[amiibo] dir = <folder>` changes it);
+  series sub-folders are fine. When the game scans for a figure, a browser appears over the game: folders (`>`), `..` to go up, and the
+  files of the current folder (pad d-pad and A/B, arrow keys and Enter/Esc, or the mouse). The chosen file is read at that moment. A single
+  file is used without asking, `[amiibo] pick = 0` always takes the newest file below the folder, and `[amiibo] bin = <file>` fixes one file.
+  The game gets the figure's UID and public model fields; encrypted save data is not decrypted. The same works on Windows when no Bluetooth reader is found.

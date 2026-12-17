@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // S38: page write tracking (include/nxrt/write_watch.h).
 #include <windows.h>
+#include "nxrt/seh.h"
 
 #include <algorithm>
 #include <atomic>
@@ -174,10 +175,10 @@ __declspec(noinline) void store_word(uint64_t addr) { *reinterpret_cast<volatile
 
 // A write that may fault; true when the fault went past the tracker to the caller's own handler. (SEH needs a function without destructors.)
 __declspec(noinline) bool write_passes_or_faults(uint64_t addr) {
-    __try {
+    NXRT_TRY {
         store_word(addr);
         return false;
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+    } NXRT_EXCEPT (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         return true;
     }
 }

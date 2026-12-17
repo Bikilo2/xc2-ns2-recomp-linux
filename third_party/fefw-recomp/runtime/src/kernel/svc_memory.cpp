@@ -176,7 +176,9 @@ GaugeHook gauge_alias_reservations("mem.alias_reservations", [] {   // host rese
 // the call; for an unmap of 4 MiB or more the VirtualFree calls go to this thread (a smaller one releases at once). The guest does not touch pages it unmapped. Everything that reserves host memory in
 // the alias region (map_physical_memory, alias_alloc) waits for the queue first, so a granule is never reserved again before it is free.
 std::mutex g_rel_mu;
-std::condition_variable g_rel_cv, g_rel_done_cv;
+// Never destroyed: the detached release thread may still wait on them at exit, and glibc's pthread_cond_destroy blocks for waiters.
+std::condition_variable& g_rel_cv = *new std::condition_variable;
+std::condition_variable& g_rel_done_cv = *new std::condition_variable;
 std::vector<uint64_t> g_rel_queue;   // granule bases to release
 bool g_rel_busy = false;             // the thread holds a batch taken off the queue
 

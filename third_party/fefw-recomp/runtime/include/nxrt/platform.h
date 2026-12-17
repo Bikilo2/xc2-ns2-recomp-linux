@@ -27,6 +27,9 @@ bool has_window();
 void* native_window();                        // SDL_Window*
 void* native_hinstance();                     // Win32 HINSTANCE from SDL window properties
 void* native_hwnd();                          // the Win32 HWND of the window (null when there is none)
+bool desktop_size(int* w, int* h);            // the primary display's desktop mode in pixels (false when SDL has none)
+// The mouse in window client coordinates (screen coordinates, as SDL reports them), the client size and whether the left button is down.
+bool mouse_client(int* x, int* y, int* w, int* h, bool* left);
 void set_window_title(const char* title);
 const char* window_title();                   // the last title set on the window ("" before create_window)
 void pixel_size(int* w, int* h);              // client size in pixels (0, 0 while minimised)
