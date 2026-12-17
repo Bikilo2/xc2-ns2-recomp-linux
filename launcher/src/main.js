@@ -168,7 +168,17 @@ async function boot() {
   drawShell();
   api('list_mods').then((s) => ctx.setModsRebuild(s.needs_rebuild)).catch(() => {});
   // first run: no game files chosen yet
-  go('setup', { firstRun: !cfg.dump_dir });
+  // a finished setup opens on Play; anything else (or an error) opens on Setup
+  let ready = false;
+  if (cfg.dump_dir) {
+    try {
+      ready = !!(await api('setup_status')).complete;
+    } catch (e) {
+      ready = false;
+    }
+  }
+  if (ready) go('play');
+  else go('setup', { firstRun: !cfg.dump_dir });
   if (!cfg.skip_update_check) checkNow(); // quietly: a failure only shows on the About page
 }
 

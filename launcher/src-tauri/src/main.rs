@@ -1580,10 +1580,17 @@ fn safe_mode_on_start(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>
     play_on_start(args.iter()) && args.iter().any(|arg| arg.as_ref() == "--safe-mode")
 }
 
+/// An environment switch is on when it is set to anything but "", "0", "false" or "no".
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "no")).unwrap_or(false)
+}
+
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let play_on_start = cfg!(windows) && play_on_start(&args);
-    let safe_mode = safe_mode_on_start(&args);
+    // `--play` (or XC2_PLAY=1 in the environment, e.g. `XC2_PLAY=1 ./xc2-launcher`) starts the game at once and closes the launcher with it;
+    // `--safe-mode` / XC2_SAFE_MODE=1 add "without mods". Setup has to be finished; otherwise an error dialog says so.
+    let play_on_start = cfg!(any(windows, target_os = "linux")) && (play_on_start(&args) || env_flag("XC2_PLAY"));
+    let safe_mode = play_on_start && (safe_mode_on_start(["--play"].into_iter().chain(args.iter().filter_map(|a| a.to_str()))) || env_flag("XC2_SAFE_MODE"));
     // #92 phase 2: a package install keeps its program files in <install>/app. An install from before that (or a zip
     // unpacked by hand) still has them flat: the engine moves them once, here, before anything reads a path. A failure
     // only logs and the launcher runs in the flat layout.

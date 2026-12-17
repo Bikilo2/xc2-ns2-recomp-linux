@@ -156,7 +156,16 @@ fn owned(p: &Paths) -> Vec<(&'static str, &'static str, String)> {
     ]
 }
 
+/// A native Linux run folder: its nxrt.ini was written by tools/setup/xc2_setup_linux.py with native paths, and is not rewritten
+/// into the Wine form (`Z:/...`) or the checkout's work/ locations the Windows build uses.
+fn native_run(p: &Paths) -> bool {
+    cfg!(target_os = "linux") && crate::setup::is_native_elf(&crate::setup::native_sibling(&p.exe()))
+}
+
 pub fn play_paths_ok(dir: &Path, p: &Paths) -> bool {
+    if native_run(p) && dir.join(GAME_INI).is_file() {
+        return true;
+    }
     let Some(ini) = load(&dir.join(GAME_INI)) else { return false };
     owned(p).iter().all(|(s, k, v)| ini.get(s, k).unwrap_or_default().replace('\\', "/") == *v)
 }
@@ -202,6 +211,10 @@ pub fn install_locales(dir: &Path, p: &Paths) {
 /// Writes nxrt.ini's paths (kept: every other key, and a save folder the player chose). Used by setup and before every Play.
 pub fn ensure_play_paths(dir: &Path, p: &Paths) -> Result<(), String> {
     let path = dir.join(GAME_INI);
+    if native_run(p) && path.is_file() {
+        let _ = fs::create_dir_all(p.mods());
+        return Ok(());
+    }
     let new = !path.exists();
     let mut ini = load(&path).unwrap_or_else(baseline_game_ini);
     let mut changed = new;

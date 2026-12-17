@@ -38,6 +38,9 @@ pub const STEPS: [(&str, &str); 7] = [
 /// runtime and the compilers travel with it. Must match what xc2_setup.py reports in package mode.
 pub const PACKAGE_STEP_IDS: [&str; 6] = ["doctor", "ingest", "lift", "link", "shaders", "done"];
 
+/// The steps the native Linux engine (tools/setup/xc2_setup_linux.py) reports: no runtime to build, but the shaders are translated.
+pub const LINUX_STEP_IDS: [&str; 7] = ["doctor", "sources", "ingest", "lift", "link", "shaders", "done"];
+
 fn step_title(id: &str) -> &'static str {
     match id {
         "doctor" => "Check this machine",
@@ -87,7 +90,7 @@ impl Paths {
         match &self.package {
             Some(t) => package_python(t),
             None => {
-                let venv = self.repo.join("tools").join(".venv").join("Scripts").join("python.exe");
+                let venv = self.repo.join("tools").join(".venv").join(if cfg!(windows) { "Scripts" } else { "bin" }).join(if cfg!(windows) { "python.exe" } else { "python" });
                 if venv.is_file() {
                     venv
                 } else {
@@ -501,6 +504,8 @@ pub fn steps_with_gate(p: &Paths, running: Option<&str>, gate: &ManifestGate) ->
     // sources" and "Build the runtime"永远 to do, which is what made a finished setup look unfinished.
     let ids: Vec<&str> = if p.package.is_some() {
         PACKAGE_STEP_IDS.to_vec()
+    } else if cfg!(target_os = "linux") {
+        LINUX_STEP_IDS.to_vec()
     } else {
         STEPS.iter().map(|(id, _)| *id).collect()
     };
@@ -853,6 +858,9 @@ fn python_path() -> Option<PathBuf> {
             return Some(p);
         }
     }
+    if cfg!(target_os = "linux") {
+        return find_tool(&["python3"], &[]);
+    }
     find_tool(&["python.exe"], &[])
 }
 
@@ -927,6 +935,8 @@ fn linux_tools() -> Vec<Tool> {
         ("Ninja", find_tool(&["ninja", "ninja-build"], &[]), "sudo dnf install ninja-build"),
         ("Git", find_tool(&["git"], &[]), "sudo dnf install git"),
         ("pkg-config", find_tool(&["pkg-config", "pkgconf"], &[]), "sudo dnf install pkgconf-pkg-config"),
+        ("Python 3.12", find_tool(&["python3.12", "uv"], &[]), "sudo dnf install python3.12 (or install uv)"),
+        (".NET SDK", find_tool(&["dotnet"], &[]), "sudo dnf install dotnet-sdk-10.0"),
         ("SDL3", pkg("sdl3"), "sudo dnf install SDL3-devel"),
         ("Vulkan", pkg("vulkan"), "sudo dnf install vulkan-headers vulkan-loader-devel"),
         ("dav1d", pkg("dav1d"), "sudo dnf install libdav1d-devel"),
@@ -1096,12 +1106,18 @@ fn engine_script(repo: &Path) -> PathBuf {
 /// Runs the setup engine (engine/xc2_setup.py). The launcher is only the view: the engine writes setup/status.json and the
 /// checklist above reads it back.
 fn run_steps(r: &Runner, p: &Paths, _jobs: usize) -> Result<bool, String> {
-    let engine = engine_script(&p.repo);
+    // Linux builds the native xc2_boot with its own engine (tools/setup/xc2_setup_linux.py), which reuses xc2_setup.py as a library.
+    let linux = cfg!(target_os = "linux") && p.package.is_none();
+    let engine = if linux { p.repo.join("tools").join("setup").join("xc2_setup_linux.py") } else { engine_script(&p.repo) };
     if !engine.is_file() {
         return Err(format!("the setup engine was not found at {}", engine.display()));
     }
     if python_path().is_none() && !p.python().is_file() {
-        return Err("Python was not found. Install Python 3.12 with zstandard, or set XC2_PYTHON to its python.exe.".into());
+        return Err(if linux {
+            "python3 was not found. Install it (sudo dnf install python3 python3.12).".into()
+        } else {
+            "Python was not found. Install Python 3.12 with zstandard, or set XC2_PYTHON to its python.exe.".into()
+        });
     }
     let mut c = Command::new(p.python());
     c.arg("-u")
@@ -1120,7 +1136,7 @@ fn run_steps(r: &Runner, p: &Paths, _jobs: usize) -> Result<bool, String> {
         // first circle unticked for the whole run. A checkout still skips it: doctor.ps1 does not consult XC2_ENV yet
         // and reports the toolchain missing on a machine that builds.
         .arg("--skip")
-        .arg(if p.package.is_some() { "" } else { "doctor" });
+        .arg(if p.package.is_some() || linux { "" } else { "doctor" });
     if let Some(dlc) = &p.dlc {
         c.env("XC2_AOC_DIR", dlc);
     }
