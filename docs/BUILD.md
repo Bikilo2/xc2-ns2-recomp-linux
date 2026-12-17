@@ -296,3 +296,22 @@ POSIX code under `third_party/fefw-recomp/runtime/src/os/posix/` (selected by `N
   files of the current folder (pad d-pad and A/B, arrow keys and Enter/Esc, or the mouse). The chosen file is read at that moment. A single
   file is used without asking, `[amiibo] pick = 0` always takes the newest file below the folder, and `[amiibo] bin = <file>` fixes one file.
   The game gets the figure's UID and public model fields; encrypted save data is not decrypted. The same works on Windows when no Bluetooth reader is found.
+
+## 8. Windows build from Linux (cross-compile, experimental)
+
+The Windows runtime and `xc2_rt.dll` can be built on Linux with clang-cl, lld-link and a Windows SDK + MSVC CRT laid out by
+[xwin](https://github.com/Jake-Shadle/xwin). `xwin --accept-license splat --output <dir>` downloads Microsoft's files, so running it means
+accepting Microsoft's licence terms; keep `<dir>` outside the checkout.
+
+* Packages: `clang lld llvm cmake ninja-build` (clang-cl, lld-link, llvm-rc, llvm-mt and llvm-lib must be on PATH).
+* Configure with the toolchain file `tools/build/toolchain-windows-xwin.cmake` and `-DXWIN_DIR=<dir>`, with the build folder outside the checkout:
+  * runtime and tests: `cmake -S third_party/fefw-recomp/runtime -B <build> -G Ninja -DCMAKE_TOOLCHAIN_FILE=... -DXWIN_DIR=... -DNXRT_GAMES=xc2ns2 -DNXRT_TEST_GAME=xc2ns2`
+  * the game DLL: `cmake -S xc2/release -B <build> -G Ninja -DCMAKE_TOOLCHAIN_FILE=... -DXWIN_DIR=... ` then `ninja xc2_rt`.
+* Keep `NXRT_DAV1D` on (its default): with it off the Windows link fails on undefined `media::movies_skip_requested` and `media_film_*` symbols.
+* Without Windows builds of libvpx, libvorbis, FFmpeg and the ASTC transcoder, pass `-DNXRT_ASTC2BC7=OFF` (and `-DNXRT_ALLOW_NO_VORBIS=ON` for the DLL; no `-DNXRT_DAV1D=OFF`):
+  the result is a build check, not a release (no film sound, no ASTC textures).
+* Checked: `nxrt.lib`, `nxrt_tests.exe`, `nxrt_gfx_tests.exe` and `xc2_rt.dll` link as x86-64 PE files and import the same system DLLs as the shipped DLL
+  (`llvm-readobj --file-headers --coff-imports`). They cannot be run on Linux, so nothing here is tested at run time. The stub `xc2_boot.exe`
+  (linked from the lifted libraries by `tools/build/build-release.ps1`) was not cross-built, so a runnable Windows game is not produced from Linux yet.
+  There are no CMake presets; the commands above are the whole recipe.
+* The Tauri launcher is not built by CMake; it stays on `cargo tauri build`.

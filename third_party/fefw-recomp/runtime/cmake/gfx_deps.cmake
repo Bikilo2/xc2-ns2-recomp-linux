@@ -3,7 +3,7 @@
 # SHA256. The archives are cached in NXRT_DEPS_DIR (shared by checkouts and worktrees, survives a clean build); the
 # extracted sources and the SDL build live in the build directory. Licences and pins are listed in THIRD_PARTY_NOTICES.md and README.md.
 include(FetchContent)
-if(NXRT_LINUX)
+if(NXRT_LINUX OR CMAKE_HOST_UNIX)   # a Windows build cross-compiled from Linux caches under the host's XDG folder too
   if(DEFINED ENV{XDG_CACHE_HOME} AND NOT "$ENV{XDG_CACHE_HOME}" STREQUAL "")
     set(_nxrt_deps_default "$ENV{XDG_CACHE_HOME}/nxrt/deps")
   else()
