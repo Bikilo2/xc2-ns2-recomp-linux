@@ -309,8 +309,15 @@ POSIX code under `third_party/fefw-recomp/runtime/src/os/posix/` (selected by `N
 * Play starts a native ELF `xc2_boot` found in the run folder (the launcher's game folder; a symbolic link to a build kept elsewhere works), the way
   `tools/run/play-linux.sh` does: the working directory is the run folder, `launch.env` and `nxrt.ini` come from it, and the exefs is `<run>/exefs` or
   `XC2_EXEFS`. Without an ELF it falls back to `xc2_boot.exe` through Proton or Wine (the Runner setting).
-* The Setup page lists the tools the native build needs (clang, CMake, Ninja, Git, pkg-config, SDL3, Vulkan, dav1d, Vorbis, vpx) and ticks the ones it finds.
-  Set up itself is the Windows pipeline: on Linux the game is still built by hand as described above.
+* `tools/setup/install-deps-linux.sh` installs every missing package on Fedora and Debian / Ubuntu (`--check` only lists them, `--launcher` adds the Tauri
+  packages); where a release lacks Python 3.12 or the .NET SDK it says what to do instead.
+* The Setup page lists the tools Set up needs (clang, CMake, Ninja, Git, pkg-config, Python 3.12, the .NET 10 SDK, SDL3, Vulkan, dav1d, Vorbis, vpx) and
+  ticks the ones it finds. On Linux, Set up runs `tools/setup/xc2_setup_linux.py` (it reuses `xc2_setup.py` as a library, so the progress page is the same):
+  it fetches the recompiler and the Ryujinx sources (sha256 checked, see `tools/setup/deps.lock.json`), makes a Python 3.12 venv in `<run>/build/venv`,
+  symlinks exefs and romfs from your dump, lifts the modules, builds `xc2/release/linux` with CMake into `<run>/build/native`, publishes the shader translator
+  for linux-x64 (`dotnet publish`), translates the shaders, runs the headless prefill and writes `nxrt.ini` and `launch.env`. A fresh run folder takes a few
+  minutes plus the library downloads. The same steps by hand: `python3 tools/setup/xc2_setup_linux.py --repo <checkout> --install <run folder> --exefs
+  <dump>/exefs --romfs <dump>/romfs`. The prefill starts the game headless for a few seconds, so close a running game first.
 * Look and languages: dark theme by default; English, German and Simplified Chinese are built in (Settings, or the corner button).
 
 ## 8. Windows build from Linux (cross-compile, experimental)
