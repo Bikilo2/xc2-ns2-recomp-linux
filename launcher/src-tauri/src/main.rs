@@ -5,6 +5,7 @@
 
 mod arh;
 mod cpu;
+mod discord;
 mod dump;
 mod fsr;
 mod ini;
@@ -49,6 +50,8 @@ struct Config {
     runner: String,
     /// The launcher's own interface language ("en", "zh", or the code of a language pack in locales/). Empty: English.
     lang: String,
+    /// Discord Rich Presence while the game runs: the id of a Discord application (digits). Empty: off, unless XC2_DISCORD_APP_ID is set.
+    discord_app_id: String,
 }
 
 fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -861,7 +864,7 @@ fn start_play(app: &AppHandle, safe_mode: bool, close_on_exit: bool) -> Result<(
         return Err("Setup is not finished: open Setup and press Set up.".into());
     }
     settings::ensure_play_paths(&p.game_dir, &p)?;
-    play::start(app, &p, &exe_dir(), cfg.minimize_on_play, &cfg.runner, safe_mode, close_on_exit)
+    play::start(app, &p, &exe_dir(), cfg.minimize_on_play, &cfg.runner, safe_mode, close_on_exit, discord::app_id(&cfg.discord_app_id))
 }
 
 /// Linux: whether Steam is installed and the shortcut to fefw.exe exists.

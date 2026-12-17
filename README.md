@@ -90,6 +90,7 @@ The launcher and the in-game F1 menu come in Chinese, English and German. Buildi
 | **Saves & Config** | Saved next to the launcher in `save/`, `nxrt.ini` (runtime), and `controls.ini` (in-game F1 overlay settings); on Linux inside the play folder, `~/.local/share/xc2-ns2-recomp/play` for the AppImage |
 
 * **In-game hotkeys**: `F1` — Settings overlay · `F10` — FPS counter · `F11` / `Alt+Enter` — Fullscreen toggle
+* **Discord Rich Presence** *(optional, off by default)*: while the game runs, the launcher shows "Xenoblade Chronicles 2" and the elapsed time in Discord (Windows and Linux; nothing else is sent). Turn it on with the id of your own Discord application, either `"discord_app_id": "<digits>"` in the launcher's `launcher.json` or the environment variable `XC2_DISCORD_APP_ID`.
 * **Reporting a bug**: Always check you are on the [latest release](https://github.com/weile10000/xc2-ns2-recomp/releases/latest) first, then use **Launcher → Play → Record a report** (or **About → Record a report**) to capture `work\reports\report-<stamp>.zip` (`work/reports/` on Linux; contains logs, settings, and GPU capabilities — no game data) and attach it to a [GitHub Issue](https://github.com/weile10000/xc2-ns2-recomp/issues).
 
 </details>
@@ -269,6 +270,7 @@ The launcher (`launcher/`, Tauri) does the same Set up and Play from its window:
 | **存档与配置位置** | 均保存在启动器同级的 `save/`、`nxrt.ini`（运行时配置）与 `controls.ini`（游戏内 F1 设置与键位）中；Linux 下位于 play 目录（AppImage 为 `~/.local/share/xc2-ns2-recomp/play`） |
 
 * **游戏内快捷键**：`F1` —— 打开设置浮层 · `F10` —— 帧率监控 · `F11` / `Alt+Enter` —— 切换全屏
+* **Discord Rich Presence**（可选，默认关闭）：游戏运行期间，启动器会在 Discord 中显示「Xenoblade Chronicles 2」与已游玩时间（Windows 与 Linux；不发送其他任何信息）。填入你自己的 Discord 应用 ID 即可启用：在启动器的 `launcher.json` 中设置 `"discord_app_id": "<数字>"`，或设置环境变量 `XC2_DISCORD_APP_ID`。
 * **反馈问题**：请先确认使用的是 [最新发行版](https://github.com/weile10000/xc2-ns2-recomp/releases/latest)，然后通过 **启动器 → Play → 录一份报告**（或 **About → 录一份报告**）复现后关闭窗口，把生成的 `work\reports\report-<时间戳>.zip`（Linux 为 `work/reports/`）附到 [GitHub Issues](https://github.com/weile10000/xc2-ns2-recomp/issues)（内含日志、配置与显卡参数，不含任何游戏文件）。
 
 </details>

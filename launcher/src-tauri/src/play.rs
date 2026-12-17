@@ -334,7 +334,7 @@ fn package_command(app: &Path, dir: &Path, exe: &Path, _native: bool) -> Command
     c
 }
 
-pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, minimize: bool, runner_setting: &str, safe_mode: bool, close_on_exit: bool) -> Result<(), String> {
+pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, minimize: bool, runner_setting: &str, safe_mode: bool, close_on_exit: bool, discord_id: Option<String>) -> Result<(), String> {
     if app.state::<PlayState>().0.lock().unwrap().state == "running" {
         return Err("The game is already running.".into());
     }
@@ -417,10 +417,13 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
                 let _ = w.minimize();
             }
         }
+        // Rich Presence for as long as the game runs; dropping it clears the status
+        let presence = discord_id.as_deref().map(crate::discord::start);
         let (code, wait_err) = match child.wait() {
             Ok(s) => (s.code(), None),
             Err(e) => (None, Some(e.to_string())),
         };
+        drop(presence);
         // Every block the game asked for and the cache lacked was written into [nvn] dump_missing. Translate them now:
         // this is the only way a player's cache grows past the archive scan, because those variants are built by the
         // game and exist in no file (measured: the maintainer's cache holds 21,171, the archive yields 12,149).
