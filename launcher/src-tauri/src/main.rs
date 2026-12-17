@@ -1635,13 +1635,16 @@ fn install_desktop_entry() {
         }
         let _ = fs::copy(&icon_src, &icon_dst);
     }
+    // The icon by absolute path: a theme name is looked up in the icon cache, and a cache that was built before the icon existed
+    // (KDE keeps one for ~/.local/share/icons/hicolor) shows no picture at all.
+    let icon_ref = if icon_dst.is_file() { icon_dst.to_string_lossy().into_owned() } else { "xc2-ns2-recomp".to_string() };
     // an Exec argument is quoted, with the characters the Desktop Entry spec escapes
     let quoted = {
         let raw = appimage.to_string_lossy().replace('\\', "\\\\\\\\").replace('"', "\\\\\"").replace('`', "\\\\`").replace('$', "\\\\$").replace('%', "%%");
         format!("\"{raw}\"")
     };
     let text = format!(
-        "[Desktop Entry]\nType=Application\nName=Xenoblade Chronicles 2 (recomp)\nComment=Launcher for the XC2 NS2 recompilation\nExec={quoted}\nIcon=xc2-ns2-recomp\nTerminal=false\nCategories=Game;\nStartupWMClass=xc2-launcher\nActions=Play;\n\n[Desktop Action Play]\nName=Play directly\nExec=env XC2_PLAY=1 {quoted}\n"
+        "[Desktop Entry]\nType=Application\nName=Xenoblade Chronicles 2 (recomp)\nComment=Launcher for the XC2 NS2 recompilation\nExec={quoted}\nIcon={icon_ref}\nTerminal=false\nCategories=Game;\nStartupWMClass=xc2-launcher\nActions=Play;\n\n[Desktop Action Play]\nName=Play directly\nExec=env XC2_PLAY=1 {quoted}\n"
     );
     let apps = share.join("applications");
     let file = apps.join("xc2-ns2-recomp.desktop");
