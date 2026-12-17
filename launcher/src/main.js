@@ -80,6 +80,12 @@ function drawShell() {
  * what the button says. It writes the same two places the Settings page writes: the launcher's own config and the
  * in-game F1 menu's [gfx] ui_language, so the two never disagree.
  */
+/** The language the corner button switches to: English, German, Chinese, then English again. */
+function nextLang() {
+  const order = ['en', 'de', 'zh'];
+  return order[(order.indexOf(getLang()) + 1) % order.length];
+}
+
 function drawLangSwitch() {
   let b = document.getElementById('lang-switch');
   if (!b) {
@@ -88,7 +94,7 @@ function drawLangSwitch() {
     b.className = 'lang-switch';
     b.type = 'button';
     b.addEventListener('click', async () => {
-      const next = getLang() === 'zh' ? 'en' : 'zh';
+      const next = nextLang();
       cfg = { ...cfg, lang: next };
       try { await api('save_config', { config: cfg }); } catch (e) { /* applies for this session anyway */ }
       try {
@@ -98,9 +104,10 @@ function drawLangSwitch() {
     });
     document.body.appendChild(b);
   }
-  const next = getLang() === 'zh' ? 'en' : 'zh';
-  b.textContent = next === 'zh' ? '中文' : 'EN';
-  b.title = next === 'zh' ? '切换到中文' : 'Switch to English';
+  const next = nextLang();
+  const names = { zh: ['中文', '切换到中文'], de: ['DE', 'Auf Deutsch umstellen'], en: ['EN', 'Switch to English'] };
+  b.textContent = names[next][0];
+  b.title = names[next][1];
   b.setAttribute('aria-label', b.title);
 }
 

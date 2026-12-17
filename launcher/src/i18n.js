@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { en } from './locales/en.js';
 import { zh } from './locales/zh.js';
+import { de } from './locales/de.js';
 
 /*
  * Interface language.
@@ -16,11 +17,11 @@ import { zh } from './locales/zh.js';
  * never change how the launcher works. A file that does not parse is skipped.
  */
 
-const BUILTIN = { en, zh };
+const BUILTIN = { en, zh, de };
 
 let current = 'en';
 let table = en.strings;
-let langs = [{ code: 'en', name: en.name }, { code: 'zh', name: zh.name }];
+let langs = [{ code: 'en', name: en.name }, { code: 'zh', name: zh.name }, { code: 'de', name: de.name }];
 
 /** The active language code. */
 export const getLang = () => current;
