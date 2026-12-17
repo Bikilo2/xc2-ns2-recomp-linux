@@ -111,7 +111,9 @@ fn parse_release(v: &serde_json::Value) -> Release {
 /// (`prerelease = true`), whereas all `0.x` releases are marked pre-release, so listing + sorting by semver finds them.
 fn select_latest_release(v: &serde_json::Value) -> Result<Release, String> {
     if let Some(arr) = v.as_array() {
-        let mut best: Option<(Option<(u64, u64, u64)>, Release)> = None;
+        // the newest by version; releases of one version (tags like 0.4.1-linux.N share 0.4.1) by publication time: the list's own order
+        // follows the commit date, which equal for two releases cut from one commit
+        let mut best: Option<(Option<(u64, u64, u64)>, String, Release)> = None;
         for item in arr {
             if item["draft"].as_bool().unwrap_or(false) {
                 continue;
@@ -121,19 +123,20 @@ fn select_latest_release(v: &serde_json::Value) -> Result<Release, String> {
                 continue;
             }
             let ver = parse_version(&rel.version);
+            let published = item["published_at"].as_str().unwrap_or_default().to_string();
             let replace = match &best {
                 None => true,
-                Some((bv, _)) => match (ver, *bv) {
-                    (Some(a), Some(b)) => a > b,
+                Some((bv, bp, _)) => match (ver, *bv) {
+                    (Some(a), Some(b)) => a > b || (a == b && published > *bp),
                     (Some(_), None) => true,
                     _ => false,
                 },
             };
             if replace {
-                best = Some((ver, rel));
+                best = Some((ver, published, rel));
             }
         }
-        return best.map(|(_, r)| r).ok_or_else(|| "GitHub has no published releases yet.".to_string());
+        return best.map(|(_, _, r)| r).ok_or_else(|| "GitHub has no published releases yet.".to_string());
     }
     if v["tag_name"].is_string() {
         return Ok(parse_release(v));
@@ -841,6 +844,16 @@ mod tests {
         assert!(!only_time_errors("tar.exe: Error exit delayed from previous errors.\n"));
         assert!(!only_time_errors("fefw-recomp-0.1.7/a: Cannot open: No space left on device"));
         assert!(!only_time_errors(""));
+    }
+
+    #[test]
+    fn equal_versions_pick_the_latest_published() {
+        // releases cut from one commit share the list's sort key: the later publication wins, whatever the list order
+        let v = serde_json::json!([
+            {"tag_name": "v0.4.1-linux.4", "published_at": "2026-12-17T21:49:47Z", "draft": false, "assets": []},
+            {"tag_name": "v0.4.1-linux.5-test", "published_at": "2026-12-17T21:59:33Z", "draft": false, "assets": []}
+        ]);
+        assert_eq!(select_latest_release(&v).unwrap().version, "0.4.1-linux.5-test");
     }
 
     #[test]
