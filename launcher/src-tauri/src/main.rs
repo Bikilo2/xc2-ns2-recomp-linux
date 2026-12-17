@@ -1425,8 +1425,9 @@ fn start_update(
     play_state: State<play::PlayState>,
     release: update::Release,
 ) -> Result<(), String> {
-    if package_tools().is_none() {
-        return Err("Updates are for the release package. In a checkout, use git.".into());
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|_| appimage_payload().is_some());
+    if package_tools().is_none() && appimage.is_none() {
+        return Err("Updates are for the release package and the AppImage. In a checkout, use git.".into());
     }
     if release.asset_url.is_empty() {
         return Err(format!("Release {} has no package for this system yet.", release.version));
@@ -1455,7 +1456,11 @@ fn start_update(
             let _ = a.emit("update-status", s);
         };
         let run = update::Run { shared: &shared, install, game_dir, emit: &emit };
-        let end = match run.run(&release) {
+        let result = match &appimage {
+            Some(file) => run.run_appimage(&release, file),
+            None => run.run(&release),
+        };
+        let end = match result {
             Ok(s) => s,
             Err(e) => update::Status { state: "error".into(), message: e, version: release.version.clone(), ..Default::default() },
         };

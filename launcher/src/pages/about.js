@@ -58,7 +58,7 @@ function updateCard(cfg) {
       <div class="row"><button class="btn quiet" id="cancel" ${s.phase === 'download' ? '' : 'disabled'}>${esc(t('common.cancel'))}</button></div>`;
   } else if (available()) {
     const r = c.latest;
-    body = `<p><strong>${esc(t('about.available', { version: r.version }))}</strong> <span class="faint">${esc(c.appimage || !r.size ? t('about.availableMetaNoSize', { current: c.current }) : t('about.availableMeta', { current: c.current, size: mib(r.size) }))}</span></p>
+    body = `<p><strong>${esc(t('about.available', { version: r.version }))}</strong> <span class="faint">${esc(!r.size ? t('about.availableMetaNoSize', { current: c.current }) : t('about.availableMeta', { current: c.current, size: mib(r.size) }))}</span></p>
       ${r.notes ? `<div class="notes">${notesHtml(r.notes)}</div>` : ''}
       ${r.page ? `<p class="faint">${esc(t('about.fullNotes'))}${esc(r.page)}</p>` : ''}
       ${s.state === 'error' ? `<div class="banner danger">${icon('circle-x')}<div>${esc(updMessage(s.message))}</div></div>` : ''}

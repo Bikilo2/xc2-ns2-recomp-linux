@@ -93,6 +93,8 @@ fn parse_release(v: &serde_json::Value) -> Release {
     let zip = assets
         .iter()
         .find(|a| a["name"].as_str().is_some_and(|n| n.starts_with("XC2-package-dist-") && n.ends_with(PACKAGE.0)))
+        // Linux: the AppImage itself is the package, an AppImage replaces its own file with it
+        .or_else(|| assets.iter().find(|a| a["name"].as_str().is_some_and(|n| cfg!(target_os = "linux") && n.starts_with("XC2-launcher-") && n.ends_with("-linux-x86_64.AppImage"))))
         .unwrap_or(&none);
     let digest = zip["digest"].as_str().unwrap_or_default();
     Release {
@@ -232,6 +234,45 @@ impl Run<'_> {
             ..Default::default()
         };
         Ok(st)
+    }
+
+    /// An AppImage updates itself: the new file is downloaded beside the old one (same folder, so the swap is one rename), checked
+    /// against GitHub's sha256 and moved over it. The running launcher keeps its own copy until it is restarted.
+    pub fn run_appimage(&self, rel: &Release, appimage: &Path) -> Result<Status, String> {
+        if rel.sha256.len() != 64 {
+            return Err("GitHub lists no checksum for this download, so it cannot be verified. Download the AppImage from the release page instead.".into());
+        }
+        if rel.asset_name.contains(['/', '\\']) || rel.asset_name.contains("..") || !rel.asset_name.ends_with(".AppImage") {
+            return Err("The release's file name is not usable.".into());
+        }
+        let dir = appimage.parent().ok_or("The AppImage has no folder.")?;
+        let new = dir.join(".xc2-launcher-update.AppImage");
+        let part = dir.join(".xc2-launcher-update.part");
+        let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+        crate::streamline::download_verified(&rel.asset_url, &part, &new, rel.size, &rel.sha256, &self.shared.cancel, |got| {
+            self.set("download", got, rel.size, &format!("Downloading {} ({:.0} of {:.0} MiB)", rel.asset_name, mb(got), mb(rel.size)));
+        })
+        .map_err(|e| if e == "Download cancelled." { "Update cancelled.".into() } else { e })?;
+        self.set("install", 0, 0, "Installing");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&new, fs::Permissions::from_mode(0o755)).map_err(|e| format!("cannot make the new AppImage executable: {e}"))?;
+        }
+        if let Err(e) = fs::rename(&new, appimage) {
+            let _ = fs::remove_file(&new);
+            return Err(format!("cannot replace {}: {e}", appimage.display()));
+        }
+        Ok(Status {
+            state: "done".into(),
+            phase: "done".into(),
+            message: format!("Version {} is installed. Restart the launcher to use it.", rel.version),
+            version: rel.version.clone(),
+            // the new AppImage carries a new runtime: Set up links the game against it (and does nothing when nothing changed)
+            rebuild: Some(true),
+            rebuild_reason: "the new AppImage carries a new runtime".into(),
+            ..Default::default()
+        })
     }
 
     fn download(&self, rel: &Release, work: &Path) -> Result<PathBuf, String> {
@@ -844,6 +885,52 @@ mod tests {
         assert!(!only_time_errors("tar.exe: Error exit delayed from previous errors.\n"));
         assert!(!only_time_errors("fefw-recomp-0.1.7/a: Cannot open: No space left on device"));
         assert!(!only_time_errors(""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_appimage_replaces_its_own_file() {
+        use std::io::{Read, Write};
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("appimage-self-update");
+        let me = dir.join("XC2-launcher.AppImage");
+        fs::write(&me, b"old").unwrap();
+        let payload = b"the new AppImage".to_vec();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a", listener.local_addr().unwrap());
+        let body = payload.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.read(&mut [0u8; 512]);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(&body));
+            }
+        });
+        let sha: String = Sha256::digest(&payload).iter().map(|b| format!("{b:02x}")).collect();
+        let rel = Release { version: "9.9.9".into(), asset_name: "XC2-launcher-9.9.9-linux-x86_64.AppImage".into(), asset_url: url, size: payload.len() as u64, sha256: sha, ..Default::default() };
+        let shared = Shared::default();
+        let emit = |_s: Status| {};
+        let run = Run { shared: &shared, install: dir.clone(), game_dir: dir.clone(), emit: &emit };
+        let st = run.run_appimage(&rel, &me).unwrap();
+        assert_eq!(st.state, "done");
+        assert_eq!(fs::read(&me).unwrap(), payload);
+        assert_eq!(fs::metadata(&me).unwrap().permissions().mode() & 0o777, 0o755);
+        // a wrong checksum leaves the old file alone
+        fs::write(&me, b"old").unwrap();
+        let bad = Release { sha256: "0".repeat(64), ..rel };
+        assert!(run.run_appimage(&bad, &me).is_err());
+        assert_eq!(fs::read(&me).unwrap(), b"old");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_release_offers_the_appimage() {
+        let v = serde_json::json!({"tag_name": "v0.4.1-linux.4", "assets": [
+            {"name": "XC2-launcher-0.4.1-linux-x86_64.AppImage.sha256", "browser_download_url": "u0", "size": 107, "digest": "sha256:aa"},
+            {"name": "XC2-launcher-0.4.1-linux-x86_64.AppImage", "browser_download_url": "u1", "size": 320551416, "digest": "sha256:e2fc"}]});
+        let r = parse_release(&v);
+        assert_eq!((r.asset_name.as_str(), r.asset_url.as_str(), r.size, r.sha256.as_str()), ("XC2-launcher-0.4.1-linux-x86_64.AppImage", "u1", 320551416, "e2fc"));
     }
 
     #[test]
