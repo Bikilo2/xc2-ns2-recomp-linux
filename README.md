@@ -8,7 +8,8 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/weile10000/xc2-ns2-recomp?display_name=tag&style=flat-square&color=2b7fff)](https://github.com/weile10000/xc2-ns2-recomp/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg?style=flat-square)](LICENSE)
-[![Platform: Windows 11 x64 | Linux x64](https://img.shields.io/badge/Platform-Windows%2011%20x64%20%7C%20Linux%20x64-0078D6?style=flat-square)](#build-from-source)
+[![Platform: Windows 11 x64](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D6?style=flat-square)](#build-from-source)
+[![Platform: Linux x64](https://img.shields.io/badge/Platform-Linux%20x64-FCC624?style=flat-square&logo=linux&logoColor=black)](#build-from-source-on-linux)
 [![Graphics: Vulkan 1.3](https://img.shields.io/badge/Graphics-Vulkan%201.3-AC162C?style=flat-square)](docs/COMPATIBILITY.md)
 
 **English** · [中文](#中文) · [Releases](https://github.com/weile10000/xc2-ns2-recomp/releases) · [Changelog](CHANGELOG.md) · [Compatibility](docs/COMPATIBILITY.md) · [Mods](docs/MODS.md) · [Texture Authoring](docs/PBR_AUTHORING_GUIDE.md) · [Voice Subtitles](docs/VOICE-SUBTITLES.md) · [Issues](https://github.com/weile10000/xc2-ns2-recomp/issues)
@@ -48,17 +49,22 @@ An ahead-of-time ("static") recompilation of the **Nintendo Switch 2 program of 
 |---|---|
 | **Recompilation & Link** | `nxrecomp` lifts all 7 Switch 2 NSO modules (`main`, `sdk`, `subsdk0..3`, `rtld`) to C++ and links natively with bundled Zig/Clang or MSVC/clang-cl |
 | **Graphics & Upscaling** | NVN / NVN2 → Vulkan 1.3 replay; Maxwell & Ampere SASS translated offline to SPIR-V; built-in **TAAU**, configurable render-quality & output presets (`1080p`/`1440p`/`4K`), plus optional official downloaders in the launcher for **AMD FSR 3/4** and **NVIDIA DLSS** |
-| **Movies & Cutscenes** | 4K AV1 (`3840×2160`) hardware decoding via FFmpeg Vulkan Video / D3D11VA / NVDEC with `dav1d` software fallback and live cutscene hand-back |
-| **Audio** | Software Opus + `nn::audio` routed to Windows XAudio2 |
+| **Movies & Cutscenes** | 4K AV1 (`3840×2160`) hardware decoding via FFmpeg Vulkan Video / D3D11VA / NVDEC with `dav1d` software fallback (the Linux path) and live cutscene hand-back |
+| **Audio** | Software Opus + `nn::audio` routed to Windows XAudio2 (SDL3 audio on Linux) |
 | **Languages** | All 11 retail text languages selectable in the launcher (`zh-Hans`, `zh-Hant`, `ja`, `en-GB`, `fr`, `de`, `it`, `es`, `ko`, etc.); Japanese & English voices |
-| **Input & UI** | Keyboard/mouse and gamepad remapping; live **F1** in-game overlay (display, upscaling, audio, pad, keybindings); launcher handles pre-boot options and one-click diagnostic reports |
+| **Input & UI** | Keyboard/mouse and gamepad remapping; live **F1** in-game overlay (display, upscaling, audio, pad, keybindings; Chinese, English and German menus); launcher handles pre-boot options and one-click diagnostic reports |
+| **Linux** | Native ELF build (no Wine/Proton): self-contained AppImage with bundled Zig, Python and shader translator, desktop menu entry, `XC2_PLAY=1` to skip the launcher |
 | **Mod Support (WIP)** | RomFS & archive record layering scaffold under `tools/mods/` (see [docs/MODS.md](docs/MODS.md)) |
 
 ---
 
 ## Quick Start (Release Package)
 
-The release package is self-contained — no Visual Studio, Python, .NET, or Zig installation is required.
+Pick your platform: [Windows 11](#windows-11-x64--release-package) or [Linux](#linux-x86-64-experimental--appimage). Both packages are self-contained — nothing else to install.
+
+### Windows 11 x64 — Release Package
+
+No Visual Studio, Python, .NET, or Zig installation is required.
 
 1. **Download & Extract** the latest release archive from [GitHub Releases](https://github.com/weile10000/xc2-ns2-recomp/releases/latest) into a clean folder.
 2. **Set up** — Run `xc2-launcher.exe`, select your own 3.0.1 dump (a `.nup` package or an extracted directory holding `exefs/` and `romfs/`), and click **Set up**. The launcher unpacks/links your dump, lifts and compiles `xc2_boot.exe`, translates all game shaders to SPIR-V, and runs a short headless prefill pass.
@@ -81,10 +87,10 @@ The launcher and the in-game F1 menu come in Chinese, English and German. Buildi
 |---|---|
 | **3.0.1 Game Dump** (`.nup` or `exefs/` + `romfs/`) | Selected in Launcher → **Set up** (add-on content under `<id>/romfs` or `<id>/0/romfs` is picked up automatically) |
 | **Upscaler DLLs** *(optional)* | TAAU works out of the box; for FSR 3/4 or DLSS, use **Launcher → Settings → Upscaler** to fetch official NVIDIA Streamline / AMD FidelityFX packages into `upscalers/` |
-| **Saves & Config** | Saved next to the launcher in `save/`, `nxrt.ini` (runtime), and `controls.ini` (in-game F1 overlay settings) |
+| **Saves & Config** | Saved next to the launcher in `save/`, `nxrt.ini` (runtime), and `controls.ini` (in-game F1 overlay settings); on Linux inside the play folder, `~/.local/share/xc2-ns2-recomp/play` for the AppImage |
 
 * **In-game hotkeys**: `F1` — Settings overlay · `F10` — FPS counter · `F11` / `Alt+Enter` — Fullscreen toggle
-* **Reporting a bug**: Always check you are on the [latest release](https://github.com/weile10000/xc2-ns2-recomp/releases/latest) first, then use **Launcher → Play → Record a report** (or **About → Record a report**) to capture `work\reports\report-<stamp>.zip` (contains logs, settings, and GPU capabilities — no game data) and attach it to a [GitHub Issue](https://github.com/weile10000/xc2-ns2-recomp/issues).
+* **Reporting a bug**: Always check you are on the [latest release](https://github.com/weile10000/xc2-ns2-recomp/releases/latest) first, then use **Launcher → Play → Record a report** (or **About → Record a report**) to capture `work\reports\report-<stamp>.zip` (`work/reports/` on Linux; contains logs, settings, and GPU capabilities — no game data) and attach it to a [GitHub Issue](https://github.com/weile10000/xc2-ns2-recomp/issues).
 
 </details>
 
@@ -94,7 +100,7 @@ The launcher and the in-game F1 menu come in Chinese, English and German. Buildi
 
 ```
 ExeFS (NSO) ──nxrecomp lift──▶ C++ ──Zig / clang-cl──▶ module libs ──┐
-                                                                     ├──▶ xc2_boot.exe + xc2_rt.dll
+                                                                     ├──▶ xc2_boot(.exe) + xc2_rt.dll / libxc2_rt.so
 Runtime (fefw-recomp: NVN/NVN2, hid, fs, audio, kernel, F1 UI) ──────┘
         │
         └──▶ Vulkan 1.3 Replay ──▶ SPIR-V Cache (offline harness + Ryujinx translator)
@@ -104,7 +110,7 @@ The underlying Switch/NVN layer lives in `third_party/fefw-recomp/`, while every
 
 ## Build from Source
 
-Requirements: **Native Windows 11 x64** *(primary target covered by release testing; Windows 10 x64 and Linux / SteamOS / Proton / Wine receive best-effort compatibility without guaranteed full regression support — community PRs and forks are welcome)*, **Vulkan 1.3 GPU**, **16 GB+ RAM**, **~60 GB free disk** (for source checkout + lifted C++ + objects), and the dev toolchain (VS Build Tools, LLVM/`clang-cl`, CMake + Ninja, .NET 10 SDK, Vulkan SDK, Python 3.12+, PowerShell 7). Full steps: [docs/BUILD.md](docs/BUILD.md) & [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md). A native Linux build (clang, CMake, Ninja, .NET 10; `tools/setup/install-deps-linux.sh` installs the packages on Fedora and Debian / Ubuntu) is described in BUILD.md, section 7.
+Requirements: **Native Windows 11 x64** *(primary target covered by release testing; Windows 10 x64 receives best-effort compatibility without guaranteed full regression support; Linux has its own [native build](#build-from-source-on-linux) — community PRs and forks are welcome)*, **Vulkan 1.3 GPU**, **16 GB+ RAM**, **~60 GB free disk** (for source checkout + lifted C++ + objects), and the dev toolchain (VS Build Tools, LLVM/`clang-cl`, CMake + Ninja, .NET 10 SDK, Vulkan SDK, Python 3.12+, PowerShell 7). Full steps: [docs/BUILD.md](docs/BUILD.md) & [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md). The native Linux build is described [below](#build-from-source-on-linux).
 
 ```powershell
 # Place your 3.0.1 ExeFS modules in xc2\game\xc2ns301\
@@ -113,6 +119,20 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
     -LiftDir xc2\build\301\lift -ObjDir xc2\build\301\obj -LibDir xc2\build\301\lib
 .\tools\build\build-release.ps1      # xc2_rt.dll + the Zig-linked xc2_boot.exe -> xc2\build\release
 ```
+
+### Build from Source on Linux
+
+Requirements: **Linux x86-64** (Fedora, Debian or Ubuntu tested; a desktop with a **Vulkan 1.3** driver), **16 GB+ RAM**, **~30 GB free disk**, and clang, CMake, Ninja, Python 3.12 and the .NET 10 SDK plus the development libraries SDL3 and the media code link against. The script installs whatever is missing (asks before it uses `sudo`); full details in [docs/BUILD.md](docs/BUILD.md), sections 7 and 7.2.
+
+```bash
+tools/setup/install-deps-linux.sh                      # --check only lists what is missing, --launcher adds the launcher's packages
+# lift your dump, build the native xc2_boot with clang + CMake, translate the shaders, write nxrt.ini and launch.env
+python3 tools/setup/xc2_setup_linux.py --repo . --install ~/xc2-run --dump <folder holding exefs/ and romfs/>
+cd ~/xc2-run && set -a && . ./launch.env && set +a && NXRT_INI=$PWD/nxrt.ini ./xc2_boot --exefs exefs --link host --gfx window --log boot.log
+tools/release/build-appimage.sh --container            # the self-contained AppImage (needs podman); without --container it builds for this machine
+```
+
+The launcher (`launcher/`, Tauri) does the same Set up and Play from its window: build it with `npm ci && cargo tauri build` (BUILD.md, section 7.1).
 
 ---
 
@@ -167,7 +187,8 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
 
 [![最新版本](https://img.shields.io/github/v/release/weile10000/xc2-ns2-recomp?display_name=tag&style=flat-square&color=2b7fff)](https://github.com/weile10000/xc2-ns2-recomp/releases/latest)
 [![开源协议: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg?style=flat-square)](LICENSE)
-[![运行平台: Windows x64 | Linux x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64%20%7C%20Linux%20x64-0078D6?style=flat-square)](#从源码构建)
+[![运行平台: Windows x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square)](#从源码构建)
+[![运行平台: Linux x64](https://img.shields.io/badge/Platform-Linux%20x64-FCC624?style=flat-square&logo=linux&logoColor=black)](#在-linux-上从源码构建)
 [![图形接口: Vulkan 1.3](https://img.shields.io/badge/Graphics-Vulkan%201.3-AC162C?style=flat-square)](docs/COMPATIBILITY.md)
 
 [English](#english) · **中文** · [发布页面 (Releases)](https://github.com/weile10000/xc2-ns2-recomp/releases) · [更新日志](CHANGELOG.md) · [兼容性说明](docs/COMPATIBILITY.md) · [模组指南](docs/MODS.md#中文) · [材质创作指南](docs/PBR_AUTHORING_GUIDE.md#中文) · [语音字幕](docs/VOICE-SUBTITLES.md#中文) · [问题反馈 (Issues)](https://github.com/weile10000/xc2-ns2-recomp/issues)
@@ -207,17 +228,22 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
 |---|---|
 | **静态重编译与链接** | 通过 `nxrecomp` 举升全套 7 个 Switch 2 NSO 模块（`main`、`sdk`、`subsdk0..3`、`rtld`），并用自带 Zig/Clang 或 MSVC/clang-cl 链接为原生程序 |
 | **图形渲染与超分** | NVN / NVN2 → Vulkan 1.3 重放；Maxwell / Ampere 着色器离线转译为 SPIR-V；内建 **TAAU**，支持多档渲染质量与输出分辨率预设（`1080p` / `1440p` / `4K`），启动器内置 **AMD FSR 3/4** 与 **NVIDIA DLSS** 官方直链可选下载 |
-| **4K 影片与过场** | FFmpeg Vulkan Video / D3D11VA / NVDEC 硬件解码 4K AV1 影片（`dav1d` 软解兜底），叠加实时过场可无缝交还场景 |
-| **音频** | 软件 Opus 解码 + `nn::audio` 路由至 Windows XAudio2 |
+| **4K 影片与过场** | FFmpeg Vulkan Video / D3D11VA / NVDEC 硬件解码 4K AV1 影片（`dav1d` 软解兜底，Linux 即走此路径），叠加实时过场可无缝交还场景 |
+| **音频** | 软件 Opus 解码 + `nn::audio` 路由至 Windows XAudio2（Linux 使用 SDL3 音频） |
 | **多语言支持** | 启动器直接切换零售 3.0.1 自带的全部 11 种文本语言（含简繁中文、日、英、法、德、意、西、韩等）；支持日/英双语语音 |
-| **操作与交互** | 键鼠与手柄自定义重映射；游戏内按 **F1** 呼出实时设置浮层（显示、画质、音频、手柄、按键绑定）；启动器负责前置配置与一键诊断打包 |
+| **操作与交互** | 键鼠与手柄自定义重映射；游戏内按 **F1** 呼出实时设置浮层（显示、画质、音频、手柄、按键绑定；菜单支持中、英、德文）；启动器负责前置配置与一键诊断打包 |
+| **Linux** | 原生 ELF 构建（无需 Wine / Proton）：自包含 AppImage（内置 Zig、Python 与着色器翻译器）、自动添加应用菜单入口、`XC2_PLAY=1` 可跳过启动器直接游玩 |
 | **MOD 架构（开发中）** | `tools/mods/` 已奠定 RomFS 与归档记录覆盖基础能力（设计规范见 [docs/MODS.md](docs/MODS.md)） |
 
 ---
 
 ## 快速开始（发行版便携包）
 
-发行版压缩包为完全自包含环境——**无需预先安装 MSVC、Python、.NET 或 Zig**。
+请选择你的平台：[Windows 11](#windows-11-x64--发行版便携包) 或 [Linux](#linuxx86-64实验性-appimage)。两种发行包均为自包含环境，无需另外安装依赖。
+
+### Windows 11 x64 — 发行版便携包
+
+**无需预先安装 MSVC、Python、.NET 或 Zig**。
 
 1. **下载并解压**：从 [GitHub Releases](https://github.com/weile10000/xc2-ns2-recomp/releases/latest) 下载最新版发行包，解压到一个**干净的独立文件夹**。
 2. **首次初始化（Set up）**：运行 `xc2-launcher.exe`，选择你自己合法提取的 3.0.1 游戏副本（`.nup` 整包，或已解包的 `exefs/` + `romfs/` 目录），点击 **Set up**。工具会自动完成文件挂载、C++ 代码举升与原生编译、全量着色器 SPIR-V 翻译以及首帧无头预热。
@@ -240,10 +266,10 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
 |---|---|
 | **3.0.1 游戏副本**（`.nup` 或 `exefs/` + `romfs/`） | 在启动器 **Set up** 指定；符合 `<id>/romfs` 或 `<id>/0/romfs` 结构的 DLC 会自动挂载 |
 | **超分厂商 DLL** *(可选)* | 内建 TAAU 开箱即用；如需 FSR 3/4 或 DLSS，可在 **启动器 → 设置 → 超分** 勾选许可后一键从 NVIDIA / AMD 官方渠道下载至 `upscalers/` |
-| **存档与配置位置** | 均保存在启动器同级的 `save/`、`nxrt.ini`（运行时配置）与 `controls.ini`（游戏内 F1 设置与键位）中 |
+| **存档与配置位置** | 均保存在启动器同级的 `save/`、`nxrt.ini`（运行时配置）与 `controls.ini`（游戏内 F1 设置与键位）中；Linux 下位于 play 目录（AppImage 为 `~/.local/share/xc2-ns2-recomp/play`） |
 
 * **游戏内快捷键**：`F1` —— 打开设置浮层 · `F10` —— 帧率监控 · `F11` / `Alt+Enter` —— 切换全屏
-* **反馈问题**：请先确认使用的是 [最新发行版](https://github.com/weile10000/xc2-ns2-recomp/releases/latest)，然后通过 **启动器 → Play → 录一份报告**（或 **About → 录一份报告**）复现后关闭窗口，把生成的 `work\reports\report-<时间戳>.zip` 附到 [GitHub Issues](https://github.com/weile10000/xc2-ns2-recomp/issues)（内含日志、配置与显卡参数，不含任何游戏文件）。
+* **反馈问题**：请先确认使用的是 [最新发行版](https://github.com/weile10000/xc2-ns2-recomp/releases/latest)，然后通过 **启动器 → Play → 录一份报告**（或 **About → 录一份报告**）复现后关闭窗口，把生成的 `work\reports\report-<时间戳>.zip`（Linux 为 `work/reports/`）附到 [GitHub Issues](https://github.com/weile10000/xc2-ns2-recomp/issues)（内含日志、配置与显卡参数，不含任何游戏文件）。
 
 </details>
 
@@ -253,7 +279,7 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
 
 ```
 ExeFS (NSO) ──nxrecomp 举升──▶ C++ ──Zig / clang-cl──▶ 模块静态库 ──┐
-                                                                      ├──▶ xc2_boot.exe + xc2_rt.dll
+                                                                      ├──▶ xc2_boot(.exe) + xc2_rt.dll / libxc2_rt.so
 运行时层（fefw-recomp：NVN/NVN2、hid、fs、audio、kernel、F1 菜单）─────┘
         │
         └──▶ Vulkan 1.3 重放 ──▶ SPIR-V 缓存（离线 harness + Ryujinx 翻译器）
@@ -263,7 +289,7 @@ ExeFS (NSO) ──nxrecomp 举升──▶ C++ ──Zig / clang-cl──▶ 模
 
 ## 从源码构建
 
-环境要求：**原生 Windows 11 x64**（主要测试与官方支持目标；Windows 10 x64 与 Linux / SteamOS (Proton / Wine) 仅提供尽力适配，暂不保证完整回归测试，欢迎社区 PR 或 Fork）、**支持 Vulkan 1.3 的显卡**、**16 GB+ 内存**、**约 60 GB 可用磁盘空间**，以及全套构建工具链（VS Build Tools、LLVM/`clang-cl`、CMake + Ninja、.NET 10 SDK、Vulkan SDK、Python 3.12+、PowerShell 7）。完整步骤请查阅 [docs/BUILD.md](docs/BUILD.md) 与 [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md)。原生 Linux 构建（clang、CMake、Ninja、.NET 10；`tools/setup/install-deps-linux.sh` 可在 Fedora 与 Debian / Ubuntu 上安装依赖包）见 BUILD.md 第 7 节。
+环境要求：**原生 Windows 11 x64**（主要测试与官方支持目标；Windows 10 x64 仅提供尽力适配，暂不保证完整回归测试，欢迎社区 PR 或 Fork）、**支持 Vulkan 1.3 的显卡**、**16 GB+ 内存**、**约 60 GB 可用磁盘空间**，以及全套构建工具链（VS Build Tools、LLVM/`clang-cl`、CMake + Ninja、.NET 10 SDK、Vulkan SDK、Python 3.12+、PowerShell 7）。完整步骤请查阅 [docs/BUILD.md](docs/BUILD.md) 与 [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md)。原生 Linux 构建见[下文](#在-linux-上从源码构建)。
 
 ```powershell
 # 先将 3.0.1 的 ExeFS 模块放入 xc2\game\xc2ns301\
@@ -272,6 +298,20 @@ ExeFS (NSO) ──nxrecomp 举升──▶ C++ ──Zig / clang-cl──▶ 模
     -LiftDir xc2\build\301\lift -ObjDir xc2\build\301\obj -LibDir xc2\build\301\lib
 .\tools\build\build-release.ps1      # xc2_rt.dll + the Zig-linked xc2_boot.exe -> xc2\build\release
 ```
+
+### 在 Linux 上从源码构建
+
+环境要求：**Linux x86-64**（已在 Fedora、Debian、Ubuntu 上测试；需要带 **Vulkan 1.3** 驱动的桌面环境）、**16 GB+ 内存**、**约 30 GB 可用磁盘空间**，以及 clang、CMake、Ninja、Python 3.12、.NET 10 SDK 和 SDL3 / 媒体库的开发包。下面的脚本会安装缺失的依赖（使用 `sudo` 前会询问）；详情见 [docs/BUILD.md](docs/BUILD.md) 第 7、7.2 节。
+
+```bash
+tools/setup/install-deps-linux.sh                      # --check 仅列出缺失项，--launcher 额外安装启动器所需的包
+# 举升你的 dump、用 clang + CMake 构建原生 xc2_boot、翻译着色器、写入 nxrt.ini 与 launch.env
+python3 tools/setup/xc2_setup_linux.py --repo . --install ~/xc2-run --dump <包含 exefs/ 与 romfs/ 的文件夹>
+cd ~/xc2-run && set -a && . ./launch.env && set +a && NXRT_INI=$PWD/nxrt.ini ./xc2_boot --exefs exefs --link host --gfx window --log boot.log
+tools/release/build-appimage.sh --container            # 自包含 AppImage（需要 podman）；不加 --container 则为本机构建
+```
+
+启动器（`launcher/`，Tauri）可在窗口中完成同样的 Set up 与 Play：使用 `npm ci && cargo tauri build` 构建（BUILD.md 第 7.1 节）。
 
 ---
 
