@@ -199,6 +199,110 @@ def step_link_linux(r, repo, install, jobs):
     return r.end_step("link", started, True)
 
 
+def bundled(repo):
+    """The AppImage's payload carries its own compiler, Python, shader translator and a prebuilt runtime: nothing is installed."""
+    return ((repo / "tools" / "zig" / "zig").is_file() and (repo / "runtime" / "libxc2_rt.so").is_file()
+            and (repo / "tools" / "python" / "bin" / "python3").is_file())
+
+
+LIFT_FLAGS = ["-std=c++20", "-O1", "-w", "-fno-exceptions", "-fno-rtti", "-fno-strict-aliasing", "-ffp-contract=off",
+              "-fno-math-errno", "-fno-threadsafe-statics", "-mcx16", "-msse4.2", "-mpopcnt", "-mavx", "-mfma", "-fPIC",
+              "-DNX_INLINE_INDIRECT=1"]
+ZIG_TARGET = "x86_64-linux-gnu.2.17"   # the exe asks little of glibc; libxc2_rt.so carries what needs more
+
+
+def step_doctor_bundled(r, repo):
+    started = r.step("doctor")
+    miss = [str(p.relative_to(repo)) for p in (repo / "tools" / "zig" / "zig", repo / "runtime" / "libxc2_rt.so",
+                                               repo / "tools" / "python" / "bin" / "python3", repo / "spirv_harness" / S.HARNESS_NAME)
+            if not p.is_file()]
+    for p in miss:
+        r.log("  missing %s" % p)
+    if miss:
+        return r.end_step("doctor", started, False, "this AppImage is incomplete: " + ", ".join(miss))
+    r.log("  compiler, Python, shader translator and runtime are inside the AppImage")
+    return r.end_step("doctor", started, True, "nothing to install")
+
+
+def step_link_bundled(r, repo, install, jobs):
+    """Compile the lifted modules and the stub with the bundled zig, link against the prebuilt libxc2_rt.so (Windows does the same)."""
+    started = r.step("link")
+    from concurrent.futures import ThreadPoolExecutor
+    zig = repo / "tools" / "zig" / "zig"
+    rt = repo / "runtime"
+    lift = install / "build" / "lift"
+    obj = install / "build" / "obj-zig"
+    cache = install / "build" / "zig-cache"
+    stamp = (rt / "XC2_BUILD_STAMP").read_text(encoding="utf-8").strip() if (rt / "XC2_BUILD_STAMP").is_file() else "unknown"
+    inc = repo / "third_party" / "nxrecomp" / "recomp" / "include"
+    flags = LIFT_FLAGS + ["-I", str(inc)]
+    flags_id = hashlib.sha256((" ".join(flags) + ZIG_TARGET + str(zig.stat().st_size)).encode()).hexdigest()[:16]
+    env = {"ZIG_GLOBAL_CACHE_DIR": str(cache), "ZIG_LOCAL_CACHE_DIR": str(cache)}
+    srcs = sorted(lift.glob("*/*.cpp"))
+    if not srcs:
+        return r.end_step("link", started, False, "nothing was lifted")
+    if r.dry:
+        return r.end_step("link", started, True)
+    obj.mkdir(parents=True, exist_ok=True)
+    flag_file = obj / ".flags"
+    if not flag_file.is_file() or flag_file.read_text().strip() != flags_id:
+        for o in obj.rglob("*.o"):
+            o.unlink()
+        flag_file.write_text(flags_id)
+    todo = []
+    objs = []
+    for src in srcs:
+        o = obj / src.parent.name / (src.stem + ".o")
+        o.parent.mkdir(parents=True, exist_ok=True)
+        objs.append(o)
+        if not o.is_file() or o.stat().st_mtime < src.stat().st_mtime:
+            todo.append((src, o))
+    stub_o = obj / "stub.o"
+    stub_src = repo / "xc2" / "src" / "xc2_stub.cpp"
+    base = [str(zig), "c++", "-target", ZIG_TARGET]
+    full_env = os.environ.copy()
+    full_env.update(env)
+    done = [0]
+    errors = []
+
+    def compile_one(job):
+        src, o, extra = job
+        tmp = o.with_suffix(".o.tmp")
+        p = S.subprocess.run(base + flags + extra + ["-c", str(src), "-o", str(tmp)], capture_output=True, text=True, env=full_env)
+        if p.returncode != 0:
+            errors.append("%s: %s" % (src.name, (p.stderr or "")[:600]))
+            return
+        os.replace(tmp, o)
+        done[0] += 1
+        r.note_progress("compile %d/%d" % (done[0], len(todo) + 1), done[0] / float(len(todo) + 1))
+
+    jobs_list = [(src, o, ["-I", str(src.parent)]) for src, o in todo]
+    jobs_list.append((stub_src, stub_o, ["-I", str(repo / "xc2" / "src"), "-DXC2_MODULES_7=1", '-DXC2_BUILD_STAMP="%s"' % stamp]))
+    n = jobs if jobs > 0 else max(2, (os.cpu_count() or 4) - 1)
+    r.log("  compiling %d file(s) with the bundled zig (%d at a time)" % (len(jobs_list), n))
+    with ThreadPoolExecutor(n) as ex:
+        list(ex.map(compile_one, jobs_list))
+    if errors:
+        for e in errors[:5]:
+            r.log("  " + e)
+        return r.end_step("link", started, False, "the game code did not compile; see the log")
+    # the runtime libraries sit beside the exe (RUNPATH $ORIGIN), as the DLLs do on Windows
+    for lib in sorted(rt.glob("*.so*")):
+        dst = install / lib.name
+        tmp = install / (lib.name + ".new")
+        shutil.copy2(lib, tmp)
+        os.replace(tmp, dst)
+    exe = install / "xc2_boot"
+    tmp = install / "xc2_boot.new"
+    cmd = base + ["-o", str(tmp)] + [str(o) for o in objs] + [str(stub_o), "-L", str(install), "-lxc2_rt",
+                                                              "-Wl,-rpath,$ORIGIN", "-Wl,--no-allow-shlib-undefined", "-s"]
+    if r.run(cmd, cwd=install, env=env) != 0:
+        return r.end_step("link", started, False, "linking the game failed; see the log")
+    os.replace(tmp, exe)
+    S.finalize_m3_state(r, install)
+    return r.end_step("link", started, True)
+
+
 def publish_harness(r, repo, install):
     """dotnet publish of the SpirvHarness project for linux-x64 into <install>/build/harness."""
     out = install / "build" / "harness"
@@ -233,7 +337,26 @@ def step_shaders_linux(r, repo, install, py, jobs):
     return S.step_shaders_package(r, repo, install, py, jobs)
 
 
+def make_harness_bundle(repo, out):
+    """Release tool, not part of Set up: stage the Ryujinx sources, publish the shader translator and move it to out."""
+    install = Path(out).resolve().parent / (Path(out).name + "-work")
+    install.mkdir(parents=True, exist_ok=True)
+    r = S.Runner(install, False)
+    S.HARNESS_NAME = "spirv_harness"
+    S.HARNESS_DIR = install / "build" / "harness"
+    lock = json.loads((repo / "tools" / "setup" / "deps.lock.json").read_text(encoding="utf-8"))
+    spec = next(x for x in lock["sources"] if x["name"] == "ryubing")
+    if not stage_ryubing(r, repo, spec, install / "build" / "cache") or not publish_harness(r, repo, install):
+        return 1
+    shutil.rmtree(out, ignore_errors=True)
+    shutil.move(str(install / "build" / "harness"), str(out))
+    shutil.rmtree(install, ignore_errors=True)
+    return 0
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--make-harness-bundle":
+        return make_harness_bundle(Path(sys.argv[2]).resolve(), sys.argv[3])
     ap = argparse.ArgumentParser(description="first run of the XC2 NS2 recompilation on Linux")
     ap.add_argument("--repo", required=True)
     ap.add_argument("--install", required=True)
@@ -261,25 +384,43 @@ def main():
     r.log("repo    %s" % repo)
     r.log("install %s" % install)
     r.log("input   %s" % (nup or dump or exefs_in))
-    r.log("mode    linux: clang + cmake build the native xc2_boot")
+    r.log("mode    linux")
 
     S.EXE_NAME = "xc2_boot"
     S.HARNESS_NAME = "spirv_harness"
-    S.HARNESS_DIR = install / "build" / "harness"
-    py = venv_python(install)
-    S.PYTHON_EXE = py
-    # The lifter driver (step_lift_package) spawns the venv's python with no env of its own; the process env carries it.
+    # The lifter driver (step_lift_package) spawns the interpreter with no env of its own; the process env carries it.
     os.environ["PYTHONPATH"] = str(repo / "third_party" / "nxrecomp" / "recomp")
-
-    steps = [
-        ("doctor", lambda: step_doctor_linux(r)),
-        ("sources", lambda: step_sources_linux(r, repo, install)),
-        ("ingest", lambda: S.step_ingest(r, repo, install, nup, dump, exefs_in, romfs_in)),
-        ("lift", lambda: S.step_lift_package(r, repo, install, py, a.jobs)),
-        ("link", lambda: step_link_linux(r, repo, install, a.jobs)),
-        ("shaders", lambda: step_shaders_linux(r, repo, install, py, a.jobs)),
-        ("done", lambda: S.step_done_package(r, repo, install)),
-    ]
+    if bundled(repo):
+        # An AppImage: everything is in the payload, which is a read-only mount, and Set up only writes into the install folder.
+        r.log("mode    bundled: compiler, Python and shader translator come with the AppImage")
+        py = repo / "tools" / "python" / "bin" / "python3"
+        S.PYTHON_EXE = py
+        S.HARNESS_DIR = repo / "spirv_harness"
+        os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+        os.environ["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = "1"   # no ICU needed on the player's machine
+        os.environ["DOTNET_CLI_TELEMETRY_OPTOUT"] = "1"
+        steps = [
+            ("doctor", lambda: step_doctor_bundled(r, repo)),
+            ("sources", lambda: r.end_step("sources", r.step("sources"), True, "everything is in the AppImage")),
+            ("ingest", lambda: S.step_ingest(r, repo, install, nup, dump, exefs_in, romfs_in)),
+            ("lift", lambda: S.step_lift_package(r, repo, install, py, a.jobs)),
+            ("link", lambda: step_link_bundled(r, repo, install, a.jobs)),
+            ("shaders", lambda: S.step_shaders_package(r, repo, install, py, a.jobs)),
+            ("done", lambda: S.step_done_package(r, repo, install)),
+        ]
+    else:
+        S.HARNESS_DIR = install / "build" / "harness"
+        py = venv_python(install)
+        S.PYTHON_EXE = py
+        steps = [
+            ("doctor", lambda: step_doctor_linux(r)),
+            ("sources", lambda: step_sources_linux(r, repo, install)),
+            ("ingest", lambda: S.step_ingest(r, repo, install, nup, dump, exefs_in, romfs_in)),
+            ("lift", lambda: S.step_lift_package(r, repo, install, py, a.jobs)),
+            ("link", lambda: step_link_linux(r, repo, install, a.jobs)),
+            ("shaders", lambda: step_shaders_linux(r, repo, install, py, a.jobs)),
+            ("done", lambda: S.step_done_package(r, repo, install)),
+        ]
     r.total_steps = len(steps)
     r.announce()
     for name, fn in steps:
