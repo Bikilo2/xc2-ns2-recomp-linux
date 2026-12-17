@@ -5,6 +5,7 @@
 // Two-pane card-row interaction & layout adapted from totk-pc-recomp (runtime/ui/option_rows.cpp & menu.cpp,
 // MIT License, https://github.com/valentderah/totk-pc-recomp) and SavageWindRecomp (MIT License).
 #include "play_ui.h"
+#include "../menu_i18n.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -58,8 +59,14 @@ const ImU32 kColDim = IM_COL32(150, 170, 190, 255);
 const ImU32 kColGrey = IM_COL32(105, 120, 136, 255);
 
 // ---- Language state -----------------------------------------------------------------------------------------------------------------
-bool g_zh = true;
-const char* tr(const char* zh, const char* en) { return g_zh ? zh : en; }
+bool g_zh = true;   // Chinese
+bool g_de = false;  // German (g_zh is false then); English when both are false
+const char* tr(const char* zh, const char* en) { return g_de ? menu_de(en) : (g_zh ? zh : en); }
+void set_menu_lang(const std::string& l) {
+    g_de = (l == "de");
+    g_zh = (l != "en" && l != "de");
+}
+const char* menu_lang_name() { return g_de ? "de" : (g_zh ? "zh" : "en"); }
 
 // ---- Static option tables -----------------------------------------------------------------------------------------------------------
 constexpr int kWindowModeCount = 3;
@@ -817,7 +824,7 @@ bool card_choice(const char* id, const char* lzh, const char* len, const char* d
                  bool restart = false, bool live = false) {
     if (count <= 0) return false;
     *idx = std::clamp(*idx, 0, count - 1);
-    const char* cur = g_zh ? zh_names[*idx] : en_names[*idx];
+    const char* cur = tr(zh_names[*idx], en_names[*idx]);
     const int s = draw_card_raw(id, tr(lzh, len), cur, tr(dzh, den), true, restart, live, false, false);
     if (s == -1) {
         *idx = (*idx + count - 1) % count;
@@ -937,7 +944,7 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
         std::vector<std::string> keys(kOutKeys, kOutKeys + (sizeof kOutKeys / sizeof kOutKeys[0]));
         std::vector<std::string> labels;
         labels.reserve(keys.size() + 1);
-        for (size_t i = 0; i < keys.size(); ++i) labels.emplace_back(g_zh ? kOutZh[i] : kOutEn[i]);
+        for (size_t i = 0; i < keys.size(); ++i) labels.emplace_back(tr(kOutZh[i], kOutEn[i]));
         int oi = -1;
         for (size_t i = 0; i < keys.size(); ++i) {
             if (p.edit.game3d.out_res == keys[i]) { oi = static_cast<int>(i); break; }
@@ -2010,15 +2017,15 @@ void tab_overlay(UiHost& host, const LiveStatus& live, Page& p, float bottom_h) 
 
     card_group("菜单外观与语言", "Menu & Language");
     {
-        static const char* const kLangs[] = {"简体中文", "English"};
-        int lang = g_zh ? 0 : 1;
+        static const char* const kLangs[] = {"简体中文", "English", "Deutsch"};
+        int lang = g_de ? 2 : (g_zh ? 0 : 1);
         if (card_choice("menu_lang", "菜单界面语言", "Menu language",
-                        "在简体中文与英文之间实时切换当前 F1 设置菜单的显示语言，并自动保存到 controls.ini。",
-                        "Switches the F1 settings menu between Simplified Chinese and English (saved automatically).",
-                        &lang, kLangs, kLangs, 2, false, true)) {
-            g_zh = (lang == 0);
+                        "在简体中文、英文与德文之间实时切换当前 F1 设置菜单的显示语言，并自动保存到 controls.ini。",
+                        "Switches the F1 settings menu between Simplified Chinese, English and German (saved automatically).",
+                        &lang, kLangs, kLangs, 3, false, true)) {
+            set_menu_lang(lang == 0 ? "zh" : (lang == 2 ? "de" : "en"));
             FpsSettings f = fps;
-            f.menu_lang = g_zh ? "zh" : "en";
+            f.menu_lang = menu_lang_name();
             set_fps_live(host, f);
         }
     }
@@ -2117,7 +2124,7 @@ void draw_settings_page(UiHost& host) {
     if (!p.loaded) {
         p.edit = host.settings();
         p.edit.fps = host.settings().fps;
-        g_zh = (p.edit.fps.menu_lang != "en");
+        set_menu_lang(p.edit.fps.menu_lang);
         refresh_out_text(p);
         p.loaded = true;
     }
@@ -2192,7 +2199,7 @@ void draw_settings_menu(UiHost& host, gfx::Overlay& ov) {
     static bool lang_init = false;
     if (!lang_init) {
         lang_init = true;
-        g_zh = (host.settings().fps.menu_lang != "en");
+        set_menu_lang(host.settings().fps.menu_lang);
     }
     static int last_frame = -2;
     const int frame = ImGui::GetFrameCount();
@@ -2271,10 +2278,10 @@ void draw_settings_menu(UiHost& host, gfx::Overlay& ov) {
             ImGui::EndPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button(g_zh ? "EN / 中文" : "中文 / EN", ImVec2(lang_w, 0.0f))) {
-            g_zh = !g_zh;
+        if (ImGui::Button(g_de ? "DE > 中文" : (g_zh ? "中文 > EN" : "EN > DE"), ImVec2(lang_w, 0.0f))) {
+            set_menu_lang(g_de ? "zh" : (g_zh ? "en" : "de"));
             FpsSettings f = host.settings().fps;
-            f.menu_lang = g_zh ? "zh" : "en";
+            f.menu_lang = menu_lang_name();
             set_fps_live(host, f);
         }
         const bool lang_foc = ImGui::IsItemFocused();

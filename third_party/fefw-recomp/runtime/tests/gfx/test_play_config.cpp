@@ -1494,6 +1494,22 @@ NXTEST(format_writes_fps_and_padmap_sections) {
     CHECK(text.find("\nsouth = default\n") != std::string::npos);
 }
 
+NXTEST(menu_language_file_round_trip_keeps_german) {
+    for (const char* l : {"zh", "en", "de"}) {
+        Settings s;
+        std::string err;
+        REQUIRE_MSG(parse_settings(std::string("[fps]\nmenu_lang = ") + l + "\n", &s, &err), err);
+        CHECK_EQ(s.fps.menu_lang, std::string(l));
+        Settings r;
+        REQUIRE_MSG(parse_settings(format_settings(s), &r, &err), err);
+        CHECK_EQ(r.fps.menu_lang, std::string(l));
+    }
+    Settings d;
+    std::string err;
+    REQUIRE_MSG(parse_settings("[fps]\nmenu_lang = Deutsch\n", &d, &err), err);
+    CHECK_EQ(d.fps.menu_lang, std::string("de"));
+}
+
 NXTEST(fps_and_padmap_file_round_trip) {
     const std::string file_text = "[fps]\nshow = 1\nkey = Tab\ncorner = bottom_right\ndetail = 2\nin_screenshots = 1\n"
                                   "[padmap]\neast = A\nleft_trigger = ZL+L\nstart = none\n";

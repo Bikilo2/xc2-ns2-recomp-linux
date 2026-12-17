@@ -239,7 +239,7 @@ struct FpsSettings {
     Corner corner = Corner::TopLeft;                     // [fps] corner
     int detail = 1;                                      // [fps] detail: 0 frame rate only, 1 frame rate and frame time, 2 also the 1% low and the worst frame
     bool in_screenshots = false;                         // [fps] in_screenshots: the counter is drawn into screenshots too (test tooling asks for this)
-    std::string menu_lang = "zh";                        // [fps] menu_lang: "zh" (Simplified Chinese) or "en" (English)
+    std::string menu_lang = "zh";                        // [fps] menu_lang: "zh" (Simplified Chinese), "en" (English) or "de" (German)
 };
 
 // ---- 3D game resolution & upscaler (synced with nxrt.ini: [am], [xc2], [dlss], [upscale], [nvn]) ----

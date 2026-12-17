@@ -12,6 +12,6 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
 void pbr_overlay_tick_hotreload();
 
 // Chinese or English labels; follows the F1 menu language.
-void pbr_overlay_set_lang_zh(bool zh);
+void pbr_overlay_set_lang(int lang);   // 0 Chinese, 1 English, 2 German
 
 }  // namespace nxrt::extras

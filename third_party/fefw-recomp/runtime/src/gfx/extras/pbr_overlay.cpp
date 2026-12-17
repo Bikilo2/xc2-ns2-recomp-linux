@@ -17,6 +17,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -28,6 +29,7 @@
 #include <shellapi.h>
 #endif
 
+#include "../menu_i18n.h"
 #include "nxrt/config.h"
 #include "nxrt/extras.h"
 #include "nxrt/log.h"
@@ -36,29 +38,43 @@ namespace nxrt::extras {
 namespace {
 
 // Follows the F1 menu language; the top bar EN / 中文 button overrides it until the menu language changes.
-std::atomic<bool> g_lang_zh{true};
-bool lang_zh() { return g_lang_zh.load(std::memory_order_relaxed); }
-const char* tr(const char* zh, const char* en) { return lang_zh() ? zh : en; }
+std::atomic<int> g_lang{0};   // 0 Chinese, 1 English, 2 German
+bool lang_zh() { return g_lang.load(std::memory_order_relaxed) == 0; }
+bool lang_de() { return g_lang.load(std::memory_order_relaxed) == 2; }
+const char* tr(const char* zh, const char* en) { return lang_de() ? menu_de(en) : (lang_zh() ? zh : en); }
+// An item list for ImGui::Combo in the menu language: the Chinese list, the English one, or the English one translated (built once per list).
+const char* const* combo_items(const char* const* zh, const char* const* en, int n) {
+    if (lang_zh()) return zh;
+    if (!lang_de()) return en;
+    static std::mutex mu;
+    static std::map<const char* const*, std::vector<const char*>> cache;
+    std::lock_guard<std::mutex> lk(mu);
+    auto& v = cache[en];
+    if (v.empty()) {
+        for (int i = 0; i < n; ++i) v.push_back(menu_de(en[i]));
+    }
+    return v.data();
+}
 
 constexpr const char* kTag = "pbr-ui";
 
 const char* weather_id_name(uint32_t wid, bool zh) {
     switch (wid) {
-        case 0:  return zh ? "晴天" : "Clear";
-        case 1:  return zh ? "阴天" : "Overcast";
-        case 2:  return zh ? "雷" : "Thunder";
-        case 3:  return zh ? "雨" : "Rain";
-        case 4:  return zh ? "雷雨" : "Thunderstorm";
-        case 5:  return zh ? "暴风雨" : "Storm";
-        case 6:  return zh ? "雾" : "Fog";
-        case 7:  return zh ? "雪" : "Snow";
-        case 8:  return zh ? "沙尘暴" : "Sandstorm";
-        case 9:  return zh ? "喷气结晶" : "Crystal Squall";
-        case 10: return zh ? "地热喷射" : "Heat Wave";
-        case 11: return zh ? "夜香" : "Spore Mist";
-        case 12: return zh ? "阴天" : "Cloudy";
-        case 13: return zh ? "极光" : "Aurora";
-        case 14: return zh ? "云海雾" : "Cloud Sea Fog";
+        case 0:  return tr("晴天", "Clear");
+        case 1:  return tr("阴天", "Overcast");
+        case 2:  return tr("雷", "Thunder");
+        case 3:  return tr("雨", "Rain");
+        case 4:  return tr("雷雨", "Thunderstorm");
+        case 5:  return tr("暴风雨", "Storm");
+        case 6:  return tr("雾", "Fog");
+        case 7:  return tr("雪", "Snow");
+        case 8:  return tr("沙尘暴", "Sandstorm");
+        case 9:  return tr("喷气结晶", "Crystal Squall");
+        case 10: return tr("地热喷射", "Heat Wave");
+        case 11: return tr("夜香", "Spore Mist");
+        case 12: return tr("阴天", "Cloudy");
+        case 13: return tr("极光", "Aurora");
+        case 14: return tr("云海雾", "Cloud Sea Fog");
         default: return nullptr;
     }
 }
@@ -1809,7 +1825,7 @@ void draw_tab_world(WorldOverrideLive& world, bool& world_chg,
         int hl_idx = std::clamp(mat.highlight_rule + 1, 0, 8);
         ImGui::SetNextItemWidth(150.0f * s);
         if (ImGui::Combo(tr("遮罩高亮##g2_hl", "Mask Highlight##g2_hl"), &hl_idx,
-                         lang_zh() ? kMaskTargetsZh : kMaskTargetsEn, 9)) {
+                         combo_items(kMaskTargetsZh, kMaskTargetsEn, 9), 9)) {
             mat.highlight_rule = hl_idx - 1;
             mat_chg = true;
         }
@@ -1817,7 +1833,7 @@ void draw_tab_world(WorldOverrideLive& world, bool& world_chg,
         pui.edit_rule = std::clamp(pui.edit_rule, 0, static_cast<int>(PbrGen2MaterialLive::kMaxRules) - 1);
         ImGui::SetNextItemWidth(110.0f * s);
         ImGui::Combo(tr("编辑槽位##g2_slot", "Edit Slot##g2_slot"), &pui.edit_rule,
-                     lang_zh() ? kRuleSlotsZh : kRuleSlotsEn, 8);
+                     combo_items(kRuleSlotsZh, kRuleSlotsEn, 8), 8);
         PbrMatRule& r = mat.rules[pui.edit_rule];
         ImGui::SameLine();
         if (ImGui::Checkbox(tr("本条启用##g2_ren", "Enabled##g2_ren"), &r.enabled)) mat_chg = true;
@@ -2211,7 +2227,7 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
         ImGui::SameLine(0.0f, 0.0f);
         ImGui::SetCursorPosX(orig_x + full_w - combo_w);
         ImGui::SetNextItemWidth(combo_w);
-        if (ImGui::Combo("##dbg_view", &dbg.debug_view, lang_zh() ? kDbgItems : kDbgItemsEn, IM_ARRAYSIZE(kDbgItems))) {
+        if (ImGui::Combo("##dbg_view", &dbg.debug_view, combo_items(kDbgItems, kDbgItemsEn, IM_ARRAYSIZE(kDbgItems)), IM_ARRAYSIZE(kDbgItems))) {
             dbg_chg = true;
         }
 
@@ -2623,23 +2639,23 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
                     u.reserve(raw.size());
                     for (unsigned char c : raw) u.push_back(static_cast<char>(std::toupper(c)));
                     auto has = [&](const char* tok) { return u.find(tok) != std::string::npos; };
-                    if (has("SMPAC")) return zh ? "[复合PBR] " : "[Packed PBR] ";
-                    if (has("BODY")) return zh ? "[巨神兽本体] " : "[Titan Body] ";
-                    if (has("LAWN") || has("GRASS") || has("GRDGR")) return zh ? "[草地] " : "[Grass] ";
-                    if (has("BARK") || has("TRUNK") || has("TREE")) return zh ? "[树干] " : "[Bark/Trunk] ";
-                    if (has("LEAF") || has("FLOWER") || has("PLNT")) return zh ? "[植被] " : "[Foliage] ";
-                    if (has("MOSS")) return zh ? "[苔藓] " : "[Moss] ";
-                    if (has("ROK") || has("ROCK") || has("CLF") || has("CLIFF") || has("CAVE")) return zh ? "[岩壁] " : "[Rock/Cliff] ";
-                    if (has("SOIL") || has("GRDSO") || has("MUD") || has("SAND")) return zh ? "[泥土] " : "[Soil/Mud] ";
-                    if (has("GRDVI") || has("VINE")) return zh ? "[藤蔓] " : "[Vine] ";
-                    if (has("WAT") || has("PUDDLE") || has("LAKE") || has("FALL") || has("RIVER")) return zh ? "[水面] " : "[Water] ";
-                    if (has("CLOUD") || has("SKY") || has("SUN") || has("MOON")) return zh ? "[天空/云海] " : "[Sky/Cloud] ";
+                    if (has("SMPAC")) return tr("[复合PBR] ", "[Packed PBR] ");
+                    if (has("BODY")) return tr("[巨神兽本体] ", "[Titan Body] ");
+                    if (has("LAWN") || has("GRASS") || has("GRDGR")) return tr("[草地] ", "[Grass] ");
+                    if (has("BARK") || has("TRUNK") || has("TREE")) return tr("[树干] ", "[Bark/Trunk] ");
+                    if (has("LEAF") || has("FLOWER") || has("PLNT")) return tr("[植被] ", "[Foliage] ");
+                    if (has("MOSS")) return tr("[苔藓] ", "[Moss] ");
+                    if (has("ROK") || has("ROCK") || has("CLF") || has("CLIFF") || has("CAVE")) return tr("[岩壁] ", "[Rock/Cliff] ");
+                    if (has("SOIL") || has("GRDSO") || has("MUD") || has("SAND")) return tr("[泥土] ", "[Soil/Mud] ");
+                    if (has("GRDVI") || has("VINE")) return tr("[藤蔓] ", "[Vine] ");
+                    if (has("WAT") || has("PUDDLE") || has("LAKE") || has("FALL") || has("RIVER")) return tr("[水面] ", "[Water] ");
+                    if (has("CLOUD") || has("SKY") || has("SUN") || has("MOON")) return tr("[天空/云海] ", "[Sky/Cloud] ");
                     if (has("WALL") || has("ROOF") || has("FLOOR") || has("BRIDGE") || has("DECK") ||
-                        has("WOOD") || has("HOUSE") || has("WINDOW") || has("RUI") || has("BU0")) return zh ? "[建筑/遗迹] " : "[Building/Ruin] ";
-                    if (has("META") || has("IRON") || has("BRASS") || has("SHIP") || has("TANK") || has("FENCE")) return zh ? "[金属/船体] " : "[Metal/Ship] ";
-                    if (has("PC0") || has("BL0") || has("FACE") || has("HAIR") || has("EYE")) return zh ? "[角色/异刃] " : "[Char/Blade] ";
-                    if (has("OB0") || has("OJ")) return zh ? "[场景物件] " : "[Prop] ";
-                    if (has("BASE0")) return zh ? "[地形基底] " : "[Terrain Base] ";
+                        has("WOOD") || has("HOUSE") || has("WINDOW") || has("RUI") || has("BU0")) return tr("[建筑/遗迹] ", "[Building/Ruin] ");
+                    if (has("META") || has("IRON") || has("BRASS") || has("SHIP") || has("TANK") || has("FENCE")) return tr("[金属/船体] ", "[Metal/Ship] ");
+                    if (has("PC0") || has("BL0") || has("FACE") || has("HAIR") || has("EYE")) return tr("[角色/异刃] ", "[Char/Blade] ");
+                    if (has("OB0") || has("OJ")) return tr("[场景物件] ", "[Prop] ");
+                    if (has("BASE0")) return tr("[地形基底] ", "[Terrain Base] ");
                     return "";
                 }
 
@@ -2950,8 +2966,8 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
             const float gap = 6.0f * s;
             ImGui::SameLine(0.0f, 0.0f);
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - (lang_w + gap + aw)));
-            if (ImGui::Button(lang_zh() ? "EN / 中文##pbr_lang" : "中文 / EN##pbr_lang", ImVec2(lang_w, 0.0f))) {
-                g_lang_zh.store(!lang_zh(), std::memory_order_relaxed);
+            if (ImGui::Button(lang_de() ? "DE > 中文##pbr_lang" : (lang_zh() ? "中文 > EN##pbr_lang" : "EN > DE##pbr_lang"), ImVec2(lang_w, 0.0f))) {
+                g_lang.store(lang_de() ? 0 : (lang_zh() ? 1 : 2), std::memory_order_relaxed);
             }
             ImGui::SameLine(0.0f, gap);
             ImGui::SetNextItemWidth(aw);
@@ -3455,10 +3471,10 @@ bool pbr_diag_pack_tick(bool capture_busy, std::string* out_shot_path, std::stri
     return false;
 }
 
-void pbr_overlay_set_lang_zh(bool zh) {
-    static std::atomic<int> s_menu_zh{-1};   // only a change of the menu language resets the top bar choice
-    if (s_menu_zh.exchange(zh ? 1 : 0, std::memory_order_relaxed) != (zh ? 1 : 0)) {
-        g_lang_zh.store(zh, std::memory_order_relaxed);
+void pbr_overlay_set_lang(int lang) {
+    static std::atomic<int> s_menu_lang{-1};   // only a change of the menu language resets the top bar choice
+    if (s_menu_lang.exchange(lang, std::memory_order_relaxed) != lang) {
+        g_lang.store(lang, std::memory_order_relaxed);
     }
 }
 

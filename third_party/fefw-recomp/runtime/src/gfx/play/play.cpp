@@ -827,7 +827,7 @@ void toggle_fps_counter();       // defined after the settings page host
 
 // Tells the overlay how the frame rate counter should look (the overlay draws it; nothing happens while it is off).
 void apply_fps_counter(const FpsSettings& f) {
-    extras::pbr_overlay_set_lang_zh(f.menu_lang != "en");   // the Graphics Tuner follows the menu language
+    extras::pbr_overlay_set_lang(f.menu_lang == "de" ? 2 : (f.menu_lang == "en" ? 1 : 0));   // the Graphics Tuner follows the menu language
     G& st = g();
     if (!st.overlay) return;
     gfx::Overlay::CounterConfig c;
@@ -835,7 +835,7 @@ void apply_fps_counter(const FpsSettings& f) {
     c.corner = static_cast<int>(f.corner);
     c.detail = f.detail;
     c.in_screenshots = f.in_screenshots;
-    c.lang_zh = (f.menu_lang != "en");
+    c.lang_zh = (f.menu_lang != "en" && f.menu_lang != "de");   // the counter has Chinese and English only
     st.overlay->set_counter(c);
 }
 
