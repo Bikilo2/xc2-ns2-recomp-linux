@@ -64,6 +64,8 @@ The release package is self-contained — no Visual Studio, Python, .NET, or Zig
 2. **Set up** — Run `xc2-launcher.exe`, select your own 3.0.1 dump (a `.nup` package or an extracted directory holding `exefs/` and `romfs/`), and click **Set up**. The launcher unpacks/links your dump, lifts and compiles `xc2_boot.exe`, translates all game shaders to SPIR-V, and runs a short headless prefill pass.
 3. **Play** — Click **Play**. On the very first boot per GPU driver, Vulkan compiles its pipeline cache briefly before entering the title screen.
 
+**Linux (x86-64, experimental)** — Download `XC2-launcher-<version>-linux-x86_64.AppImage`, make it executable and run it (it needs FUSE 2, or start it with `--appimage-extract-and-run`; glibc 2.36 or newer). It carries its own compiler, Python, shader translator and prebuilt runtime, so nothing has to be installed; **Set up** builds your game from your own dump into `~/.local/share/xc2-ns2-recomp/play` (a few minutes on the first run). On start it adds itself to your application menu (`XC2_NO_DESKTOP_ENTRY=1` turns that off). The launcher opens on **Play** once setup is done, and `XC2_PLAY=1 ./XC2-launcher-*.AppImage` starts the game directly (for Steam launch options; add `XC2_SAFE_MODE=1` to skip mods). The launcher and the in-game F1 menu are available in Chinese, English and German. Details: [docs/BUILD.md](docs/BUILD.md), sections 7 and 7.2.
+
 <details>
 <summary><strong>What you must supply, save locations, in-game hotkeys &amp; bug reports</strong></summary>
 
@@ -94,7 +96,7 @@ The underlying Switch/NVN layer lives in `third_party/fefw-recomp/`, while every
 
 ## Build from Source
 
-Requirements: **Native Windows 11 x64** *(primary target covered by release testing; Windows 10 x64 and Linux / SteamOS / Proton / Wine receive best-effort compatibility without guaranteed full regression support — community PRs and forks are welcome)*, **Vulkan 1.3 GPU**, **16 GB+ RAM**, **~60 GB free disk** (for source checkout + lifted C++ + objects), and the dev toolchain (VS Build Tools, LLVM/`clang-cl`, CMake + Ninja, .NET 10 SDK, Vulkan SDK, Python 3.12+, PowerShell 7). Full steps: [docs/BUILD.md](docs/BUILD.md) & [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md).
+Requirements: **Native Windows 11 x64** *(primary target covered by release testing; Windows 10 x64 and Linux / SteamOS / Proton / Wine receive best-effort compatibility without guaranteed full regression support — community PRs and forks are welcome)*, **Vulkan 1.3 GPU**, **16 GB+ RAM**, **~60 GB free disk** (for source checkout + lifted C++ + objects), and the dev toolchain (VS Build Tools, LLVM/`clang-cl`, CMake + Ninja, .NET 10 SDK, Vulkan SDK, Python 3.12+, PowerShell 7). Full steps: [docs/BUILD.md](docs/BUILD.md) & [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md). A native Linux build (clang, CMake, Ninja, .NET 10; `tools/setup/install-deps-linux.sh` installs the packages on Fedora and Debian / Ubuntu) is described in BUILD.md, section 7.
 
 ```powershell
 # Place your 3.0.1 ExeFS modules in xc2\game\xc2ns301\
@@ -111,7 +113,7 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
 | Path | Description |
 |---|---|
 | [`xc2/`](xc2/README.md) | Game-specific code: hook/site tables (`sites/`), boot glue (`src/`), module config (`recomp/`), split-DLL build (`release/`), smoke tests (`tests/`) |
-| [`launcher/`](launcher/README.md) | Windows Tauri + JS launcher (`.nup` unpacker, setup runner, settings UI, official DLSS/FSR downloaders, report capture) |
+| [`launcher/`](launcher/README.md) | Tauri + JS launcher for Windows and Linux (`.nup` unpacker, setup runner, settings UI, official DLSS/FSR downloaders, report capture) |
 | [`third_party/fefw-recomp/`](third_party/fefw-recomp/MODIFICATIONS.md) | Switch OS & NVN → Vulkan runtime fork (with patch log in `MODIFICATIONS.md`) |
 | [`tools/`](tools/README.md) | Developer & setup tooling (`setup/`, `shader/`, `build/`, `run/`, `analysis/`, `ci/`, `mods/`) |
 | [`config/`](config/) | Runtime configuration schema (`keys.tsv`), install ini template (`nxrt.ini.in`), and dev run profiles |
@@ -213,6 +215,8 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
 2. **首次初始化（Set up）**：运行 `xc2-launcher.exe`，选择你自己合法提取的 3.0.1 游戏副本（`.nup` 整包，或已解包的 `exefs/` + `romfs/` 目录），点击 **Set up**。工具会自动完成文件挂载、C++ 代码举升与原生编译、全量着色器 SPIR-V 翻译以及首帧无头预热。
 3. **开始游玩（Play）**：初始化完成后点击 **Play**。更换显卡驱动后的首次启动会短暂编译一次 GPU 管线，随后即可进入标题画面。
 
+**Linux（x86-64，实验性）**：下载 `XC2-launcher-<版本>-linux-x86_64.AppImage`，赋予可执行权限后运行（需要 FUSE 2，或使用 `--appimage-extract-and-run` 启动；glibc 2.36 及以上）。其中自带编译器、Python、着色器翻译器与预编译运行时，**无需安装任何依赖**；点击 **Set up** 会用你自己的游戏副本在 `~/.local/share/xc2-ns2-recomp/play` 中构建游戏（首次约需数分钟）。启动时会自动在应用程序菜单中添加入口（设置 `XC2_NO_DESKTOP_ENTRY=1` 可关闭）。初始化完成后启动器会直接打开 **Play** 页；`XC2_PLAY=1 ./XC2-launcher-*.AppImage` 可直接启动游戏（适合 Steam 启动选项，加 `XC2_SAFE_MODE=1` 可跳过模组）。启动器与游戏内 F1 菜单支持中文、英文和德文。详见 [docs/BUILD.md](docs/BUILD.md) 第 7、7.2 节。
+
 <details>
 <summary><strong>自备清单、存档位置、游戏内快捷键与反馈报告方法（点击展开）</strong></summary>
 
@@ -243,7 +247,7 @@ ExeFS (NSO) ──nxrecomp 举升──▶ C++ ──Zig / clang-cl──▶ 模
 
 ## 从源码构建
 
-环境要求：**原生 Windows 11 x64**（主要测试与官方支持目标；Windows 10 x64 与 Linux / SteamOS (Proton / Wine) 仅提供尽力适配，暂不保证完整回归测试，欢迎社区 PR 或 Fork）、**支持 Vulkan 1.3 的显卡**、**16 GB+ 内存**、**约 60 GB 可用磁盘空间**，以及全套构建工具链（VS Build Tools、LLVM/`clang-cl`、CMake + Ninja、.NET 10 SDK、Vulkan SDK、Python 3.12+、PowerShell 7）。完整步骤请查阅 [docs/BUILD.md](docs/BUILD.md) 与 [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md)。
+环境要求：**原生 Windows 11 x64**（主要测试与官方支持目标；Windows 10 x64 与 Linux / SteamOS (Proton / Wine) 仅提供尽力适配，暂不保证完整回归测试，欢迎社区 PR 或 Fork）、**支持 Vulkan 1.3 的显卡**、**16 GB+ 内存**、**约 60 GB 可用磁盘空间**，以及全套构建工具链（VS Build Tools、LLVM/`clang-cl`、CMake + Ninja、.NET 10 SDK、Vulkan SDK、Python 3.12+、PowerShell 7）。完整步骤请查阅 [docs/BUILD.md](docs/BUILD.md) 与 [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md)。原生 Linux 构建（clang、CMake、Ninja、.NET 10；`tools/setup/install-deps-linux.sh` 可在 Fedora 与 Debian / Ubuntu 上安装依赖包）见 BUILD.md 第 7 节。
 
 ```powershell
 # 先将 3.0.1 的 ExeFS 模块放入 xc2\game\xc2ns301\
@@ -260,7 +264,7 @@ ExeFS (NSO) ──nxrecomp 举升──▶ C++ ──Zig / clang-cl──▶ 模
 | 路径 | 说明 |
 |---|---|
 | [`xc2/`](xc2/README.md) | 游戏专属实现：举升位点表（`sites/`）、启动胶水（`src/`）、模块配置（`recomp/`）、分离式 DLL 构建（`release/`）、冒烟测试（`tests/`） |
-| [`launcher/`](launcher/README.md) | Windows Tauri + JS 启动器（`.nup` 解包、Set up 调度、可视化配置、官方 DLSS/FSR 下载与报告录制） |
+| [`launcher/`](launcher/README.md) | Windows / Linux Tauri + JS 启动器（`.nup` 解包、Set up 调度、可视化配置、官方 DLSS/FSR 下载与报告录制） |
 | [`third_party/fefw-recomp/`](third_party/fefw-recomp/MODIFICATIONS.md) | Switch OS 与 NVN → Vulkan 运行时分支（全部改动记录于 `MODIFICATIONS.md`） |
 | [`tools/`](tools/README.md) | 构建、运行、安装与分析脚本（`setup/`、`shader/`、`build/`、`run/`、`analysis/`、`ci/`、`mods/`） |
 | [`config/`](config/) | 配置键名 Schema（`keys.tsv`）、安装 ini 模板（`nxrt.ini.in`）与开发运行配置 |

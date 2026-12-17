@@ -320,6 +320,29 @@ POSIX code under `third_party/fefw-recomp/runtime/src/os/posix/` (selected by `N
   <dump>/exefs --romfs <dump>/romfs`. The prefill starts the game headless for a few seconds, so close a running game first.
 * Look and languages: dark theme by default; English, German and Simplified Chinese are built in (Settings, or the corner button).
 
+### 7.2 AppImage
+
+`tools/release/build-appimage.sh` builds `XC2-launcher-<version>-linux-x86_64.AppImage` (plus a `.sha256`) from the committed tree (`git archive HEAD`), in a
+folder next to the checkout (`XC2_RELEASE_WORK` changes it) so nothing lands in the checkout.
+
+* It is self-contained. Besides the launcher it carries the zig compiler, a Python 3.12 with the recompiler's packages, the recompiler, the shader translator
+  (published self-contained for linux-x64, so no .NET SDK) and the prebuilt runtime `libxc2_rt.so` with the few libraries it needs (libdav1d, libvpx, libvorbis,
+  libogg). Nothing has to be installed. Windows is split the same way (`xc2_rt.dll` plus a stub); `XC2_SPLIT_RT=ON` in `xc2/release/linux` builds the shared
+  object.
+* The game itself cannot be shipped. Set up lifts it from the player's dump and compiles the lifted code with the bundled zig against `libxc2_rt.so`, into
+  `~/.local/share/xc2-ns2-recomp/play` (the default run folder; the shared libraries are copied beside `xc2_boot`, which finds them through its runpath).
+  The first run takes a few minutes. The tree inside the AppImage is used in place from its read-only mount: nothing is extracted or copied.
+* The build machine needs git, curl, node and npm, a Rust toolchain and the .NET 10 SDK, and either the packages of
+  `tools/setup/install-deps-linux.sh --launcher` or podman. Downloads are pinned and sha256 checked (zig, Python, the recompiler, the Ryujinx sources); the Tauri
+  bundler fetches linuxdeploy and appimagetool into `~/.cache/tauri`.
+* The AppImage needs at least the glibc of the machine it was built on (`glibc needed:` at the end of the build). `--container [image]` compiles the runtime and
+  the launcher inside a podman container (default `debian:12`), which makes the floor glibc 2.36 (Debian 12, Ubuntu 24.04, Fedora). `--worktree` includes
+  uncommitted changes to tracked files (test builds only).
+* On start the AppImage adds itself to the desktop's application menu (`~/.local/share/applications/xc2-ns2-recomp.desktop` and its icon, with a "Play directly" action that
+  sets `XC2_PLAY=1`); the entry follows the file when it is moved. `XC2_NO_DESKTOP_ENTRY=1` turns this off.
+* Running an AppImage needs FUSE 2 on the player's machine, or `--appimage-extract-and-run` (the `APPIMAGE_EXTRACT_AND_RUN=1` variable) without it.
+* A checkout without the bundled tools still works as in 7.1: Set up then uses the clang, CMake and .NET it finds (`tools/setup/install-deps-linux.sh`).
+
 ## 8. Windows build from Linux (cross-compile, experimental)
 
 The Windows runtime and `xc2_rt.dll` can be built on Linux with clang-cl, lld-link and a Windows SDK + MSVC CRT laid out by
