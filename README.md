@@ -4,11 +4,11 @@
 
 # Xenoblade Chronicles 2 · Nintendo Switch 2 Edition
 
-**Ahead-of-Time (Static) Recompilation for Windows x86-64 · Native Vulkan Renderer**
+**Ahead-of-Time (Static) Recompilation for Windows & Linux x86-64 · Native Vulkan Renderer**
 
 [![Latest Release](https://img.shields.io/github/v/release/weile10000/xc2-ns2-recomp?display_name=tag&style=flat-square&color=2b7fff)](https://github.com/weile10000/xc2-ns2-recomp/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg?style=flat-square)](LICENSE)
-[![Platform: Windows 11 x64](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D6?style=flat-square)](#build-from-source)
+[![Platform: Windows 11 x64 | Linux x64](https://img.shields.io/badge/Platform-Windows%2011%20x64%20%7C%20Linux%20x64-0078D6?style=flat-square)](#build-from-source)
 [![Graphics: Vulkan 1.3](https://img.shields.io/badge/Graphics-Vulkan%201.3-AC162C?style=flat-square)](docs/COMPATIBILITY.md)
 
 **English** · [中文](#中文) · [Releases](https://github.com/weile10000/xc2-ns2-recomp/releases) · [Changelog](CHANGELOG.md) · [Compatibility](docs/COMPATIBILITY.md) · [Mods](docs/MODS.md) · [Texture Authoring](docs/PBR_AUTHORING_GUIDE.md) · [Voice Subtitles](docs/VOICE-SUBTITLES.md) · [Issues](https://github.com/weile10000/xc2-ns2-recomp/issues)
@@ -17,11 +17,11 @@
 
 ---
 
-An ahead-of-time ("static") recompilation of the **Nintendo Switch 2 program of *Xenoblade Chronicles 2 – Nintendo Switch 2 Edition*** running natively on Windows x86-64 via Vulkan. **No emulator:** the game's original ARM64 NSO modules are lifted to C++, compiled natively, and linked against a lightweight Switch OS & NVN/NVN2 runtime layer.
+An ahead-of-time ("static") recompilation of the **Nintendo Switch 2 program of *Xenoblade Chronicles 2 – Nintendo Switch 2 Edition*** running natively on Windows x86-64 and Linux x86-64 (no Wine or Proton) via Vulkan. **No emulator:** the game's original ARM64 NSO modules are lifted to C++, compiled natively, and linked against a lightweight Switch OS & NVN/NVN2 runtime layer.
 
 > [!IMPORTANT]
 > **This repository contains no game code, game assets, or cryptographic keys, and nothing here decrypts anything.**
-> Release packages ship only the open-source launcher, generic runtime (`xc2_rt.dll`), and build toolchain. Game-derived builds (`xc2_boot.exe`, lifted game code) and translated shader caches (`.spv`) are never distributed — they are built locally on your own PC from your own legally acquired copy of the game. A `.nup` is a plaintext container for an unencrypted dump; the launcher reads it as-is.
+> Release packages ship only the open-source launcher, generic runtime (`xc2_rt.dll` / `libxc2_rt.so`), and build toolchain. Game-derived builds (`xc2_boot.exe` / `xc2_boot`, lifted game code) and translated shader caches (`.spv`) are never distributed — they are built locally on your own PC from your own legally acquired copy of the game. A `.nup` is a plaintext container for an unencrypted dump; the launcher reads it as-is.
 > **Official releases are published exclusively on this repository's [GitHub Releases](https://github.com/weile10000/xc2-ns2-recomp/releases).** Any third-party videos, file-sharing links, or repacks bundling game files are completely unaffiliated with this project.
 > **⚠️ Security Warning:** Maintainers will **never** ask you in Issue comments to run `irm | iex`, `powershell -enc`, `mshta`, or any remote "cache-clear / quick-fix" command. Only trust replies with the **Owner** or **Collaborator** badge, and report any suspicious commands immediately.
 
@@ -64,7 +64,15 @@ The release package is self-contained — no Visual Studio, Python, .NET, or Zig
 2. **Set up** — Run `xc2-launcher.exe`, select your own 3.0.1 dump (a `.nup` package or an extracted directory holding `exefs/` and `romfs/`), and click **Set up**. The launcher unpacks/links your dump, lifts and compiles `xc2_boot.exe`, translates all game shaders to SPIR-V, and runs a short headless prefill pass.
 3. **Play** — Click **Play**. On the very first boot per GPU driver, Vulkan compiles its pipeline cache briefly before entering the title screen.
 
-**Linux (x86-64, experimental)** — Download `XC2-launcher-<version>-linux-x86_64.AppImage`, make it executable and run it (it needs FUSE 2, or start it with `--appimage-extract-and-run`; glibc 2.36 or newer). It carries its own compiler, Python, shader translator and prebuilt runtime, so nothing has to be installed; **Set up** builds your game from your own dump into `~/.local/share/xc2-ns2-recomp/play` (a few minutes on the first run). On start it adds itself to your application menu (`XC2_NO_DESKTOP_ENTRY=1` turns that off). The launcher opens on **Play** once setup is done, and `XC2_PLAY=1 ./XC2-launcher-*.AppImage` starts the game directly (for Steam launch options; add `XC2_SAFE_MODE=1` to skip mods). The launcher and the in-game F1 menu are available in Chinese, English and German. Details: [docs/BUILD.md](docs/BUILD.md), sections 7 and 7.2.
+### Linux (x86-64, experimental) — AppImage
+
+No Wine or Proton: the game runs as a native Linux program, and the AppImage carries everything it needs (compiler, Python, shader translator, prebuilt runtime).
+
+1. **Download** `XC2-launcher-<version>-linux-x86_64.AppImage` from the [releases of this fork](https://github.com/Bikilo2/xc2-ns2-recomp/releases), then `chmod +x` it and run it. Needs a 64-bit desktop with **glibc 2.36 or newer** (Debian 12+, Ubuntu 24.04+, Fedora 38+) and **FUSE 2**; without FUSE start it as `./XC2-launcher-*.AppImage --appimage-extract-and-run`. On start it adds itself to your application menu (`XC2_NO_DESKTOP_ENTRY=1` turns that off).
+2. **Set up** — choose your own 3.0.1 dump and click **Set up**. Your game is lifted and compiled on your machine into `~/.local/share/xc2-ns2-recomp/play` (about 4–5 minutes on the first run; no game data is in the AppImage).
+3. **Play** — the launcher opens on **Play** once setup is done. `XC2_PLAY=1 ./XC2-launcher-*.AppImage` starts the game directly (handy for Steam launch options; add `XC2_SAFE_MODE=1` to skip mods).
+
+The launcher and the in-game F1 menu come in Chinese, English and German. Building from a checkout instead: [docs/BUILD.md](docs/BUILD.md), sections 7 and 7.2 (`tools/setup/install-deps-linux.sh` installs the packages on Fedora and Debian / Ubuntu).
 
 <details>
 <summary><strong>What you must supply, save locations, in-game hotkeys &amp; bug reports</strong></summary>
@@ -155,11 +163,11 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
 
 # 异度之刃 2 · Nintendo Switch 2 Edition
 
-**Windows x86-64 提前（静态）重编译 · 原生 Vulkan 渲染**
+**Windows / Linux x86-64 提前（静态）重编译 · 原生 Vulkan 渲染**
 
 [![最新版本](https://img.shields.io/github/v/release/weile10000/xc2-ns2-recomp?display_name=tag&style=flat-square&color=2b7fff)](https://github.com/weile10000/xc2-ns2-recomp/releases/latest)
 [![开源协议: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg?style=flat-square)](LICENSE)
-[![运行平台: Windows x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square)](#从源码构建)
+[![运行平台: Windows x64 | Linux x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64%20%7C%20Linux%20x64-0078D6?style=flat-square)](#从源码构建)
 [![图形接口: Vulkan 1.3](https://img.shields.io/badge/Graphics-Vulkan%201.3-AC162C?style=flat-square)](docs/COMPATIBILITY.md)
 
 [English](#english) · **中文** · [发布页面 (Releases)](https://github.com/weile10000/xc2-ns2-recomp/releases) · [更新日志](CHANGELOG.md) · [兼容性说明](docs/COMPATIBILITY.md) · [模组指南](docs/MODS.md#中文) · [材质创作指南](docs/PBR_AUTHORING_GUIDE.md#中文) · [语音字幕](docs/VOICE-SUBTITLES.md#中文) · [问题反馈 (Issues)](https://github.com/weile10000/xc2-ns2-recomp/issues)
@@ -168,11 +176,11 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
 
 ---
 
-将《异度之刃 2 – Nintendo Switch 2 Edition》的 **Switch 2 主程序**做提前（静态）重编译，在 Windows x86-64 上通过原生 Vulkan 直接运行。**非模拟器实现：** 游戏原始的 ARM64 NSO 模块会被举升为 C++、本地原生编译，并与轻量化 Switch 系统及 NVN/NVN2 运行时层链接运行。
+将《异度之刃 2 – Nintendo Switch 2 Edition》的 **Switch 2 主程序**做提前（静态）重编译，在 Windows x86-64 与 Linux x86-64（无需 Wine / Proton）上通过原生 Vulkan 直接运行。**非模拟器实现：** 游戏原始的 ARM64 NSO 模块会被举升为 C++、本地原生编译，并与轻量化 Switch 系统及 NVN/NVN2 运行时层链接运行。
 
 > [!IMPORTANT]
 > **本仓库不包含任何游戏本体代码、美术资源或解密密钥，也不包含任何解密逻辑。**
-> 发行包仅分发开源启动器、通用运行时（`xc2_rt.dll`）与构建工具链；任何包含举升后游戏代码的可执行程序（`xc2_boot.exe`）与着色器缓存（`.spv`）从不随包分发，必须由你在自己电脑上使用合法持有的游戏副本现场构建。`.nup` 是未加密 dump 的明文容器，启动器只做解包读取，不参与任何解密。
+> 发行包仅分发开源启动器、通用运行时（`xc2_rt.dll` / `libxc2_rt.so`）与构建工具链；任何包含举升后游戏代码的可执行程序（`xc2_boot.exe` / `xc2_boot`）与着色器缓存（`.spv`）从不随包分发，必须由你在自己电脑上使用合法持有的游戏副本现场构建。`.nup` 是未加密 dump 的明文容器，启动器只做解包读取，不参与任何解密。
 > **本项目唯一官方发布渠道为本仓库 [GitHub Releases](https://github.com/weile10000/xc2-ns2-recomp/releases)。** 任何第三方视频、群聊或网盘附带的游戏本体资源与整合包均与本项目无任何关联。
 > **⚠️ 安全警告：** 本项目维护者**绝不会**在 Issue 评论区让你运行 `irm | iex`、`powershell -enc`、`mshta` 等所谓「清缓存修复」的远程下载执行命令。请仅信任带有 **Owner / Collaborator** 徽章的回复，遇到可疑命令切勿运行并请立即举报。
 
@@ -215,7 +223,15 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
 2. **首次初始化（Set up）**：运行 `xc2-launcher.exe`，选择你自己合法提取的 3.0.1 游戏副本（`.nup` 整包，或已解包的 `exefs/` + `romfs/` 目录），点击 **Set up**。工具会自动完成文件挂载、C++ 代码举升与原生编译、全量着色器 SPIR-V 翻译以及首帧无头预热。
 3. **开始游玩（Play）**：初始化完成后点击 **Play**。更换显卡驱动后的首次启动会短暂编译一次 GPU 管线，随后即可进入标题画面。
 
-**Linux（x86-64，实验性）**：下载 `XC2-launcher-<版本>-linux-x86_64.AppImage`，赋予可执行权限后运行（需要 FUSE 2，或使用 `--appimage-extract-and-run` 启动；glibc 2.36 及以上）。其中自带编译器、Python、着色器翻译器与预编译运行时，**无需安装任何依赖**；点击 **Set up** 会用你自己的游戏副本在 `~/.local/share/xc2-ns2-recomp/play` 中构建游戏（首次约需数分钟）。启动时会自动在应用程序菜单中添加入口（设置 `XC2_NO_DESKTOP_ENTRY=1` 可关闭）。初始化完成后启动器会直接打开 **Play** 页；`XC2_PLAY=1 ./XC2-launcher-*.AppImage` 可直接启动游戏（适合 Steam 启动选项，加 `XC2_SAFE_MODE=1` 可跳过模组）。启动器与游戏内 F1 菜单支持中文、英文和德文。详见 [docs/BUILD.md](docs/BUILD.md) 第 7、7.2 节。
+### Linux（x86-64，实验性）— AppImage
+
+无需 Wine 或 Proton：游戏作为原生 Linux 程序运行，AppImage 自带全部所需组件（编译器、Python、着色器翻译器、预编译运行时）。
+
+1. **下载** [本 Fork 的 Releases](https://github.com/Bikilo2/xc2-ns2-recomp/releases) 中的 `XC2-launcher-<版本>-linux-x86_64.AppImage`，执行 `chmod +x` 后运行。需要 64 位桌面系统，**glibc 2.36 及以上**（Debian 12+、Ubuntu 24.04+、Fedora 38+）并安装 **FUSE 2**；没有 FUSE 时用 `./XC2-launcher-*.AppImage --appimage-extract-and-run` 启动。启动时会自动在应用程序菜单中添加入口（设置 `XC2_NO_DESKTOP_ENTRY=1` 可关闭）。
+2. **Set up**：选择你自己的 3.0.1 游戏副本并点击 **Set up**。游戏会在你的机器上举升并编译，输出到 `~/.local/share/xc2-ns2-recomp/play`（首次约 4–5 分钟；AppImage 内不含任何游戏数据）。
+3. **Play**：初始化完成后启动器直接打开 **Play** 页。`XC2_PLAY=1 ./XC2-launcher-*.AppImage` 可直接启动游戏（适合 Steam 启动选项，加 `XC2_SAFE_MODE=1` 可跳过模组）。
+
+启动器与游戏内 F1 菜单支持中文、英文和德文。从源码构建请见 [docs/BUILD.md](docs/BUILD.md) 第 7、7.2 节（`tools/setup/install-deps-linux.sh` 可在 Fedora 与 Debian / Ubuntu 上安装依赖包）。
 
 <details>
 <summary><strong>自备清单、存档位置、游戏内快捷键与反馈报告方法（点击展开）</strong></summary>
