@@ -41,9 +41,10 @@
   --bg-overlay: rgba(191, 227, 247, 0.86);
 
   /* type */
-  --font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
-  --font-mono: "Cascadia Mono", Consolas, "Courier New", monospace;  --font-size-xs: 0.75rem;
+  --font-ui: "Segoe UI Variable Text", "Segoe UI", Inter, "Noto Sans", Cantarell, Ubuntu, Roboto, system-ui, -apple-system, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", Inter, "Noto Sans", Cantarell, Ubuntu, Roboto, system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, "JetBrains Mono", "DejaVu Sans Mono", "Courier New", monospace;
+  --font-size-xs: 0.75rem;
   --font-size-sm: 0.8125rem;
   --font-size-md: 0.9375rem;
   --font-size-lg: 1.125rem;
@@ -55,9 +56,9 @@
   --line-height: 1.5;
 
   /* shape and space */
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 16px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
   --radius-pill: 999px;
   --space-1: 4px;
   --space-2: 8px;
@@ -75,12 +76,37 @@
   --transition: 140ms ease;
 }
 
+/* Dark theme (the default, set on <html> in index.html): deep slate surfaces, the same cherry accent
+   lifted a step so it keeps its contrast on a dark page. */
+[data-theme="dark"] {
+  color-scheme: dark;
+  --color-bg: #0f141b;
+  --color-surface: #171e28;
+  --color-surface-raised: #1f2833;
+  --color-surface-sunken: #0b0f15;
+  --color-border: #2a3543;
+  --color-border-strong: #3d4c5f;
+  --color-text: #e6edf5;
+  --color-text-dim: #a3b2c4;
+  --color-text-faint: #75869b;
+  --color-accent: #ef3d68;
+  --color-accent-strong: #ff5a82;
+  --color-on-accent: #fff5f7;
+  --color-ok: #3ddbb0;
+  --color-warn: #f0b04a;
+  --color-danger: #ff6b7f;
+  --color-focus: #6aa9ff;
+  --bg-overlay: rgba(15, 20, 27, 0.88);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.4), 0 10px 30px rgba(0, 0, 0, 0.28);
+  --shadow-pop: 0 16px 48px rgba(0, 0, 0, 0.55);
+}
+
 /* Interface languages that need a CJK face: the Segoe stack has no glyphs for them, so the
    system's own Chinese/Japanese/Korean fonts are named here and the browser picks the first
    installed one. Latin text still comes from the stack above. */
 html.cjk {
   --font-ui: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei",
-    "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", system-ui, sans-serif;
+    "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", system-ui, sans-serif;
   --font-display: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei",
     "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", system-ui, sans-serif;
   --font-mono: "Cascadia Mono", Consolas, "Microsoft YaHei UI", "Noto Sans Mono CJK SC", monospace;
