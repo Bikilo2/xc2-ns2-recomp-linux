@@ -506,7 +506,7 @@ export const zh = {
     // ----- 关于 -----
     'about.launcherWord': '启动器',
     'about.title': '关于',
-    'about.intro': '《异度之刃 2》NS2 版静态重编译（Windows / Vulkan）的启动器。',
+    'about.intro': '《异度之刃 2》NS2 版静态重编译（Windows、Linux / Vulkan）的启动器。',
     'about.updates': '更新',
     'about.checkout': '此启动器运行在仓库的检出目录中：请用 git 更新。',
     'about.rebuildNeeded': '重启后需要重新构建',
@@ -517,6 +517,8 @@ export const zh = {
     'about.availableMeta': '（当前 {current}，需下载 {size} MiB）',
     'about.fullNotes': '完整说明：',
     'about.noPackage': '此版本还没有适用于本系统的安装包，启动器无法安装。请关注它的发布页面。',
+    'about.availableMetaNoSize': '（当前 {current}）',
+    'about.appimageUpdate': '请从下方的发布页面下载新的 AppImage 并替换当前文件；启动器无法自我更新。',
     'about.downloadHint': '启动器会下载并校验新版本，然后请求重启。你的存档、设置与已构建的游戏都会保留。',
     'about.updateTo': '更新到 {version}',
     'about.checkNow': '立即检查',

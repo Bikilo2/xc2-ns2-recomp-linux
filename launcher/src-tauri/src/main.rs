@@ -1404,7 +1404,8 @@ async fn check_update(app: AppHandle) -> Result<update::Check, String> {
     // FEFW_LAUNCHER_PRETEND_VERSION: test the update path against the published release from an older-looking launcher
     let current = std::env::var("FEFW_LAUNCHER_PRETEND_VERSION").ok().filter(|v| update::parse_version(v).is_some()).unwrap_or_else(|| update::BUILD_ID.map(String::from).unwrap_or_else(|| app.package_info().version.to_string()));
     let package = package_tools().is_some();
-    tauri::async_runtime::spawn_blocking(move || update::check(&current, package)).await.map_err(|e| e.to_string())?
+    let appimage = appimage_payload().is_some();
+    tauri::async_runtime::spawn_blocking(move || update::check(&current, package, appimage)).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

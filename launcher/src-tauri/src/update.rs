@@ -53,6 +53,8 @@ pub struct Check {
     pub newer: bool,
     /// false when the launcher runs in a checkout of the repository (updates come from git there)
     pub package: bool,
+    /// an AppImage: it can show a newer release but not install it; the player downloads the file from the release page
+    pub appimage: bool,
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -162,13 +164,13 @@ pub fn latest() -> Result<Release, String> {
     select_latest_release(&v)
 }
 
-pub fn check(current: &str, package: bool) -> Result<Check, String> {
+pub fn check(current: &str, package: bool, appimage: bool) -> Result<Check, String> {
     let rel = latest()?;
     let newer = match BUILD_ID {
         Some(_) => !rel.version.is_empty() && rel.version != current.trim_start_matches(['v', 'V']),
         None => matches!((parse_version(&rel.version), parse_version(current)), (Some(a), Some(b)) if a > b),
     };
-    Ok(Check { current: current.to_string(), latest: Some(rel), newer, package })
+    Ok(Check { current: current.to_string(), latest: Some(rel), newer, package: package || appimage, appimage })
 }
 
 /// Runs one update: download, verify, unpack, install, check. `emit` gets every status change.

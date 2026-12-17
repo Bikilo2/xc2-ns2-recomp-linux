@@ -546,7 +546,7 @@ export const en = {
     // ----- about -----
     'about.launcherWord': 'launcher',
     'about.title': 'About',
-    'about.intro': 'Launcher for the Xenoblade Chronicles 2 - Nintendo Switch 2 Edition static recompilation (Windows / Vulkan).',
+    'about.intro': 'Launcher for the Xenoblade Chronicles 2 - Nintendo Switch 2 Edition static recompilation (Windows, Linux / Vulkan).',
     'about.updates': 'Updates',
     'about.checkout': 'This launcher runs in a checkout of the repository: update it with git.',
     'about.rebuildNeeded': 'Set up has to run again',
@@ -557,6 +557,8 @@ export const en = {
     'about.availableMeta': '(you have {current}, download {size} MiB)',
     'about.fullNotes': 'Full notes: ',
     'about.noPackage': 'This release has no package for this system yet, so the launcher cannot install it. Watch its release page.',
+    'about.availableMetaNoSize': '(you have {current})',
+    'about.appimageUpdate': 'Download the new AppImage from the release page below and replace this file; the launcher cannot update itself.',
     'about.downloadHint': 'The launcher downloads and checks the new version, then asks to restart. Your saves, settings and built game stay.',
     'about.updateTo': 'Update to {version}',
     'about.checkNow': 'Check now',
