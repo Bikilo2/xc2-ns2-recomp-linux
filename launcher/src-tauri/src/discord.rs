@@ -1,7 +1,7 @@
 //! Discord Rich Presence while the game runs: "Playing Xenoblade Chronicles 2" with the elapsed time.
 //!
-//! Off unless an application id is configured (`discord_app_id` in launcher.json, or the environment variable XC2_DISCORD_APP_ID):
-//! the id belongs to a Discord application the player (or the project) registers, so none is built in. Nothing but a fixed
+//! On when an application id is known: the project's own (DEFAULT_APP_ID), or the player's (`discord_app_id` in launcher.json, or the
+//! environment variable XC2_DISCORD_APP_ID); `"discord_app_id": "off"` switches it off. Nothing but a fixed
 //! text and the start time is sent, no game data, no paths, no account details. A Discord that is not running is not an
 //! error: the connection is retried while the game runs.
 use std::io::{Read, Write};
@@ -26,11 +26,18 @@ impl Drop for Presence {
     }
 }
 
-/// The configured id, or the environment's. Only digits are an id: anything else (a stray word, a path) means "off".
+/// The project's Discord application (digits): the presence is on by default.
+const DEFAULT_APP_ID: &str = "1583218821227872389";
+
+/// The id to use: `discord_app_id` from launcher.json ("off" switches the presence off), else XC2_DISCORD_APP_ID, else the project's own.
+/// Only digits are an id: anything else (a stray word, a path) means "off".
 pub fn app_id(configured: &str) -> Option<String> {
+    let configured = configured.trim();
+    if configured.eq_ignore_ascii_case("off") {
+        return None;
+    }
     let env = std::env::var("XC2_DISCORD_APP_ID").unwrap_or_default();
-    let id = if configured.trim().is_empty() { env } else { configured.to_string() };
-    let id = id.trim().to_string();
+    let id = [configured, env.trim(), DEFAULT_APP_ID].into_iter().find(|v| !v.is_empty()).unwrap_or("").to_string();
     (!id.is_empty() && id.len() <= 24 && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
 }
 
@@ -164,6 +171,7 @@ mod tests {
         assert_eq!(app_id(" 42 ").as_deref(), Some("42"));
         assert_eq!(app_id("abc"), None);
         assert_eq!(app_id("12 34"), None);
+        assert_eq!(app_id("off"), None);
     }
 
     #[test]
