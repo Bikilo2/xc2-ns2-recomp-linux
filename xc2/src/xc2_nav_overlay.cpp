@@ -299,6 +299,7 @@ std::atomic<int> g_mode{2};   // 2 = Beacons + 3D Ground Ribbon, 1 = Beacons Onl
 std::atomic<int> g_color_scheme{0};  // 0 = crimson (XC3), 1 = auto, 2 = cyan
 std::atomic<bool> g_toast_is_color{false};
 std::atomic<bool> g_debug{false};
+std::atomic<float> g_near_hide_m{12.0f};  // beacons closer than this are not drawn: NPC speech bubbles show up there ([xc2] nav_near_hide)
 std::atomic<int64_t> g_toast_until_ms{0};
 std::atomic<int64_t> g_reveal_start_ms{0};
 
@@ -2079,6 +2080,7 @@ void init(uint64_t main_base) {
     g_color_scheme.store(scheme, std::memory_order_relaxed);
     g_mode.store(en ? 2 : 0, std::memory_order_relaxed);
     g_debug.store(dbg, std::memory_order_relaxed);
+    g_near_hide_m.store(static_cast<float>(std::clamp(nxrt::config_get_double("xc2", "nav_near_hide", 12.0), 0.0, 100.0)), std::memory_order_relaxed);
     const std::string romfs = nxrt::config_get_str("fs", "romfs", "game/romfs");
     mesh_init(romfs);
     const char* col_name = (scheme == 1) ? "crimson" : (scheme == 2) ? "auto" : (scheme == 3) ? "cyan" : "aegis";
@@ -2343,6 +2345,10 @@ void draw(const nxrt::gfx::HudCanvas& c) {
             const Vec3 lifted{m.pos.x, m.pos.y + 1.8f, m.pos.z};
             const Projected pr = project_world(vp, lifted, W, H);
             const uint32_t col = kind_color(m.kind);
+            // close to the marker the beacon would sit over the NPC speech bubbles: the target is in sight, so only the ribbon stays
+            if (pr.on_screen && m.dist < g_near_hide_m.load(std::memory_order_relaxed)) {
+                continue;
+            }
             if (pr.on_screen) {
                 draw_beacon(c, pr.sx, pr.sy, scale, col, m.dist, m.dy, is_primary, is_primary ? lm_hint : nullptr);
             } else if (is_primary) {
