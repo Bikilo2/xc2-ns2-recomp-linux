@@ -318,11 +318,13 @@ std::atomic<bool> g_pbr_sim_sun_fast{false};
 void publish_world_fast(const WorldOverrideLive& w) {
     uint8_t f = 0;
     if (w.lod_enable) f |= kWorldFlagLod;
-    if (w.csm_enable) f |= kWorldFlagCsm;
-    if (w.csm_d32_depth) f |= kWorldFlagCsmD32;
-    if (w.cloud_shadow_override) f |= kWorldFlagCloud;
-    if (w.shadow_dist_enable) f |= kWorldFlagShadowDist;
-    if (f != 0 || w.shadow_soft_filter || w.shadow_pcss_enable || w.csm_true_sun_angle) f |= kWorldFlagAny;
+    if (w.csm_enable) {
+        f |= kWorldFlagCsm;
+        if (w.csm_d32_depth) f |= kWorldFlagCsmD32;
+        if (w.cloud_shadow_override) f |= kWorldFlagCloud;
+        if (w.shadow_dist_enable) f |= kWorldFlagShadowDist;
+    }
+    if (f != 0) f |= kWorldFlagAny;
     g_world_flags_fast.store(f, std::memory_order_relaxed);
 }
 
@@ -351,23 +353,61 @@ std::mutex g_pbr_gen2_world_mu;
 std::atomic<uint64_t> g_pbr_gen2_world_seq{0};
 PbrGen2WorldLive g_pbr_gen2_world_live;
 
-// Master-switch sync for the F1 > Graphics toggles (`[pbr] lighting`, `[pbr] world`). -1 = not applied yet, so the
-// first frame always applies the value read from nxrt.ini. Edge-triggered: a value change from the panel is kept until
-// the ini switch itself changes again.
-int g_sync_lighting_last = -1;
-int g_sync_world_last = -1;
+// Three-layer graphics enhancement toggles (Layer 1 Master -> Layer 2 Categories: lighting / lod / shadows).
+// Shared by F1 > Graphics and the Graphics Tuner (End), persisted under [pbr] master / lighting / lod / shadows.
+std::mutex g_toggles_mu;
+EnhancementToggles g_toggles_live{};
 bool g_sync_lighting_env_locked = false;
-bool g_sync_world_env_locked = false;
+bool g_sync_shadows_env_locked = false;
 
-void apply_world_master(WorldOverrideLive& w, bool on) {
-    w.lod_enable = on;
-    w.shadow_dist_enable = on;
-    w.csm_enable = on;
-    w.csm_d32_depth = on;
-    w.shadow_soft_filter = on;
-    w.shadow_pcss_enable = on;
-    w.csm_true_sun_angle = on;
-    w.cloud_shadow_override = on;
+EnhancementToggles read_enhancement_toggles_from_ini() {
+    EnhancementToggles t;
+    const bool has_master  = !config_get_str("pbr", "master", "").empty();
+    const bool has_light   = !config_get_str("pbr", "lighting", "").empty();
+    const bool has_lod     = !config_get_str("pbr", "lod", "").empty();
+    const bool has_shadows = !config_get_str("pbr", "shadows", "").empty();
+    const bool has_world   = !config_get_str("pbr", "world", "").empty();
+
+    if (has_master) {
+        t.master = config_get_bool("pbr", "master", false);
+        const bool legacy_world = has_world ? config_get_bool("pbr", "world", false) : true;
+        t.lighting = config_get_bool("pbr", "lighting", true);
+        t.lod = config_get_bool("pbr", "lod", legacy_world);
+        t.shadows = config_get_bool("pbr", "shadows", legacy_world);
+    } else if (has_light || has_lod || has_shadows || has_world) {
+        const bool legacy_world = config_get_bool("pbr", "world", false);
+        t.lighting = config_get_bool("pbr", "lighting", false);
+        t.lod = has_lod ? config_get_bool("pbr", "lod", false) : legacy_world;
+        t.shadows = has_shadows ? config_get_bool("pbr", "shadows", false) : legacy_world;
+        t.master = t.lighting || t.lod || t.shadows;
+    } else {
+        // Clean install: master off (100% stock), all 3 categories pre-selected so flipping Master ON enables all defaults.
+        t.master = false;
+        t.lighting = true;
+        t.lod = true;
+        t.shadows = true;
+    }
+    return t;
+}
+
+void apply_enhancement_toggles_live(const EnhancementToggles& t) {
+    if (!g_sync_lighting_env_locked) {
+        std::lock_guard lock(g_lookdev_mu);
+        g_pbr_lookdev_live.enabled = (t.master && t.lighting);
+        publish_lookdev_fast(g_pbr_lookdev_live);
+        g_lookdev_seq.fetch_add(1, std::memory_order_release);
+    }
+    {
+        std::lock_guard lock(g_world_ovr_mu);
+        g_world_override_live.lod_enable = (t.master && t.lod);
+        if (!g_sync_shadows_env_locked) {
+            const bool shw = (t.master && t.shadows);
+            g_world_override_live.csm_enable = shw;
+            g_world_override_live.shadow_dist_enable = shw;
+        }
+        publish_world_fast(g_world_override_live);
+        g_world_ovr_seq.fetch_add(1, std::memory_order_release);
+    }
 }
 
 WorldTuning clamped_tuning(WorldTuning t) {
@@ -454,7 +494,7 @@ void init_pbr_live_once() {
     const char* pbr_env = std::getenv("NXRT_PBR_FORCE_ENABLE");
     const bool force_on = config_get_bool("pbr", "force_enable", false);
     const char* gen2_env = std::getenv("NXRT_PBR_GEN2");
-    bool want_gen2 = config_get_bool("pbr", "gen2", false);
+    bool want_gen2 = config_get_bool("pbr", "gen2", true);
     if (gen2_env && gen2_env[0]) {
         const std::string v = lower(gen2_env);
         want_gen2 = !(v == "0" || v == "false" || v == "off");
@@ -472,6 +512,7 @@ void init_pbr_live_once() {
     const char* eye_env = std::getenv("NXRT_PBR_EYE");
     const char* eye_str_env = std::getenv("NXRT_PBR_EYE_STR");
 
+    g_toggles_live = read_enhancement_toggles_from_ini();
     {
         std::lock_guard<std::mutex> lk(g_world_ovr_mu);
         WorldTuning t;
@@ -479,16 +520,32 @@ void init_pbr_live_once() {
         t.shadow = static_cast<float>(config_get_double("pbr", "shadow_distance", t.shadow));
         t.shadow_res = static_cast<float>(config_get_double("pbr", "shadow_quality", t.shadow_res));
         apply_tuning(g_world_override_live, clamped_tuning(t));
-        if (force_csm) g_world_override_live.csm_enable = true;
+        g_world_override_live.lod_enable = (g_toggles_live.master && g_toggles_live.lod);
+        g_world_override_live.csm_enable = (g_toggles_live.master && g_toggles_live.shadows);
+        g_world_override_live.shadow_dist_enable = g_world_override_live.csm_enable;
+        if (force_csm) {
+            g_world_override_live.csm_enable = true;
+            g_world_override_live.shadow_dist_enable = true;
+            g_toggles_live.master = true;
+            g_toggles_live.shadows = true;
+        }
         if (force_csm_res >= 1.0f) g_world_override_live.csm_res_scale = force_csm_res;
     }
     {
         std::lock_guard<std::mutex> lk(g_lookdev_mu);
+        g_pbr_lookdev_live.enabled = (g_toggles_live.master && g_toggles_live.lighting);
         if (pbr_env && pbr_env[0]) {
             const std::string v = lower(pbr_env);
-            g_pbr_lookdev_live.enabled = !(v == "0" || v == "false" || v == "off");
+            const bool en = !(v == "0" || v == "false" || v == "off");
+            g_pbr_lookdev_live.enabled = en;
+            if (en) {
+                g_toggles_live.master = true;
+                g_toggles_live.lighting = true;
+            }
         } else if (force_on) {
             g_pbr_lookdev_live.enabled = true;
+            g_toggles_live.master = true;
+            g_toggles_live.lighting = true;
         }
         if (force_relink) g_pbr_lookdev_live.relink_mode = true;
         if (eye_env && eye_env[0]) {
@@ -539,9 +596,9 @@ void init_pbr_live_once() {
             g_pbr_gen2_world_seq.fetch_add(1, std::memory_order_release);
         }
     }
-    // A headless run sets these through the environment; then the F1 switches must not fight them.
+    // A headless run sets these through the environment; then the F1/End switches must not fight them.
     g_sync_lighting_env_locked = (pbr_env && pbr_env[0]) || force_on;
-    g_sync_world_env_locked = (csm_env && csm_env[0]) || force_csm;
+    g_sync_shadows_env_locked = (csm_env && csm_env[0]) || force_csm;
     publish_world_fast(g_world_override_live);
     publish_lookdev_fast(g_pbr_lookdev_live);
     publish_debug_fast(g_pbr_debug_live);
@@ -720,32 +777,29 @@ void set_pbr_gen2_world_live(const PbrGen2WorldLive& s) {
     g_pbr_gen2_world_seq.fetch_add(1, std::memory_order_release);
 }
 
-void pbr_sync_toggles() {
-    static std::mutex sync_mu;   // called from more than one thread
-    std::lock_guard sync(sync_mu);
+EnhancementToggles enhancement_toggles() {
     ensure_pbr_init();
-    if (!g_sync_lighting_env_locked) {
-        const bool want = config_get_bool("pbr", "lighting", false);
-        const int v = want ? 1 : 0;
-        if (v != g_sync_lighting_last) {
-            g_sync_lighting_last = v;
-            std::lock_guard lock(g_lookdev_mu);
-            g_pbr_lookdev_live.enabled = want;
-            publish_lookdev_fast(g_pbr_lookdev_live);
-            g_lookdev_seq.fetch_add(1, std::memory_order_release);
-        }
+    std::lock_guard lock(g_toggles_mu);
+    return g_toggles_live;
+}
+
+bool set_enhancement_toggles(const EnhancementToggles& t, bool persist, std::string* err) {
+    ensure_pbr_init();
+    {
+        std::lock_guard lock(g_toggles_mu);
+        g_toggles_live = t;
     }
-    if (!g_sync_world_env_locked) {
-        const bool want = config_get_bool("pbr", "world", false);
-        const int v = want ? 1 : 0;
-        if (v != g_sync_world_last) {
-            g_sync_world_last = v;
-            std::lock_guard lock(g_world_ovr_mu);
-            apply_world_master(g_world_override_live, want);
-            publish_world_fast(g_world_override_live);
-            g_world_ovr_seq.fetch_add(1, std::memory_order_release);
-        }
-    }
+    apply_enhancement_toggles_live(t);
+    if (!persist) return true;
+    auto bstr = [](bool v) { return std::string(v ? "true" : "false"); };
+    return config_write_keys("pbr", {{"master", bstr(t.master)},
+                                     {"lighting", bstr(t.lighting)},
+                                     {"lod", bstr(t.lod)},
+                                     {"shadows", bstr(t.shadows)}}, err);
+}
+
+void pbr_sync_toggles() {
+    ensure_pbr_init();
 }
 
 namespace {

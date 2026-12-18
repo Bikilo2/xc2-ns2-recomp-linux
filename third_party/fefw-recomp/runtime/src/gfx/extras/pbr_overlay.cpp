@@ -1135,22 +1135,24 @@ void draw_tab_overview(PbrLookDevLive& look, bool& look_chg,
     CardGrid grid;
     grid.begin(s);
 
-    // Card 0: Gen-2 Master Suite Toggle & Independent gen2_active.json Persistence (R4 promoted)
+    // Card 0: Gen-2 M1-M4 Sub-Module Switches & Independent gen2_active.json Persistence
     grid.next();
     if (ue_card_begin("##c_gen2_suite",
-                      tr("Gen-2 单源管线总控与独立存取", "Gen-2 Single-Source Master & Persistence"),
-                      tr("独立读写 gen2_active.json，不污染旧 70 键社区画风预设", "Independent gen2_active.json I/O; isolated from legacy 70-key presets"),
+                      tr("Gen-2 子模块开关 (M1–M4) 与预设存取", "Gen-2 Sub-Modules (M1–M4) & Persistence"),
+                      tr("隶属于 PBR 光照分类，默认全开；独立读写 gen2_active.json", "Sub-modules under PBR lighting (all on by default); independent gen2_active.json I/O"),
                       nullptr, nullptr, alpha)) {
         static char s_g2_io_msg[96] = "";
-        ImGui::Text("%s: M1=%s  M2=%s  M3=%s  M4=%s",
-                    tr("状态", "State"),
-                    mat.enabled ? tr("开", "ON") : tr("关", "OFF"),
-                    g2lt.enabled ? tr("开", "ON") : tr("关", "OFF"),
-                    g2ch.enabled ? tr("开", "ON") : tr("关", "OFF"),
-                    g2wd.enabled ? tr("开", "ON") : tr("关", "OFF"));
-        if (ImGui::Button(tr("一键启用 Gen-2 全套推荐 (M1+M2+M3+M4)", "Enable Full Gen-2 Recommended (M1+M2+M3+M4)"), ImVec2(-1.0f, 0.0f))) {
+        if (ImGui::Checkbox(tr("M1 世界材质##ov_m1", "M1 World Mat##ov_m1"), &mat.enabled)) mat_chg = true;
+        ImGui::SameLine();
+        if (ImGui::Checkbox(tr("M2 光照夜色##ov_m2", "M2 Lighting##ov_m2"), &g2lt.enabled)) g2lt_chg = true;
+        if (ImGui::Checkbox(tr("M3 角色材质##ov_m3", "M3 Character##ov_m3"), &g2ch.enabled)) g2ch_chg = true;
+        ImGui::SameLine();
+        if (ImGui::Checkbox(tr("M4 大气水面##ov_m4", "M4 Atmo/Water##ov_m4"), &g2wd.enabled)) g2wd_chg = true;
+
+        if (ImGui::Button(tr("恢复 M1–M4 默认推荐", "Reset M1–M4 Defaults"))) {
             apply_m1_default_rules(mat);
             mat_chg = true;
+            g2lt = PbrGen2LightingLive{};
             g2lt.enabled = true;
             g2lt.pt_diffuse_scale = 0.0f;
             g2lt.pt_spec_scale = 1.20f;
@@ -1171,17 +1173,10 @@ void draw_tab_overview(PbrLookDevLive& look, bool& look_chg,
             g2wd = PbrGen2WorldLive{};
             g2wd.enabled = true;
             g2wd_chg = true;
-            std::snprintf(s_g2_io_msg, sizeof(s_g2_io_msg), "%s", tr("已启用 Gen-2 全套推荐基线", "Enabled Gen-2 recommended baseline"));
-        }
-        if (ImGui::Button(tr("关闭 Gen-2 全套", "Disable Gen-2"))) {
-            mat.enabled = false; mat_chg = true;
-            g2lt.enabled = false; g2lt_chg = true;
-            g2ch.enabled = false; g2ch.show_submat_mask = false; g2ch_chg = true;
-            g2wd.enabled = false; g2wd_chg = true;
-            std::snprintf(s_g2_io_msg, sizeof(s_g2_io_msg), "%s", tr("已关闭 Gen-2 全套", "Disabled Gen-2 suite"));
+            std::snprintf(s_g2_io_msg, sizeof(s_g2_io_msg), "%s", tr("已恢复 M1–M4 推荐默认值", "Reset M1–M4 to recommended defaults"));
         }
         ImGui::SameLine();
-        if (ImGui::Button(tr("保存 gen2_active.json", "Save gen2_active.json"))) {
+        if (ImGui::Button(tr("保存 gen2", "Save gen2"))) {
             const auto p = gen2_preset_path();
             if (write_gen2_preset_file(p, mat, g2lt, g2ch, g2wd)) {
                 std::snprintf(s_g2_io_msg, sizeof(s_g2_io_msg), "%s", tr("已保存 gen2_active.json", "Saved gen2_active.json"));
@@ -1190,7 +1185,7 @@ void draw_tab_overview(PbrLookDevLive& look, bool& look_chg,
             }
         }
         ImGui::SameLine();
-        if (ImGui::Button(tr("加载 gen2_active.json", "Load gen2_active.json"))) {
+        if (ImGui::Button(tr("加载 gen2", "Load gen2"))) {
             const auto p = gen2_preset_path();
             if (read_gen2_preset_file(p, mat, g2lt, g2ch, g2wd)) {
                 mat_chg = g2lt_chg = g2ch_chg = g2wd_chg = true;
@@ -1465,7 +1460,6 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
                       tr("Gen-2 统一光照与夜景去重 (M2)", "Gen-2 Unified Lighting & Night Dedup (M2)"),
                       tr("治理原生灯与 PBR 后期灯叠加；点光源已收口为纯 GGX 镜面反射", "Suppresses native+PBR double lighting; pure GGX point specular"),
                       &g2lt.enabled, &g2lt_chg, alpha)) {
-        if (ue_toggle("g2lt_en", tr("启用 M2 统一光照去重", "Enable M2 Lighting Dedup"), &g2lt.enabled)) g2lt_chg = true;
         if (ImGui::Button(tr("加载 M2 夜景推荐值", "Load M2 Recommended"))) {
             g2lt.enabled = true;
             g2lt.pt_diffuse_scale = 0.0f;
@@ -1545,7 +1539,6 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
                       tr("Gen-2 世界氛围与雨天响应 (M4)", "Gen-2 World Atmosphere & Weather (M4)"),
                       tr("雨天自动湿润联动 SSR / 远景空气透视 / 草地透光 / 水面水晶", "Weather-linked wetness + SSR / aerial haze / foliage SSS / water-crystal"),
                       &g2wd.enabled, &g2wd_chg, alpha)) {
-        if (ue_toggle("g2wd_en", tr("启用 M4 世界氛围增强", "Enable M4 World Atmosphere"), &g2wd.enabled)) g2wd_chg = true;
         if (ImGui::Button(tr("加载 M4 推荐基线", "Load M4 Recommended"))) {
             g2wd = PbrGen2WorldLive{};
             g2wd.enabled = true;
@@ -1638,7 +1631,6 @@ void draw_tab_character(PbrLookDevLive& look, bool& look_chg,
                       tr("Gen-2 角色二次元子材质 (M3)", "Gen-2 Stylized Character Sub-Materials (M3)"),
                       tr("5 色遮罩: 桃=皮肤 蓝=发丝 绿=布料 金=金属 白=眼", "5-color mask: Peach=Skin Blue=Hair Green=Cloth Gold=Metal White=Eye"),
                       &g2ch.enabled, &g2ch_chg, alpha)) {
-        if (ue_toggle("g2ch_en", tr("启用 M3 角色子材质渲染", "Enable M3 Character Sub-Materials"), &g2ch.enabled)) g2ch_chg = true;
         if (ue_toggle("g2ch_mask", tr("显示角色 5 色子材质诊断遮罩", "Show 5-Color Sub-Material Mask"), &g2ch.show_submat_mask)) g2ch_chg = true;
         if (ImGui::Button(tr("加载 M3 推荐基线", "Load M3 Recommended"))) {
             const bool prev_m = g2ch.show_submat_mask;
@@ -1718,73 +1710,106 @@ void draw_tab_character(PbrLookDevLive& look, bool& look_chg,
     grid.end();
 }
 
-void draw_tab_world(WorldOverrideLive& world, bool& world_chg,
+void draw_tab_world(EnhancementToggles& et, bool& et_chg, bool pbr_active,
+                    WorldOverrideLive& world, bool& world_chg,
                     PbrGen2MaterialLive& mat, bool& mat_chg,
                     float s, float alpha) {
     ImGui::TextColored(ImVec4(0.45f, 0.88f, 1.0f, 1.0f), "%s",
-                       tr("独立于 PBR 总开关，全局生效（WorldOverrideLive — 不随画风预设覆盖）",
-                          "Independent of PBR Master Toggle (WorldOverrideLive — not overwritten by style presets)"));
+                       tr("LOD 与阴影为独立分类（不受 PBR 限制，与 F1 双向同步）；进阶阴影/云影项默认关闭",
+                          "LOD & Shadows are independent categories (synced with F1); advanced overrides default off"));
     ImGui::Spacing();
 
     CardGrid grid;
     grid.begin(s);
 
-    // Card 1: LOD & Shadow Distance
+    // Card 1: LOD & Grass Distance (Layer 2B)
     grid.next();
+    bool eff_lod = et.master && et.lod;
+    bool lod_toggled = false;
     if (ue_card_begin("##c_lod",
                       tr("世界 LOD 与植被视距", "World LOD & Foliage Draw Distance"),
-                      tr("实时修改 MPF 草地视距（地图/模型 LOD 已由 [xc2] draw_distance 接管）",
-                         "Live MPF grass distance (map/model LOD is owned by [xc2] draw_distance)"),
-                      &world.lod_enable, &world_chg, alpha)) {
+                      tr("实时修改 MPF 草地视距（推荐 ≤1.60x；模型/NPC LOD 在 F1 下同步受此分类控制）",
+                         "Live MPF grass distance (<=1.60x recommended; model/NPC LOD follow this category)"),
+                      &eff_lod, &lod_toggled, alpha)) {
         if (ue_slider("grass_dist", tr("草地/植被视距", "Grass / Foliage Distance"), &world.grass_dist_scale, kGrassScaleMin, kGrassScaleMax, WorldTuning{}.grass, "%.2fx")) world_chg = true;
         if (ue_slider("world_lod", tr("地图/模型 LOD 距离（退役）", "Map/Model LOD Distance (Retired)"), &world.world_lod_scale, 1.00f, 4.00f, 1.00f, "%.2fx")) world_chg = true;
     }
     ue_card_end();
+    if (lod_toggled) {
+        if (eff_lod && !et.master) {
+            et.master = true;
+            et.lighting = false;
+            et.lod = true;
+            et.shadows = false;
+        } else {
+            et.lod = eff_lod;
+            if (!et.lighting && !et.lod && !et.shadows) et.master = false;
+        }
+        et_chg = true;
+    }
 
-    // Card 2: CSM Cascaded Shadows
+    // Card 2: CSM Cascaded Shadows (Layer 2C + Layer 3 optional overrides)
     grid.next();
+    bool eff_shw = et.master && et.shadows;
+    bool shw_toggled = false;
     if (ue_card_begin("##c_csm",
-                      tr("级联阴影 CSM 与软滤波", "Cascaded Shadows (CSM) & Soft Filter"),
-                      tr("2x=2048² / 4x=4096² · 人物聚焦建议 20–30 m", "2x=2048² / 4x=4096² · Character focus 20-30 m"),
-                      &world.csm_enable, &world_chg, alpha)) {
+                      tr("阴影增强 (CSM 与进阶软影)", "Shadow Enhancements (CSM & Optional Filters)"),
+                      tr("默认仅调整分辨率与距离（原版聚焦 100 m）；下方进阶项默认关闭", "Defaults scale resolution & distance only (stock 100 m focus); advanced options default off"),
+                      &eff_shw, &shw_toggled, alpha)) {
         if (ue_slider("csm_res", tr("Shadow Map 分辨率倍率", "Shadow Map Resolution Scale"), &world.csm_res_scale, kShadowResMin, kShadowResMax, WorldTuning{}.shadow_res, "%.1fx")) world_chg = true;
+        if (ue_slider("csm_dist", tr("阴影距离倍率", "Shadow Distance Scale"), &world.csm_dist_scale, kShadowDistMin, kShadowDistMax, WorldTuning{}.shadow, "%.2fx")) {
+            world.shadow_dist_scale = world.csm_dist_scale;   // one value for cascades and the shadow cache
+            world_chg = true;
+        }
+        if (ue_slider("csm_char", tr("角色阴影聚焦距离 (原版 100 m)", "Character Shadow Focus Dist (Stock 100 m)"), &world.csm_char_dist, 10.0f, 100.0f, 100.0f, "%.0f m")) world_chg = true;
+        if (ue_slider("csm_dbias", tr("Depth Bias 倍率", "Depth Bias Scale"), &world.csm_depth_bias, 0.25f, 3.00f, 1.00f, "%.2fx")) world_chg = true;
+        if (ue_slider("csm_nbias", tr("Slope/Normal 偏移 Bias", "Slope / Normal Bias"), &world.csm_normal_bias, 0.00f, 4.00f, 1.00f, "%.2f")) world_chg = true;
+
+        ImGui::Separator();
+        ImGui::TextDisabled("%s", tr("进阶阴影增强（默认关闭）", "Advanced Shadow Overrides (Off by Default)"));
         if (ue_toggle("csm_d32", tr("32-bit 浮点阴影深度 (D16→D32)", "32-bit Float Shadow Depth (D16->D32)"), &world.csm_d32_depth)) world_chg = true;
-        if (ue_toggle("shw_soft_on", tr("SunShadowMask 双边软阴影滤波", "SunShadowMask Bilateral Soft Filter"), &world.shadow_soft_filter)) world_chg = true;
+        if (ue_toggle("shw_soft_on", tr("SunShadowMask 双边软阴影滤波（需开启 PBR）", "SunShadowMask Bilateral Soft Filter (Requires PBR)"), &world.shadow_soft_filter)) world_chg = true;
         if (world.shadow_soft_filter) {
             if (ue_slider("shw_soft_rad", tr("软阴影滤波半径", "Soft Filter Radius"), &world.shadow_soft_radius, 0.5f, 4.0f, 1.75f, "%.2f px")) world_chg = true;
         }
-        if (ue_toggle("shw_pcss_on", tr("PCSS 接触硬化软阴影 + CSM 平滑过渡", "PCSS Contact-Hardening + CSM Smooth Blend"), &world.shadow_pcss_enable)) world_chg = true;
+        if (ue_toggle("shw_pcss_on", tr("PCSS 接触硬化软阴影 + CSM 平滑过渡（需开启 PBR）", "PCSS Contact-Hardening + CSM Smooth Blend (Requires PBR)"), &world.shadow_pcss_enable)) world_chg = true;
         if (world.shadow_pcss_enable) {
             if (ue_slider("shw_pcss_sz", tr("PCSS 光源柔度 (接触锐利/远影柔和)", "PCSS Light Size (Contact-Hardening)"), &world.shadow_pcss_light_size, 0.2f, 3.0f, 1.15f, "%.2f")) world_chg = true;
             if (ue_slider("shw_csm_bld", tr("CSM 级联平滑过渡带", "CSM Cascade Blend Band"), &world.shadow_csm_blend, 0.0f, 0.35f, 0.15f, "%.2f")) world_chg = true;
             if (ue_slider("shw_far_fad", tr("远景阴影平滑淡出", "Far Shadow Smooth Fade"), &world.shadow_far_fade, 0.0f, 0.40f, 0.18f, "%.2f")) world_chg = true;
         }
-        if (ue_slider("csm_char", tr("角色阴影聚焦距离", "Character Shadow Focus Dist"), &world.csm_char_dist, 10.0f, 100.0f, 25.0f, "%.0f m")) world_chg = true;
+        if (!pbr_active && (world.shadow_soft_filter || world.shadow_pcss_enable)) {
+            ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.35f, 1.0f), "%s",
+                               tr("提示：PBR 光照未开启，双边软阴影 / PCSS 当前不生效", "Note: PBR lighting is off; Bilateral Soft Filter / PCSS are inactive"));
+        }
         if (ue_toggle("csm_true_sun", tr("真实太阳阴影角度 (早晚长影)", "True Sun Shadow Angle (Long Dawn/Dusk)"), &world.csm_true_sun_angle)) world_chg = true;
         if (world.csm_true_sun_angle) {
             if (ue_slider("csm_min_pitch", tr("阴影最低仰角 (越小影越长)", "Min Shadow Elevation (Lower = Longer)"), &world.csm_min_sun_pitch, 10.0f, 75.0f, 18.0f, "%.0f°")) world_chg = true;
         }
-        if (ue_slider("csm_dist", tr("阴影距离倍率", "Shadow Distance Scale"), &world.csm_dist_scale, kShadowDistMin, kShadowDistMax, WorldTuning{}.shadow, "%.2fx")) {
-            world.shadow_dist_scale = world.csm_dist_scale;   // one value for cascades and the shadow cache
-            world_chg = true;
-        }
-        if (ue_slider("csm_dbias", tr("Depth Bias 倍率", "Depth Bias Scale"), &world.csm_depth_bias, 0.25f, 3.00f, 1.00f, "%.2fx")) world_chg = true;
-        if (ue_slider("csm_nbias", tr("Slope/Normal 偏移 Bias", "Slope / Normal Bias"), &world.csm_normal_bias, 0.00f, 4.00f, 1.25f, "%.2f")) world_chg = true;
     }
     ue_card_end();
+    if (shw_toggled) {
+        if (eff_shw && !et.master) {
+            et.master = true;
+            et.lighting = false;
+            et.lod = false;
+            et.shadows = true;
+        } else {
+            et.shadows = eff_shw;
+            if (!et.lighting && !et.lod && !et.shadows) et.master = false;
+        }
+        et_chg = true;
+    }
 
-    // Card 3: Native Cloud Shadows & Sun Smooth Time
+    // Card 3: Native Cloud Shadows & Sun Smooth Time (Layer 3 under Shadows)
     grid.next();
     if (ue_card_begin("##c_cloud",
                       tr("原生云影与昼夜平滑", "Native Cloud Shadows & Sun Smoothing"),
-                      tr("控制引擎原生云影及太阳方向平滑时间", "Controls native cloud shadows & sun direction smoothing"),
-                      nullptr, nullptr, alpha)) {
-        if (ue_toggle("cloud_shw_ovr", tr("自然化云影流速与柔化", "Natural Cloud Shadow Speed & Softness"), &world.cloud_shadow_override)) world_chg = true;
-        if (world.cloud_shadow_override) {
-            if (ue_slider("cloud_shw_spd", tr("云影飘动速度倍率", "Cloud Shadow Drift Speed"), &world.cloud_shadow_speed, 0.0f, 2.0f, 0.25f, "%.2fx")) world_chg = true;
-            if (ue_slider("cloud_shw_str", tr("云影压暗浓度倍率", "Cloud Shadow Opacity"), &world.cloud_shadow_strength, 0.0f, 1.5f, 0.60f, "%.2fx")) world_chg = true;
-            if (ue_slider("cloud_shw_scl", tr("云影云团尺度倍率", "Cloud Shadow Scale"), &world.cloud_shadow_scale, 0.5f, 3.0f, 1.50f, "%.2fx")) world_chg = true;
-        }
+                      tr("隶属于「阴影增强」分类，默认关闭", "Sub-option under Shadows category (off by default)"),
+                      &world.cloud_shadow_override, &world_chg, alpha)) {
+        if (ue_slider("cloud_shw_spd", tr("云影飘动速度倍率", "Cloud Shadow Drift Speed"), &world.cloud_shadow_speed, 0.0f, 2.0f, 0.25f, "%.2fx")) world_chg = true;
+        if (ue_slider("cloud_shw_str", tr("云影压暗浓度倍率", "Cloud Shadow Opacity"), &world.cloud_shadow_strength, 0.0f, 1.5f, 0.60f, "%.2fx")) world_chg = true;
+        if (ue_slider("cloud_shw_scl", tr("云影云团尺度倍率", "Cloud Shadow Scale"), &world.cloud_shadow_scale, 0.5f, 3.0f, 1.50f, "%.2fx")) world_chg = true;
         if (ue_slider("sun_smooth_time", tr("太阳/云影平滑时间", "Sun / Cloud Smooth Time"), &world.sun_smooth_time, 0.0f, 4.0f, 1.2f, "%.2f s")) world_chg = true;
     }
     ue_card_end();
@@ -1793,10 +1818,10 @@ void draw_tab_world(WorldOverrideLive& world, bool& world_chg,
     grid.next();
     if (ue_card_begin("##c_gen2_mat",
                       tr("Gen-2 世界材质物理重构 (M1)", "Gen-2 World Material Rules (M1)"),
-                      tr("按 L1 规则分离金属/木材/石材；角色(mat_id=2/3)与天空强制保护", "Separates metal/wood/stone via L1 rules; protects characters & sky"),
+                      tr("隶属于 PBR 光照；按 L1 规则分离金属/木材/石材，保护角色与天空", "Under PBR lighting; separates metal/wood/stone via L1 rules"),
                       &mat.enabled, &mat_chg, alpha)) {
         ProbeUiState& pui = probe_ui();
-        if (ue_toggle("g2_en_in", tr("启用世界材质规则重构", "Enable M1 World Material Rules"), &mat.enabled)) mat_chg = true;
+        if (ue_toggle("g2_mask", tr("显示规则命中遮罩 (不改光照/历史)", "Show Rule Hit Mask (No Light/History Change)"), &mat.show_hit_mask)) mat_chg = true;
         if (ue_toggle("g2_mask", tr("显示规则命中遮罩 (不改光照/历史)", "Show Rule Hit Mask (No Light/History Change)"), &mat.show_hit_mask)) mat_chg = true;
         if (ImGui::Button(tr("加载 M1 三类基线 (0=金属 / 1=木材 / 2=石材·树干)", "Load M1 3-Class Baseline (0=Metal / 1=Wood / 2=Stone)"), ImVec2(-1.0f, 0.0f))) {
             apply_m1_default_rules(mat);
@@ -2915,6 +2940,8 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
     bool keep_open = open ? *open : true;
     const ImGuiWindowFlags wflags = ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse;
     if (ImGui::Begin(tr("画面增强与实时调光  [End]###pbr_tuner_overlay", "Graphics Tuner  [End]###pbr_tuner_overlay"), &keep_open, wflags)) {
+        EnhancementToggles et = enhancement_toggles();
+        bool et_chg = false;
         PbrLookDevLive look = pbr_lookdev_live();
         WorldOverrideLive world = world_override_live();
         const auto before_look = look;
@@ -2935,10 +2962,11 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
         bool g2wd_chg = false;
 
         // Compact top bar line 1: runtime status + EN/中文 toggle + panel alpha
+        const bool any_active = et.master && (et.lighting || et.lod || et.shadows);
         const char* cam_name = diag.cam_source == 2 ? "GfInfo" : diag.cam_source == 1 ? "UBO" : "Fallback";
         ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(look.enabled ? ImVec4(0.35f, 0.92f, 0.75f, 1.0f) : ImVec4(0.65f, 0.68f, 0.74f, 1.0f),
-                           "%s", look.enabled ? tr("● 运行", "● Active") : tr("○ 暂停", "○ Paused"));
+        ImGui::TextColored(any_active ? ImVec4(0.35f, 0.92f, 0.75f, 1.0f) : ImVec4(0.65f, 0.68f, 0.74f, 1.0f),
+                           "%s", any_active ? tr("● 运行", "● Active") : tr("○ 原版", "○ Stock"));
         ImGui::SameLine();
         ImGui::TextDisabled("| %ux%u | %.0ffps | %s",
                             diag.scene_w ? diag.scene_w : viewport_w,
@@ -2958,8 +2986,37 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
             ImGui::SliderFloat("##bg_a", &ps.bg_alpha, 0.25f, 0.95f, tr("透明 %.2f", "Alpha %.2f"), ImGuiSliderFlags_AlwaysClamp);
         }
 
-        // Compact top bar line 2: PBR master toggle + quick A/B split
-        if (ue_toggle("m_enable", tr("PBR 渲染管线总开关", "PBR Pipeline Master Switch"), &look.enabled)) look_chg = true;
+        // Compact top bar line 2: Layer 1 Master switch + Layer 2 Category switches (synced with F1)
+        bool master_ui = et.master;
+        if (ue_toggle("m_enable", tr("图形增强总开关 (PBR + LOD + 阴影)", "Graphics Enhancements Master (PBR + LOD + Shadows)"), &master_ui)) {
+            et.master = master_ui;
+            if (et.master && !et.lighting && !et.lod && !et.shadows) {
+                et.lighting = et.lod = et.shadows = true;
+            }
+            et_chg = true;
+        }
+        {
+            bool eff_l = et.master && et.lighting;
+            bool eff_d = et.master && et.lod;
+            bool eff_s = et.master && et.shadows;
+            if (ImGui::Checkbox(tr("PBR 光照##cat_pbr", "PBR Lighting##cat_pbr"), &eff_l)) {
+                if (eff_l && !et.master) { et.master = true; et.lighting = true; et.lod = false; et.shadows = false; }
+                else { et.lighting = eff_l; if (!et.lighting && !et.lod && !et.shadows) et.master = false; }
+                et_chg = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Checkbox(tr("世界 LOD##cat_lod", "World LOD##cat_lod"), &eff_d)) {
+                if (eff_d && !et.master) { et.master = true; et.lighting = false; et.lod = true; et.shadows = false; }
+                else { et.lod = eff_d; if (!et.lighting && !et.lod && !et.shadows) et.master = false; }
+                et_chg = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Checkbox(tr("阴影增强##cat_shw", "Shadows##cat_shw"), &eff_s)) {
+                if (eff_s && !et.master) { et.master = true; et.lighting = false; et.lod = false; et.shadows = true; }
+                else { et.shadows = eff_s; if (!et.lighting && !et.lod && !et.shadows) et.master = false; }
+                et_chg = true;
+            }
+        }
         {
             const float avail = ImGui::GetContentRegionAvail().x;
             const float bw = 64.0f * s;
@@ -2997,7 +3054,7 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                 tab_body("##pane_ch", [&] { draw_tab_character(look, look_chg, g2ch, g2ch_chg, s, ps.bg_alpha); });
             }
             if (ImGui::BeginTabItem(tr("世界与阴影###tab_wd", "World & Shadows###tab_wd"))) {
-                tab_body("##pane_wd", [&] { draw_tab_world(world, world_chg, mat, mat_chg, s, ps.bg_alpha); });
+                tab_body("##pane_wd", [&] { draw_tab_world(et, et_chg, et.master && et.lighting, world, world_chg, mat, mat_chg, s, ps.bg_alpha); });
             }
             if (ImGui::BeginTabItem(tr("诊断与实验###tab_db", "Diagnostics & Lab###tab_db"))) {
                 tab_body("##pane_db", [&] { draw_tab_debug(dbg, dbg_chg, mat, mat_chg, diag, look, s, ps.bg_alpha); });
@@ -3009,8 +3066,12 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
         ImGui::TextDisabled("%s", tr("拖拽加宽自动双列 · 右键滑块重置 · Ctrl+点击输数字 · End 收起",
                                      "Drag wider for 2-col · Right-click slider to reset · Ctrl+Click to type · End to close"));
 
-        if (look_chg) set_pbr_lookdev_live(clamped_lookdev(look), &before_look);
+        if (look_chg) {
+            look.enabled = before_look.enabled;  // PBR lighting enable is owned by EnhancementToggles
+            set_pbr_lookdev_live(clamped_lookdev(look), &before_look);
+        }
         if (world_chg) set_world_override_live(clamped_world(world), &before_world);
+        if (et_chg) set_enhancement_toggles(et, true, nullptr);
         if (dbg_chg) set_pbr_debug_live(clamped_debug(dbg));
         if (mat_chg) set_pbr_gen2_material_live(mat);
         if (g2lt_chg) set_pbr_gen2_lighting_live(g2lt);

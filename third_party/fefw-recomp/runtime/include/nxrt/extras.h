@@ -206,8 +206,8 @@ struct WorldOverrideLive {
     float csm_res_scale = 2.0f;
     float csm_dist_scale = 1.5f;
     float csm_depth_bias = 1.0f;
-    float csm_normal_bias = 1.25f;
-    float csm_char_dist = 25.0f;
+    float csm_normal_bias = 1.0f;
+    float csm_char_dist = 100.0f;
     bool csm_true_sun_angle = false;
     float csm_min_sun_pitch = 18.0f;
 
@@ -238,6 +238,18 @@ inline float clamp_shadow_res(float v) { return std::isfinite(v) ? std::clamp(v,
 WorldTuning world_tuning();
 // Applies live and saves to nxrt.ini; false (with `err`) when the save failed.
 bool set_world_tuning(const WorldTuning& t, std::string* err = nullptr);
+
+// Three-layer graphics enhancement toggles (Layer 1 Master -> Layer 2 Categories -> Layer 3 sub-options).
+// Shared by F1 > Graphics and the Graphics Tuner (End), persisted under [pbr] master / lighting / lod / shadows.
+struct EnhancementToggles {
+    bool master = false;    // Layer 1: overall master switch (off = 100% stock)
+    bool lighting = true;   // Layer 2A: PBR lighting pipeline (+ Gen-2 M1-M4 defaults)
+    bool lod = true;        // Layer 2B: World LOD, grass & NPC draw distance
+    bool shadows = true;    // Layer 2C: Cascaded shadows (CSM) & optional shadow/cloud overrides
+};
+EnhancementToggles enhancement_toggles();
+// Applies live immediately and persists to nxrt.ini when `persist` is true; false (with `err`) on save failure.
+bool set_enhancement_toggles(const EnhancementToggles& t, bool persist = true, std::string* err = nullptr);
 
 // Cheap lock-free checks for hot paths.
 bool world_lod_enabled();

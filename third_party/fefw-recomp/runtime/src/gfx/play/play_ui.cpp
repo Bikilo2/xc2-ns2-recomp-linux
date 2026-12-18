@@ -1406,53 +1406,122 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
         }
     }
     {
-        // Two experimental masters, persisted in nxrt.ini. The title layer calls extras::pbr_sync_toggles() once per frame,
-        // which applies a change to the live state; the Graphics Tuner (End) still tunes everything in detail and keeps its presets.
-        bool pbr_light = config_get_bool("pbr", "lighting", false);
-        if (card_toggle("pbr_light", "PBR 光照增强 (实验)", "PBR lighting (experimental)",
-                        "开启：用原生 G-Buffer 的 SSGI 全局光照、SSR 屏幕反射、XeGTAO、接触阴影与时域降噪替换游戏的光照合成。\n\n"
-                        "关闭（默认）：完全走原版渲染。游玩中可随时切换；细调滑块、调试视图、A/B 对比与预设仍在「画面增强与实时调光」面板 (End)。写入 [pbr] lighting。",
-                        "On: replaces the game's lighting composite with native G-Buffer SSGI, SSR, XeGTAO, contact shadows and "
-                        "temporal denoising.\n\nOff (default): stock rendering. Applies live; the detail sliders, debug views, "
-                        "A/B split and presets stay in the Graphics Tuner (End). Writes [pbr] lighting.",
-                        &pbr_light, false, true)) {
-            std::string err;
-            if (!config_write("pbr", "lighting", pbr_light ? "true" : "false", &err)) {
-                set_notice(p, std::string(tr("无法写入 pbr/lighting：", "Could not save pbr/lighting: ")) + err, true);
-            } else {
-                set_notice(p, pbr_light ? tr("PBR 光照已开启", "PBR lighting on")
-                                        : tr("PBR 光照已关闭（原版渲染）", "PBR lighting off (stock)"), false);
+        // Three-layer graphics enhancement toggles (Layer 1 Master -> Layer 2 Categories: PBR / LOD / Shadows).
+        // Shared live with the Graphics Tuner (End) and persisted under [pbr] master / lighting / lod / shadows.
+        extras::EnhancementToggles et = extras::enhancement_toggles();
+        bool et_changed = false;
+        const char* et_notice = nullptr;
+
+        bool master_on = et.master;
+        if (card_toggle("pbr_master", "图形增强总开关 (实验)", "Graphics enhancements master (experimental)",
+                        "一键开关全部默认画质增强（PBR 光照与 M1–M4 材质/角色、世界 LOD/草地、忠实原味的阴影距离与清晰度）。\n\n"
+                        "关闭（默认）：立即回归 100% 原版渲染，同时记住下方分类选择。与 End 面板双向同步；写入 [pbr] master。",
+                        "One-click master switch for all default graphics enhancements (PBR lighting with Gen-2 M1–M4, "
+                        "World LOD/grass, and stock-faithful shadow distance/quality).\n\nOff (default): restores 100% stock "
+                        "rendering while keeping your category choices. Syncs live with the Graphics Tuner (End); writes [pbr] master.",
+                        &master_on, false, true)) {
+            et.master = master_on;
+            if (et.master && !et.lighting && !et.lod && !et.shadows) {
+                et.lighting = et.lod = et.shadows = true;
             }
+            et_changed = true;
+            et_notice = et.master ? tr("图形增强总开关已开启", "Graphics enhancements on")
+                                  : tr("图形增强总开关已关闭（原版渲染）", "Graphics enhancements off (stock)");
         }
-        bool pbr_world = config_get_bool("pbr", "world", false);
-        if (card_toggle("pbr_world", "世界视距与阴影增强 (实验)", "World LOD, grass & shadows (experimental)",
-                        "开启：统一控制多环程序化草地视距、级联阴影（CSM）距离与清晰度、模型/地形 LOD 与可选 NPC 刷新距离的整套世界侧增强。\n\n"
-                        "关闭（默认）：原版视距、草地与阴影。与上面的 PBR 光照开关互相独立；写入 [pbr] world，实时生效。",
-                        "On: unified world-side enhancements — multi-ring procedural grass distance, cascaded shadow map (CSM) "
-                        "distance/quality, model & map LOD, and optional NPC spawn distance.\n\n"
-                        "Off (default): stock draw distances, grass, and shadows. Independent of PBR lighting above; writes [pbr] world, applies live.",
-                        &pbr_world, false, true)) {
-            std::string err;
-            if (!config_write("pbr", "world", pbr_world ? "true" : "false", &err)) {
-                set_notice(p, std::string(tr("无法写入 pbr/world：", "Could not save pbr/world: ")) + err, true);
+
+        ImGui::Indent(px(22.0f));
+
+        bool eff_light = et.master && et.lighting;
+        if (card_toggle("pbr_light", "PBR 光照增强 (含 M1–M4)", "PBR lighting (with M1–M4)",
+                        "开启：用原生 G-Buffer 的 SSGI 全局光照、SSR 屏幕反射、XeGTAO、接触阴影、时域降噪与 Gen-2 M1–M4 材质/角色增强替换光照合成。\n\n"
+                        "与世界 LOD、阴影增强互相独立；M1–M4 子模块、细调滑块、A/B 对比与预设在「画面增强面板 (End)」。写入 [pbr] lighting。",
+                        "On: replaces the lighting composite with native G-Buffer SSGI, SSR, XeGTAO, contact shadows, "
+                        "temporal denoising, and Gen-2 M1–M4 material/character defaults.\n\nIndependent of World LOD and Shadows; "
+                        "M1–M4 toggles, detail sliders, A/B split and presets stay in the Graphics Tuner (End). Writes [pbr] lighting.",
+                        &eff_light, false, true)) {
+            if (eff_light && !et.master) {
+                et.master = true;
+                et.lighting = true;
+                et.lod = false;
+                et.shadows = false;
             } else {
-                set_notice(p, pbr_world ? tr("世界视距与阴影已开启", "World LOD/shadows on")
-                                        : tr("世界视距与阴影已关闭（原版）", "World LOD/shadows off (stock)"), false);
+                et.lighting = eff_light;
+                if (!et.lighting && !et.lod && !et.shadows) et.master = false;
             }
+            et_changed = true;
+            et_notice = eff_light ? tr("PBR 光照已开启", "PBR lighting on")
+                                  : tr("PBR 光照已关闭", "PBR lighting off");
         }
-        if (pbr_world) {
+
+        bool eff_lod = et.master && et.lod;
+        if (card_toggle("pbr_lod", "世界视距与 LOD", "World LOD & grass",
+                        "开启：统一控制多环程序化草地视距、模型/地图 LOD 与可选 NPC 刷新距离。\n\n"
+                        "独立于 PBR 光照与阴影增强，不开 PBR 也可单独使用；写入 [pbr] lod，实时生效。",
+                        "On: controls multi-ring procedural grass distance, model/map LOD, and optional NPC spawn distance.\n\n"
+                        "Independent of PBR lighting and Shadows (works on stock lighting too); writes [pbr] lod, applies live.",
+                        &eff_lod, false, true)) {
+            if (eff_lod && !et.master) {
+                et.master = true;
+                et.lighting = false;
+                et.lod = true;
+                et.shadows = false;
+            } else {
+                et.lod = eff_lod;
+                if (!et.lighting && !et.lod && !et.shadows) et.master = false;
+            }
+            et_changed = true;
+            et_notice = eff_lod ? tr("世界视距与 LOD 已开启", "World LOD & grass on")
+                                : tr("世界视距与 LOD 已关闭", "World LOD & grass off");
+        }
+        if (et.master && et.lod) {
             ImGui::Indent(px(22.0f));
             extras::WorldTuning t = extras::world_tuning();
-            bool tuned = false;
-            double grass = t.grass, shadow = t.shadow;
+            double grass = t.grass;
             if (card_slider_f("pbr_grass", "草地视距", "Grass distance",
-                              "草地与植被的绘制距离（原版 1.00x）。刚开启世界开关时，需下次读图后才完全生效。写入 [pbr] grass_distance。",
-                              "How far grass and plants are drawn (stock 1.00x). Right after switching World on, "
+                              "草地与植被的绘制距离（原版 1.00x，推荐 ≤1.60x）。刚开启 LOD 时，需下次读图后完全生效。写入 [pbr] grass_distance。",
+                              "How far grass and plants are drawn (stock 1.00x; <=1.60x recommended). Right after switching LOD on, "
                               "the full distance arrives with the next area load. Writes [pbr] grass_distance.",
                               &grass, extras::kGrassScaleMin, extras::kGrassScaleMax, 0.1, "%.2fx", false, true)) {
                 t.grass = static_cast<float>(grass);
-                tuned = true;
+                std::string err;
+                if (!extras::set_world_tuning(t, &err)) {
+                    set_notice(p, std::string(tr("无法写入草地视距：", "Could not save grass distance: ")) + err, true);
+                }
             }
+            ImGui::Unindent(px(22.0f));
+            if (const GameDefaults* gd = game_defaults(); gd && gd->choices && gd->choice_count > 0) {
+                GameToggle world_parent{};
+                world_parent.key = "world";
+                draw_game_choices(*gd, world_parent, p);
+            }
+        }
+
+        bool eff_shadows = et.master && et.shadows;
+        if (card_toggle("pbr_shadows", "阴影增强", "Shadow enhancements",
+                        "开启：仅按下方设定调整级联阴影（CSM）距离与分辨率，保持原版太阳角度、角色聚焦距离与云影不变。\n\n"
+                        "独立于 PBR 光照；进阶风格项（D32、PCSS/双边软阴影、真实太阳长影、云影覆写）默认关闭，可在 End 面板按需勾选。写入 [pbr] shadows。",
+                        "On: adjusts cascaded shadow map (CSM) distance and resolution faithfully without altering stock sun angle, "
+                        "character shadow focus, or cloud shadows.\n\nIndependent of PBR lighting; optional artistic overrides "
+                        "(D32, PCSS/soft filter, True Sun, cloud shadows) stay off by default in End. Writes [pbr] shadows.",
+                        &eff_shadows, false, true)) {
+            if (eff_shadows && !et.master) {
+                et.master = true;
+                et.lighting = false;
+                et.lod = false;
+                et.shadows = true;
+            } else {
+                et.shadows = eff_shadows;
+                if (!et.lighting && !et.lod && !et.shadows) et.master = false;
+            }
+            et_changed = true;
+            et_notice = eff_shadows ? tr("阴影增强已开启", "Shadow enhancements on")
+                                    : tr("阴影增强已关闭", "Shadow enhancements off");
+        }
+        if (et.master && et.shadows) {
+            ImGui::Indent(px(22.0f));
+            extras::WorldTuning t = extras::world_tuning();
+            bool tuned = false;
+            double shadow = t.shadow;
             if (card_slider_f("pbr_shadow_dist", "阴影距离", "Shadow distance",
                               "阴影的绘制距离（原版 1.00x），级联切换与阴影缓存一起调整。越远越耗 GPU。写入 [pbr] shadow_distance。",
                               "How far out shadows are drawn (stock 1.00x); moves the cascade splits and the shadow "
@@ -1492,21 +1561,28 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
             if (tuned) {
                 std::string err;
                 if (!extras::set_world_tuning(t, &err)) {
-                    set_notice(p, std::string(tr("无法写入 pbr 世界设置：", "Could not save the World settings: ")) + err, true);
+                    set_notice(p, std::string(tr("无法写入阴影设置：", "Could not save shadow settings: ")) + err, true);
                 }
             }
             ImGui::Unindent(px(22.0f));
-            if (const GameDefaults* gd = game_defaults(); gd && gd->choices && gd->choice_count > 0) {
-                GameToggle world_parent{};
-                world_parent.key = "world";
-                draw_game_choices(*gd, world_parent, p);
+        }
+
+        ImGui::Unindent(px(22.0f));
+
+        if (et_changed) {
+            std::string err;
+            if (!extras::set_enhancement_toggles(et, true, &err)) {
+                set_notice(p, std::string(tr("无法写入图形增强开关：", "Could not save graphics toggles: ")) + err, true);
+            } else if (et_notice) {
+                set_notice(p, et_notice, false);
             }
         }
+
         if (card_button("pbr_open_panel", "打开画面增强面板 (End)", "Open the Graphics Tuner (End)",
-                        "立即关闭 F1 设置窗并在屏幕右侧呼出半透明调参面板（与游戏内按 End 键相同）。面板里改动本次运行有效，"
-                        "要长期保留请保存为预设。",
+                        "立即关闭 F1 设置窗并在屏幕右侧呼出半透明调参面板（与游戏内按 End 键相同）。总开关与分类开关自动保存，"
+                        "细调滑块可通过预设保存。",
                         "Closes the F1 menu and opens the Graphics Tuner on the right (same as pressing End in-game). "
-                        "Panel edits live in this run; save a preset to keep them.",
+                        "Master and category switches save automatically; save a preset to keep detail slider edits.",
                         "End")) {
             if (g_menu_ov) {
                 g_menu_ov->set_pbr_panel_open(true);
