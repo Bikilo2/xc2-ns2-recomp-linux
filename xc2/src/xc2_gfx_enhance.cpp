@@ -42,9 +42,12 @@ Config load_snapshot() {
 
 Config read_config_from_ini() {
     Config c;
-    // Unified master switch: [pbr] world in F1 > Graphics; fall back to legacy [xc2] draw_distance only when [pbr] world is absent.
+    // Unified Layer-2B LOD switch: [pbr] master + [pbr] lod (or legacy [pbr] world); fall back to legacy
+    // [xc2] draw_distance only when none of those [pbr] keys are present in nxrt.ini.
     const bool world_on = nxrt::extras::world_lod_enabled();
-    const bool world_explicit = !nxrt::config_get_str("pbr", "world", "").empty();
+    const bool world_explicit = !nxrt::config_get_str("pbr", "master", "").empty()
+                             || !nxrt::config_get_str("pbr", "lod", "").empty()
+                             || !nxrt::config_get_str("pbr", "world", "").empty();
     c.draw_distance = world_explicit ? world_on : (world_on || nxrt::config_get_bool("xc2", "draw_distance", false));
     c.lod_dist_mult = static_cast<float>(nxrt::config_get_double("xc2", "lod_dist_mult", 3.0));
     c.lod_smart_cap = nxrt::config_get_bool("xc2", "lod_smart_cap", true);

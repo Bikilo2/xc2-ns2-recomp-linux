@@ -1643,7 +1643,7 @@ bool pbr_note_shadow_mask_ubo(const float* fp_c3, size_t n_floats) {
 
 bool pbr_shadow_pcss_wanted() {
     const WorldOverrideLive wcfg = world_override_live();
-    return wcfg.shadow_pcss_enable;
+    return wcfg.csm_enable && wcfg.shadow_pcss_enable;
 }
 
 bool pbr_capture_shadow_mask(void* gfx_device, VkCommandBuffer cb,
@@ -1683,8 +1683,8 @@ bool pbr_capture_shadow_mask(void* gfx_device, VkCommandBuffer cb,
     };
 
     const WorldOverrideLive wcfg = world_override_live();
-    const bool do_bilat = wcfg.shadow_soft_filter && wcfg.shadow_soft_radius > 0.05f;
-    const bool do_pcss  = wcfg.shadow_pcss_enable;
+    const bool do_bilat = wcfg.csm_enable && wcfg.shadow_soft_filter && wcfg.shadow_soft_radius > 0.05f;
+    const bool do_pcss  = wcfg.csm_enable && wcfg.shadow_pcss_enable;
     const bool do_filter = (do_bilat || do_pcss) && s.p_shadow_filter.pipe != VK_NULL_HANDLE;
     if (!do_filter) {
         copy_or_blit_in(e->shadow_mask);

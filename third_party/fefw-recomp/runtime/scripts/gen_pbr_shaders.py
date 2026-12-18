@@ -2883,7 +2883,9 @@ void main() {
 
         // 4.5d) Eye Jewel 2.1 (AO/CS-exempt Sclera Clarity + maxRGB Pupil Lock + Lower-Iris Crescent + HDR10 Baked Sparkle)
         bool m3_eye_boost = (ubo.gen2_char_cfg0.x > 0.5);
-        float eye_str = m3_eye_boost ? max(clamp(ubo.cfg8.x, 0.0, 1.5), 1.00) : clamp(ubo.cfg8.x, 0.0, 1.5);
+        // The eye toggle and master strength (cfg8.x = 0 when eye_enable is false) must remain authoritative.
+        // M3 only selects the Eye Jewel style; it must not pin the strength to 1.0 when the user turns it down/off (#240).
+        float eye_str = clamp(ubo.cfg8.x, 0.0, 1.5);
         if (toon_row == 1u && metalness < 0.15 && center_z < 8.0 && raw_albedo_luma > 0.015 && eye_str > 0.001) {
             float gcol_max = max(gcol.r, max(gcol.g, gcol.b));
             float gcol_min = min(gcol.r, min(gcol.g, gcol.b));
