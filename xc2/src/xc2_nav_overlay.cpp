@@ -442,6 +442,15 @@ bool read_in_battle(uint64_t mb) {
     return ((flags >> 1) & 1u) != 0u;
 }
 
+// An NPC speech bubble / field conversation is on screen. Found by diffing memory with a bubble up and down: the byte at +0x50 of the
+// GfGameEvent singleton is 1 exactly while a bubble shows (0 while walking, in menus and otherwise) and +0x78 then reads 0x21 (not the isEvent bit).
+bool read_in_talk(uint64_t mb) {
+    uint64_t ptr = 0;
+    uint8_t flag = 0;
+    if (!safe_read(mb + off301::kEventSingleton, ptr) || !ptr) return false;
+    return safe_read(ptr + 0x50ull, flag) && flag != 0;
+}
+
 bool read_in_event(uint64_t mb) {
     uint64_t ptr = 0;
     uint32_t flags = 0;
@@ -2177,7 +2186,8 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     const bool in_battle = read_in_battle(mb);
     const bool in_event = read_in_cutscene(mb);
     // The main menu is drawn by the game over the field: its waypoint markers belong to the field view, not to the menu.
-    const bool hide_now = in_battle || in_event || xc2::party::main_menu_open();
+    // The overlay is painted over the game frame and cannot sit behind NPC speech bubbles, so it fades out while one is shown.
+    const bool hide_now = in_battle || in_event || read_in_talk(mb) || xc2::party::main_menu_open();
     static float s_vis_alpha = 1.0f;
     static int64_t s_last_vis_ms = 0;
     const int64_t cur_ms = now_ms();
