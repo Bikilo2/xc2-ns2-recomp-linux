@@ -414,8 +414,7 @@ struct OutEntry {
     uint32_t w = 0, h = 0;
     TrackedTex out_color;
     TrackedTex orig_hdr;       // Pre-translucency native HDR RT0 snapshot captured at #2409 before Stage 1 writeback
-    TrackedTex takeover_hdr;   // Stage 2B Phase B3: 1:1 DrShdLgtClustered compute takeover HDR output (RT0 source)
-    TrackedTex out_emissive;   // Stage 2B Phase B3: 1:1 dedicated emissive output (blitted back to native RT1 t423)
+    TrackedTex out_emissive;   // Stage 2B Phase B3/B4: dedicated emissive output (blitted back to native RT1 t423)
     bool emissive_written = false;
     // Lazily allocated 7-mip energy-conserving Soft Bloom chain (zero VRAM when soft bloom is off)
     static constexpr uint32_t kBloomMips = 7;
@@ -430,7 +429,6 @@ struct OutEntry {
     void destroy(gfx::Device& dev) {
         out_color.destroy(dev);
         orig_hdr.destroy(dev);
-        takeover_hdr.destroy(dev);
         out_emissive.destroy(dev);
         emissive_written = false;
         for (auto& t : bloom_down) t.destroy(dev);
@@ -943,7 +941,7 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 5, 1, 1, sizeof(FroxelPush), kPbrFroxelInjectCs, sizeof(kPbrFroxelInjectCs), s.p_froxel_inject) ||
         !make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(FroxelIntPush), kPbrFroxelIntegrateCs, sizeof(kPbrFroxelIntegrateCs), s.p_froxel_integrate) ||
         !make_pipe_obj(*dev, s.pool, 16, 1, 1, 0, kPbrCompositeCs, sizeof(kPbrCompositeCs), s.p_comp, 2) ||
-        !make_pipe_obj(*dev, s.pool, 15, 2, 1, 0, kPbrDeferredTakeoverCs, sizeof(kPbrDeferredTakeoverCs), s.p_deferred, 2) ||
+        !make_pipe_obj(*dev, s.pool, 20, 2, 2, 0, kPbrDeferredTakeoverCs, sizeof(kPbrDeferredTakeoverCs), s.p_deferred, 4) ||
         !make_pipe_obj(*dev, s.pool, 10, 0, 1, sizeof(ProbePush), kPbrProbeCs, sizeof(kPbrProbeCs), s.p_probe, 1) ||
         !make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(BloomPush), kPbrBloomApplyCs, sizeof(kPbrBloomApplyCs), s.p_bloom_apply)) {
         NXLOG_E(kTag, "pipeline creation failed");
@@ -2502,7 +2500,7 @@ void build_comp_ubo(State& s, TargetEntry* e, const CameraInfo& cam,
     const bool wd_on = cfg.world_detail_enable;
     ubo.cfg10[1] = wd_on ? std::clamp(cfg.macro_variation, 0.0f, 1.5f) : 0.0f;
     ubo.cfg10[2] = wd_on ? std::clamp(cfg.micro_normal_strength, 0.0f, 1.5f) : 0.0f;
-    ubo.cfg10[3] = wd_on ? std::clamp(cfg.delight_strength, 0.0f, 1.0f) : 0.0f;
+    ubo.cfg10[3] = 0.0f;  // retired delight_strength (Phase B4)
     ubo.cfg11[0] = (wd_on && cfg.atmo_enable) ? std::clamp(cfg.atmo_height_fog, 0.0f, 2.0f) : 0.0f;
     ubo.cfg11[1] = wd_on ? std::clamp(cfg.crystal_refract_strength, 0.0f, 1.5f) : 0.0f;
     ubo.cfg11[2] = cfg.volumetric_enable ? std::clamp(cfg.volumetric_strength, 0.0f, 2.0f) : 0.0f;
@@ -2590,7 +2588,7 @@ void build_comp_ubo(State& s, TargetEntry* e, const CameraInfo& cam,
     ubo.gen2_light_cfg0[0] = light_live.enabled ? 1.0f : 0.0f;
     ubo.gen2_light_cfg0[1] = 0.0f;
     ubo.gen2_light_cfg0[2] = std::clamp(light_live.pt_spec_scale, 0.0f, 2.0f);
-    ubo.gen2_light_cfg0[3] = std::clamp(light_live.native_light_dedup_strength, 0.0f, 1.0f);
+    ubo.gen2_light_cfg0[3] = 0.0f;  // retired native_light_dedup_strength (Phase B4)
     ubo.gen2_light_cfg1[0] = std::clamp(light_live.night_ambient_floor, 0.0f, 0.5f);
     ubo.gen2_light_cfg1[1] = std::clamp(light_live.indoor_outdoor_blend, -1.0f, 1.0f);
     ubo.gen2_light_cfg1[2] = std::clamp(world_live.cloud_sea_shore_fog, 0.0f, 1.5f);
@@ -3116,22 +3114,17 @@ bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
         clear_tex_ro(cb, e->shadow_mask, 1.0f, 1.0f, 1.0f, 1.0f);
     }
 
-    // Stage 2B Phase B3: 1:1 DrShdLgtClustered compute takeover (zero async skew; dual RT0+RT1 writeback + live A/B toggle).
-    TrackedTex* surface_src = &oe->orig_hdr;
+    TrackedTex& cs_dst = cfg.contact_shadows_full_res ? e->shadow_raw_full : e->shadow_raw;
+    transition_tex(cb, oe->out_color, VK_IMAGE_LAYOUT_GENERAL,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+    // Stage 2B Phase B4: Single-pass Physical (mat_class 0/1/4) vs Anime (mat_class 2/3) deferred takeover.
+    // Writes directly into oe->out_color (RT0), oe->out_emissive (RT1), and s.probe_buf (Stage 1->2 handoff),
+    // skipping the redundant Stage 1 p_comp pass completely when active.
     const bool want_takeover = light_live.deferred_takeover &&
                                deferred_cap && deferred_cap->valid && deferred_cap->main_cluster != nullptr;
     if (want_takeover) {
-        if (!oe->takeover_hdr.img) {
-            gfx::ImageDesc td;
-            td.format = VK_FORMAT_R16G16B16A16_SFLOAT;
-            td.width = scene_extent.width;
-            td.height = scene_extent.height;
-            td.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-            td.name = "pbr_takeover_hdr";
-            if (dev->create_image(td, &oe->takeover_hdr.img) != VK_SUCCESS) {
-                oe->takeover_hdr.destroy(*dev);
-            }
-        }
         if (!oe->out_emissive.img) {
             gfx::ImageDesc ed;
             ed.format = VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -3143,7 +3136,7 @@ bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
                 oe->out_emissive.destroy(*dev);
             }
         }
-        if (oe->takeover_hdr.img && oe->out_emissive.img) {
+        if (oe->out_emissive.img) {
             if (s.dummy_white_2d.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
                 clear_tex_ro(cb, s.dummy_white_2d, 1.0f, 1.0f, 1.0f, 1.0f);
             }
@@ -3178,9 +3171,6 @@ bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
                 dev->flush_buffer(s.sub_cluster_ssbos[dslot]);
             }
 
-            transition_tex(cb, oe->takeover_hdr, VK_IMAGE_LAYOUT_GENERAL,
-                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
             transition_tex(cb, oe->out_emissive, VK_IMAGE_LAYOUT_GENERAL,
                            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
@@ -3193,11 +3183,16 @@ bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
             };
 
             VkDescriptorSet dset = s.p_deferred.sets[dslot];
-            write_desc_compute(dev->device(), dset, {
+            write_desc_compute_ex(dev->device(), dset, {
                 {s.nearest, {oe->orig_hdr.img.view, oe->orig_hdr.layout}},
                 {s.nearest, {e->gbuf_col.img.view, e->gbuf_col.layout}},
                 {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
                 {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
+                {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
+                {s.linear,  {e->gi_hist[curr_idx].img.view, e->gi_hist[curr_idx].layout}},
+                {s.linear,  {cs_dst.img.view, cs_dst.layout}},
+                {s.linear,  {e->ssr_hist[curr_idx].img.view, e->ssr_hist[curr_idx].layout}},
+                {s.nearest, {e->sky_probe[prev_idx].img.view, e->sky_probe[prev_idx].layout}},
                 {s.nearest, def_tex(PbrDeferredCapture::kDep)},
                 {s.nearest, def_tex(PbrDeferredCapture::kSpecCol)},
                 {s.nearest, def_tex(PbrDeferredCapture::kHalfDepth)},
@@ -3209,33 +3204,32 @@ bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
                 {s.linear,  def_tex(PbrDeferredCapture::kToonDark)},
                 {s.linear,  def_tex(PbrDeferredCapture::kToonBright)},
                 {s.linear,  def_tex(PbrDeferredCapture::kToonClamp)},
-            }, {oe->takeover_hdr.img.view, oe->out_emissive.img.view},
-               s.deferred_ubos[dslot].buffer, sizeof dubo,
-               s.cluster_ssbos[dslot].buffer, sizeof(PbrClusterLightsBlob),
-               s.sub_cluster_ssbos[dslot].buffer, sizeof(PbrClusterLightsBlob));
+            }, {oe->out_color.img.view, oe->out_emissive.img.view},
+            {
+                {s.comp_ubos[cslot].buffer, sizeof ubo},
+                {s.deferred_ubos[dslot].buffer, sizeof dubo},
+            },
+            {
+                {s.cluster_ssbos[dslot].buffer, sizeof(PbrClusterLightsBlob)},
+                {s.sub_cluster_ssbos[dslot].buffer, sizeof(PbrClusterLightsBlob)},
+                {s.toon_grad_buf.buffer, s.toon_grad_buf.size},
+                {s.probe_buf.buffer, s.probe_buf.size},
+            });
 
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_deferred.pipe);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_deferred.pl, 0, 1, &dset, 0, nullptr);
             vkCmdDispatch(cb, (scene_extent.width + 7) / 8, (scene_extent.height + 7) / 8, 1);
 
-            transition_tex(cb, oe->takeover_hdr, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-
-            surface_src = &oe->takeover_hdr;
             oe->emissive_written = true;
             if (out_takeover_active) *out_takeover_active = true;
+            return true;
         }
     }
 
-    TrackedTex& cs_dst = cfg.contact_shadows_full_res ? e->shadow_raw_full : e->shadow_raw;
-    transition_tex(cb, oe->out_color, VK_IMAGE_LAYOUT_GENERAL,
-                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-
+    // Legacy A/B fallback (deferred_takeover=false or missing capture): run Stage 1 p_comp over native orig_hdr.
     VkDescriptorSet cset = s.p_comp.sets[cslot];
     write_desc_compute(dev->device(), cset, {
-        {s.nearest, {surface_src->img.view, surface_src->layout}},
+        {s.nearest, {oe->orig_hdr.img.view, oe->orig_hdr.layout}},
         {s.nearest, {e->gbuf_col.img.view, e->gbuf_col.layout}},
         {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
         {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},

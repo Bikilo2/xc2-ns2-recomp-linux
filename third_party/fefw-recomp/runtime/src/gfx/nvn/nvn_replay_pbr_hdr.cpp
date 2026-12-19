@@ -549,10 +549,10 @@ void pbr_run_surface_now(const char* trigger) {
                 g_pbr_def_cluster_valid ? g_pbr_def_cluster_main.s0[6] : 0u,
                 def_cap.has_sub ? 1 : 0, rt1_wb ? 1 : 0, trigger ? trigger : "-");
     }
-    static bool s_logged_b3 = false;
-    if (takeover_active && !s_logged_b3) {
-        s_logged_b3 = true;
-        NXLOG_I(kTag, "pbr: Phase B3 deferred takeover active (class_flags=0x%x tex_mask=0x%x grid=%ux%ux%u sub=%d rt1_wb=%d)",
+    static bool s_logged_b4 = false;
+    if (takeover_active && !s_logged_b4) {
+        s_logged_b4 = true;
+        NXLOG_I(kTag, "pbr: Phase B4 single-pass deferred PBR/Anime takeover active (class_flags=0x%x tex_mask=0x%x grid=%ux%ux%u sub=%d rt1_wb=%d)",
                 def_cap.class_flags, def_cap.tex_mask,
                 g_pbr_def_cluster_main.s0[4], g_pbr_def_cluster_main.s0[5], g_pbr_def_cluster_main.s0[6],
                 def_cap.has_sub ? 1 : 0, rt1_wb ? 1 : 0);

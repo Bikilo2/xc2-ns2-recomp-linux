@@ -474,7 +474,7 @@ void apply_gen2_recommended_defaults(PbrGen2MaterialLive& mat, PbrGen2LightingLi
     lt.enabled = true;
     lt.pt_diffuse_scale = 0.0f;
     lt.pt_spec_scale = 1.20f;
-    lt.native_light_dedup_strength = 0.65f;
+    lt.native_light_dedup_strength = 0.0f;
     lt.night_ambient_floor = 0.25f;
     lt.indoor_outdoor_blend = -1.0f;
     lt.soft_bloom_enable = true;

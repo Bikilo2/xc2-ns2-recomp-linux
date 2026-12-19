@@ -210,55 +210,15 @@
             float m3_back = 1.0 - m3_lit;
             float m3_energy = max(max(sun_w, pt_w_char * 0.85), 0.22);
 
-            // (a0) Cross-bilateral Screen-Space Skin Subsurface Diffusion (Jimenez-style irradiance-only SSSS)
-            // Softens harsh facial/skin shadow boundaries while keeping hand-painted anime blush/lines razor sharp.
-            // Strictly depth- & skin-gated so eyes (row 1), brows/lashes, hair (0x40), metal, and background never bleed.
-            if (m3_skin > 0.05 && m3_eye < 0.5 && m3_skin_ssss > 0.005 && center_z < 14.0) {
-                float sss_fade = 1.0 - smoothstep(9.0, 14.0, center_z);
-                float sss_px = clamp((1.6 + 2.6 * m3_skin_ssss) * (2.6 / max(center_z, 0.7)) * (ubo.dims.y / 1080.0), 0.75, 7.5);
-                const vec2 kSssOff[8] = vec2[8](
-                    vec2( 0.45,  0.15), vec2(-0.15,  0.45), vec2(-0.45, -0.15), vec2( 0.15, -0.45),
-                    vec2( 0.92, -0.38), vec2( 0.38,  0.92), vec2(-0.92,  0.38), vec2(-0.38, -0.92)
-                );
-                vec3 c_irrad = max(scene.rgb, vec3(0.0)) / max(albedo_lin, vec3(0.04));
-                vec3 irrad_acc = c_irrad * vec3(1.25);
-                vec3 w_acc = vec3(1.25);
-                float z_tol = max(center_z * 0.022, 0.025);
-                float c_luma = dot(gcol.rgb, luma_w);
-                for (int si = 0; si < 8; ++si) {
-                    vec2 suv = clamp(uv + kSssOff[si] * sss_px * ubo.dims.zw, vec2(0.0), vec2(1.0));
-                    float sz = textureLod(u_lin_depth, suv, 0.0).r;
-                    float dz = abs(sz - center_z) / z_tol;
-                    if (dz > 2.5) continue;
-                    vec4 s_etc = textureLod(u_gbuf_etc, suv, 0.0);
-                    uint s_flags = uint(s_etc.a * 255.0 + 0.1);
-                    uint s_mid = s_flags & 3u;
-                    uint s_row = unpack_etc_b(s_etc.b);
-                    if (s_mid != 2u || s_row == 1u || (s_flags & 0x40u) != 0u || s_etc.r > 0.12) continue;
-                    vec3 s_gcol = textureLod(u_gbuf_col, suv, 0.0).rgb;
-                    float s_luma = dot(s_gcol, luma_w);
-                    // Reject dark eyebrows/eyelashes/lip lines/collars from bleeding into skin
-                    if (s_gcol.r < 0.30 || (s_gcol.r - s_gcol.g) < -0.01 || abs(s_luma - c_luma) > 0.28) continue;
-                    float z_w = exp(-dz * dz);
-                    vec3 s_alb = pow(max(s_gcol, vec3(0.0)), vec3(2.2));
-                    vec3 s_scn = max(textureLod(u_scene, suv, 0.0).rgb, vec3(0.0));
-                    vec3 s_irrad = min(s_scn / max(s_alb, vec3(0.04)), vec3(4.0));
-                    vec3 prof = (si < 4) ? vec3(0.85, 0.56, 0.36) : vec3(0.65, 0.22, 0.10);
-                    vec3 w_rgb = prof * z_w;
-                    irrad_acc += s_irrad * w_rgb;
-                    w_acc += w_rgb;
-                }
-                vec3 sss_lit = (irrad_acc / max(w_acc, vec3(1e-4))) * albedo_lin;
-                float sss_blend = clamp(m3_skin * m3_skin_ssss * 0.46 * sss_fade, 0.0, 0.68);
-                out_rgb = mix(out_rgb, sss_lit, sss_blend);
-            }
-
             // (a1) Facial / Skin Shadow Softening + XC3 2-Light Cool Shadow Fill + Skin Bloom + Velvet Peach-Fuzz
+            // (Phase B4 retired legacy scene.rgb / max(albedo_lin, 0.04) SSSS division; true irradiance-level
+            //  skin SSS runs in single-pass pbr_deferred_takeover.comp, while fallback folds m3_skin_ssss softly here.)
             float cur_skin_l = dot(max(out_rgb, vec3(0.0)), luma_w);
             float skin_hi_atten = mix(1.0, 0.12, smoothstep(0.45, 1.05, cur_skin_l));
-            if (m3_skin > 0.05 && m3_eye < 0.5 && m3_face_soft > 0.005) {
+            if (m3_skin > 0.05 && m3_eye < 0.5 && (m3_face_soft > 0.005 || m3_skin_ssss > 0.005)) {
+                float sss_soft = clamp(m3_face_soft * 0.70 + m3_skin_ssss * 0.30, 0.0, 1.0);
                 float sh_band = (1.0 - smoothstep(0.08, 0.68, est_lit)) * smoothstep(0.01, 0.06, est_lit);
-                vec3 warm_lift = mix(vec3(1.0), vec3(1.22, 1.11, 1.06), clamp(sh_band * m3_face_soft * m3_skin * 0.62, 0.0, 0.62));
+                vec3 warm_lift = mix(vec3(1.0), vec3(1.22, 1.11, 1.06), clamp(sh_band * sss_soft * m3_skin * 0.62, 0.0, 0.62));
                 out_rgb *= warm_lift;
                 // XC3 2-Light Toon Shading: apply clean cool sky/moonlight directional fill onto the shadow side of the primary key light
                 vec3 k_dir2 = normalize(vec3(-k_dir.x, 0.48, -k_dir.z));
@@ -291,10 +251,11 @@
             }
 
             // (c) Skin terminator SSS (warm translucent scattering strictly gated to skin, attenuated on already-bright skin)
-            if (m3_skin > 0.01 && m3_skin_sss > 0.001) {
+            float comb_sss = clamp(m3_skin_sss + m3_skin_ssss * 0.35, 0.0, 1.8);
+            if (m3_skin > 0.01 && comb_sss > 0.001) {
                 float term_band = exp(-pow((m3_nl - 0.04) / 0.24, 2.0));
                 vec3 sss_col = albedo_lin * vec3(1.0, 0.36, 0.18) * mix(vec3(1.0), k_col, 0.45);
-                out_rgb += sss_col * term_band * m3_skin * m3_skin_sss * 0.30 * m3_energy * mix(0.35, 1.0, k_vis) * skin_hi_atten;
+                out_rgb += sss_col * term_band * m3_skin * comb_sss * 0.26 * m3_energy * mix(0.35, 1.0, k_vis) * skin_hi_atten;
             }
 
             // (d) UV-Locked Anisotropic Strand Kajiya-Kay + Backlit Hair Translucency (horizontal SNN omitted per handover 205 §798)

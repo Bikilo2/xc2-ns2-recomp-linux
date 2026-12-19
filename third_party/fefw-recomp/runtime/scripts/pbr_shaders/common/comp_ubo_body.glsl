@@ -21,7 +21,7 @@
     vec4 cfg7;             // x: relink_rim_strength, y: relink_rim_width, z: relink_rough_floor, w: relink_metal_boost
     vec4 cfg8;             // x: eye_strength (4.5d), y: relink_black_lift, z: shadow_mask_valid, w: point_light_pbr_strength
     vec4 cfg9;             // x: char_shadow_weight, y: char_armor_spec, z: cs_full_res, w: moon_strength
-    vec4 cfg10;            // x: relink_char_light_couple, y: macro_variation, z: micro_normal_strength, w: delight_strength
+    vec4 cfg10;            // x: relink_char_light_couple, y: macro_variation, z: micro_normal_strength, w: (retired delight_strength, always 0)
     vec4 cfg11;            // x: atmo_height_fog, y: crystal_refract_strength, z: volumetric_strength, w: froxel_active
     vec4 csm_m0[4];        // LightViewProj cascade 0
     vec4 csm_m1[4];        // LightViewProj cascade 1
@@ -38,7 +38,7 @@
     vec4 gen2_rule_gate[8];    // x: r0_min, y: r0_max, z: m0_min, w: m0_max
     vec4 gen2_rule_adj[8];     // x: rough_scale, y: rough_bias, z: rough_min, w: rough_max
     vec4 gen2_rule_ext[8];     // x: metal_bias, y: spec_scale, z: 0, w: 0
-    vec4 gen2_light_cfg0;      // x: enabled, y: (retired pt_diffuse_scale, always 0), z: pt_spec_scale, w: native_light_dedup
+    vec4 gen2_light_cfg0;      // x: enabled, y: (retired pt_diffuse_scale, always 0), z: pt_spec_scale, w: (retired native_light_dedup, always 0)
     vec4 gen2_light_cfg1;      // x: night_ambient_floor, y: indoor_outdoor_blend, z: cloud_sea_shore_fog, w: stage_mode (0=unified, 1=surface@#2409, 2=post@#3275)
     // ---- Gen-2 M3 Stylized Character Sub-Material & Shading ----
     vec4 gen2_char_cfg0;       // x: enabled, y: show_submat_mask, z: skin_sss_strength, w: skin_shadow_lift

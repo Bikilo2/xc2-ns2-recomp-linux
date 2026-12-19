@@ -313,7 +313,7 @@ struct PbrLookDevLive {
     bool world_detail_enable = true;
     float macro_variation = 0.55f;
     float micro_normal_strength = 0.50f;
-    float delight_strength = 0.40f;
+    float delight_strength = 0.0f;            // retired in Stage 2B Phase B4 (single-pass XeGTAO replaces t447)
     float crystal_refract_strength = 0.75f;
 
     // Character & anime stylization (25) — relink_mode defaults off during M1/M2 material & lighting baseline
@@ -402,7 +402,7 @@ struct PbrGen2LightingLive {
     bool deferred_takeover = true;            // Stage 2B Phase B3: 1:1 DrShdLgtClustered compute takeover + live A/B switch
     float pt_diffuse_scale = 0.0f;            // R2 retired (point-light PBR is pure GGX spec; kept for JSON compat)
     float pt_spec_scale = 1.0f;               // 1.0 = Gen-1 GGX specular
-    float native_light_dedup_strength = 0.0f; // 0.0 = off; M2 suppresses duplicate native+PBR local light energy
+    float native_light_dedup_strength = 0.0f; // retired in Stage 2B Phase B4 (256-cluster single-pass lighting)
     float night_ambient_floor = 0.0f;         // 0.0 = off; M2 dark-level anchor
     float indoor_outdoor_blend = -1.0f;       // <0 = auto; 0..1 manual override
     // Modern Soft Bloom (5-mip Karis-averaged Jimenez downsample + 9-tap tent upsample; off = zero VRAM/GPU cost)

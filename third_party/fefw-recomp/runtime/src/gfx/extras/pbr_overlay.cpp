@@ -1159,7 +1159,7 @@ void draw_tab_overview(PbrLookDevLive& look, bool& look_chg,
             g2lt.enabled = true;
             g2lt.pt_diffuse_scale = 0.0f;
             g2lt.pt_spec_scale = 1.20f;
-            g2lt.native_light_dedup_strength = 0.65f;
+            g2lt.native_light_dedup_strength = 0.0f;
             g2lt.night_ambient_floor = 0.25f;
             g2lt.indoor_outdoor_blend = -1.0f;
             g2lt.soft_bloom_enable = true;
@@ -1460,14 +1460,14 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
     // Card 1.5: Gen-2 M2 Unified Lighting & Night Deduplication (R4 promoted)
     grid.next();
     if (ue_card_begin("##c_gen2_lt",
-                      tr("Gen-2 统一光照与夜景去重 (M2)", "Gen-2 Unified Lighting & Night Dedup (M2)"),
-                      tr("治理原生灯与 PBR 后期灯叠加；点光源已收口为纯 GGX 镜面反射", "Suppresses native+PBR double lighting; pure GGX point specular"),
+                      tr("Gen-2 统一延迟光照与夜景 (M2)", "Gen-2 Unified Deferred Lighting (M2)"),
+                      tr("256 簇灯单通原生延迟接管（物理/动漫分离）；自动兼容 A/B 回退", "Single-pass 256-light deferred takeover (Physical/Anime split) with live A/B"),
                       &g2lt.enabled, &g2lt_chg, alpha)) {
         if (ImGui::Button(tr("加载 M2 夜景推荐值", "Load M2 Recommended"))) {
             g2lt.enabled = true;
             g2lt.pt_diffuse_scale = 0.0f;
             g2lt.pt_spec_scale = 1.20f;
-            g2lt.native_light_dedup_strength = 0.65f;
+            g2lt.native_light_dedup_strength = 0.0f;
             g2lt.night_ambient_floor = 0.22f;
             g2lt.indoor_outdoor_blend = -1.0f;
             g2lt.soft_bloom_enable = true;
@@ -1484,7 +1484,6 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
         }
         if (ue_toggle("g2lt_dtk", tr("原生延迟光照接管 (256簇灯 A/B)", "Deferred Lighting Takeover (256-Light A/B)"), &g2lt.deferred_takeover)) g2lt_chg = true;
         if (ue_slider("g2lt_pts", tr("点光源 GGX 高光倍率", "Point Light GGX Scale"), &g2lt.pt_spec_scale, 0.0f, 2.0f, 1.0f, "%.2f")) g2lt_chg = true;
-        if (ue_slider("g2lt_ded", tr("原生光照去重抑制", "Native Light Dedup"), &g2lt.native_light_dedup_strength, 0.0f, 1.0f, 0.0f, "%.2f")) g2lt_chg = true;
         if (ue_slider("g2lt_nfl", tr("夜景暗部层次加深", "Night Dark-Level Anchor"), &g2lt.night_ambient_floor, 0.0f, 0.50f, 0.0f, "%.2f")) g2lt_chg = true;
         if (ue_slider("g2lt_ind", tr("室内外过渡 (-1=自动, 0=室外, 1=室内)", "Indoor/Outdoor Blend (-1=Auto, 0=Out, 1=In)"), &g2lt.indoor_outdoor_blend, -1.0f, 1.0f, -1.0f, "%.2f")) g2lt_chg = true;
         ImGui::Separator();
@@ -1612,10 +1611,9 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
     // Card 9: World Micro-Detail (purified)
     grid.next();
     if (ue_card_begin("##c_wd", tr("大世界表面微观质感", "World Surface Micro-Detail"),
-                      tr("地形破平铺、15m 微法线、去烘焙死光与水晶折射", "Macro anti-tiling, 15m micro-normal, de-light & crystal refract"), &look.world_detail_enable, &look_chg, alpha)) {
+                      tr("地形破平铺、15m 微法线与水晶微折射", "Macro anti-tiling, 15m micro-normal & crystal refract"), &look.world_detail_enable, &look_chg, alpha)) {
         if (ue_slider("wd_macro", tr("地形宏观噪声 (破平铺)", "Terrain Macro Variation"), &look.macro_variation, 0.0f, 1.50f, 0.55f, "%.2f")) look_chg = true;
         if (ue_slider("wd_micro", tr("15m 程序化微法线 (石/墙)", "15m Procedural Micro-Normal"), &look.micro_normal_strength, 0.0f, 1.50f, 0.50f, "%.2f")) look_chg = true;
-        if (ue_slider("wd_delight", tr("温和去烘焙死光", "Gentle Baked De-Light"), &look.delight_strength, 0.0f, 1.00f, 0.40f, "%.2f")) look_chg = true;
         if (ue_slider("wd_crystal", tr("核心水晶菲涅尔微折射", "Core Crystal Fresnel Refraction"), &look.crystal_refract_strength, 0.0f, 1.50f, 0.75f, "%.2f")) look_chg = true;
     }
     ue_card_end();

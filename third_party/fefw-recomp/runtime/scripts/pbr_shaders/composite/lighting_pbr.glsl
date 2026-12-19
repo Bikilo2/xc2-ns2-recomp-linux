@@ -32,14 +32,6 @@
     }
     float probe_y_detail = dot(max(out_rgb, vec3(0.0)), luma_w);
 
-    // World Detail Item 3: Gentle De-lighting Shadow Recovery (prevents double-darkening with GTAO)
-    if (!is_clay && ubo.cfg10.w > 0.001) {
-        float dark_band = smoothstep(0.01, 0.08, est_lit) * (1.0 - smoothstep(0.28, 0.72, est_lit));
-        float dl_char = (mat_id == 2u) ? (0.35 * (1.0 - 0.50 * char_skin)) : 1.0;
-        float dl_day = have_engine_lights ? mix(0.75, 1.0, sun_w) : 1.0;
-        out_rgb *= 1.0 + dark_band * clamp(ubo.cfg10.w, 0.0, 1.0) * 0.75 * dl_char * dl_day;
-    }
-
     vec3 sky_tint_src = mix(zen, hor, 0.35) + vec3(0.04, 0.08, 0.20);
     vec3 cool_hue = sky_tint_src / max(dot(sky_tint_src, luma_w), 1e-4);
     cool_hue = clamp(cool_hue, vec3(0.72), vec3(1.28));
@@ -58,7 +50,6 @@
     // 2) Unified Sky IBL Directional Grounding & Shadow Micro-Contrast (R2: merged Skylighting into Sky IBL, indoor-aware)
     bool g2_light_en = (ubo.gen2_light_cfg0.x > 0.5);
     float g2_pt_spec_scale = g2_light_en ? clamp(ubo.gen2_light_cfg0.z, 0.0, 2.0) : 1.0;
-    float g2_dedup = g2_light_en ? clamp(ubo.gen2_light_cfg0.w, 0.0, 1.0) : 0.0;
     float g2_night_floor = g2_light_en ? clamp(ubo.gen2_light_cfg1.x, 0.0, 0.50) : 0.0;
     float sky_vis = clamp(N_ws.y * 0.5 + 0.5, 0.0, 1.0) * ao;
     float g2_indoor_w = 0.0;
@@ -148,7 +139,8 @@
     }
 
     if (!is_clay && ((ubo.cfg3.x > 0.5 && ubo.cfg3.y > 0.001) || ssr_a > 0.001)) {
-        out_rgb = mix(out_rgb, final_refl, refl_w * 0.65);
+        // Phase B4: energy-conserving Fresnel reflection blend (retires legacy mix(..., refl_w * 0.65)).
+        out_rgb = out_rgb * (vec3(1.0) - refl_w * 0.50) + final_refl * refl_w * 0.65;
     }
 
     // 4.2) Top-8 Engine Dynamic Point-Light Local PBR Shading (R2: Pure GGX Specular; diffuse owned solely by native deferred)
@@ -235,16 +227,10 @@
         out_rgb += moon_col * (moon_diff + moon_spec_c) * moon_vis * night_w * moon_yield * ubo.cfg9.w * g2_moon_atten;
     }
 
-    // 4.4) Gen-2 M2 Night Contrast & Native/PBR Double-Lighting Suppression (non-character world surfaces only)
-    if (!is_clay && g2_light_en && mat_id != 2u && sun_w < 0.25) {
+    // 4.4) Gen-2 M2 Night Ambient Shadow Floor (Phase B4 retired legacy g2_dedup double-lighting hack)
+    if (!is_clay && g2_light_en && mat_id != 2u && sun_w < 0.25 && g2_night_floor > 0.001) {
         float g2_night_w = 1.0 - smoothstep(0.0, 0.25, sun_w);
-        if (g2_night_floor > 0.001) {
-            float dark_w = (1.0 - smoothstep(0.06, 0.55, est_lit)) * g2_night_w;
-            out_rgb *= mix(1.0, 1.0 - g2_night_floor, dark_w);
-        }
-        if (g2_dedup > 0.001) {
-            float lit_band = smoothstep(0.22, 0.65, est_lit) * (1.0 - smoothstep(1.10, 1.85, est_lit)) * g2_night_w * (1.0 - metalness * 0.70);
-            out_rgb *= mix(1.0, 1.0 - 0.28 * g2_dedup, lit_band);
-        }
+        float dark_w = (1.0 - smoothstep(0.06, 0.55, est_lit)) * g2_night_w;
+        out_rgb *= mix(1.0, 1.0 - g2_night_floor, dark_w);
     }
     float probe_y_spec_pt = dot(max(out_rgb, vec3(0.0)), luma_w);
