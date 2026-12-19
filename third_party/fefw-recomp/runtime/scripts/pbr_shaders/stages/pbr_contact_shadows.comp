@@ -8,31 +8,7 @@ layout(set = 0, binding = 3) uniform sampler2D u_sky_probe;
 layout(set = 0, binding = 4, r16f) writeonly uniform image2D u_shadow_raw;
 
 layout(set = 0, binding = 5, std140) uniform CsLightsUbo {
-    vec4 dims;
-    vec4 proj_xy;
-    vec4 inv_v_row0;
-    vec4 inv_v_row1;
-    vec4 inv_v_row2;
-    vec4 inv_v_trans;
-    vec4 manual_sun_ws;
-    vec4 engine_sun_dir;
-    vec4 engine_sun_col;
-    vec4 engine_amb_col;
-    vec4 engine_char_dir;
-    vec4 pt_pos_rad[8];
-    vec4 pt_col_int[8];
-    vec4 cfg0;
-    vec4 cfg1;
-    vec4 cfg2;
-    vec4 cfg3;
-    vec4 cfg4;
-    vec4 cfg5;
-    vec4 cfg6;
-    vec4 cfg7;
-    vec4 cfg8;
-    vec4 cfg9;             // x: char_shadow_weight, y: char_armor_spec, z: cs_full_res, w: moon_strength
-    vec4 cfg10;            // x: relink_char_light_couple, y: macro_variation, z: micro_normal_strength, w: delight_strength
-    vec4 cfg11;            // x: atmo_height_fog, y: crystal_refract_strength, z: volumetric_strength, w: froxel_active
+// @include "common/comp_ubo_body.glsl"
 } cs_ubo;
 
 layout(push_constant) uniform Push {

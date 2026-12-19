@@ -53,15 +53,36 @@ void pbr_capture_csm_cascades(void* gfx_device, VkCommandBuffer cb,
                               const VkImageView views[3], const VkImageLayout layouts[3],
                               const VkExtent2D extents[3], uint32_t count);
 
-// Runs half-res XeGTAO + half-res Contact Shadows + full-res bilateral composite / debug visualization.
+// Stage 1 (#2409 post-deferred / pre-translucency) opaque surface PBR pass.
+// `src_hdr_image` must be in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; copies native HDR into internal orig_hdr,
+// evaluates XeGTAO/SSGI/CS/SSR/Temporal + Stage 1 surface composite into OutEntry::out_color.
+// Returns true if surface color should be blitted back into the game's HDR RT0 via pbr_copy_surface_back().
+bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
+                          VkImage src_hdr_image, VkFormat src_hdr_format,
+                          VkExtent2D scene_extent, uint32_t frame_index,
+                          uint64_t serial, uint64_t completed);
+
+// Blits Stage 1 PBR surface output back into the game's HDR RT0 (`dst_hdr_image` in TRANSFER_DST_OPTIMAL)
+// before auto-exposure, sky, forward reflection copy, and forward translucent passes.
+void pbr_copy_surface_back(void* gfx_device, VkCommandBuffer cb,
+                           VkImage dst_hdr_image, VkFormat dst_hdr_format,
+                           VkExtent2D scene_extent);
+
+// Keeps OutEntry::out_color/bloom_out tracked layout in sync when external upscalers transition the returned image.
+void pbr_note_out_layout(VkImage image, VkImageLayout layout);
+
+// Runs Stage 2 (#3275 pre-ToneMap: SkyProbe + Froxel + post-translucency atmosphere/CloudSea/SoftBloom/Debug/Probe),
+// or full unified evaluation if Stage 1 did not run on this frame.
 // Must be called outside any active render pass. `scene_color` must be in `scene_layout`.
+// `late_depth_mode`: 0=none, 1=generic depth-writing foreground, 2=includes Cloud Sea.
 // Returns an RGBA16F VkImageView in VK_IMAGE_LAYOUT_GENERAL (or VK_NULL_HANDLE on failure / if G-Buffer wasn't captured).
 VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                          VkImageView scene_color, VkImageLayout scene_layout,
                          VkImageView late_depth, VkImageLayout late_layout,
                          VkExtent2D scene_extent, uint32_t frame_index,
                          uint64_t serial, uint64_t completed,
-                         VkImage* out_image = nullptr);
+                         VkImage* out_image = nullptr,
+                         int late_depth_mode = 0);
 
 void pbr_shutdown();
 

@@ -37,12 +37,16 @@ float g_scene_vp[16] = {};
 Ref<Texture> g_pbr_col, g_pbr_etc, g_pbr_nom, g_pbr_vel, g_pbr_depth;
 Ref<Texture> g_pbr_shadow_mask;
 Ref<Texture> g_pbr_csm_tex[4];
+Ref<Texture> g_pbr_hdr_rt0, g_pbr_hdr_rt1;
 uint32_t g_pbr_csm_bindings[4] = {};
 uint32_t g_pbr_csm_count = 0;
 int g_pbr_depth_mode = 0;
 bool g_pbr_gbuf_seen = false;
 bool g_pbr_gbuf_cam_captured = false;
-bool g_pbr_cloud_depth = false;
+int g_pbr_late_depth_mode = 0;               // 0=none, 1=generic depth-writing foreground, 2=includes Cloud Sea
+bool g_pbr_deferred_seen = false;            // native DrShdLgtClustered pass_kind=6 draws observed this frame
+uint32_t g_pbr_deferred_draws = 0;
+bool g_pbr_surface_done = false;             // Stage 1 (#2409 post-deferred) surface PBR already ran this frame
 extras::CaptureStatus g_pbr_capture;
 bool g_pbr_shadow_mask_seen = false;
 // Source-level vanilla Bloom scaling (zero shader patches; preserves temporal extract history & sun god-rays):
@@ -81,11 +85,16 @@ void reset_pbr_per_frame_state(bool clear_gbuf_refs) {
     g_pbr_shadow_mask = Ref<Texture>{};
     for (auto& ct : g_pbr_csm_tex) ct = Ref<Texture>{};
     g_pbr_csm_count = 0;
+    g_pbr_hdr_rt0 = Ref<Texture>{};
+    g_pbr_hdr_rt1 = Ref<Texture>{};
     g_pbr_vel = Ref<Texture>{};
     g_pbr_gbuf_seen = false;
     g_pbr_gbuf_cam_captured = false;
     g_pbr_capture = {};
-    g_pbr_cloud_depth = false;
+    g_pbr_late_depth_mode = 0;
+    g_pbr_deferred_seen = false;
+    g_pbr_deferred_draws = 0;
+    g_pbr_surface_done = false;
     g_pbr_shadow_mask_seen = false;
     g_pbr_shadow_mask_captured = false;
     g_pbr_gbuf_draws = 0;
@@ -299,6 +308,43 @@ void pbr_capture_shadow_mask_now(const char* trigger) {
     }
 }
 
+void pbr_run_surface_now(const char* trigger) {
+    if (!g_pbr_deferred_seen || g_pbr_surface_done) return;
+    g_pbr_surface_done = true;
+    if (g_pbr_gbuf_seen && !g_pbr_capture.attempted) pbr_capture_now("before_surface");
+    if (g_pbr_shadow_mask_seen && !g_pbr_shadow_mask_captured) pbr_capture_shadow_mask_now("before_surface");
+    if (!g_pbr_capture.valid) return;
+    Texture* rt0 = g_pbr_hdr_rt0.get();
+    if (!rt0 || !tex_gpu(rt0) || !tex_copy_source_ok(rt0) || !tex_copy_dest_ok(rt0)) return;
+    const VkExtent3D se = tex_image_extent(rt0, 0);
+    if (se.width < 16 || se.height < 16) return;
+
+    Frame* F = replay_host_frame();
+    replay_host_end_pass();
+    tex_ensure_current(rt0, *F);
+    tex_transition(rt0, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    const bool writeback = extras::pbr_evaluate_surface(&device(), F->cb,
+                                                        tex_image(rt0), tex_vk_format(rt0),
+                                                        VkExtent2D{se.width, se.height},
+                                                        g_pbr_frame + 1u, F->serial, completed_serial());
+    if (writeback) {
+        tex_transition(rt0, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        extras::pbr_copy_surface_back(&device(), F->cb,
+                                      tex_image(rt0), tex_vk_format(rt0),
+                                      VkExtent2D{se.width, se.height});
+    }
+    replay_host_mark_dirty(kAllDirty);
+
+    static bool s_logged_s1 = false;
+    if (!s_logged_s1) {
+        s_logged_s1 = true;
+        Texture* rt1 = g_pbr_hdr_rt1.get();
+        NXLOG_I(kTag, "pbr: Stage 1 surface pass active at post-deferred seam (rt0=t%u rt1=t%u %ux%u deferred_draws=%u writeback=%d trigger=%s)",
+                rt0->id, rt1 ? rt1->id : 0u, se.width, se.height, g_pbr_deferred_draws,
+                writeback ? 1 : 0, trigger ? trigger : "-");
+    }
+}
+
 // The tone-map draw with a temporal mode: the largest 2D colour input is the HDR scene; the SDK's result (target size) replaces it for this draw.
 void temporal_for_draw(const ProgLayout& pl, Texture* pbr_tex = nullptr, VkImageView pbr_view = VK_NULL_HANDLE, VkImage pbr_img = VK_NULL_HANDLE) {
     ++g_tsr_frame;                                                        // one tone-map draw per frame: the next frame's jitter phase
@@ -365,6 +411,7 @@ void temporal_for_draw(const ProgLayout& pl, Texture* pbr_tex = nullptr, VkImage
         di.imageMemoryBarrierCount = 1;
         di.pImageMemoryBarriers = &mb;
         vkCmdPipelineBarrier2(F->cb, &di);
+        extras::pbr_note_out_layout(pbr_img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         src = pbr_view;
     } else {
         tex_ensure_current(best_r.tex, *F);
@@ -510,13 +557,6 @@ void replay_pbr_before_draw(const ProgLayout& pl) {
     if (!extras::pbr_lighting_wanted()) return;
 
     const ShaderInfo* fs = replay_host_stage(kFragment);
-    // XC2 Cloud Sea composite. Only trust late depth when this draw writes
-    // the same attachment that supplied the opaque PBR capture.
-    if (g_pbr_gbuf_seen && ds.depth_write && ds.depth_test && fs &&
-        fs->hash == "f55686deaf0d98a0" && replay_host_shares_image(depth_tex, g_pbr_depth.get())) {
-        g_pbr_cloud_depth = true;
-    }
-
     Texture* c0 = replay_host_color_tex(0);
     Texture* c1 = replay_host_color_tex(1);
     Texture* c2 = replay_host_color_tex(2);
@@ -524,6 +564,17 @@ void replay_pbr_before_draw(const ProgLayout& pl) {
         (ncolor >= 4 && depth_tex && depth_tex->b.width >= 320 && ds.depth_test &&
          c0 && c1 && c2 &&
          c0->b.width == depth_tex->b.width && c0->b.height == depth_tex->b.height);
+
+    // Generic late-depth tracking (Stage 2B): any depth-writing draw targeting the opaque G-buffer depth
+    // after G-buffer capture marks foreground pixels (mode 1 = generic water/glass/props, mode 2 = Cloud Sea).
+    if (g_pbr_gbuf_seen && !is_pbr_gbuf && ds.depth_write && ds.depth_test &&
+        depth_tex && replay_host_shares_image(depth_tex, g_pbr_depth.get())) {
+        if (fs && fs->hash == "f55686deaf0d98a0") {
+            g_pbr_late_depth_mode = 2;
+        } else if ((g_pbr_capture.attempted || g_pbr_deferred_seen) && g_pbr_late_depth_mode < 1) {
+            g_pbr_late_depth_mode = 1;
+        }
+    }
     if (is_pbr_gbuf) {
         if (!g_pbr_capture.attempted) {
             if (!g_pbr_gbuf_seen) extras::pbr_note_diag_gbuf_seen();
@@ -662,6 +713,38 @@ void replay_pbr_before_draw(const ProgLayout& pl) {
             }
         }
     }
+
+    // Native classified deferred lighting (DrShdLgtClustered, pass_kind=6: 2x R11G11B10F RT0/RT1, D16 EQUAL, ONE/ONE).
+    // Fires Stage 1 opaque surface PBR immediately on the first non-deferred draw after DrShdLgtClustered (+ subtractClustered),
+    // BEFORE auto-exposure, sky, half-res reflection copy, forward translucents, Cloud Sea, and Vanilla Bloom.
+    if (g_pbr_gbuf_seen && !g_pbr_surface_done && g_pbr_col) {
+        const BlendInfo& bl0 = replay_host_blend(0);
+        const bool bl0_en = (replay_host_color_info().blend_enable_mask & 1u) != 0u;
+        const bool additive_one_one = bl0_en &&
+                                      bl0.src_rgb == NVN_BLEND_FUNC_ONE &&
+                                      bl0.dst_rgb == NVN_BLEND_FUNC_ONE &&
+                                      (bl0.eq_rgb == 0 || bl0.eq_rgb == NVN_BLEND_EQUATION_ADD);
+        const bool is_deferred_light =
+            (ncolor == 2 && c0 && c1 && depth_tex && ds.depth_test && !ds.depth_write &&
+             replay_host_effective_depth_func() == NVN_COMPARE_FUNC_EQUAL && additive_one_one &&
+             tex_gpu(c0) && tex_gpu(c1) &&
+             tex_vk_format(c0) == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+             tex_vk_format(c1) == VK_FORMAT_B10G11R11_UFLOAT_PACK32 &&
+             c0->b.width == g_pbr_col->b.width && c0->b.height == g_pbr_col->b.height);
+        const bool is_subtract_light =
+            (g_pbr_deferred_seen && ncolor == 1 && c0 && depth_tex && ds.depth_test && !ds.depth_write &&
+             fs && fs->hash == "b0a58cada3375428" && replay_host_shares_image(c0, g_pbr_hdr_rt0.get()));
+        if (is_deferred_light) {
+            if (!g_pbr_deferred_seen) {
+                g_pbr_hdr_rt0 = replay_host_color_tex_ref(0);
+                g_pbr_hdr_rt1 = replay_host_color_tex_ref(1);
+                g_pbr_deferred_seen = true;
+            }
+            ++g_pbr_deferred_draws;
+        } else if (g_pbr_deferred_seen && !is_subtract_light) {
+            pbr_run_surface_now("post_deferred");
+        }
+    }
 }
 
 void replay_scene_upscale_for_draw(const ProgLayout& pl) {
@@ -724,7 +807,7 @@ void replay_scene_upscale_for_draw(const ProgLayout& pl) {
                     VkImageView late = VK_NULL_HANDLE;
                     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
                     Texture* dep = g_pbr_depth.get();
-                    if (g_pbr_cloud_depth && dep && tex_gpu(dep) && !replay_host_shares_image(dep, cur_depth)) {
+                    if (g_pbr_late_depth_mode > 0 && dep && tex_gpu(dep) && !replay_host_shares_image(dep, cur_depth)) {
                         tex_ensure_current(dep, *F);
                         layout = tex_sampled_layout(dep);
                         tex_transition(dep, *F, layout);
@@ -734,7 +817,8 @@ void replay_scene_upscale_for_draw(const ProgLayout& pl) {
                     }
                     pbr_view = extras::pbr_evaluate(&device(), F->cb, src, tex_sampled_layout(best_r.tex),
                                                     late, layout,
-                                                    VkExtent2D{se.width, se.height}, ++g_pbr_frame, F->serial, completed_serial(), &pbr_img);
+                                                    VkExtent2D{se.width, se.height}, ++g_pbr_frame, F->serial, completed_serial(), &pbr_img,
+                                                    late ? g_pbr_late_depth_mode : 0);
                     replay_host_mark_dirty(kAllDirty);
                     if (pbr_view) {
                         pbr_tex = best_r.tex;
@@ -784,6 +868,7 @@ void replay_scene_upscale_for_draw(const ProgLayout& pl) {
             di.imageMemoryBarrierCount = 1;
             di.pImageMemoryBarriers = &mb;
             vkCmdPipelineBarrier2(F->cb, &di);
+            extras::pbr_note_out_layout(pbr_img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             src = pbr_view;
         } else {
             tex_ensure_current(r.tex, *F);
@@ -861,6 +946,11 @@ void replay_pbr_before_clear_target(Texture* ct, const char* trigger) {
     if (g_pbr_shadow_mask_seen && !g_pbr_shadow_mask_captured) {
         if (ct == g_pbr_shadow_mask.get()) {
             pbr_capture_shadow_mask_now(trigger);
+        }
+    }
+    if (g_pbr_deferred_seen && !g_pbr_surface_done) {
+        if (ct == g_pbr_hdr_rt0.get() || ct == g_pbr_hdr_rt1.get()) {
+            pbr_run_surface_now(trigger);
         }
     }
 }

@@ -101,7 +101,7 @@
             imageStore(u_out, p, vec4(hdr_debug_map(fvol.rgb * 2.5), 1.0));
             return;
         }
-        vec3 sky_out = dbg == 0 ? composite_volume(scene.rgb, uv, 260.0) : scene.rgb;
+        vec3 sky_out = (dbg == 0 && stage_mode != 1) ? composite_volume(scene.rgb, uv, 260.0) : scene.rgb;
         if (dbg == 0) {
             float y_sky_vol = dot(max(sky_out, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
             probe_write_stages(p, probe_y_base, probe_y_base, probe_y_base, probe_y_base,
@@ -217,7 +217,9 @@
     if (mat_id == 0u && center_z > 150.0 && dbg != 11 && dbg != 12 && dbg != 19) {
         vec4 far_color = scene;
         if (dbg == 0) {
-            far_color.rgb = composite_volume(scene.rgb, uv, center_z);
+            if (stage_mode != 1) {
+                far_color.rgb = composite_volume(scene.rgb, uv, center_z);
+            }
             float y_far_vol = dot(max(far_color.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
             probe_write_stages(p, probe_y_base, probe_y_base, probe_y_base, probe_y_base,
                                probe_y_base, y_far_vol, ao, 0.0, center_N, 1.0);

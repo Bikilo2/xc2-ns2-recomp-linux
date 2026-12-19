@@ -305,6 +305,19 @@ struct TrackedTex {
     }
 };
 
+struct ProbeJob {
+    bool active = false;
+    uint32_t req_id = 0;
+    float qx = 0.0f;
+    float qy = 0.0f;
+    float px = -1.0f;
+    float py = -1.0f;
+    float u = 0.0f;
+    float v = 0.0f;
+    float sw = 1.0f;
+    float sh = 1.0f;
+};
+
 struct TargetEntry {
     uint32_t w = 0, h = 0;
     VkFormat col_fmt = VK_FORMAT_UNDEFINED;
@@ -326,6 +339,16 @@ struct TargetEntry {
     bool hist_valid = false;
     bool froxel_hist_valid = false;
     uint32_t hist_idx = 0;
+    // Stage 1 (#2409 post-deferred) -> Stage 2 (#3275 pre-ToneMap) per-frame handoff
+    bool surface_done = false;
+    uint64_t surface_capture_gen = 0;
+    uint32_t surface_curr_idx = 0;
+    bool surface_cs_full = false;
+    bool surface_reset_history = true;
+    M4 surface_c2p;
+    float surface_prev_mul_x = 1.0f;
+    float surface_prev_mul_y = 1.0f;
+    ProbeJob surface_probe_job;
     // Material flags histogram: gbuf_etc is copied into this host-visible buffer and read back a few frames later.
     gfx::Buffer etc_readback;
     uint32_t etc_readback_w = 0, etc_readback_h = 0;
@@ -366,6 +389,9 @@ struct TargetEntry {
         hist_valid = false;
         froxel_hist_valid = false;
         hist_idx = 0;
+        surface_done = false;
+        surface_capture_gen = 0;
+        surface_probe_job = {};
         if (etc_readback) {
             dev.destroy_buffer(etc_readback);
             etc_readback = gfx::Buffer{};
@@ -379,6 +405,7 @@ struct TargetEntry {
 struct OutEntry {
     uint32_t w = 0, h = 0;
     TrackedTex out_color;
+    TrackedTex orig_hdr;   // Pre-translucency native HDR RT0 snapshot captured at #2409 before Stage 1 writeback
     // Lazily allocated 7-mip energy-conserving Soft Bloom chain (zero VRAM when soft bloom is off)
     static constexpr uint32_t kBloomMips = 7;
     TrackedTex bloom_down[kBloomMips];
@@ -391,6 +418,7 @@ struct OutEntry {
 
     void destroy(gfx::Device& dev) {
         out_color.destroy(dev);
+        orig_hdr.destroy(dev);
         for (auto& t : bloom_down) t.destroy(dev);
         for (auto& t : bloom_up) t.destroy(dev);
         bloom_out.destroy(dev);
@@ -873,13 +901,13 @@ bool ensure_init(gfx::Device* dev) {
     vk_gauge_samplers().add(1);
 
     const VkDescriptorPoolSize ps[] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2560},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 896},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 192},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 384},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256},
     };
     VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpi.maxSets = PipeObj::kRing * 28;
+    dpi.maxSets = PipeObj::kRing * 48;
     dpi.poolSizeCount = 4;
     dpi.pPoolSizes = ps;
     if (vkCreateDescriptorPool(d, &dpi, nullptr, &s.pool) != VK_SUCCESS) { pbr_shutdown(); return false; }
@@ -1195,15 +1223,15 @@ OutEntry* get_or_create_out_entry(gfx::Device& dev, uint32_t w, uint32_t h) {
     return &s.out_entries.back();
 }
 
-void write_desc_compute(VkDevice d, VkDescriptorSet set,
-                        const std::vector<std::pair<VkSampler, std::pair<VkImageView, VkImageLayout>>>& samplers,
-                        const std::vector<VkImageView>& storage_views,
-                        VkBuffer ubo = VK_NULL_HANDLE, VkDeviceSize ubo_size = 0,
-                        VkBuffer ssbo = VK_NULL_HANDLE, VkDeviceSize ssbo_size = 0,
-                        VkBuffer ssbo2 = VK_NULL_HANDLE, VkDeviceSize ssbo2_size = 0) {
+void write_desc_compute_ex(VkDevice d, VkDescriptorSet set,
+                           const std::vector<std::pair<VkSampler, std::pair<VkImageView, VkImageLayout>>>& samplers,
+                           const std::vector<VkImageView>& storage_views,
+                           const std::vector<std::pair<VkBuffer, VkDeviceSize>>& ubos,
+                           const std::vector<std::pair<VkBuffer, VkDeviceSize>>& ssbos) {
     const size_t total = samplers.size() + storage_views.size();
-    const size_t buffers = (ubo ? 1u : 0u) + (ssbo ? 1u : 0u) + (ssbo2 ? 1u : 0u);
+    const size_t buffers = ubos.size() + ssbos.size();
     std::vector<VkDescriptorImageInfo> infos(total);
+    std::vector<VkDescriptorBufferInfo> buf_infos(buffers);
     std::vector<VkWriteDescriptorSet> writes(total + buffers);
     for (size_t i = 0; i < samplers.size(); ++i) {
         infos[i] = {samplers[i].first, samplers[i].second.first, samplers[i].second.second};
@@ -1224,39 +1252,43 @@ void write_desc_compute(VkDevice d, VkDescriptorSet set,
         writes[idx].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         writes[idx].pImageInfo = &infos[idx];
     }
-    VkDescriptorBufferInfo buf_info = {ubo, 0, ubo_size};
-    VkDescriptorBufferInfo ssbo_info = {ssbo, 0, ssbo_size};
-    VkDescriptorBufferInfo ssbo2_info = {ssbo2, 0, ssbo2_size};
+    size_t bi = 0;
     uint32_t next_binding = static_cast<uint32_t>(total);
-    if (ubo != VK_NULL_HANDLE) {
+    for (const auto& u : ubos) {
+        buf_infos[bi] = {u.first, 0, u.second};
         VkWriteDescriptorSet& w = writes[next_binding];
         w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstSet = set;
         w.dstBinding = next_binding++;
         w.descriptorCount = 1;
         w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        w.pBufferInfo = &buf_info;
+        w.pBufferInfo = &buf_infos[bi++];
     }
-    if (ssbo != VK_NULL_HANDLE) {
+    for (const auto& sb : ssbos) {
+        buf_infos[bi] = {sb.first, 0, sb.second};
         VkWriteDescriptorSet& w = writes[next_binding];
         w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstSet = set;
         w.dstBinding = next_binding++;
         w.descriptorCount = 1;
         w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        w.pBufferInfo = &ssbo_info;
+        w.pBufferInfo = &buf_infos[bi++];
     }
-    if (ssbo2 != VK_NULL_HANDLE) {
-        VkWriteDescriptorSet& w = writes[next_binding];
-        w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w.dstSet = set;
-        w.dstBinding = next_binding++;
-        w.descriptorCount = 1;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        w.pBufferInfo = &ssbo2_info;
-    }
-
     vkUpdateDescriptorSets(d, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+}
+
+void write_desc_compute(VkDevice d, VkDescriptorSet set,
+                        const std::vector<std::pair<VkSampler, std::pair<VkImageView, VkImageLayout>>>& samplers,
+                        const std::vector<VkImageView>& storage_views,
+                        VkBuffer ubo = VK_NULL_HANDLE, VkDeviceSize ubo_size = 0,
+                        VkBuffer ssbo = VK_NULL_HANDLE, VkDeviceSize ssbo_size = 0,
+                        VkBuffer ssbo2 = VK_NULL_HANDLE, VkDeviceSize ssbo2_size = 0) {
+    std::vector<std::pair<VkBuffer, VkDeviceSize>> ubos;
+    if (ubo != VK_NULL_HANDLE) ubos.push_back({ubo, ubo_size});
+    std::vector<std::pair<VkBuffer, VkDeviceSize>> ssbos;
+    if (ssbo != VK_NULL_HANDLE) ssbos.push_back({ssbo, ssbo_size});
+    if (ssbo2 != VK_NULL_HANDLE) ssbos.push_back({ssbo2, ssbo2_size});
+    write_desc_compute_ex(d, set, samplers, storage_views, ubos, ssbos);
 }
 
 void clear_tex_ro(VkCommandBuffer cb, TrackedTex& t, float r, float g, float b, float a) {
@@ -1622,6 +1654,7 @@ bool pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
         s.diag.cam_p22 = static_cast<float>(cam.p22);
         s.diag.cam_p23 = static_cast<float>(cam.p23);
     }
+    e->surface_done = false;
     ++s.capture_gen;
     s.last_captured = e;
     maybe_write_diag_json();
@@ -2135,19 +2168,6 @@ void flags_hist_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e, const
     s.has_flags_hist_req = true;
 }
 
-struct ProbeJob {
-    bool active = false;
-    uint32_t req_id = 0;
-    float qx = 0.0f;
-    float qy = 0.0f;
-    float px = -1.0f;
-    float py = -1.0f;
-    float u = 0.0f;
-    float v = 0.0f;
-    float sw = 1.0f;
-    float sh = 1.0f;
-};
-
 void probe_retire_completed(gfx::Device& dev, uint64_t completed) {
     State& s = st();
     if (dev.device_lost()) return;
@@ -2299,20 +2319,9 @@ void probe_dispatch(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e,
     s.probe_inflight_qy = job.qy;
 }
 
-VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
-                         VkImageView scene_color, VkImageLayout scene_layout,
-                         VkImageView late_depth, VkImageLayout late_layout,
-                         VkExtent2D scene_extent, uint32_t frame_index,
-                         uint64_t serial, uint64_t completed,
-                         VkImage* out_image) {
-    auto* dev = static_cast<gfx::Device*>(gfx_device);
+void upload_static_pbr_resources(gfx::Device& dev, VkCommandBuffer cb) {
     State& s = st();
-    TargetEntry* e = s.last_captured;
-    if (!ensure_init(dev) || !cb || !scene_color || !e || scene_extent.width < 16 || scene_extent.height < 16) {
-        pbr_note_diag_skip(!e ? "eval_no_gbuf" : "eval_bad_args");
-        return VK_NULL_HANDLE;
-    }
-    upload_toon_grad_if_ready(*dev);
+    upload_toon_grad_if_ready(dev);
     if (!s.cloud_vol_3d_uploaded && s.cloud_vol_3d.img.image && s.cloud_vol_3d_staging.buffer) {
         transition_tex(cb, s.cloud_vol_3d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
@@ -2328,44 +2337,23 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         s.cloud_vol_3d_uploaded = true;
     }
+}
 
-    const PbrLookDevLive cfg = pbr_lookdev_live();
-    const PbrDebugLive dbg = pbr_debug_live();
-    const PbrGen2MaterialLive mat_live = pbr_gen2_material_live();
-    const PbrGen2LightingLive light_live = pbr_gen2_lighting_live();
-    const PbrGen2CharacterLive char_live = pbr_gen2_character_live();
-    const PbrGen2WorldLive world_live = pbr_gen2_world_live();
-    if (!cfg.enabled) return VK_NULL_HANDLE;
-
-    // Debug observation only: copy the Etc target back now and then so the flags byte can be counted for real.
-    flags_hist_tick(*dev, cb, e, dbg, serial, completed);
-
-    OutEntry* oe = get_or_create_out_entry(*dev, scene_extent.width, scene_extent.height);
-    if (!oe) {
-        pbr_note_diag_skip("eval_out_alloc_fail");
-        return VK_NULL_HANDLE;
+void build_comp_ubo(State& s, TargetEntry* e, const CameraInfo& cam,
+                    const PbrLookDevLive& cfg, const PbrDebugLive& dbg,
+                    const PbrGen2MaterialLive& mat_live, const PbrGen2LightingLive& light_live,
+                    const PbrGen2CharacterLive& char_live, const PbrGen2WorldLive& world_live,
+                    const PbrLightSnapshot& ls, const PbrCsmSnapshot& csms,
+                    const ProbeJob& probe_job, VkExtent2D scene_extent,
+                    float mul_x, float mul_y,
+                    VkImageView late_depth, int late_depth_mode,
+                    float stage_mode, bool froxel_ready, bool advance_smooth,
+                    CompUbo& ubo, float& out_moon_eff) {
+    ubo = {};
+    if (late_depth) {
+        std::copy_n(e->depth_transform, 3, ubo.late_depth);
+        ubo.late_depth[3] = static_cast<float>(std::clamp(late_depth_mode, 0, 2));
     }
-
-    int cam_src = 0;
-    const CameraInfo cam = active_camera(&cam_src);
-    const float aspect = static_cast<float>(e->w) / static_cast<float>(std::max(1u, e->h));
-    const float mul_x = cam.valid ? static_cast<float>(std::fabs(cam.p32) / cam.p00) : (aspect * 0.57735f);
-    const float mul_y = cam.valid ? static_cast<float>(std::fabs(cam.p32) / cam.p11) : 0.57735f;
-    const uint32_t hw = std::max(1u, (e->w + 1u) / 2u);
-    const uint32_t hh = std::max(1u, (e->h + 1u) / 2u);
-
-    const uint32_t curr_idx = e->hist_idx & 1u;
-    const uint32_t prev_idx = 1u - curr_idx;
-
-    const bool need_ssgi_pass = (dbg.debug_view == 0 && (cfg.gtao_enable || cfg.ssgi_enable)) ||
-                                dbg.debug_view == 6 || dbg.debug_view == 9;
-    const bool do_ssgi_bounce = (dbg.debug_view == 0 && cfg.ssgi_enable) || dbg.debug_view == 9;
-    const bool need_cs = (dbg.debug_view == 0 && cfg.contact_shadows_enable) || dbg.debug_view == 7;
-    const bool need_ssr = (dbg.debug_view == 0 && cfg.ssr_enable) || dbg.debug_view == 10;
-
-    const PbrLightSnapshot ls = pbr_light_snapshot();
-    CompUbo ubo = {};
-    if (late_depth) std::copy_n(e->depth_transform, 4, ubo.late_depth);
     ubo.dims[0] = static_cast<float>(scene_extent.width);
     ubo.dims[1] = static_cast<float>(scene_extent.height);
     ubo.dims[2] = 1.0f / ubo.dims[0];
@@ -2442,9 +2430,6 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg2[3] = std::clamp(cfg.ssr_strength, 0.0f, 2.0f);
     ubo.cfg3[0] = cfg.ibl_enable ? 1.0f : 0.0f;
     ubo.cfg3[1] = std::clamp(cfg.ibl_strength, 0.0f, 2.5f);
-    // Retire any finished probe readback BEFORE dequeueing a new one so COMPOSITE_COMP never overwrites an in-flight buffer.
-    probe_retire_completed(*dev, completed);
-    const ProbeJob probe_job = probe_dequeue_job(scene_extent, serial);
     ubo.cfg3[2] = probe_job.active ? probe_job.px : -1.0f;
     ubo.cfg3[3] = probe_job.active ? probe_job.py : -1.0f;
     ubo.cfg4[0] = std::clamp(cfg.skylight_strength, 0.0f, 2.0f);
@@ -2454,7 +2439,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg5[0] = std::clamp(cfg.atmo_density, 0.05f, 3.0f);
     ubo.cfg5[1] = std::clamp(cfg.atmo_sun_halo, 0.0f, 2.5f);
     ubo.cfg5[2] = std::clamp(cfg.atmo_start_dist, 10.0f, 200.0f);
-    ubo.cfg5[3] = 0.0f;  // R1 retired relink_mode (single-source Gen-2 M3/M4 pipeline)
+    ubo.cfg5[3] = 0.0f;
     ubo.cfg6[0] = std::clamp(cfg.relink_ao_tint, 0.0f, 1.0f);
     ubo.cfg6[1] = std::clamp(cfg.relink_shadow_tint, 0.0f, 1.0f);
     ubo.cfg6[2] = std::clamp(cfg.relink_shadow_sat, 0.8f, 1.6f);
@@ -2463,18 +2448,17 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg7[1] = std::clamp(cfg.relink_rim_width, 0.5f, 4.0f);
     ubo.cfg7[2] = std::clamp(cfg.relink_rough_floor, 0.04f, 0.75f);
     ubo.cfg7[3] = std::clamp(cfg.relink_metal_boost, 0.5f, 2.5f);
-    ubo.cfg8[0] = cfg.eye_enable ? std::clamp(cfg.eye_strength, 0.0f, 1.5f) : 0.0f;   // 4.5d eye strength (was the Mat=3 foliage SSS slot)
+    ubo.cfg8[0] = cfg.eye_enable ? std::clamp(cfg.eye_strength, 0.0f, 1.5f) : 0.0f;
     ubo.cfg8[1] = std::clamp(cfg.relink_black_lift, 0.0f, 0.01f);
     ubo.cfg8[2] = e->shadow_mask_valid ? 1.0f : 0.0f;
     ubo.cfg8[3] = cfg.point_light_pbr_enable ? std::clamp(cfg.point_light_pbr_strength, 0.0f, 2.5f) : 0.0f;
     ubo.cfg9[0] = std::clamp(cfg.char_shadow_weight, 0.0f, 1.0f);
     ubo.cfg9[1] = std::clamp(cfg.char_armor_spec, 0.5f, 2.0f);
-    const bool cs_full = cfg.contact_shadows_full_res;
-    ubo.cfg9[2] = cs_full ? 1.0f : 0.0f;
+    ubo.cfg9[2] = cfg.contact_shadows_full_res ? 1.0f : 0.0f;
     const bool outdoor_night = ls.valid && ls.has_time_of_day && ls.sun_simulated &&
                                (ls.sun_dir_ws[1] > 0.08f) && (std::clamp(ls.sun_weight, 0.0f, 1.0f) < 0.25f);
-    const float moon_eff = (cfg.moon_enable && outdoor_night) ? std::clamp(cfg.moon_strength, 0.0f, 2.0f) : 0.0f;
-    ubo.cfg9[3] = moon_eff;
+    out_moon_eff = (cfg.moon_enable && outdoor_night) ? std::clamp(cfg.moon_strength, 0.0f, 2.0f) : 0.0f;
+    ubo.cfg9[3] = out_moon_eff;
     ubo.cfg10[0] = std::clamp(cfg.relink_char_light_couple, 0.0f, 1.5f);
     const bool wd_on = cfg.world_detail_enable;
     ubo.cfg10[1] = wd_on ? std::clamp(cfg.macro_variation, 0.0f, 1.5f) : 0.0f;
@@ -2482,9 +2466,6 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg10[3] = wd_on ? std::clamp(cfg.delight_strength, 0.0f, 1.0f) : 0.0f;
     ubo.cfg11[0] = (wd_on && cfg.atmo_enable) ? std::clamp(cfg.atmo_height_fog, 0.0f, 2.0f) : 0.0f;
     ubo.cfg11[1] = wd_on ? std::clamp(cfg.crystal_refract_strength, 0.0f, 1.5f) : 0.0f;
-    const PbrCsmSnapshot csms = pbr_csm_snapshot();
-    const bool do_froxel = (cfg.volumetric_enable && (dbg.debug_view == 0 || dbg.debug_view == 18)) || dbg.debug_view == 18;
-    const bool froxel_ready = do_froxel && cam.valid;
     ubo.cfg11[2] = cfg.volumetric_enable ? std::clamp(cfg.volumetric_strength, 0.0f, 2.0f) : 0.0f;
     ubo.cfg11[3] = froxel_ready ? 1.0f : 0.0f;
 
@@ -2501,7 +2482,6 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.csm_bias[1] = csms.bias[1];
     ubo.csm_bias[2] = csms.bias[2];
     ubo.csm_bias[3] = 0.0f;
-    // x: 1 = multiply the finished rgb (first version), 2 = multiply the base albedo (the game's own placement)
     ubo.toon_cfg[0] = (s.toon_grad_valid && cfg.toon_grad_enable) ? (dbg.toon_grad_albedo ? 2.0f : 1.0f) : 0.0f;
     ubo.toon_cfg[1] = std::clamp(cfg.toon_grad_strength, 0.0f, 1.0f);
     ubo.toon_cfg[2] = cfg.toon_grad_dlc ? 1.0f : 0.0f;
@@ -2513,7 +2493,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.eye_cfg3[0] = std::clamp(cfg.eye_sky_strength, 0.0f, 2.0f);
     ubo.eye_cfg3[1] = std::clamp(cfg.eye_layer_strength, 0.0f, 2.0f);
     ubo.eye_cfg3[2] = std::clamp(cfg.eye_highlight_strength, 0.0f, 2.0f);
-    ubo.eye_cfg3[3] = 0.0f;
+    ubo.eye_cfg3[3] = std::fmod(static_cast<float>(s.frame_counter) * (1.0f / 60.0f), 3600.0f);
 
     if (cam.valid && csms.valid && ubo.inv_v_trans[3] > 0.5f) {
         static bool s_logged_csm_proj = false;
@@ -2569,14 +2549,14 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         ubo.gen2_rule_ext[i][3] = 0.0f;
     }
     ubo.gen2_light_cfg0[0] = light_live.enabled ? 1.0f : 0.0f;
-    ubo.gen2_light_cfg0[1] = 0.0f;  // R2 retired pt_diffuse_scale
+    ubo.gen2_light_cfg0[1] = 0.0f;
     ubo.gen2_light_cfg0[2] = std::clamp(light_live.pt_spec_scale, 0.0f, 2.0f);
     ubo.gen2_light_cfg0[3] = std::clamp(light_live.native_light_dedup_strength, 0.0f, 1.0f);
     ubo.gen2_light_cfg1[0] = std::clamp(light_live.night_ambient_floor, 0.0f, 0.5f);
     ubo.gen2_light_cfg1[1] = std::clamp(light_live.indoor_outdoor_blend, -1.0f, 1.0f);
     ubo.gen2_light_cfg1[2] = std::clamp(world_live.cloud_sea_shore_fog, 0.0f, 1.5f);
-    ubo.gen2_light_cfg1[3] = 0.0f;
-    ubo.eye_cfg3[3] = std::fmod(static_cast<float>(s.frame_counter) * (1.0f / 60.0f), 3600.0f);
+    ubo.gen2_light_cfg1[3] = stage_mode;
+
     ubo.gen2_char_cfg0[0] = char_live.enabled ? 1.0f : 0.0f;
     ubo.gen2_char_cfg0[1] = char_live.show_submat_mask ? 1.0f : 0.0f;
     ubo.gen2_char_cfg0[2] = std::clamp(char_live.skin_sss_strength, 0.0f, 1.5f);
@@ -2594,35 +2574,36 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.gen2_char_cfg3[2] = std::clamp(char_live.hair_aniso_strand, 0.0f, 1.5f);
     ubo.gen2_char_cfg3[3] = std::clamp(char_live.face_shadow_softness, 0.0f, 1.0f);
 
-    // Gen-2 M4 World Atmosphere & live weather-driven wetness smoothing
-    float target_wet = 0.0f;
-    if (world_live.enabled) {
-        if (world_live.wetness_override >= 0.0f) {
-            target_wet = std::clamp(world_live.wetness_override, 0.0f, 1.0f);
-        } else {
-            const WorldEnvDebugSnapshot env = world_env_debug_snapshot();
-            if (env.valid && env.current_slot != 5u) {
-                switch (env.current_weather_id) {
-                    case 3u: target_wet = 0.75f; break;   // 雨
-                    case 4u: target_wet = 0.95f; break;   // 雷雨
-                    case 5u: target_wet = 1.00f; break;   // 暴风雨
-                    case 6u:
-                    case 14u: target_wet = 0.22f; break;  // 雾 / 云海雾
-                    case 1u:
-                    case 12u: target_wet = 0.08f; break;  // 阴天
-                    default: target_wet = 0.0f; break;
+    static float s_gen2_wet_smooth = 0.0f;
+    if (advance_smooth) {
+        float target_wet = 0.0f;
+        if (world_live.enabled) {
+            if (world_live.wetness_override >= 0.0f) {
+                target_wet = std::clamp(world_live.wetness_override, 0.0f, 1.0f);
+            } else {
+                const WorldEnvDebugSnapshot env = world_env_debug_snapshot();
+                if (env.valid && env.current_slot != 5u) {
+                    switch (env.current_weather_id) {
+                        case 3u: target_wet = 0.75f; break;
+                        case 4u: target_wet = 0.95f; break;
+                        case 5u: target_wet = 1.00f; break;
+                        case 6u:
+                        case 14u: target_wet = 0.22f; break;
+                        case 1u:
+                        case 12u: target_wet = 0.08f; break;
+                        default: target_wet = 0.0f; break;
+                    }
                 }
             }
         }
-    }
-    static float s_gen2_wet_smooth = 0.0f;
-    if (!world_live.enabled) {
-        s_gen2_wet_smooth = 0.0f;
-    } else if (world_live.wetness_override >= 0.0f) {
-        s_gen2_wet_smooth = target_wet;  // immediate feedback when dragging manual override slider
-    } else {
-        s_gen2_wet_smooth += (target_wet - s_gen2_wet_smooth) * 0.04f;
-        if (std::fabs(target_wet - s_gen2_wet_smooth) < 0.002f) s_gen2_wet_smooth = target_wet;
+        if (!world_live.enabled) {
+            s_gen2_wet_smooth = 0.0f;
+        } else if (world_live.wetness_override >= 0.0f) {
+            s_gen2_wet_smooth = target_wet;
+        } else {
+            s_gen2_wet_smooth += (target_wet - s_gen2_wet_smooth) * 0.04f;
+            if (std::fabs(target_wet - s_gen2_wet_smooth) < 0.002f) s_gen2_wet_smooth = target_wet;
+        }
     }
     ubo.gen2_world_cfg0[0] = world_live.enabled ? 1.0f : 0.0f;
     ubo.gen2_world_cfg0[1] = std::clamp(s_gen2_wet_smooth, 0.0f, 1.0f);
@@ -2640,111 +2621,68 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.gen2_world_cfg3[1] = std::clamp(world_live.rock_triplanar_strength, 0.0f, 1.5f);
     ubo.gen2_world_cfg3[2] = std::clamp(world_live.rock_slope_detail, 0.0f, 1.5f);
     ubo.gen2_world_cfg3[3] = std::clamp(world_live.foliage_depth_detail, 0.0f, 1.5f);
+}
 
-    const uint32_t cslot = s.p_comp.next;
-    s.p_comp.next = (s.p_comp.next + 1) % PipeObj::kRing;
-    if (s.comp_ubos[cslot].mapped) {
-        std::memcpy(s.comp_ubos[cslot].mapped, &ubo, sizeof ubo);
-        dev->flush_buffer(s.comp_ubos[cslot]);
-    }
+void dispatch_prep_half(gfx::Device& dev, VkCommandBuffer cb, State& s, TargetEntry* e,
+                        uint32_t curr_idx, uint32_t hw, uint32_t hh,
+                        VkImageView scene_color, VkImageLayout scene_layout) {
+    transition_tex(cb, e->radiance_half, VK_IMAGE_LAYOUT_GENERAL,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    transition_tex(cb, e->lin_depth_half[curr_idx], VK_IMAGE_LAYOUT_GENERAL,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
 
-    // Pass 1: Prepare half-res HDR radiance (with firefly clamping) & current half-res linear depth
-    {
-        transition_tex(cb, e->radiance_half, VK_IMAGE_LAYOUT_GENERAL,
-                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-        transition_tex(cb, e->lin_depth_half[curr_idx], VK_IMAGE_LAYOUT_GENERAL,
-                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    PrepHalfPush pc = {};
+    pc.dims[0] = static_cast<float>(hw);
+    pc.dims[1] = static_cast<float>(hh);
+    pc.dims[2] = 1.0f / pc.dims[0];
+    pc.dims[3] = 1.0f / pc.dims[1];
+    pc.params[0] = 6.0f;
 
-        PrepHalfPush pc = {};
-        pc.dims[0] = static_cast<float>(hw);
-        pc.dims[1] = static_cast<float>(hh);
-        pc.dims[2] = 1.0f / pc.dims[0];
-        pc.dims[3] = 1.0f / pc.dims[1];
-        pc.params[0] = 6.0f;
+    VkDescriptorSet set = s.p_prep.sets[s.p_prep.next];
+    s.p_prep.next = (s.p_prep.next + 1) % PipeObj::kRing;
+    write_desc_compute(dev.device(), set, {
+        {s.linear, {scene_color, scene_layout}},
+        {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
+    }, {e->radiance_half.img.view, e->lin_depth_half[curr_idx].img.view});
 
-        VkDescriptorSet set = s.p_prep.sets[s.p_prep.next];
-        s.p_prep.next = (s.p_prep.next + 1) % PipeObj::kRing;
-        write_desc_compute(dev->device(), set, {
-            {s.linear, {scene_color, scene_layout}},
-            {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
-        }, {e->radiance_half.img.view, e->lin_depth_half[curr_idx].img.view});
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_prep.pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_prep.pl, 0, 1, &set, 0, nullptr);
+    vkCmdPushConstants(cb, s.p_prep.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(cb, (hw + 7) / 8, (hh + 7) / 8, 1);
 
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_prep.pipe);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_prep.pl, 0, 1, &set, 0, nullptr);
-        vkCmdPushConstants(cb, s.p_prep.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-        vkCmdDispatch(cb, (hw + 7) / 8, (hh + 7) / 8, 1);
+    transition_tex(cb, e->radiance_half, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    transition_tex(cb, e->lin_depth_half[curr_idx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
 
-        transition_tex(cb, e->radiance_half, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        transition_tex(cb, e->lin_depth_half[curr_idx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    }
+void dispatch_screen_space_passes(gfx::Device& dev, VkCommandBuffer cb, State& s, TargetEntry* e,
+                                  const CameraInfo& cam, const PbrLookDevLive& cfg, const PbrDebugLive& dbg,
+                                  const PbrGen2MaterialLive& mat_live, const PbrLightSnapshot& ls,
+                                  uint32_t curr_idx, uint32_t prev_idx, uint32_t hw, uint32_t hh,
+                                  float mul_x, float mul_y, float moon_eff,
+                                  uint32_t frame_index, uint32_t cslot,
+                                  const TrackedTex& sky_probe_tex,
+                                  M4& out_c2p, bool& out_reset_history,
+                                  float& out_prev_mul_x, float& out_prev_mul_y) {
+    const bool need_ssgi_pass = (dbg.debug_view == 0 && (cfg.gtao_enable || cfg.ssgi_enable)) ||
+                                dbg.debug_view == 6 || dbg.debug_view == 9;
+    const bool do_ssgi_bounce = (dbg.debug_view == 0 && cfg.ssgi_enable) || dbg.debug_view == 9;
+    const bool need_cs = (dbg.debug_view == 0 && cfg.contact_shadows_enable) || dbg.debug_view == 7;
+    const bool need_ssr = (dbg.debug_view == 0 && cfg.ssr_enable) || dbg.debug_view == 10;
+    const bool wd_on = cfg.world_detail_enable;
+    const bool cs_full = cfg.contact_shadows_full_res;
+    const double ce = std::cos(dbg.sun_elevation), se = std::sin(dbg.sun_elevation);
+    const double ca = std::cos(dbg.sun_azimuth), sa = std::sin(dbg.sun_azimuth);
 
-    // Pass 1b: Dynamic GPU Sky & Sun Auto-Probe (256-sample temporal hemisphere average)
-    {
-        if (e->sky_probe[prev_idx].layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-            clear_tex_ro(cb, e->sky_probe[prev_idx], 0.25f, 0.45f, 0.85f, 0.0f);
-        }
-        transition_tex(cb, e->sky_probe[curr_idx], VK_IMAGE_LAYOUT_GENERAL,
-                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-
-        SkyProbePush pc = {};
-        pc.dims[0] = static_cast<float>(hw);
-        pc.dims[1] = static_cast<float>(hh);
-        pc.dims[2] = 1.0f / pc.dims[0];
-        pc.dims[3] = 1.0f / pc.dims[1];
-        pc.proj_xy[0] = mul_x;
-        pc.proj_xy[1] = mul_y;
-        pc.proj_xy[2] = static_cast<float>(cam.jit_x);
-        pc.proj_xy[3] = static_cast<float>(cam.jit_y);
-        if (cam.valid) {
-            for (int c = 0; c < 3; ++c) {
-                pc.inv_v_row0[c] = static_cast<float>(cam.view.at(c, 0));
-                pc.inv_v_row1[c] = static_cast<float>(cam.view.at(c, 1));
-                pc.inv_v_row2[c] = static_cast<float>(cam.view.at(c, 2));
-            }
-        } else {
-            pc.inv_v_row0[0] = 1.0f;
-            pc.inv_v_row1[1] = 1.0f;
-            pc.inv_v_row2[2] = 1.0f;
-        }
-        pc.params[0] = e->hist_valid ? 0.0f : 1.0f;
-        pc.params[1] = 0.06f;
-        pc.params[2] = cam.valid ? 1.0f : 0.0f;
-        std::copy_n(ubo.inv_v_trans, 4, pc.inv_v_trans);
-        std::copy_n(ubo.late_depth, 4, pc.late_depth);
-
-        VkDescriptorSet set = s.p_sky.sets[s.p_sky.next];
-        s.p_sky.next = (s.p_sky.next + 1) % PipeObj::kRing;
-        write_desc_compute(dev->device(), set, {
-            {s.linear, {e->radiance_half.img.view, e->radiance_half.layout}},
-            {s.nearest, {e->lin_depth_half[curr_idx].img.view, e->lin_depth_half[curr_idx].layout}},
-            {s.nearest, {e->sky_probe[prev_idx].img.view, e->sky_probe[prev_idx].layout}},
-            {s.nearest, {late_depth ? late_depth : e->lin_depth.img.view,
-                         late_depth ? late_layout : e->lin_depth.layout}},
-        }, {e->sky_probe[curr_idx].img.view});
-
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_sky.pipe);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_sky.pl, 0, 1, &set, 0, nullptr);
-        vkCmdPushConstants(cb, s.p_sky.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-        vkCmdDispatch(cb, 1, 1, 1);
-
-        transition_tex(cb, e->sky_probe[curr_idx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    }
-
-    // Pass 2: Combined XeGTAO + 1-bounce SSGI
     if (need_ssgi_pass) {
         transition_tex(cb, e->gi_raw, VK_IMAGE_LAYOUT_GENERAL,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-
         SsgiPush pc = {};
         pc.dims[0] = static_cast<float>(hw);
         pc.dims[1] = static_cast<float>(hh);
@@ -2765,7 +2703,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
 
         VkDescriptorSet set = s.p_ssgi.sets[s.p_ssgi.next];
         s.p_ssgi.next = (s.p_ssgi.next + 1) % PipeObj::kRing;
-        write_desc_compute(dev->device(), set, {
+        write_desc_compute(dev.device(), set, {
             {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
             {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
             {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
@@ -2784,7 +2722,6 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         clear_tex_ro(cb, e->gi_raw, 0.0f, 0.0f, 0.0f, 1.0f);
     }
 
-    // Pass 3: Screen-space Contact Shadows
     TrackedTex& cs_dst = cs_full ? e->shadow_raw_full : e->shadow_raw;
     const uint32_t cs_w = cs_full ? e->w : hw;
     const uint32_t cs_h = cs_full ? e->h : hh;
@@ -2866,12 +2803,12 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
 
         VkDescriptorSet set = s.p_cs.sets[s.p_cs.next];
         s.p_cs.next = (s.p_cs.next + 1) % PipeObj::kRing;
-        write_desc_compute(dev->device(), set, {
+        write_desc_compute(dev.device(), set, {
             {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
             {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
             {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
-            {s.nearest, {e->sky_probe[curr_idx].img.view, e->sky_probe[curr_idx].layout}},
-        }, {cs_dst.img.view}, s.comp_ubos[cslot].buffer, sizeof ubo);
+            {s.nearest, {sky_probe_tex.img.view, sky_probe_tex.layout}},
+        }, {cs_dst.img.view}, s.comp_ubos[cslot].buffer, sizeof(CompUbo));
 
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_cs.pipe);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_cs.pl, 0, 1, &set, 0, nullptr);
@@ -2885,12 +2822,10 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         clear_tex_ro(cb, cs_dst, 1.0f, 0.0f, 0.0f, 0.0f);
     }
 
-    // Pass 4: Half-res Screen-Space Reflections
     if (need_ssr) {
         transition_tex(cb, e->ssr_raw, VK_IMAGE_LAYOUT_GENERAL,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-
         SsrPush pc = {};
         pc.dims[0] = static_cast<float>(hw);
         pc.dims[1] = static_cast<float>(hh);
@@ -2910,12 +2845,12 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
 
         VkDescriptorSet set = s.p_ssr.sets[s.p_ssr.next];
         s.p_ssr.next = (s.p_ssr.next + 1) % PipeObj::kRing;
-        write_desc_compute(dev->device(), set, {
+        write_desc_compute(dev.device(), set, {
             {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
             {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
             {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
             {s.linear, {e->radiance_half.img.view, e->radiance_half.layout}},
-        }, {e->ssr_raw.img.view}, s.comp_ubos[cslot].buffer, sizeof ubo);
+        }, {e->ssr_raw.img.view}, s.comp_ubos[cslot].buffer, sizeof(CompUbo));
 
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_ssr.pipe);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_ssr.pl, 0, 1, &set, 0, nullptr);
@@ -2931,26 +2866,24 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
 
     M4 curr_view_inv;
     const bool inv_ok = cam.valid && inverse(cam.view, curr_view_inv);
-    M4 c2p;
-    for (int i = 0; i < 4; ++i) c2p.at(i, i) = 1.0;
+    out_c2p = {};
+    for (int i = 0; i < 4; ++i) out_c2p.at(i, i) = 1.0;
 
-    bool reset_history = !e->hist_valid || !cam.valid || !e->prev_cam.valid || !inv_ok;
+    out_reset_history = !e->hist_valid || !cam.valid || !e->prev_cam.valid || !inv_ok;
     if (e->last_mat_version != mat_live.version) {
-        reset_history = true;
+        out_reset_history = true;
         e->last_mat_version = mat_live.version;
     }
-    if (!reset_history) {
-        c2p = mul(e->prev_cam.view, curr_view_inv);
-        const double tx = c2p.at(0, 3), ty = c2p.at(1, 3), tz = c2p.at(2, 3);
-        if (tx * tx + ty * ty + tz * tz > 15.0 * 15.0 || c2p.at(2, 2) < 0.7) {
-            reset_history = true;
+    if (!out_reset_history) {
+        out_c2p = mul(e->prev_cam.view, curr_view_inv);
+        const double tx = out_c2p.at(0, 3), ty = out_c2p.at(1, 3), tz = out_c2p.at(2, 3);
+        if (tx * tx + ty * ty + tz * tz > 15.0 * 15.0 || out_c2p.at(2, 2) < 0.7) {
+            out_reset_history = true;
         }
     }
+    out_prev_mul_x = e->prev_cam.valid ? static_cast<float>(std::fabs(e->prev_cam.p32) / e->prev_cam.p00) : mul_x;
+    out_prev_mul_y = e->prev_cam.valid ? static_cast<float>(std::fabs(e->prev_cam.p32) / e->prev_cam.p11) : mul_y;
 
-    const float prev_mul_x = e->prev_cam.valid ? static_cast<float>(std::fabs(e->prev_cam.p32) / e->prev_cam.p00) : mul_x;
-    const float prev_mul_y = e->prev_cam.valid ? static_cast<float>(std::fabs(e->prev_cam.p32) / e->prev_cam.p11) : mul_y;
-
-    // Pass 5: Temporal Reprojection & Variance Clamping Denoiser
     {
         if (e->lin_depth_half[prev_idx].layout == VK_IMAGE_LAYOUT_UNDEFINED) {
             clear_tex_ro(cb, e->lin_depth_half[prev_idx], 10000.0f, 0.0f, 0.0f, 0.0f);
@@ -2978,26 +2911,26 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         pc.curr_proj_xy[1] = mul_y;
         pc.curr_proj_xy[2] = static_cast<float>(cam.jit_x);
         pc.curr_proj_xy[3] = static_cast<float>(cam.jit_y);
-        pc.prev_proj_xy[0] = prev_mul_x;
-        pc.prev_proj_xy[1] = prev_mul_y;
+        pc.prev_proj_xy[0] = out_prev_mul_x;
+        pc.prev_proj_xy[1] = out_prev_mul_y;
         pc.prev_proj_xy[2] = static_cast<float>(e->prev_cam.jit_x);
         pc.prev_proj_xy[3] = static_cast<float>(e->prev_cam.jit_y);
         for (int c = 0; c < 4; ++c) {
-            pc.c2p_row0[c] = static_cast<float>(c2p.at(0, c));
-            pc.c2p_row1[c] = static_cast<float>(c2p.at(1, c));
-            pc.c2p_row2[c] = static_cast<float>(c2p.at(2, c));
+            pc.c2p_row0[c] = static_cast<float>(out_c2p.at(0, c));
+            pc.c2p_row1[c] = static_cast<float>(out_c2p.at(1, c));
+            pc.c2p_row2[c] = static_cast<float>(out_c2p.at(2, c));
         }
         if (e->gbuf_vel.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
             clear_tex_ro(cb, e->gbuf_vel, 0.0f, 0.0f, 0.0f, 0.0f);
         }
         pc.params[0] = 0.12f;
-        pc.params[1] = reset_history ? 1.0f : 0.0f;
+        pc.params[1] = out_reset_history ? 1.0f : 0.0f;
         pc.params[2] = 0.08f;
         pc.params[3] = !cfg.temporal_denoise ? 0.0f : ((cfg.temporal_motion_vectors && e->gbuf_vel_valid) ? 2.0f : 1.0f);
 
         VkDescriptorSet set = s.p_temp.sets[s.p_temp.next];
         s.p_temp.next = (s.p_temp.next + 1) % PipeObj::kRing;
-        write_desc_compute(dev->device(), set, {
+        write_desc_compute(dev.device(), set, {
             {s.nearest, {e->lin_depth_half[curr_idx].img.view, e->lin_depth_half[curr_idx].layout}},
             {s.linear, {e->lin_depth_half[prev_idx].img.view, e->lin_depth_half[prev_idx].layout}},
             {s.nearest, {e->gi_raw.img.view, e->gi_raw.layout}},
@@ -3018,6 +2951,337 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         transition_tex(cb, e->ssr_hist[curr_idx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    }
+}
+
+bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
+                          VkImage src_hdr_image, VkFormat /*src_hdr_format*/,
+                          VkExtent2D scene_extent, uint32_t frame_index,
+                          uint64_t serial, uint64_t completed) {
+    auto* dev = static_cast<gfx::Device*>(gfx_device);
+    State& s = st();
+    TargetEntry* e = s.last_captured;
+    if (!ensure_init(dev) || !cb || !src_hdr_image || !e || scene_extent.width < 16 || scene_extent.height < 16) {
+        return false;
+    }
+    const PbrLookDevLive cfg = pbr_lookdev_live();
+    const PbrDebugLive dbg = pbr_debug_live();
+    if (!cfg.enabled) return false;
+
+    upload_static_pbr_resources(*dev, cb);
+    const PbrGen2MaterialLive mat_live = pbr_gen2_material_live();
+    const PbrGen2LightingLive light_live = pbr_gen2_lighting_live();
+    const PbrGen2CharacterLive char_live = pbr_gen2_character_live();
+    const PbrGen2WorldLive world_live = pbr_gen2_world_live();
+
+    OutEntry* oe = get_or_create_out_entry(*dev, scene_extent.width, scene_extent.height);
+    if (!oe) return false;
+
+    if (!oe->orig_hdr.img) {
+        gfx::ImageDesc od;
+        od.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        od.width = scene_extent.width;
+        od.height = scene_extent.height;
+        od.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        od.name = "pbr_orig_hdr";
+        if (dev->create_image(od, &oe->orig_hdr.img) != VK_SUCCESS) return false;
+    }
+
+    // Snapshot native pre-translucency HDR RT0 (B10G11R11 -> RGBA16F via 1:1 nearest blit).
+    transition_tex(cb, oe->orig_hdr, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkImageBlit snap_blit = {};
+    snap_blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    snap_blit.srcOffsets[1] = {static_cast<int32_t>(scene_extent.width), static_cast<int32_t>(scene_extent.height), 1};
+    snap_blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    snap_blit.dstOffsets[1] = {static_cast<int32_t>(scene_extent.width), static_cast<int32_t>(scene_extent.height), 1};
+    vkCmdBlitImage(cb, src_hdr_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   oe->orig_hdr.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &snap_blit, VK_FILTER_NEAREST);
+    transition_tex(cb, oe->orig_hdr, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+    int cam_src = 0;
+    const CameraInfo cam = active_camera(&cam_src);
+    const float aspect = static_cast<float>(e->w) / static_cast<float>(std::max(1u, e->h));
+    const float mul_x = cam.valid ? static_cast<float>(std::fabs(cam.p32) / cam.p00) : (aspect * 0.57735f);
+    const float mul_y = cam.valid ? static_cast<float>(std::fabs(cam.p32) / cam.p11) : 0.57735f;
+    const uint32_t hw = std::max(1u, (e->w + 1u) / 2u);
+    const uint32_t hh = std::max(1u, (e->h + 1u) / 2u);
+    const uint32_t curr_idx = e->hist_idx & 1u;
+    const uint32_t prev_idx = 1u - curr_idx;
+
+    // Retire completed probe BEFORE dequeueing a new job so Stage 1 COMPOSITE_COMP never overwrites an in-flight readback.
+    probe_retire_completed(*dev, completed);
+    const ProbeJob probe_job = probe_dequeue_job(scene_extent, serial);
+
+    const PbrLightSnapshot ls = pbr_light_snapshot();
+    const PbrCsmSnapshot csms = pbr_csm_snapshot();
+    CompUbo ubo = {};
+    float moon_eff = 0.0f;
+    build_comp_ubo(s, e, cam, cfg, dbg, mat_live, light_live, char_live, world_live, ls, csms, probe_job,
+                   scene_extent, mul_x, mul_y, VK_NULL_HANDLE, 0, 1.0f, false, true, ubo, moon_eff);
+
+    const uint32_t cslot = s.p_comp.next;
+    s.p_comp.next = (s.p_comp.next + 1) % PipeObj::kRing;
+    if (s.comp_ubos[cslot].mapped) {
+        std::memcpy(s.comp_ubos[cslot].mapped, &ubo, sizeof ubo);
+        dev->flush_buffer(s.comp_ubos[cslot]);
+    }
+
+    // Use previous frame's temporally-smoothed sky probe (sky pass #394 runs right after #2409).
+    if (e->sky_probe[prev_idx].layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        clear_tex_ro(cb, e->sky_probe[prev_idx], 0.25f, 0.45f, 0.85f, 0.0f);
+    }
+
+    dispatch_prep_half(*dev, cb, s, e, curr_idx, hw, hh, oe->orig_hdr.img.view, oe->orig_hdr.layout);
+
+    M4 c2p;
+    bool reset_history = true;
+    float prev_mul_x = mul_x, prev_mul_y = mul_y;
+    dispatch_screen_space_passes(*dev, cb, s, e, cam, cfg, dbg, mat_live, ls,
+                                 curr_idx, prev_idx, hw, hh, mul_x, mul_y, moon_eff,
+                                 frame_index, cslot, e->sky_probe[prev_idx],
+                                 c2p, reset_history, prev_mul_x, prev_mul_y);
+
+    e->surface_done = true;
+    e->surface_capture_gen = s.capture_gen;
+    e->surface_curr_idx = curr_idx;
+    e->surface_cs_full = cfg.contact_shadows_full_res;
+    e->surface_reset_history = reset_history;
+    e->surface_c2p = c2p;
+    e->surface_prev_mul_x = prev_mul_x;
+    e->surface_prev_mul_y = prev_mul_y;
+    e->surface_probe_job = probe_job;
+
+    // When a debug view is active, leave native HDR RT0 untouched for forward passes and render the debug view at Stage 2.
+    if (dbg.debug_view != 0) {
+        return false;
+    }
+
+    for (int i = 0; i < 3; ++i) {
+        if (e->csm_depth[i].layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+            clear_tex_ro(cb, e->csm_depth[i], 1.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+    if (e->froxel_acc.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        clear_tex_ro(cb, e->froxel_acc, 0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    if (!e->shadow_mask_valid) {
+        clear_tex_ro(cb, e->shadow_mask, 1.0f, 1.0f, 1.0f, 1.0f);
+    }
+
+    TrackedTex& cs_dst = cfg.contact_shadows_full_res ? e->shadow_raw_full : e->shadow_raw;
+    transition_tex(cb, oe->out_color, VK_IMAGE_LAYOUT_GENERAL,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+    VkDescriptorSet cset = s.p_comp.sets[cslot];
+    write_desc_compute(dev->device(), cset, {
+        {s.nearest, {oe->orig_hdr.img.view, oe->orig_hdr.layout}},
+        {s.nearest, {e->gbuf_col.img.view, e->gbuf_col.layout}},
+        {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
+        {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
+        {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
+        {s.linear, {e->gi_hist[curr_idx].img.view, e->gi_hist[curr_idx].layout}},
+        {s.linear, {cs_dst.img.view, cs_dst.layout}},
+        {s.linear, {e->ssr_hist[curr_idx].img.view, e->ssr_hist[curr_idx].layout}},
+        {s.nearest, {e->sky_probe[prev_idx].img.view, e->sky_probe[prev_idx].layout}},
+        {s.linear, {e->shadow_mask.img.view, e->shadow_mask.layout}},
+        {s.nearest, {e->csm_depth[0].img.view, e->csm_depth[0].layout}},
+        {s.nearest, {e->csm_depth[1].img.view, e->csm_depth[1].layout}},
+        {s.nearest, {e->csm_depth[2].img.view, e->csm_depth[2].layout}},
+        {s.linear, {e->froxel_acc.img.view, e->froxel_acc.layout}},
+        {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
+        {s.repeat_linear, {s.cloud_vol_3d.img.view, s.cloud_vol_3d.layout}},
+    }, {oe->out_color.img.view}, s.comp_ubos[cslot].buffer, sizeof ubo,
+       s.toon_grad_buf.buffer, s.toon_grad_buf.size,
+       s.probe_buf.buffer, s.probe_buf.size);
+
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_comp.pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_comp.pl, 0, 1, &cset, 0, nullptr);
+    vkCmdDispatch(cb, (scene_extent.width + 7) / 8, (scene_extent.height + 7) / 8, 1);
+    return true;
+}
+
+void pbr_copy_surface_back(void* gfx_device, VkCommandBuffer cb,
+                           VkImage dst_hdr_image, VkFormat /*dst_hdr_format*/,
+                           VkExtent2D scene_extent) {
+    auto* dev = static_cast<gfx::Device*>(gfx_device);
+    State& s = st();
+    if (!ensure_init(dev) || !cb || !dst_hdr_image || scene_extent.width < 16 || scene_extent.height < 16) return;
+    OutEntry* oe = get_or_create_out_entry(*dev, scene_extent.width, scene_extent.height);
+    if (!oe || !oe->out_color.img) return;
+
+    transition_tex(cb, oe->out_color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+
+    VkImageBlit blit = {};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = {static_cast<int32_t>(oe->w), static_cast<int32_t>(oe->h), 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstOffsets[1] = {static_cast<int32_t>(scene_extent.width), static_cast<int32_t>(scene_extent.height), 1};
+    vkCmdBlitImage(cb, oe->out_color.img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   dst_hdr_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &blit, VK_FILTER_NEAREST);
+}
+
+void pbr_note_out_layout(VkImage image, VkImageLayout layout) {
+    if (!image) return;
+    State& s = st();
+    for (auto& o : s.out_entries) {
+        if (o.out_color.img.image == image) o.out_color.layout = layout;
+        if (o.bloom_out.img.image == image) o.bloom_out.layout = layout;
+    }
+}
+
+VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
+                         VkImageView scene_color, VkImageLayout scene_layout,
+                         VkImageView late_depth, VkImageLayout late_layout,
+                         VkExtent2D scene_extent, uint32_t frame_index,
+                         uint64_t serial, uint64_t completed,
+                         VkImage* out_image,
+                         int late_depth_mode) {
+    auto* dev = static_cast<gfx::Device*>(gfx_device);
+    State& s = st();
+    TargetEntry* e = s.last_captured;
+    if (!ensure_init(dev) || !cb || !scene_color || !e || scene_extent.width < 16 || scene_extent.height < 16) {
+        pbr_note_diag_skip(!e ? "eval_no_gbuf" : "eval_bad_args");
+        return VK_NULL_HANDLE;
+    }
+    upload_static_pbr_resources(*dev, cb);
+
+    const PbrLookDevLive cfg = pbr_lookdev_live();
+    const PbrDebugLive dbg = pbr_debug_live();
+    const PbrGen2MaterialLive mat_live = pbr_gen2_material_live();
+    const PbrGen2LightingLive light_live = pbr_gen2_lighting_live();
+    const PbrGen2CharacterLive char_live = pbr_gen2_character_live();
+    const PbrGen2WorldLive world_live = pbr_gen2_world_live();
+    if (!cfg.enabled) return VK_NULL_HANDLE;
+
+    flags_hist_tick(*dev, cb, e, dbg, serial, completed);
+
+    OutEntry* oe = get_or_create_out_entry(*dev, scene_extent.width, scene_extent.height);
+    if (!oe) {
+        pbr_note_diag_skip("eval_out_alloc_fail");
+        return VK_NULL_HANDLE;
+    }
+
+    int cam_src = 0;
+    const CameraInfo cam = active_camera(&cam_src);
+    const float aspect = static_cast<float>(e->w) / static_cast<float>(std::max(1u, e->h));
+    const float mul_x = cam.valid ? static_cast<float>(std::fabs(cam.p32) / cam.p00) : (aspect * 0.57735f);
+    const float mul_y = cam.valid ? static_cast<float>(std::fabs(cam.p32) / cam.p11) : 0.57735f;
+    const uint32_t hw = std::max(1u, (e->w + 1u) / 2u);
+    const uint32_t hh = std::max(1u, (e->h + 1u) / 2u);
+
+    const bool stage1_ran = e->surface_done && (e->surface_capture_gen == s.capture_gen);
+    const uint32_t curr_idx = stage1_ran ? e->surface_curr_idx : (e->hist_idx & 1u);
+    const uint32_t prev_idx = 1u - curr_idx;
+
+    ProbeJob probe_job = {};
+    if (stage1_ran) {
+        probe_job = e->surface_probe_job;
+    } else {
+        probe_retire_completed(*dev, completed);
+        probe_job = probe_dequeue_job(scene_extent, serial);
+    }
+
+    const PbrLightSnapshot ls = pbr_light_snapshot();
+    const PbrCsmSnapshot csms = pbr_csm_snapshot();
+    const bool do_froxel = (cfg.volumetric_enable && (dbg.debug_view == 0 || dbg.debug_view == 18)) || dbg.debug_view == 18;
+    const bool froxel_ready = do_froxel && cam.valid;
+    const float stage_mode = (stage1_ran && dbg.debug_view == 0) ? 2.0f : 0.0f;
+
+    CompUbo ubo = {};
+    float moon_eff = 0.0f;
+    build_comp_ubo(s, e, cam, cfg, dbg, mat_live, light_live, char_live, world_live, ls, csms, probe_job,
+                   scene_extent, mul_x, mul_y, late_depth, late_depth_mode,
+                   stage_mode, froxel_ready, !stage1_ran, ubo, moon_eff);
+
+    const uint32_t cslot = s.p_comp.next;
+    s.p_comp.next = (s.p_comp.next + 1) % PipeObj::kRing;
+    if (s.comp_ubos[cslot].mapped) {
+        std::memcpy(s.comp_ubos[cslot].mapped, &ubo, sizeof ubo);
+        dev->flush_buffer(s.comp_ubos[cslot]);
+    }
+
+    // Pass 1: Refresh half-res HDR radiance (now containing live Sky + Cloud Sea + forward translucents) for SkyProbe
+    dispatch_prep_half(*dev, cb, s, e, curr_idx, hw, hh, scene_color, scene_layout);
+
+    // Pass 1b: Dynamic GPU Sky & Sun Auto-Probe (256-sample temporal hemisphere average on live post-sky HDR)
+    {
+        if (e->sky_probe[prev_idx].layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+            clear_tex_ro(cb, e->sky_probe[prev_idx], 0.25f, 0.45f, 0.85f, 0.0f);
+        }
+        transition_tex(cb, e->sky_probe[curr_idx], VK_IMAGE_LAYOUT_GENERAL,
+                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+        SkyProbePush pc = {};
+        pc.dims[0] = static_cast<float>(hw);
+        pc.dims[1] = static_cast<float>(hh);
+        pc.dims[2] = 1.0f / pc.dims[0];
+        pc.dims[3] = 1.0f / pc.dims[1];
+        pc.proj_xy[0] = mul_x;
+        pc.proj_xy[1] = mul_y;
+        pc.proj_xy[2] = static_cast<float>(cam.jit_x);
+        pc.proj_xy[3] = static_cast<float>(cam.jit_y);
+        if (cam.valid) {
+            for (int c = 0; c < 3; ++c) {
+                pc.inv_v_row0[c] = static_cast<float>(cam.view.at(c, 0));
+                pc.inv_v_row1[c] = static_cast<float>(cam.view.at(c, 1));
+                pc.inv_v_row2[c] = static_cast<float>(cam.view.at(c, 2));
+            }
+        } else {
+            pc.inv_v_row0[0] = 1.0f;
+            pc.inv_v_row1[1] = 1.0f;
+            pc.inv_v_row2[2] = 1.0f;
+        }
+        pc.params[0] = e->hist_valid ? 0.0f : 1.0f;
+        pc.params[1] = 0.06f;
+        pc.params[2] = cam.valid ? 1.0f : 0.0f;
+        std::copy_n(ubo.inv_v_trans, 4, pc.inv_v_trans);
+        std::copy_n(ubo.late_depth, 4, pc.late_depth);
+
+        VkDescriptorSet set = s.p_sky.sets[s.p_sky.next];
+        s.p_sky.next = (s.p_sky.next + 1) % PipeObj::kRing;
+        write_desc_compute(dev->device(), set, {
+            {s.linear, {e->radiance_half.img.view, e->radiance_half.layout}},
+            {s.nearest, {e->lin_depth_half[curr_idx].img.view, e->lin_depth_half[curr_idx].layout}},
+            {s.nearest, {e->sky_probe[prev_idx].img.view, e->sky_probe[prev_idx].layout}},
+            {s.nearest, {late_depth ? late_depth : e->lin_depth.img.view,
+                         late_depth ? late_layout : e->lin_depth.layout}},
+        }, {e->sky_probe[curr_idx].img.view});
+
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_sky.pipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_sky.pl, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cb, s.p_sky.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+        vkCmdDispatch(cb, 1, 1, 1);
+
+        transition_tex(cb, e->sky_probe[curr_idx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    }
+
+    M4 c2p;
+    bool reset_history = true;
+    float prev_mul_x = mul_x, prev_mul_y = mul_y;
+    const bool cs_full = stage1_ran ? e->surface_cs_full : cfg.contact_shadows_full_res;
+    TrackedTex& cs_dst = cs_full ? e->shadow_raw_full : e->shadow_raw;
+    if (stage1_ran) {
+        c2p = e->surface_c2p;
+        reset_history = e->surface_reset_history;
+        prev_mul_x = e->surface_prev_mul_x;
+        prev_mul_y = e->surface_prev_mul_y;
+    } else {
+        dispatch_screen_space_passes(*dev, cb, s, e, cam, cfg, dbg, mat_live, ls,
+                                     curr_idx, prev_idx, hw, hh, mul_x, mul_y, moon_eff,
+                                     frame_index, cslot, e->sky_probe[curr_idx],
+                                     c2p, reset_history, prev_mul_x, prev_mul_y);
     }
 
     for (int i = 0; i < 3; ++i) {
@@ -3112,7 +3376,20 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         }
     }
 
-    // Pass 6: Full-res bilateral upsample & Phase 2B composite
+    // Synchronize Stage 1's probe_buf stage writes before Stage 2 reads/updates probe_buf.data[9..10].
+    if (stage1_ran && probe_job.active && s.probe_buf) {
+        VkMemoryBarrier2 pmb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        pmb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        pmb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        pmb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        pmb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        VkDependencyInfo pdi = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        pdi.memoryBarrierCount = 1;
+        pdi.pMemoryBarriers = &pmb;
+        vkCmdPipelineBarrier2(cb, &pdi);
+    }
+
+    // Pass 6: Full-res bilateral upsample & Phase 2B composite (Stage 2 post-translucency, or unified fallback)
     transition_tex(cb, oe->out_color, VK_IMAGE_LAYOUT_GENERAL,
                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
@@ -3302,6 +3579,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     e->prev_cam = cam;
     e->hist_valid = true;
     e->hist_idx ^= 1u;
+    e->surface_done = false;
     e->shadow_mask_valid = false;
     e->csm_valid = false;
     {

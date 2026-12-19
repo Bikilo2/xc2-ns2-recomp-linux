@@ -15,7 +15,7 @@ layout(push_constant) uniform Push {
     vec4 inv_v_row2;  // xyz: row 2 of inv(view) rotation
     vec4 params;      // x: reset_probe, y: smooth_alpha, z: cam_valid, w: unused
     vec4 inv_v_trans; // xyz: camera world pos, w: valid
-    vec4 late_depth;  // rational depth transform, all zero when unavailable
+    vec4 late_depth;  // xyz: rational depth transform, w: late_depth_mode (2.0 = Cloud Sea)
 } pc;
 
 shared vec4 s_zen[256];
@@ -66,7 +66,7 @@ void main() {
 
     vec4 sea_y = vec4(0.0);
     vec4 sea_c = vec4(0.0);
-    if (pc.late_depth.x != 0.0 && pc.params.z > 0.5 && pc.inv_v_trans.w > 0.5) {
+    if (pc.late_depth.x != 0.0 && pc.late_depth.w > 1.5 && pc.params.z > 0.5 && pc.inv_v_trans.w > 0.5) {
         float ld = textureLod(u_late_depth, uv, 0.0).r;
         float denom = ld * pc.late_depth.y + pc.late_depth.z;
         float vz = (abs(denom) > 1e-7) ? (pc.late_depth.x / denom) : -1.0;

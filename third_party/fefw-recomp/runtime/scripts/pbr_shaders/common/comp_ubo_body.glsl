@@ -19,7 +19,7 @@
     vec4 cfg5;             // x: (retired atmo_density), y: (retired atmo_sun_halo), z: (retired atmo_start_dist), w: (retired relink_mode)
     vec4 cfg6;             // x: relink_ao_tint, y: relink_shadow_tint, z: relink_shadow_sat, w: relink_terminator_sss
     vec4 cfg7;             // x: relink_rim_strength, y: relink_rim_width, z: relink_rough_floor, w: relink_metal_boost
-    vec4 cfg8;             // x: (unused - was the Mat=3 foliage SSS strength), y: relink_black_lift, z: shadow_mask_valid, w: point_light_pbr_strength
+    vec4 cfg8;             // x: eye_strength (4.5d), y: relink_black_lift, z: shadow_mask_valid, w: point_light_pbr_strength
     vec4 cfg9;             // x: char_shadow_weight, y: char_armor_spec, z: cs_full_res, w: moon_strength
     vec4 cfg10;            // x: relink_char_light_couple, y: macro_variation, z: micro_normal_strength, w: delight_strength
     vec4 cfg11;            // x: atmo_height_fog, y: crystal_refract_strength, z: volumetric_strength, w: froxel_active
@@ -30,7 +30,7 @@
     vec4 csm_bias;         // x: b0, y: b1, z: b2, w: convention_flags
     vec4 toon_cfg;         // x: ramp mode (0 off, 1 finished rgb, 2 base albedo), y: strength, z: DLC table, w: day-weight override (-1 = auto)
     vec4 eye_cfg2;         // x: environment colour (engine ambient + local GI), y: iris refraction/limbal, z: lid + sclera
-    vec4 late_depth;       // rational depth transform, all zero when unavailable
+    vec4 late_depth;       // xyz: rational depth transform, w: late_depth_mode (0=off, 1=generic fg, 2=cloud sea)
     vec4 eye_cfg3;         // x: sky reflection, y: limbal/pupil layer contrast, z: highlight level, w: continuous time (s)
     // ---- Gen-2 Material Remap & Unified Lighting (M0/M1/M2) ----
     vec4 gen2_mat_cfg;         // x: enabled, y: show_hit_mask, z: highlight_rule (-1 = all), w: version
@@ -39,7 +39,7 @@
     vec4 gen2_rule_adj[8];     // x: rough_scale, y: rough_bias, z: rough_min, w: rough_max
     vec4 gen2_rule_ext[8];     // x: metal_bias, y: spec_scale, z: 0, w: 0
     vec4 gen2_light_cfg0;      // x: enabled, y: (retired pt_diffuse_scale, always 0), z: pt_spec_scale, w: native_light_dedup
-    vec4 gen2_light_cfg1;      // x: night_ambient_floor, y: indoor_outdoor_blend, z: cloud_sea_shore_fog, w: 0
+    vec4 gen2_light_cfg1;      // x: night_ambient_floor, y: indoor_outdoor_blend, z: cloud_sea_shore_fog, w: stage_mode (0=unified, 1=surface@#2409, 2=post@#3275)
     // ---- Gen-2 M3 Stylized Character Sub-Material & Shading ----
     vec4 gen2_char_cfg0;       // x: enabled, y: show_submat_mask, z: skin_sss_strength, w: skin_shadow_lift
     vec4 gen2_char_cfg1;       // x: hair_spec_strength, y: hair_stability, z: cloth_sheen_strength, w: cloth_shadow_sat

@@ -50,30 +50,32 @@
             out_rgb += min((wc_sky * wc_fres * 0.38 + sun_tint * wc_glint) * m4_wc * wc_dist, vec3(0.95));
         }
 
-        // 4.7d) Single-Source Distant Aerial Perspective (engine-ambient-anchored depth haze, cavern-safe)
-        float m4_aer = clamp(ubo.gen2_world_cfg1.y, 0.0, 1.5);
-        float m4_aer_start = clamp(ubo.gen2_world_cfg1.z, 10.0, 200.0);
-        float m4_aer_hf = clamp(ubo.gen2_world_cfg1.w, 0.0, 1.0);
-        if (m4_aer > 0.005 && mat_id != 2u && center_z > m4_aer_start && center_z < 1800.0) {
-            float d_aer = max(center_z - m4_aer_start, 0.0);
-            float h_att = exp(-max(V_ray_ws.y, 0.0) * (1.0 + 4.0 * m4_aer_hf));
-            float aer_w = (1.0 - exp(-d_aer * 0.0014 * m4_aer)) * h_att;
-            aer_w = clamp(aer_w, 0.0, 0.24);
-            // Anchor haze brightness to engine ambient & compressed sky probe so bright cavern skylights (Uraya) never wash cliffs white
-            vec3 hor_soft = max(hor, vec3(0.0)) / (vec3(1.0) + max(hor, vec3(0.0)) * 2.5);
-            vec3 amb_base = have_engine_lights ? max(ubo.engine_amb_col.rgb, vec3(0.02)) : hor_soft;
-            vec3 aer_col = mix(hor_soft, amb_base, have_engine_lights ? 0.65 : 0.0) * mix(0.28, 0.72, sun_w);
-            float aer_l = dot(aer_col, luma_w);
-            if (aer_l > 0.22) aer_col *= (0.22 / aer_l);
-            // Slightly deeper mist during rain/fog
-            aer_col = mix(aer_col, vec3(dot(aer_col, luma_w) * 0.78), clamp(ubo.gen2_world_cfg0.y, 0.0, 1.0) * 0.35);
-            atmo_vis = aer_col * aer_w;
-            out_rgb = mix(out_rgb, aer_col, aer_w);
-        }
+        // 4.7d) Single-Source Distant Aerial Perspective (post-translucency in Stage 2 or unified mode)
+        if (stage_mode != 1) {
+            float m4_aer = clamp(ubo.gen2_world_cfg1.y, 0.0, 1.5);
+            float m4_aer_start = clamp(ubo.gen2_world_cfg1.z, 10.0, 200.0);
+            float m4_aer_hf = clamp(ubo.gen2_world_cfg1.w, 0.0, 1.0);
+            if (m4_aer > 0.005 && mat_id != 2u && center_z > m4_aer_start && center_z < 1800.0) {
+                float d_aer = max(center_z - m4_aer_start, 0.0);
+                float h_att = exp(-max(V_ray_ws.y, 0.0) * (1.0 + 4.0 * m4_aer_hf));
+                float aer_w = (1.0 - exp(-d_aer * 0.0014 * m4_aer)) * h_att;
+                aer_w = clamp(aer_w, 0.0, 0.24);
+                // Anchor haze brightness to engine ambient & compressed sky probe so bright cavern skylights (Uraya) never wash cliffs white
+                vec3 hor_soft = max(hor, vec3(0.0)) / (vec3(1.0) + max(hor, vec3(0.0)) * 2.5);
+                vec3 amb_base = have_engine_lights ? max(ubo.engine_amb_col.rgb, vec3(0.02)) : hor_soft;
+                vec3 aer_col = mix(hor_soft, amb_base, have_engine_lights ? 0.65 : 0.0) * mix(0.28, 0.72, sun_w);
+                float aer_l = dot(aer_col, luma_w);
+                if (aer_l > 0.22) aer_col *= (0.22 / aer_l);
+                // Slightly deeper mist during rain/fog
+                aer_col = mix(aer_col, vec3(dot(aer_col, luma_w) * 0.78), clamp(ubo.gen2_world_cfg0.y, 0.0, 1.0) * 0.35);
+                atmo_vis = aer_col * aer_w;
+                out_rgb = mix(out_rgb, aer_col, aer_w);
+            }
 
-        // 4.7e) Zero-Noise 3D Volumetric Coastal Mist on cliffs/shorelines above live sea_level_y
-        if (have_world_pos && mat_id != 2u && mat_id != 3u) {
-            out_rgb = apply_volumetric_shore_mist(out_rgb, p, uv, center_z, world_pos, sun_dir_ws, sun_w);
+            // 4.7e) Zero-Noise 3D Volumetric Coastal Mist on cliffs/shorelines above live sea_level_y
+            if (have_world_pos && mat_id != 2u && mat_id != 3u) {
+                out_rgb = apply_volumetric_shore_mist(out_rgb, p, uv, center_z, world_pos, sun_dir_ws, sun_w);
+            }
         }
     }
 
@@ -83,11 +85,13 @@
     }
 
     float probe_y_stylized = dot(max(out_rgb, vec3(0.0)), luma_w);
-    out_rgb = composite_volume(out_rgb, uv, center_z);
+    if (stage_mode != 1) {
+        out_rgb = composite_volume(out_rgb, uv, center_z);
+    }
     float probe_y_vol = dot(max(out_rgb, vec3(0.0)), luma_w);
 
-    // M0/M1 Rule Hit Mask diagnostic overlay (preserves scene luminance underneath; does not modify history)
-    if (dbg == 0 && ubo.gen2_mat_cfg.y > 0.5 && gm.hit_rule >= 0) {
+    // M0/M1 Rule Hit Mask diagnostic overlay (Stage 2 or unified mode only; never written into pre-translucency HDR)
+    if (stage_mode != 1 && dbg == 0 && ubo.gen2_mat_cfg.y > 0.5 && gm.hit_rule >= 0) {
         int want_rule = int(floor(ubo.gen2_mat_cfg.z + 0.5));
         if (want_rule < 0 || gm.hit_rule == want_rule) {
             vec3 mask_col = (gm.hit_rule == 0) ? vec3(0.45, 0.05, 0.36) :
@@ -98,9 +102,8 @@
         }
     }
 
-    // M3 Character Sub-Material diagnostic mask (Peach=Skin, Blue=Hair, Green=Cloth, Gold=Metal, White=Eye)
-    // Pure linear-safe color shaded only by normal (no out_rgb bleed) so bright armor/skin never clips to white in HDR.
-    if (dbg == 0 && ubo.gen2_char_cfg0.y > 0.5 && (mat_id == 2u || (mat_id == 3u && metalness > 0.45 && center_z < 20.0))) {
+    // M3 Character Sub-Material diagnostic mask (Stage 2 or unified mode only)
+    if (stage_mode != 1 && dbg == 0 && ubo.gen2_char_cfg0.y > 0.5 && (mat_id == 2u || (mat_id == 3u && metalness > 0.45 && center_z < 20.0))) {
         uint tr_m = gm.etc_b;
         Gen2CharSubmat sm = pbr_eval_char_submat(mat_id, flags, tr_m, roughness, metalness, center_z, raw_albedo_luma, char_metal, char_skin);
         vec3 cmask = vec3(0.95, 0.95, 0.95) * sm.eye

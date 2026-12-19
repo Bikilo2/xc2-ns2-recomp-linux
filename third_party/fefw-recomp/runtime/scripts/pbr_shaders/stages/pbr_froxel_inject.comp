@@ -9,36 +9,7 @@ layout(set = 0, binding = 4) uniform sampler3D u_froxel_prev;
 layout(set = 0, binding = 5, rgba16f) writeonly uniform image3D u_froxel_curr;
 
 layout(set = 0, binding = 6, std140) uniform CompUbo {
-    vec4 dims;
-    vec4 proj_xy;
-    vec4 inv_v_row0;
-    vec4 inv_v_row1;
-    vec4 inv_v_row2;
-    vec4 inv_v_trans;
-    vec4 manual_sun_ws;
-    vec4 engine_sun_dir;
-    vec4 engine_sun_col;
-    vec4 engine_amb_col;
-    vec4 engine_char_dir;
-    vec4 pt_pos_rad[8];
-    vec4 pt_col_int[8];
-    vec4 cfg0;
-    vec4 cfg1;
-    vec4 cfg2;
-    vec4 cfg3;
-    vec4 cfg4;
-    vec4 cfg5;
-    vec4 cfg6;
-    vec4 cfg7;
-    vec4 cfg8;
-    vec4 cfg9;
-    vec4 cfg10;
-    vec4 cfg11;
-    vec4 csm_m0[4];
-    vec4 csm_m1[4];
-    vec4 csm_m2[4];
-    vec4 csm_dist;
-    vec4 csm_bias;
+// @include "common/comp_ubo_body.glsl"
 } ubo;
 
 layout(push_constant) uniform Push {
