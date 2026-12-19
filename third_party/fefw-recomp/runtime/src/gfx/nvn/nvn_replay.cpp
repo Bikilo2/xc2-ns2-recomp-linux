@@ -1723,8 +1723,76 @@ struct SpoolSnap {
         return e.vk;
     }
 };
-TpoolSnap g_tpool_snap;
-SpoolSnap g_spool_snap;
+struct TpoolSnapCache {
+    static constexpr size_t kSlots = 4;
+    TpoolSnap slots[kSlots];
+    uint64_t used_at[kSlots] = {};
+    uint64_t tick = 0;
+    TpoolSnap* active = nullptr;
+    void clear() {
+        for (size_t i = 0; i < kSlots; ++i) { slots[i].clear(); used_at[i] = 0; }
+        tick = 0;
+        active = nullptr;
+    }
+    TpoolSnap* sync(TexturePool* tp) {
+        if (!tp) return nullptr;
+        if (active && active->pool.get() == tp) {
+            active->sync(tp);
+            return active;
+        }
+        size_t pick = 0;
+        for (size_t i = 0; i < kSlots; ++i) {
+            if (slots[i].pool.get() == tp) { pick = i; break; }
+            if (!slots[i].pool) { pick = i; }
+            else if (slots[pick].pool && used_at[i] < used_at[pick]) { pick = i; }
+        }
+        used_at[pick] = ++tick;
+        active = &slots[pick];
+        active->sync(tp);
+        return active;
+    }
+    TpoolSnap* get(TexturePool* tp) {
+        if (!tp) return nullptr;
+        if (active && active->pool.get() == tp) return active;
+        return sync(tp);
+    }
+};
+struct SpoolSnapCache {
+    static constexpr size_t kSlots = 4;
+    SpoolSnap slots[kSlots];
+    uint64_t used_at[kSlots] = {};
+    uint64_t tick = 0;
+    SpoolSnap* active = nullptr;
+    void clear() {
+        for (size_t i = 0; i < kSlots; ++i) { slots[i].clear(); used_at[i] = 0; }
+        tick = 0;
+        active = nullptr;
+    }
+    SpoolSnap* sync(SamplerPool* sp) {
+        if (!sp) return nullptr;
+        if (active && active->pool.get() == sp) {
+            active->sync(sp);
+            return active;
+        }
+        size_t pick = 0;
+        for (size_t i = 0; i < kSlots; ++i) {
+            if (slots[i].pool.get() == sp) { pick = i; break; }
+            if (!slots[i].pool) { pick = i; }
+            else if (slots[pick].pool && used_at[i] < used_at[pick]) { pick = i; }
+        }
+        used_at[pick] = ++tick;
+        active = &slots[pick];
+        active->sync(sp);
+        return active;
+    }
+    SpoolSnap* get(SamplerPool* sp) {
+        if (!sp) return nullptr;
+        if (active && active->pool.get() == sp) return active;
+        return sync(sp);
+    }
+};
+TpoolSnapCache g_tpool_snap;
+SpoolSnapCache g_spool_snap;
 
 // The scale nxrt/gfx_tuning.h asks for on uniform block `idx` of this binding's shader (1 = none): only the chosen fragment shader's block.
 float ufs_scale_for(const BindingDesc& d, int idx) {
@@ -1854,9 +1922,8 @@ TexResolved resolve_texture_raw(const BindingDesc& d) {
     }
     const uint32_t tid = handle_texture_id(handle), sid = handle_sampler_id(handle);
     if (S.tpool) {
-        if (g_tpool_snap.pool.get() != S.tpool.get()) g_tpool_snap.sync(S.tpool.get());
-        if (tid < g_tpool_snap.entries.size()) {
-            const TpoolSnap::Entry& e = g_tpool_snap.entries[tid];
+        if (TpoolSnap* tps = g_tpool_snap.get(S.tpool.get()); tps && tid < tps->entries.size()) {
+            const TpoolSnap::Entry& e = tps->entries[tid];
             if (e.used && e.tex) {
                 r.tex = e.tex.get();
                 r.view = e.view;
@@ -1865,10 +1932,9 @@ TexResolved resolve_texture_raw(const BindingDesc& d) {
         }
     }
     if (S.spool) {
-        if (g_spool_snap.pool.get() != S.spool.get()) g_spool_snap.sync(S.spool.get());
-        if (sid < g_spool_snap.entries.size() && g_spool_snap.entries[sid].used) {
-            r.smp_ptr = &g_spool_snap.entries[sid].smp;
-            r.vk_sampler = g_spool_snap.get_vk(sid);
+        if (SpoolSnap* sps = g_spool_snap.get(S.spool.get()); sps && sid < sps->entries.size() && sps->entries[sid].used) {
+            r.smp_ptr = &sps->entries[sid].smp;
+            r.vk_sampler = sps->get_vk(sid);
             r.has_sampler = true;
         }
     }
@@ -1921,9 +1987,8 @@ TexResolved resolve_image_raw(const BindingDesc& d) {
     }
     const uint32_t tid = handle_texture_id(handle);
     if (S.tpool) {
-        if (g_tpool_snap.pool.get() != S.tpool.get()) g_tpool_snap.sync(S.tpool.get());
-        if (tid < g_tpool_snap.entries.size()) {
-            const TpoolSnap::Entry& e = g_tpool_snap.entries[tid];
+        if (TpoolSnap* tps = g_tpool_snap.get(S.tpool.get()); tps && tid < tps->entries.size()) {
+            const TpoolSnap::Entry& e = tps->entries[tid];
             if (e.used && e.tex) {
                 r.tex = e.tex.get();
                 r.view = e.view;
