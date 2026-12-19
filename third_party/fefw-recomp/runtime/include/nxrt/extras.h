@@ -528,6 +528,14 @@ struct PbrDeepPickTex {
 };
 
 struct PbrDeepPickDraw {
+    struct Target {
+        uint32_t format = 0;
+        uint8_t mask = 0, blend = 0;
+        uint8_t src_rgb = 0, dst_rgb = 0, op_rgb = 0;
+        uint8_t src_a = 0, dst_a = 0, op_a = 0;
+    };
+    Target targets[8] = {};
+    uint8_t target_count = 0;
     uint32_t draw_index = 0;       // 0-based draw sequence in the frame
     uint64_t samples = 0;          // Hardware occlusion query passed samples at (px, py)
     uint8_t pass_kind = 0;         // 0=Other, 1=GBuf, 2=DepthOnly, 3=ForwardBlend, 4=ForwardOpaque, 5=Post/FS, 6=DeferredLight
@@ -551,9 +559,8 @@ struct PbrDeepPickResult {
     float qx = 0.0f, qy = 0.0f;
     uint32_t total_frame_draws = 0;
     uint32_t queried_draws = 0;
-    static constexpr uint32_t kMaxHits = 16;
     uint32_t hit_count = 0;
-    PbrDeepPickDraw hits[kMaxHits] = {};
+    std::vector<PbrDeepPickDraw> hits;
     bool env_valid = false;
     uint32_t map_id = 0;
     uint32_t weather_id = 0;

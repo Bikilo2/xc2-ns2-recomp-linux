@@ -8751,6 +8751,7 @@ ReplayUboBind replay_host_ubo(int stage, uint32_t slot) {
     return {S.ubo[stage][slot].addr, S.ubo[stage][slot].size};
 }
 const DepthStencilInfo& replay_host_ds() { return S.ds; }
+const GraphicsKey* replay_host_graphics_key() { return g_pipe_key_valid ? &g_pipe_key : nullptr; }
 const ColorInfo& replay_host_color_info() { return S.color; }
 const BlendInfo& replay_host_blend(uint32_t i) { return S.blend[i < 8 ? i : 0]; }
 int replay_host_depth_mode() { return S.depth_mode; }
