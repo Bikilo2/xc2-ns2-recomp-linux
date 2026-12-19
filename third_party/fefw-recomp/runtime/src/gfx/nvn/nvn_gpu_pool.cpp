@@ -624,6 +624,12 @@ struct Mirror {
     // from (any thread sets them; atomics)
     std::unique_ptr<std::atomic<uint64_t>[]> gpu_new, cpu_read;
     std::vector<uint32_t> cpu_wr_at;    // present count when a CPU write to the page was last seen (0: never): dynamic data, snapshot it
+    std::vector<uint32_t> cpu_wr_blk;   // per 64-page block max of cpu_wr_at for O(N/64) interior-page skipping (REP-02)
+    void set_cpu_wr(size_t page, uint32_t stamp) {
+        cpu_wr_at[page] = stamp;
+        const size_t blk = page >> 6;
+        if (stamp > cpu_wr_blk[blk]) cpu_wr_blk[blk] = stamp;
+    }
     std::vector<uint64_t> gpu_wr;       // serial of the submission that last wrote the page on the GPU (0: never): CPU snapshots wait for it
     uint64_t cap_id = 0;                // [nvn] mirror_capture: unique id (a game-thread capture names its mirror by pointer and id)
     // [nvn] mirror_gfx_subpage: render-thread index of live vertex buffer ranges (bucketed by 1 MiB) so graphics-stage
@@ -892,6 +898,7 @@ Mirror* mirror_for(PoolGpu* pg, MemoryPool* mp) {
     m->pool_bytes = pg->size;
     m->gpu_wr.assign(static_cast<size_t>(m->npages), 0);
     m->cpu_wr_at.assign(static_cast<size_t>(m->npages), 0);
+    m->cpu_wr_blk.assign(static_cast<size_t>((m->npages + 63) >> 6), 0);
     m->gpu_new.reset(new std::atomic<uint64_t>[words]);
     m->cpu_read.reset(new std::atomic<uint64_t>[words]);
     for (size_t i = 0; i < words; ++i) { m->gpu_new[i].store(0, std::memory_order_relaxed); m->cpu_read[i].store(0, std::memory_order_relaxed); }
@@ -914,7 +921,7 @@ void absorb_writes(Mirror& m, uint32_t now) {
     m.st_written += static_cast<int64_t>(g_written_tmp.size());
     for (uint64_t p : g_written_tmp) {
         const size_t i = static_cast<size_t>(p);
-        m.cpu_wr_at[i] = now ? now : 1;
+        m.set_cpu_wr(i, now ? now : 1);
         bit_put(m.want, p, false);
         if (m.copied_at[i] == 0) continue;                     // never copied: nothing was wasted
         const bool soon = hot_used_on() && now - m.copied_at[i] <= kHotWindow;   // rewritten right after its copy: per-frame data
@@ -1428,12 +1435,21 @@ void cap_note_gfx_vb_subpage(Mirror* m, uint64_t lo, uint64_t hi) {
     seen.push_back({m->cap_id, lo, hi});
 
     // Skip CPU+GPU hybrid buffers whose interior full pages are actively written by the CPU (e.g. particle spawn rings).
+    // Check 64-page block maxima first so wide clean spans skip up to 64 pages per iteration (REP-02).
     if (p_last >= p_first + 2) {
         const uint32_t now = presents_now();
         const uint32_t cpu_stamp = now ? now : 1;
-        for (uint64_t p = p_first + 1; p < p_last; ++p) {
-            const uint32_t w = m->cpu_wr_at[static_cast<size_t>(p)];
-            if (w != 0 && cpu_stamp >= w && cpu_stamp - w <= kSubpageInteriorCpuWindow) return;
+        for (uint64_t p = p_first + 1; p < p_last;) {
+            const uint32_t bm = m->cpu_wr_blk[static_cast<size_t>(p >> 6)];
+            if (bm == 0 || (cpu_stamp >= bm && cpu_stamp - bm > kSubpageInteriorCpuWindow)) {
+                p = (p + 64) & ~uint64_t{63};
+                continue;
+            }
+            const uint64_t blk_end = std::min<uint64_t>(p_last, (p + 64) & ~uint64_t{63});
+            for (; p < blk_end; ++p) {
+                const uint32_t w = m->cpu_wr_at[static_cast<size_t>(p)];
+                if (w != 0 && cpu_stamp >= w && cpu_stamp - w <= kSubpageInteriorCpuWindow) return;
+            }
         }
     }
 
@@ -1710,7 +1726,7 @@ void mirror_capture_begin(Frame& f) {
             const uint64_t p0 = r.lo / kPageBytes, p1 = std::min<uint64_t>((r.hi + kPageBytes - 1) / kPageBytes, r.m->npages);
             for (uint64_t p = p0; p < p1; ++p) {
                 r.m->copied_at[static_cast<size_t>(p)] = cpu_stamp;
-                if (track_cpu_wr) r.m->cpu_wr_at[static_cast<size_t>(p)] = cpu_stamp;
+                if (track_cpu_wr) r.m->set_cpu_wr(static_cast<size_t>(p), cpu_stamp);
             }
             cap_put(f.cb, barrier, *r.m, r.a->buf.buffer, r.src, r.lo, r.hi, excl);
             g_cap_poll += static_cast<int64_t>(r.hi - r.lo);
@@ -1755,7 +1771,7 @@ void mirror_capture_begin(Frame& f) {
             for (size_t k = i; k < j; ++k) {
                 const size_t pk = static_cast<size_t>(pages[k]);
                 m.copied_at[pk] = cpu_stamp;
-                if (track_cpu_wr) m.cpu_wr_at[pk] = cpu_stamp;
+                if (track_cpu_wr) m.set_cpu_wr(pk, cpu_stamp);
             }
             g_cap_poll += static_cast<int64_t>(hi - lo);
             cap_put(f.cb, barrier, m, u.buffer, u.offset, lo, hi, excl);
