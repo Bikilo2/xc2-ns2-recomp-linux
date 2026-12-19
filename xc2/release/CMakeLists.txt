@@ -39,6 +39,13 @@ set(NXRT_GAMES "xc2ns2" CACHE STRING "" FORCE)
 set(NXRT_TEST_GAME "xc2ns2" CACHE STRING "" FORCE)
 set(NXRT_RECOMP_INCLUDE "${FEFW}/recomp/include" CACHE PATH "")
 
+# BLD-01: enable CMPXCHG16B (-mcx16) across nxrt, nxrt_gfx, nxrt_game_xc2ns2_core, and xc2_rt.
+# Lifted code already requires +cx16 (build-release.ps1 / NxRecomp.cmake), so this adds no CPU requirement
+# and enables native 16-byte lock-free atomics across the runtime (earliest visible: metrist38/fefw-recomp@039751d).
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X64")
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mcx16>)
+endif()
+
 # libvorbis (BSD-3): the movie player's sound (movie::AudioDecoder). The detection lives in the runtime's own
 # runtime/cmake/media_deps.cmake and nowhere else, so every tree that builds the runtime - this release project and the
 # bare development tree the tests use - gets the same answer from the same code. Set VCPKG_ROOT, or pass
