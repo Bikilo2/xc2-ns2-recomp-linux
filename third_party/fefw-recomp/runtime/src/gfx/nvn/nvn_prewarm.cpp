@@ -154,6 +154,20 @@ void erase_job_locked(const std::shared_ptr<Job>& j) {
     if (vec.empty()) g_jobs.erase(it);
 }
 
+// Stream-out (XFB) pipelines execute only the vertex stage (nvn_pipeline.cpp:1003). Normalise older recorded XFB
+// keys that still carried whatever unrelated fragment/geometry shader happened to be bound during transform feedback.
+void normalise_xfb(Rec& r) {
+    constexpr size_t kXfbOff = offsetof(GraphicsKey, xfb) - kStageBytes;
+    constexpr size_t kNoOutOff = offsetof(GraphicsKey, no_out) - kStageBytes;
+    constexpr size_t kSdrOff = offsetof(GraphicsKey, sdr_tone_map) - kStageBytes;
+    if (!r.rest[kXfbOff]) return;
+    r.h[1] = 0;
+    r.h[2] = 0;
+    r.uint_samplers = 0;
+    r.rest[kNoOutOff] = 0;
+    r.rest[kSdrOff] = 0;
+}
+
 void load_file() {
     std::ifstream f(g_path, std::ios::binary);
     if (!f) return;
@@ -171,6 +185,7 @@ void load_file() {
     }
     Rec r;
     while (g_recs.size() < kMaxRecords && f.read(reinterpret_cast<char*>(&r), sizeof r)) {
+        normalise_xfb(r);
         if (!g_digests.insert(digest_of(r)).second) continue;
         for (uint64_t h : r.h)
             if (h) g_by_any.emplace(h, g_recs.size());
