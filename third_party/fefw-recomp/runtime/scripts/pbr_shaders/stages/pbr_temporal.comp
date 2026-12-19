@@ -1,0 +1,118 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_lin_depth_curr;
+layout(set = 0, binding = 1) uniform sampler2D u_lin_depth_prev;
+layout(set = 0, binding = 2) uniform sampler2D u_gi_raw;
+layout(set = 0, binding = 3) uniform sampler2D u_gi_hist_prev;
+layout(set = 0, binding = 4) uniform sampler2D u_ssr_raw;
+layout(set = 0, binding = 5) uniform sampler2D u_ssr_hist_prev;
+layout(set = 0, binding = 6) uniform sampler2D u_gbuf_vel;
+layout(set = 0, binding = 7, rgba16f) writeonly uniform image2D u_gi_hist_curr;
+layout(set = 0, binding = 8, rgba16f) writeonly uniform image2D u_ssr_hist_curr;
+
+layout(push_constant) uniform Push {
+    vec4 dims;          // x: half_w, y: half_h, z: 1/half_w, w: 1/half_h
+    vec4 curr_proj_xy;  // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
+    vec4 prev_proj_xy;  // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
+    vec4 c2p_row0;
+    vec4 c2p_row1;
+    vec4 c2p_row2;
+    vec4 params;        // x: blend_alpha, y: reset_history, z: disocc_thresh, w: 0=off, 1=camera-only, 2=gtVelocity dynamic MV
+} pc;
+
+vec3 uv_to_view_proj(vec2 uv, float dist, vec4 pxy) {
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    return vec3((ndc.x - pxy.z) * dist * pxy.x,
+                (ndc.y - pxy.w) * dist * pxy.y,
+                -dist);
+}
+
+vec2 view_to_uv_proj(vec3 vpos, vec4 pxy) {
+    float dist = max(-vpos.z, 0.01);
+    float ndc_x = vpos.x / (dist * pxy.x) + pxy.z;
+    float ndc_y = vpos.y / (dist * pxy.y) + pxy.w;
+    return vec2(ndc_x * 0.5 + 0.5, 0.5 - ndc_y * 0.5);
+}
+
+void main() {
+    ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 max_p = ivec2(int(pc.dims.x) - 1, int(pc.dims.y) - 1);
+    if (hp.x > max_p.x || hp.y > max_p.y) return;
+
+    vec4 gi_cur = texelFetch(u_gi_raw, hp, 0);
+    vec4 ssr_cur = texelFetch(u_ssr_raw, hp, 0);
+    if (pc.params.w < 0.5 || pc.params.y > 0.5) {
+        imageStore(u_gi_hist_curr, hp, gi_cur);
+        imageStore(u_ssr_hist_curr, hp, ssr_cur);
+        return;
+    }
+
+    vec2 uv = (vec2(hp) + 0.5) * pc.dims.zw;
+    float curr_z = texelFetch(u_lin_depth_curr, hp, 0).r;
+    if (curr_z <= 0.01 || curr_z > 2000.0) {
+        imageStore(u_gi_hist_curr, hp, gi_cur);
+        imageStore(u_ssr_hist_curr, hp, ssr_cur);
+        return;
+    }
+
+    vec3 p_curr = uv_to_view_proj(uv, curr_z, pc.curr_proj_xy);
+    vec3 p_prev = vec3(dot(pc.c2p_row0, vec4(p_curr, 1.0)),
+                       dot(pc.c2p_row1, vec4(p_curr, 1.0)),
+                       dot(pc.c2p_row2, vec4(p_curr, 1.0)));
+    float exp_prev_z = -p_prev.z;
+    vec2 cam_prev_uv = view_to_uv_proj(p_prev, pc.prev_proj_xy);
+    vec2 prev_uv = cam_prev_uv;
+    float dyn_t = 0.0;
+    if (pc.params.w > 1.5) {
+        vec2 raw_mv = textureLod(u_gbuf_vel, uv, 0.0).rg;
+        if (!(any(isnan(raw_mv)) || any(isinf(raw_mv))) && dot(raw_mv, raw_mv) < 4.0) {
+            vec2 vel_prev_uv = uv + raw_mv * 0.5;
+            float dyn_px = length((vel_prev_uv - cam_prev_uv) * pc.dims.xy);
+            dyn_t = clamp((dyn_px - 0.35) * 0.30, 0.0, 1.0);
+            prev_uv = vel_prev_uv;
+        }
+    }
+
+    bool valid = exp_prev_z > 0.01 &&
+                 all(greaterThanEqual(prev_uv, vec2(0.002))) &&
+                 all(lessThanEqual(prev_uv, vec2(0.998)));
+    if (valid) {
+        float prev_z = textureLod(u_lin_depth_prev, prev_uv, 0.0).r;
+        float rel_diff = abs(prev_z - exp_prev_z) / max(exp_prev_z, 0.1);
+        float disocc_th = mix(pc.params.z, 0.16, dyn_t);
+        if (rel_diff > disocc_th) valid = false;
+    }
+
+    if (!valid) {
+        imageStore(u_gi_hist_curr, hp, gi_cur);
+        imageStore(u_ssr_hist_curr, hp, ssr_cur);
+        return;
+    }
+
+    vec4 gi_m1 = vec4(0.0), gi_m2 = vec4(0.0);
+    vec4 ssr_m1 = vec4(0.0), ssr_m2 = vec4(0.0);
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 sp = clamp(hp + ivec2(dx, dy), ivec2(0), max_p);
+            vec4 g = texelFetch(u_gi_raw, sp, 0);
+            vec4 r = texelFetch(u_ssr_raw, sp, 0);
+            gi_m1 += g;
+            gi_m2 += g * g;
+            ssr_m1 += r;
+            ssr_m2 += r * r;
+        }
+    }
+    vec4 gi_mu = gi_m1 / 9.0;
+    vec4 gi_sig = sqrt(max(gi_m2 / 9.0 - gi_mu * gi_mu, vec4(0.0)));
+    vec4 ssr_mu = ssr_m1 / 9.0;
+    vec4 ssr_sig = sqrt(max(ssr_m2 / 9.0 - ssr_mu * ssr_mu, vec4(0.0)));
+
+    float clamp_k = mix(1.25, 0.80, dyn_t);
+    vec4 gi_prev = clamp(textureLod(u_gi_hist_prev, prev_uv, 0.0), gi_mu - clamp_k * gi_sig, gi_mu + clamp_k * gi_sig);
+    vec4 ssr_prev = clamp(textureLod(u_ssr_hist_prev, prev_uv, 0.0), ssr_mu - clamp_k * ssr_sig, ssr_mu + clamp_k * ssr_sig);
+
+    float alpha = clamp(mix(pc.params.x, 0.30, dyn_t), 0.02, 1.0);
+    imageStore(u_gi_hist_curr, hp, mix(gi_prev, gi_cur, alpha));
+    imageStore(u_ssr_hist_curr, hp, mix(ssr_prev, ssr_cur, alpha));
+}

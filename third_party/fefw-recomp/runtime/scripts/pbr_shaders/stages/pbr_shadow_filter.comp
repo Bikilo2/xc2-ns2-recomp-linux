@@ -1,0 +1,318 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_shadow_mask_raw;
+layout(set = 0, binding = 1) uniform sampler2D u_lin_depth;
+layout(set = 0, binding = 2) uniform sampler2D u_gbuf_nom;
+layout(set = 0, binding = 3) uniform sampler2D u_gbuf_etc;
+layout(set = 0, binding = 4) uniform sampler2D u_csm0;
+layout(set = 0, binding = 5) uniform sampler2D u_csm1;
+layout(set = 0, binding = 6) uniform sampler2D u_csm2;
+layout(set = 0, binding = 7, rgba8) writeonly uniform image2D u_shadow_mask_out;
+layout(set = 0, binding = 8, std140) uniform ShadowFilterUbo {
+    vec4 dims;          // x: w, y: h, z: 1/w, w: 1/h
+    vec4 proj_xy;       // x: 1/p00, y: 1/p11, z: jit_x, w: jit_y
+    vec4 csm_m0[4];     // LightViewProj cascade 0 (view-space -> UVZ)
+    vec4 csm_m1[4];     // LightViewProj cascade 1
+    vec4 csm_m2[4];     // LightViewProj cascade 2
+    vec4 csm_dist;      // x: d0, y: d1, z: d2, w: csm_valid (1.0 if ready)
+    vec4 csm_bias;      // x: b0, y: b1, z: b2, w: normal_bias_scale
+    vec4 csm_zdepth;    // x: zdepth0, y: zdepth1, z: zdepth2, w: sun_weight (0..1)
+    vec4 csm_uv_scale;  // x: uv_per_m0, y: uv_per_m1, z: uv_per_m2, w: char_dist
+    vec4 csm_texel;     // x: 1/res0, y: 1/res1, z: 1/res2, w: 0
+    vec4 filter_params; // x: bilateral_radius_px, y: depth_sigma, z: normal_power, w: dist_adapt
+    vec4 pcss_params;   // x: pcss_enable (0/1), y: light_size, z: cascade_blend, w: far_fade
+    vec4 shadow_tone;   // x: fp_c3[29].x (contrast), y: fp_c3[29].y (floor), z: lit_ceil, w: has_tone
+} ubo;
+
+shared vec4 s_tile[8][8]; // rgb = pre-denoise shadow mask, a = linear depth
+
+const float kGoldenAngle = 2.39996323;
+
+// @include "common/gbuffer_decode.glsl"
+
+vec3 sf_uv_to_view(vec2 uv, float dist) {
+    return uv_to_view_proj(uv, dist, ubo.proj_xy);
+}
+
+vec3 sf_geom_normal(ivec2 p, vec2 uv, float z_c, vec3 N_fallback) {
+    ivec2 max_p = ivec2(int(ubo.dims.x) - 1, int(ubo.dims.y) - 1);
+    ivec2 px = min(p + ivec2(1, 0), max_p);
+    ivec2 py = min(p + ivec2(0, 1), max_p);
+    float zx = texelFetch(u_lin_depth, px, 0).r;
+    float zy = texelFetch(u_lin_depth, py, 0).r;
+    float dz_lim = max(z_c * 0.04, 0.15);
+    if (abs(zx - z_c) > dz_lim || abs(zy - z_c) > dz_lim) {
+        return N_fallback;
+    }
+    vec3 vc = sf_uv_to_view(uv, z_c);
+    vec3 vx = sf_uv_to_view((vec2(px) + 0.5) * ubo.dims.zw, zx);
+    vec3 vy = sf_uv_to_view((vec2(py) + 0.5) * ubo.dims.zw, zy);
+    vec3 gn = cross(vy - vc, vx - vc);
+    float l = length(gn);
+    if (l < 1e-6) return N_fallback;
+    gn /= l;
+    if (gn.z < 0.0) gn = -gn;
+    return gn;
+}
+
+vec3 sf_csm_proj(vec4 m[4], vec3 view_pos) {
+    return (m[0] * view_pos.x + m[1] * view_pos.y + m[2] * view_pos.z + m[3]).xyz;
+}
+
+float sf_edge_dist(vec3 p_csm) {
+    vec2 d = min(p_csm.xy, vec2(1.0) - p_csm.xy);
+    return min(d.x, d.y);
+}
+
+bool sf_csm_valid_pos(vec3 p_csm) {
+    return sf_edge_dist(p_csm) > 0.002 && p_csm.z >= 0.0 && p_csm.z <= 1.0;
+}
+
+float sf_sample_csm_depth(int casc, vec2 uv) {
+    if (casc == 0) return textureLod(u_csm0, uv, 0.0).r;
+    if (casc == 1) return textureLod(u_csm1, uv, 0.0).r;
+    return textureLod(u_csm2, uv, 0.0).r;
+}
+
+vec3 sf_csm_light_dir_vs(int casc) {
+    vec3 vz;
+    if (casc == 0) vz = vec3(ubo.csm_m0[0].z, ubo.csm_m0[1].z, ubo.csm_m0[2].z);
+    else if (casc == 1) vz = vec3(ubo.csm_m1[0].z, ubo.csm_m1[1].z, ubo.csm_m1[2].z);
+    else vz = vec3(ubo.csm_m2[0].z, ubo.csm_m2[1].z, ubo.csm_m2[2].z);
+    float len = length(vz);
+    return (len > 1e-7) ? (-vz / len) : vec3(0.0, 1.0, 0.0);
+}
+
+float sf_eval_csm_pcss(int casc, vec3 p_csm, vec3 N_geom, float rot, bool is_char) {
+    float base_bias = (casc == 0) ? ubo.csm_bias.x : (casc == 1) ? ubo.csm_bias.y : ubo.csm_bias.z;
+    float zdepth    = max((casc == 0) ? ubo.csm_zdepth.x : (casc == 1) ? ubo.csm_zdepth.y : ubo.csm_zdepth.z, 10.0);
+    float uv_per_m  = max((casc == 0) ? ubo.csm_uv_scale.x : (casc == 1) ? ubo.csm_uv_scale.y : ubo.csm_uv_scale.z, 1e-4);
+    float texel     = max((casc == 0) ? ubo.csm_texel.x : (casc == 1) ? ubo.csm_texel.y : ubo.csm_texel.z, 1.0 / 4096.0);
+    float light_sz  = clamp(ubo.pcss_params.y, 0.2, 3.0);
+
+    vec3 L_vs = sf_csm_light_dir_vs(casc);
+    float ndotl = clamp(dot(N_geom, L_vs), 0.0, 1.0);
+    float slope = clamp(sqrt(max(1.0 - ndotl * ndotl, 0.0)) / max(ndotl, 0.22), 0.0, 3.0);
+
+    float texel_m = texel / uv_per_m;
+    float texel_z = texel_m / zdepth;
+    float slope_bias = slope * texel_z * (0.75 * clamp(ubo.csm_bias.w, 0.5, 2.5));
+    float bias = max(base_bias, texel_z * 0.45) * (is_char ? 1.45 : 1.0) + slope_bias;
+    // Extra margin on blocker search prevents receiver texels on sloped ground from self-blocking
+    float blocker_bias = bias * 1.55 + texel_z * 1.25;
+
+    // Step 1: Blocker Search (center + 8-tap Vogel disk)
+    float sd_c = sf_sample_csm_depth(casc, p_csm.xy);
+    float search_uv = clamp(6.5 * texel * clamp(light_sz, 0.5, 1.6), 2.5 * texel, 11.0 * texel);
+    float blocker_sum = 0.0;
+    float blocker_cnt = 0.0;
+    if (sd_c < 0.9999 && sd_c < (p_csm.z - blocker_bias)) {
+        blocker_sum += sd_c;
+        blocker_cnt += 1.0;
+    }
+    for (int i = 0; i < 8; ++i) {
+        float r_n = sqrt((float(i) + 0.5) / 8.0);
+        float ang = float(i) * kGoldenAngle + rot;
+        vec2 off = vec2(cos(ang), sin(ang)) * (r_n * search_uv);
+        vec2 suv = clamp(p_csm.xy + off, vec2(0.001), vec2(0.999));
+        float sd = sf_sample_csm_depth(casc, suv);
+        if (sd < 0.9999 && sd < (p_csm.z - blocker_bias)) {
+            blocker_sum += sd;
+            blocker_cnt += 1.0;
+        }
+    }
+
+    // Fast early-out: no occluders in search disk -> fully lit
+    if (blocker_cnt < 0.5) {
+        return 1.0;
+    }
+
+    // Step 2: Physical Contact-Hardening Penumbra Width (capped at 9 texels for noise-free 16-tap PCF)
+    float avg_blocker_z = blocker_sum / blocker_cnt;
+    float blocker_dist_m = max((p_csm.z - avg_blocker_z) * zdepth, 0.0);
+    float penumbra_m = blocker_dist_m * (0.024 * light_sz);
+    float penumbra_uv = clamp(penumbra_m * uv_per_m, 0.70 * texel, 9.0 * texel);
+
+    // Step 3: 16-tap Variable-Penumbra Vogel Disk PCF with receiver-plane slope bias
+    float vis_sum = 0.0;
+    float rot_pcf = rot + 1.13;
+    for (int i = 0; i < 16; ++i) {
+        float r_n = sqrt((float(i) + 0.5) / 16.0);
+        float ang = float(i) * kGoldenAngle + rot_pcf;
+        vec2 off = vec2(cos(ang), sin(ang)) * (r_n * penumbra_uv);
+        vec2 suv = clamp(p_csm.xy + off, vec2(0.001), vec2(0.999));
+        float sd = sf_sample_csm_depth(casc, suv);
+        float tap_m = (r_n * penumbra_uv) / uv_per_m;
+        float tap_bias = bias + slope * tap_m / zdepth * 0.65;
+        vis_sum += (sd >= 0.9999 || (p_csm.z - tap_bias) <= sd) ? 1.0 : 0.0;
+    }
+    return vis_sum * (1.0 / 16.0);
+}
+
+vec3 sf_bilateral_mask(vec2 uv, vec3 sm_c_rgb, float z_c, vec3 N_c, float rot, int taps) {
+    float rad = ubo.filter_params.x;
+    if (rad <= 0.05) return sm_c_rgb;
+    float r_eff = rad * clamp(0.75 + ubo.filter_params.w * z_c * 0.025, 0.75, 2.0);
+    float w_sum = 1.25;
+    vec3 sum_rgb = sm_c_rgb * 1.25;
+    float f_taps = float(taps);
+    for (int i = 0; i < taps; ++i) {
+        float r_norm = sqrt((float(i) + 0.5) / f_taps);
+        float ang = float(i) * kGoldenAngle + rot;
+        vec2 off_px = vec2(cos(ang), sin(ang)) * (r_norm * r_eff);
+        vec2 suv = clamp(uv + off_px * ubo.dims.zw, vec2(0.0), vec2(1.0));
+
+        float sz = textureLod(u_lin_depth, suv, 0.0).r;
+        vec3 N_s = unpack_normal_rgba(textureLod(u_gbuf_nom, suv, 0.0), sz > 0.01 && sz <= 2000.0, false);
+        vec3 sm_s = textureLod(u_shadow_mask_raw, suv, 0.0).rgb;
+
+        float w_sp = exp(-r_norm * r_norm * 1.6);
+        float rel_dz = abs(sz - z_c) / max(z_c * ubo.filter_params.y, 0.025);
+        float w_z = exp(-rel_dz * rel_dz);
+        float w_n = pow(max(dot(N_c, N_s), 0.0), ubo.filter_params.z);
+        float w = w_sp * w_z * w_n;
+
+        sum_rgb += sm_s * w;
+        w_sum += w;
+    }
+    return sum_rgb / max(w_sum, 1e-5);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    bool in_bounds = (p.x < int(ubo.dims.x) && p.y < int(ubo.dims.y));
+
+    vec4 sm_c = vec4(1.0);
+    float z_c = 0.0;
+    vec3 out_rgb = vec3(1.0);
+    bool do_tile_denoise = false;
+
+    if (in_bounds) {
+        sm_c = texelFetch(u_shadow_mask_raw, p, 0);
+        z_c = texelFetch(u_lin_depth, p, 0).r;
+        out_rgb = sm_c.rgb;
+
+        if (z_c > 0.01 && z_c <= 2000.0) {
+            vec2 uv = (vec2(p) + 0.5) * ubo.dims.zw;
+            uint flags = uint(texelFetch(u_gbuf_etc, p, 0).a * 255.0 + 0.1);
+            vec3 N_c = unpack_normal_rgba(texelFetch(u_gbuf_nom, p, 0), flags != 0u, false);
+            float rot = ign(vec2(p), 0.0) * 6.2831853;
+
+            bool want_pcss = (ubo.pcss_params.x > 0.5) && (ubo.csm_dist.w > 0.5) && (ubo.csm_zdepth.w >= 0.05);
+            if (!want_pcss) {
+                out_rgb = sf_bilateral_mask(uv, sm_c.rgb, z_c, N_c, rot, 12);
+            } else {
+                uint mat_id = flags & 3u;
+                bool is_char = (mat_id == 2u || mat_id == 3u);
+                vec3 N_geom = sf_geom_normal(p, uv, z_c, N_c);
+
+                vec3 view_pos = sf_uv_to_view(uv, z_c);
+                vec3 p0 = sf_csm_proj(ubo.csm_m0, view_pos);
+                vec3 p1 = sf_csm_proj(ubo.csm_m1, view_pos);
+                vec3 p2 = sf_csm_proj(ubo.csm_m2, view_pos);
+                bool v0_ok = sf_csm_valid_pos(p0);
+                bool v1_ok = sf_csm_valid_pos(p1);
+                bool v2_ok = sf_csm_valid_pos(p2);
+
+                float blend_frac = clamp(ubo.pcss_params.z, 0.0, 0.35);
+                float far_fade   = clamp(ubo.pcss_params.w, 0.0, 0.40);
+                float vis_pcss = 1.0;
+                int primary_casc = -1;
+
+                if (v0_ok) {
+                    primary_casc = 0;
+                    vis_pcss = sf_eval_csm_pcss(0, p0, N_geom, rot, is_char);
+                    if (v1_ok && blend_frac > 0.001) {
+                        float d0 = ubo.csm_dist.x;
+                        float t_z  = (d0 > 1.0) ? smoothstep(d0 * (1.0 - blend_frac), d0, z_c) : 0.0;
+                        float t_uv = 1.0 - smoothstep(0.002, 0.002 + blend_frac * 0.45, sf_edge_dist(p0));
+                        float b01  = max(t_z, t_uv);
+                        if (b01 > 0.001) {
+                            float vis1 = sf_eval_csm_pcss(1, p1, N_geom, rot, is_char);
+                            vis_pcss = mix(vis_pcss, vis1, b01);
+                        }
+                    }
+                } else if (v1_ok) {
+                    primary_casc = 1;
+                    vis_pcss = sf_eval_csm_pcss(1, p1, N_geom, rot, is_char);
+                    if (v2_ok && blend_frac > 0.001) {
+                        float d1 = ubo.csm_dist.y;
+                        float t_z  = (d1 > 1.0) ? smoothstep(d1 * (1.0 - blend_frac), d1, z_c) : 0.0;
+                        float t_uv = 1.0 - smoothstep(0.002, 0.002 + blend_frac * 0.45, sf_edge_dist(p1));
+                        float b12  = max(t_z, t_uv);
+                        if (b12 > 0.001) {
+                            float vis2 = sf_eval_csm_pcss(2, p2, N_geom, rot, is_char);
+                            float d2 = ubo.csm_dist.z;
+                            float f_z  = (d2 > 1.0 && far_fade > 0.001) ? smoothstep(d2 * (1.0 - far_fade), d2, z_c) : 0.0;
+                            float f_uv = (far_fade > 0.001) ? (1.0 - smoothstep(0.002, 0.002 + far_fade * 0.45, sf_edge_dist(p2))) : 0.0;
+                            vis2 = mix(vis2, 1.0, max(f_z, f_uv));
+                            vis_pcss = mix(vis_pcss, vis2, b12);
+                        }
+                    }
+                } else if (v2_ok) {
+                    primary_casc = 2;
+                    vis_pcss = sf_eval_csm_pcss(2, p2, N_geom, rot, is_char);
+                    if (far_fade > 0.001) {
+                        float d2 = ubo.csm_dist.z;
+                        float f_z  = (d2 > 1.0) ? smoothstep(d2 * (1.0 - far_fade), d2, z_c) : 0.0;
+                        float f_uv = 1.0 - smoothstep(0.002, 0.002 + far_fade * 0.45, sf_edge_dist(p2));
+                        vis_pcss = mix(vis_pcss, 1.0, max(f_z, f_uv));
+                    }
+                }
+
+                vec3 sm_bilat = sf_bilateral_mask(uv, sm_c.rgb, z_c, N_c, rot, 8);
+                if (primary_casc < 0) {
+                    out_rgb = sm_bilat;
+                } else {
+                    // Exact XC2 SunShadowMask channel layout (a299a459f92d0361.frag):
+                    //   R = fma(csm * char, tone_c, tone_f)
+                    //   G = fma(char,       tone_c, tone_f)  (pure character shadow + cloud attenuation)
+                    //   B = fma(csm,        tone_c, tone_f)  (pure landscape CSM)
+                    float sun_w = clamp(ubo.csm_zdepth.w, 0.0, 1.0);
+                    float pcss_w = smoothstep(0.05, 0.20, sun_w) * (is_char ? 0.55 : 1.0);
+                    float tone_c = (ubo.shadow_tone.w > 0.5) ? ubo.shadow_tone.x : (1.0 - mix(0.30, 0.0, smoothstep(0.12, 0.60, sun_w)));
+                    float tone_f = (ubo.shadow_tone.w > 0.5) ? ubo.shadow_tone.y : mix(0.30, 0.0, smoothstep(0.12, 0.60, sun_w));
+                    float char_vis = (tone_c > 0.01) ? clamp((sm_bilat.g - tone_f) / tone_c, 0.0, 1.0) : 1.0;
+                    float out_r = clamp((vis_pcss * char_vis) * tone_c + tone_f, 0.0, 1.0);
+                    float out_b = clamp(vis_pcss * tone_c + tone_f, 0.0, 1.0);
+                    vec3 pcss_rgb = vec3(out_r, sm_bilat.g, out_b);
+
+                    out_rgb = mix(sm_bilat, pcss_rgb, pcss_w);
+                    do_tile_denoise = true;
+                }
+            }
+        }
+    }
+
+    s_tile[ly][lx] = vec4(out_rgb, z_c);
+    barrier();
+
+    if (!in_bounds) return;
+
+    if (do_tile_denoise) {
+        vec3 acc = out_rgb * 2.0;
+        float wsum = 2.0;
+        float dz_inv = 1.0 / max(z_c * 0.02, 0.04);
+        for (int dy = -1; dy <= 1; ++dy) {
+            int ny = clamp(int(ly) + dy, 0, 7);
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int nx = clamp(int(lx) + dx, 0, 7);
+                vec4 nb = s_tile[ny][nx];
+                if (nb.a <= 0.01 || nb.a > 2000.0) continue;
+                float dz = abs(nb.a - z_c) * dz_inv;
+                float wz = exp(-dz * dz);
+                float ws = (dx != 0 && dy != 0) ? 0.5 : 1.0;
+                float w = wz * ws;
+                acc += nb.rgb * w;
+                wsum += w;
+            }
+        }
+        out_rgb = acc / max(wsum, 1e-5);
+    }
+
+    imageStore(u_shadow_mask_out, p, vec4(out_rgb, sm_c.a));
+}

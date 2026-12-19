@@ -1,0 +1,29 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_scene;
+layout(set = 0, binding = 1) uniform sampler2D u_bloom;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D u_dst;
+
+layout(push_constant) uniform Push {
+    vec4 dims;    // x: w, y: h, z: 1/w, w: 1/h
+    vec4 params;  // x: strength, y: split_x, zw: unused
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.dims.x) || p.y >= int(pc.dims.y)) return;
+
+    vec4 sc = texelFetch(u_scene, p, 0);
+    vec2 uv = (vec2(p) + 0.5) * pc.dims.zw;
+    if (uv.x > pc.params.y) {
+        imageStore(u_dst, p, sc);
+        return;
+    }
+    vec3 b = max(textureLod(u_bloom, uv, 0.0).rgb, vec3(0.0));
+    // Soft highlight shoulder prevents eye/face blowouts while preserving silky atmospheric halo
+    // Normalize progressive 7-mip sum so strength slider stays intuitive and visibly responsive
+    vec3 b_norm = b * (pc.params.x * 0.28);
+    vec3 b_soft = b_norm / (vec3(1.0) + b_norm * 0.25);
+    imageStore(u_dst, p, vec4(max(sc.rgb + b_soft, vec3(0.0)), sc.a));
+}

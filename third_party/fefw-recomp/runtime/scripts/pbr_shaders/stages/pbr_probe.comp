@@ -1,0 +1,82 @@
+#version 450
+layout(local_size_x = 1, local_size_y = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_gbuf_col;
+layout(set = 0, binding = 1) uniform sampler2D u_gbuf_etc;
+layout(set = 0, binding = 2) uniform sampler2D u_gbuf_nom;
+layout(set = 0, binding = 3) uniform sampler2D u_lin_depth;
+layout(set = 0, binding = 4) uniform sampler2D u_scene;
+layout(set = 0, binding = 5) uniform sampler2D u_gi_ao;
+layout(set = 0, binding = 6) uniform sampler2D u_cs;
+layout(set = 0, binding = 7) uniform sampler2D u_ssr;
+layout(set = 0, binding = 8) uniform sampler2D u_sky_probe;
+layout(set = 0, binding = 9) uniform sampler2D u_out_color;
+layout(set = 0, binding = 10, std140) uniform CompUbo {
+// @include "common/comp_ubo_body.glsl"
+} ubo;
+layout(set = 0, binding = 11, std430) buffer ProbeOut {
+    vec4 data[16];
+} probe_out;
+
+// @include "common/gbuffer_decode.glsl"
+
+// @include "common/gen2_material.glsl"
+
+layout(push_constant) uniform ProbePush {
+    vec4 uv_dims;     // x: u, y: v, z: gbuf_w, w: gbuf_h
+    vec4 scene_info;  // x: scene_w, y: scene_h, z: flip_nom_y, w: 0
+} pc;
+
+void main() {
+    vec2 uv = clamp(pc.uv_dims.xy, vec2(0.0), vec2(0.999999));
+    vec4 gcol = textureLod(u_gbuf_col, uv, 0.0);
+    vec4 getc = textureLod(u_gbuf_etc, uv, 0.0);
+    vec4 gnom = textureLod(u_gbuf_nom, uv, 0.0);
+    float lin_z = textureLod(u_lin_depth, uv, 0.0).r;
+    vec4 scene = textureLod(u_scene, uv, 0.0);
+    vec4 gi_sample = textureLod(u_gi_ao, uv, 0.0);
+    vec4 out_final = textureLod(u_out_color, uv, 0.0);
+
+    Gen2MatResult gm = pbr_eval_material(getc);
+    vec3 N_vs = unpack_normal_rgba(gnom, gm.flags != 0u, pc.scene_info.z > 0.5);
+
+    const vec3 luma_w = vec3(0.2126, 0.7152, 0.0722);
+    float y_final = dot(max(out_final.rgb, vec3(0.0)), luma_w);
+
+    // Read true per-stage luminances written by COMPOSITE_COMP into data[8..10].
+    vec4 st8 = probe_out.data[8];
+    vec4 st9 = probe_out.data[9];
+    vec4 st10 = probe_out.data[10];
+
+    float y_base = dot(max(scene.rgb, vec3(0.0)), luma_w);
+    float ao = clamp(gi_sample.a, 0.0, 1.0);
+    float m4_wet_mask = 0.0;
+    float e_ind = 0.0;
+    float e_spec = 0.0;
+    float e_atmo = y_final - y_base;
+    if (st10.w > 0.5) {
+        y_base      = st8.x;
+        float y_det = st8.y;
+        float y_occ = st8.z;
+        float y_spc = st8.w;
+        ao          = st9.z;
+        m4_wet_mask = st9.w;
+        // Exact telescoping identity: y_base + e_ind + e_spec + e_atmo == y_final.
+        // World detail (y_det - y_base) stays in e_atmo so e_ind == 0 when indirect passes are off.
+        e_ind       = y_occ - y_det;
+        e_spec      = y_spc - y_occ;
+        e_atmo      = (y_final - y_spc) + (y_det - y_base);
+    }
+
+    vec2 gpx = floor(uv * max(pc.uv_dims.zw, vec2(1.0)));
+    vec2 spx = floor(uv * max(pc.scene_info.xy, vec2(1.0)));
+
+    probe_out.data[0] = gcol;
+    probe_out.data[1] = getc;
+    probe_out.data[2] = vec4(N_vs, lin_z);
+    probe_out.data[3] = vec4(gm.r0, gm.m0, gm.r1, gm.m1);
+    probe_out.data[4] = vec4(float(gm.flags), float(gm.etc_b), float(gm.mat_id), float(gm.hit_rule));
+    probe_out.data[5] = vec4(gpx.x, gpx.y, spx.x, spx.y);
+    probe_out.data[6] = vec4(gm.spec_scale, ao, m4_wet_mask, y_final);
+    probe_out.data[7] = vec4(y_base, e_ind, e_spec, e_atmo);
+}

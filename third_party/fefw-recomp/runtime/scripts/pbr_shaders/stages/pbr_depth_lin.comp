@@ -1,0 +1,33 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_depth;
+layout(set = 0, binding = 1, r32f) writeonly uniform image2D u_lin_depth;
+
+layout(push_constant) uniform Push {
+    vec4 inv_size;     // x: 1/w, y: 1/h, z: w, w: h
+    vec4 proj_zw;      // x: p22, y: p23, z: p32, w: zsgn
+    vec4 zmap;         // x: scale (1 or 2), y: bias (0 or -1), z: has_proj (1 or 0), w: rev_z (1 or 0)
+    vec4 fallback_nf;  // x: near, y: far, z: 0, w: 0
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.inv_size.z) || p.y >= int(pc.inv_size.w)) return;
+    float d = texelFetch(u_depth, p, 0).r;
+    float dist = 10000.0;
+    if (pc.zmap.z > 0.5) {
+        float ndc_z = d * pc.zmap.x + pc.zmap.y;
+        float denom = ndc_z * pc.proj_zw.z - pc.proj_zw.x;
+        if (abs(denom) > 1e-7) {
+            float vz = pc.proj_zw.y / denom;
+            dist = clamp(pc.proj_zw.w * vz, 0.01, 50000.0);
+        }
+    } else {
+        float n = pc.fallback_nf.x;
+        float f = pc.fallback_nf.y;
+        float z = pc.zmap.w > 0.5 ? (1.0 - d) : d;
+        dist = (n * f) / max(f - z * (f - n), 1e-6);
+    }
+    imageStore(u_lin_depth, p, vec4(dist, 0.0, 0.0, 0.0));
+}

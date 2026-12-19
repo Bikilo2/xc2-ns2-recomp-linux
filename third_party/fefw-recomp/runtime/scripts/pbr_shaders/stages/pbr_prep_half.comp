@@ -1,0 +1,29 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_scene;
+layout(set = 0, binding = 1) uniform sampler2D u_lin_depth;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D u_radiance_half;
+layout(set = 0, binding = 3, r32f) writeonly uniform image2D u_lin_depth_half;
+
+layout(push_constant) uniform Push {
+    vec4 dims;    // x: half_w, y: half_h, z: 1/half_w, w: 1/half_h
+    vec4 params;  // x: firefly_clamp, yzw: unused
+} pc;
+
+void main() {
+    ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
+    if (hp.x >= int(pc.dims.x) || hp.y >= int(pc.dims.y)) return;
+
+    vec2 uv = (vec2(hp) + 0.5) * pc.dims.zw;
+    vec3 c = textureLod(u_scene, uv, 0.0).rgb;
+    if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);
+    c = max(c, vec3(0.0));
+    float max_lum = max(pc.params.x, 1.0);
+    float max_c = max(max(c.r, c.g), c.b);
+    if (max_c > max_lum) c *= (max_lum / max_c);
+    imageStore(u_radiance_half, hp, vec4(c, 1.0));
+
+    float z = textureLod(u_lin_depth, uv, 0.0).r;
+    imageStore(u_lin_depth_half, hp, vec4(z, 0.0, 0.0, 0.0));
+}

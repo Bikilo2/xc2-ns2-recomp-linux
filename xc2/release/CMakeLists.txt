@@ -68,6 +68,17 @@ message(STATUS "nxrt: libvorbis ${NXRT_VORBIS_LIB} (movie audio)")
 
 add_library(xc2_rt SHARED
     "${XC2_ROOT}/xc2/src/xc2_boot.cpp"
+    "${XC2_ROOT}/xc2/src/boot/xc2_shader_prepare.cpp"
+    "${XC2_ROOT}/xc2/src/diag/xc2_probes.cpp"
+    "${XC2_ROOT}/xc2/src/display/xc2_native_res.cpp"
+    "${XC2_ROOT}/xc2/src/env/xc2_world_env_debug.cpp"
+    "${XC2_ROOT}/xc2/src/fps/xc2_frame_rate.cpp"
+    "${XC2_ROOT}/xc2/src/gfx/xc2_manual_exposure.cpp"
+    "${XC2_ROOT}/xc2/src/gfx/xc2_qte_ring.cpp"
+    "${XC2_ROOT}/xc2/src/grass/xc2_seam_grass.cpp"
+    "${XC2_ROOT}/xc2/src/input/xc2_live_input.cpp"
+    "${XC2_ROOT}/xc2/src/pbr/xc2_pbr_lighting.cpp"
+    "${XC2_ROOT}/xc2/src/play/xc2_play_defaults.cpp"
     "${XC2_ROOT}/xc2/src/x2_opus301.cpp"
     "${XC2_ROOT}/xc2/src/x2_audio301.cpp"
     "${XC2_ROOT}/xc2/src/xc2_nav_overlay.cpp"
@@ -87,11 +98,12 @@ add_library(xc2_rt SHARED
     "${XC2_ROOT}/xc2/src/voice/xc2_voice_overlay.cpp"
     src/xc2_rt.def)
 target_include_directories(xc2_rt PRIVATE
+    "${XC2_ROOT}/xc2/src"
     "${NXRT_RECOMP_INCLUDE}"
     "${FEFW}/runtime/include"
     "${FEFW}/runtime/games"
-    # play_types.h (the binding engine's vocabulary) lives beside the play sources, not in include/: xc2_boot.cpp
-    # registers the game's factory bindings, so it needs this one directory.
+    # play_types.h (the binding engine's vocabulary) lives beside the play sources, not in include/:
+    # play/xc2_play_defaults.cpp and input/xc2_live_input.cpp need it for factory bindings and Act slots.
     "${FEFW}/runtime/src/gfx/play"
     "${GFX}/_deps/volk-src"
     "${GFX}/_deps/vulkan_headers-src/include"
