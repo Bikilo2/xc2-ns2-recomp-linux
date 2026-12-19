@@ -29,6 +29,7 @@ public:
 private:
     struct ActiveTrack {
         std::string event_name;
+        uint64_t    game_obj_id = 0;
         uint32_t    category   = 0;
         uint64_t    start_ms   = 0;
         bool        in_combat  = false;
