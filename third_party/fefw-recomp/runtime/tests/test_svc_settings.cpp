@@ -381,7 +381,28 @@ NXTEST(set_unhandled_commands_answer_stub) {
     CHECK_EQ(sy.call(0x7FFF).result, kernel::kStubService);
     CHECK_EQ(sy.call(39).result, kernel::kStubService);   // GetTvSettings: size not verified from two sources
     CHECK_EQ(sy.call(29).result, kernel::kStubService);   // GetNotificationSettings: size not verified
-    CHECK_EQ(sy.call(43).result, kernel::kStubService);   // GetAudioOutputMode: signature not in Switchbrew
+}
+
+// GetAudioOutputMode (cmd 43) answers Stereo (1) by default and 5.1 Surround (2) when [audio] channels = 6.
+NXTEST(set_sys_audio_output_mode) {
+    nxsvc::Env env;
+    nxsvc::Session sy = nxsvc::connect("set:sys");
+    REQUIRE(sy.valid());
+    const char* prev = std::getenv("NXRT_AUDIO_CHANNELS");
+    const std::string saved = prev ? prev : "";
+    _putenv_s("NXRT_AUDIO_CHANNELS", "");
+    for (int32_t target = 0; target <= 2; ++target) {
+        nxsvc::Reply r = sy.call(43, nxsvc::Args().i32(target));
+        CHECK_EQ(r.result, 0u);
+        CHECK_EQ(r.get<int32_t>(0), 1);   // 2ch Stereo
+    }
+    _putenv_s("NXRT_AUDIO_CHANNELS", "6");
+    {
+        nxsvc::Reply r = sy.call(43, nxsvc::Args().i32(0));
+        CHECK_EQ(r.result, 0u);
+        CHECK_EQ(r.get<int32_t>(0), 2);   // 5_1ch Surround
+    }
+    _putenv_s("NXRT_AUDIO_CHANNELS", saved.c_str());
 }
 
 // The state set:sys keeps is process-wide and goes back to its start-up values with reset_all().

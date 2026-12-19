@@ -15,6 +15,7 @@
 #include <system_error>
 #include <vector>
 
+#include "nxrt/config.h"
 #include "nxrt/log.h"
 #include "services_internal.h"
 
@@ -35,6 +36,10 @@ constexpr size_t kFirmwareSize = 0x100;               // nn::settings::system::F
 constexpr size_t kSerialSize = 0x18;                  // nn::settings::factory::SerialNumber (Switchbrew: 0x18-byte string)
 constexpr size_t kSettingsNameSize = 0x48;            // nn::settings::SettingsName and SettingsItemKey
 constexpr int32_t kProductModelNx = 1;                // nn::settings::system::ProductModel: 1 Nx ("HAC", Switch 1)
+// nn::settings::system::AudioOutputMode (Switchbrew Settings_services & libnx set.h/set.c):
+// 0 = 1ch (Mono), 1 = 2ch (Stereo, default), 2 = 5_1ch (5.1 Surround), 3 = 7_1ch.
+constexpr int32_t kAudioOutputMode2ch = 1;
+constexpr int32_t kAudioOutputMode51ch = 2;
 
 // ---- state -----------------------------------------------------------------------------------------------------------------------
 // The state set:sys keeps for the run and that its getters report: the theme (ColorSetId: 0 Basic White, 1 Basic Black, Switchbrew)
@@ -278,6 +283,16 @@ void setup_set_sys(ipc::Service& s) {
             buf_write(out, zero.data(), zero.size());
         }
         rsp.push<uint64_t>(size);
+        return 0;
+    });
+    // GetAudioOutputMode(AudioOutputModeTarget target) -> AudioOutputMode (Switchbrew Settings_services, libnx set.c cmd 43).
+    // Strictly defaults to Stereo (2ch = 1); returns 5_1ch (2) only when [audio] channels = 6 is explicitly configured,
+    // staying consistent with audren IAudioDevice::GetActiveChannelCount (audio.cpp).
+    s.add_cmd(43, "GetAudioOutputMode", [](ipc::Request& req, ipc::Response& rsp) -> uint32_t {
+        const int32_t target = req.arg<int32_t>(0);
+        const int32_t mode = config_get_int("audio", "channels", 2) == 6 ? kAudioOutputMode51ch : kAudioOutputMode2ch;
+        (void)target;
+        rsp.push<int32_t>(mode);
         return 0;
     });
     // GetSerialNumber -> 0x18-byte SerialNumber. A fixed fake (14 characters, zero padded), not a real console's serial.
