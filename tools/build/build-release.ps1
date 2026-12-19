@@ -18,6 +18,7 @@ param(
     [switch]$SkipExe,
     [switch]$SkipHarness,
     [switch]$SkipPython,
+    [switch]$ThinLto,
     [ValidateSet('auto', 'fma', 'compat')][string]$Cpu = 'auto'
 )
 $ErrorActionPreference = 'Stop'
@@ -28,7 +29,7 @@ $rt = Join-Path $repo 'third_party\fefw-recomp'
 if ($env:XC2_ENV) { if (-not (Test-Path $env:XC2_ENV)) { throw "XC2_ENV points at a file that does not exist: $env:XC2_ENV" }; . $env:XC2_ENV | Out-Null }
 if (-not $Jobs -or $Jobs -lt 1) { $Jobs = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors - 1; if ($Jobs -lt 2) { $Jobs = 2 } }
 if (-not $OutDir) { $OutDir = Join-Path $root 'build\release' }
-if (-not $DllBuildDir) { $DllBuildDir = Join-Path $root 'build\release\dll' }
+if (-not $DllBuildDir) { $DllBuildDir = Join-Path $root $(if ($ThinLto) { 'build\release\dll-thinlto' } else { 'build\release\dll' }) }
 if (-not $LiftDir) {
     # The release layout keeps its own lift (build\lift-301). A checkout that only ever ran the development route has
     # build\301\lift instead, which is the same seven modules in the same shape, so the exe step works from either one -
@@ -79,7 +80,8 @@ $dll = Join-Path $DllBuildDir 'xc2_rt.dll'
 if (-not $SkipDll) {
     $t = [Diagnostics.Stopwatch]::StartNew()
     $cfg = @('-S', (Join-Path $root 'release'), '-B', $DllBuildDir, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
-             '-DCMAKE_C_COMPILER=clang-cl', '-DCMAKE_CXX_COMPILER=clang-cl', "-DXC2_BUILD_STAMP=$stamp")
+             '-DCMAKE_C_COMPILER=clang-cl', '-DCMAKE_CXX_COMPILER=clang-cl', "-DXC2_BUILD_STAMP=$stamp",
+             "-DXC2_RUNTIME_THINLTO=$(if ($ThinLto) { 'ON' } else { 'OFF' })")
     # Reuse the runtime's fetched third-party sources instead of downloading them again.
     $deps = Join-Path $rt 'build\runtime-gfx\_deps'
     if (Test-Path $deps) { $cfg += "-DFETCHCONTENT_BASE_DIR=$deps" }

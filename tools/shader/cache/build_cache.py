@@ -123,6 +123,7 @@ def main(argv):
         description="Translate extracted shader blocks and install them. "
                     "With --ard it runs the whole chain: index, extract, translate, install, pack.")
     ap.add_argument("--ard", default="", help="bf2.ard: run the index and extraction stages first")
+    ap.add_argument("--exefs", default="", help="optional ExeFS folder (or main NSO) to also extract static shaders from main .rodata")
     ap.add_argument("--work", default="", help="scratch folder for the chain (default: next to --cache)")
     ap.add_argument("--blocks", default="", help="folder written by extract_embedded.py")
     ap.add_argument("--cache", required=True, help="the spirv cache folder (xc2/build/boot/shader_cache/spirv)")
@@ -162,9 +163,12 @@ def main(argv):
         a.blocks = os.path.join(work, "blocks")
         programs_out = a.programs or os.path.join(os.path.dirname(os.path.abspath(a.cache)), "programs.bin")
         rep.step("extract", ard=a.ard, out=a.blocks, jobs=a.jobs)
-        rc, tail = run_stream([sys.executable, os.path.join(here, "extract_embedded.py"),
-                               "--ard", a.ard, "--tsv", tsv, "--out", a.blocks,
-                               "--programs", programs_out, "--jobs", str(a.jobs)], rep)
+        ext_cmd = [sys.executable, os.path.join(here, "extract_embedded.py"),
+                   "--ard", a.ard, "--tsv", tsv, "--out", a.blocks,
+                   "--programs", programs_out, "--jobs", str(a.jobs)]
+        if a.exefs:
+            ext_cmd.extend(["--exefs", a.exefs])
+        rc, tail = run_stream(ext_cmd, rep)
         if rc != 0:
             rep.say(tail[-600:])
             rep.fail(EXIT_INPUT, "the extraction step failed")

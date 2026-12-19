@@ -118,9 +118,10 @@ $hot = Join-Path $repo 'work\\dlss_hot.txt'
 Set-Content -LiteralPath $hot -Value '' -NoNewline -Encoding ascii
 $env:NXRT_DLSS_HOT_FILE = $hot
 
-# The preload pack is read before the loose .spv files, so a pack older than a replaced shader hides it.
-$pack = Join-Path (Split-Path $cache -Parent) 'spirv.preload.pack'
-if (Test-Path -LiteralPath $pack) { Remove-Item -LiteralPath $pack -Force }
+# Keep spirv.preload.pack and .new across normal runs so the runtime promotes and reads from the sequential pack
+# (shader refresh and patch-shaders.ps1 drop stale packs explicitly). Only clean up an interrupted .tmp write.
+$packTmp = Join-Path (Split-Path $cache -Parent) 'spirv.preload.pack.tmp'
+if (Test-Path -LiteralPath $packTmp) { Remove-Item -LiteralPath $packTmp -Force }
 
 if (-not $Log) {
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'

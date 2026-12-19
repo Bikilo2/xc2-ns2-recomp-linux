@@ -1035,6 +1035,7 @@ const char* deep_pass_kind_label(uint8_t k) {
         case 3: return "FwdBlend";
         case 4: return "FwdOpaque";
         case 5: return "Post/FS";
+        case 6: return "DeferredLight";
         default: return "Other";
     }
 }

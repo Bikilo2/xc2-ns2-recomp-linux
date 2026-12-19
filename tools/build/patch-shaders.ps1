@@ -17,14 +17,22 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 # The patches are derived from the game's own shaders, so they are not distributed with this repository: the
 # folder is yours to create (see docs/BUILD.md 4.4). A missing folder is not an error.
-$src = if ($env:XC2_PATCH_DIR) { $env:XC2_PATCH_DIR } else { Join-Path $root 'xc2\patches' }
+$src = if ($env:XC2_PATCH_DIR) { $env:XC2_PATCH_DIR } else { Join-Path $root 'xc2\game\shader-patch' }
 $cache = Join-Path $root 'xc2\build\boot\shader_cache\spirv'
 $pack = $cache + '.preload.pack'
+$packNew = $pack + '.new'
+if (-not (Test-Path $cache)) { throw "no shader cache: $cache (build first)" }
 if (-not (Test-Path $src)) {
-    Write-Host "no patch folder: $src (patches are derived from the game's shaders and are not distributed; nothing to do)"
+    $spvCount = ([System.IO.Directory]::GetFiles($cache, '*.spv')).Length
+    $resPath = Join-Path $cache 'results.tsv'
+    $resRows = if (Test-Path $resPath) { ([System.IO.File]::ReadAllLines($resPath)).Length - 1 } else { 0 }
+    Write-Host "no patch folder: $src (nothing to patch; cache has $spvCount .spv, $resRows results.tsv rows)"
+    if ($Check -and ($spvCount -lt 12137 -or $resRows -lt 12137)) {
+        Write-Host "  ERROR: shader cache incomplete ($spvCount .spv / $resRows results.tsv rows; expected >= 12137)" -ForegroundColor Red
+        exit 1
+    }
     exit 0
 }
-if (-not (Test-Path $cache)) { throw "no shader cache: $cache (build first)" }
 
 # hash -> uncompressed size of the SPIR-V the pack would hand out (the pack is read before any .spv file).
 function Read-PackSizes([string]$path) {
@@ -56,7 +64,9 @@ function Read-PackSizes([string]$path) {
 }
 
 $packSizes = Read-PackSizes $pack
+$packNewSizes = Read-PackSizes $packNew
 $packNote = if (Test-Path $pack) { "preload.pack: $($packSizes.Count) shaders" } else { "preload.pack: absent (rebuilt from the .spv files at the next start)" }
+if (Test-Path $packNew) { $packNote += "; preload.pack.new: $($packNewSizes.Count) shaders (renamed to preload.pack at next start)" }
 
 $n = 0; $bad = 0; $stale = @()
 foreach ($f in [System.IO.Directory]::GetFiles($src, '*.spv')) {
@@ -69,8 +79,8 @@ foreach ($f in [System.IO.Directory]::GetFiles($src, '*.spv')) {
         $same = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash
     }
     $hash = [System.IO.Path]::GetFileNameWithoutExtension($name)
-    # The pack is read before the loose .spv, so any entry for this hash shadows the patch, whatever its size.
-    $shadow = $packSizes.ContainsKey($hash)
+    # The pack (and any staged .preload.pack.new renamed on next boot) is read before the loose .spv, so any entry shadows the patch.
+    $shadow = $packSizes.ContainsKey($hash) -or $packNewSizes.ContainsKey($hash)
     if ($Check) {
         if ($same -and -not $shadow) { Write-Host ("  ok        " + $name) }
         elseif (-not $same) { Write-Host ("  PATCH     " + $name) -ForegroundColor Yellow; $bad++ }

@@ -2415,6 +2415,9 @@ def step_shaders_package(r, repo, install, py, jobs):
 
         cmd = [str(py), str(tool), "--ard", str(ard), "--cache", str(spirv), "--harness", str(harness),
                "--work", str(install / "build" / "shader-cache"), "--jobs", str(n), "--no-val"]
+        exefs_main = install / "exefs" / "main"
+        if exefs_main.is_file():
+            cmd.extend(["--exefs", str(install / "exefs")])
         if need_refresh:
             cmd.append("--refresh")
         elif repair:
@@ -2444,8 +2447,11 @@ def step_shaders_package(r, repo, install, py, jobs):
         if ext_tool.is_file():
             n = jobs if jobs > 0 else max(2, (os.cpu_count() or 4) - 1)
             r.log("  extracting paired shader programs list for pipeline prewarming...")
-            r.run([str(py), str(ext_tool), "--ard", str(ard), "--tsv", str(tsv),
-                   "--programs", str(programs), "--programs-only", "--jobs", str(n)], cwd=repo)
+            prog_cmd = [str(py), str(ext_tool), "--ard", str(ard), "--tsv", str(tsv),
+                        "--programs", str(programs), "--programs-only", "--jobs", str(n)]
+            if (install / "exefs" / "main").is_file():
+                prog_cmd.extend(["--exefs", str(install / "exefs")])
+            r.run(prog_cmd, cwd=repo)
     cached = shader_file_count(spirv)
     skip_prefill, complete_at = prefill_gate(cached, manifest)
     if skip_prefill:
@@ -2599,7 +2605,7 @@ def prefill_stderr_reason(path):
     return ""
 
 
-COMPLETE_SHADER_CACHE = 12137   # 3.0.1: 12,132 blocks in bf2.ard + the 5 the game builds at run time (AGENTS.md)
+COMPLETE_SHADER_CACHE = 12137   # 3.0.1: 12,132 blocks in bf2.ard + 5 static blocks embedded in exefs/main .rodata
 
 
 def shader_file_count(spirv):

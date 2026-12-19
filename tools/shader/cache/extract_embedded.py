@@ -218,10 +218,141 @@ def write_programs_bin(path, programs):
     os.replace(tmp, path)
 
 
+def lz4_decompress_block(src):
+    """Pure-Python LZ4 raw block decompressor (used for NSO0 .rodata, ~2.2 MB, <60 ms)."""
+    out = bytearray()
+    i, n = 0, len(src)
+    while i < n:
+        tok = src[i]
+        i += 1
+        lit = tok >> 4
+        if lit == 15:
+            while i < n:
+                b = src[i]
+                i += 1
+                lit += b
+                if b != 255:
+                    break
+        out.extend(src[i:i + lit])
+        i += lit
+        if i >= n:
+            break
+        off = src[i] | (src[i + 1] << 8)
+        i += 2
+        mlen = (tok & 0x0f) + 4
+        if (tok & 0x0f) == 15:
+            while i < n:
+                b = src[i]
+                i += 1
+                mlen += b
+                if b != 255:
+                    break
+        start = len(out) - off
+        if mlen <= off:
+            out.extend(out[start:start + mlen])
+        else:
+            for k in range(mlen):
+                out.append(out[start + k])
+    return bytes(out)
+
+
+def unpack_nso_rodata(path):
+    """Return the decompressed .rodata bytes of a Nintendo Switch NSO0 binary (or b'' if not NSO0)."""
+    with open(path, "rb") as f:
+        hdr = f.read(0x100)
+        if len(hdr) < 0x100 or hdr[:4] != b"NSO0":
+            return b""
+        flags = struct.unpack_from("<I", hdr, 0x0c)[0]
+        ro_foff, _ro_moff, ro_unc = struct.unpack_from("<III", hdr, 0x20)
+        ro_comp = struct.unpack_from("<I", hdr, 0x64)[0]
+        if ro_unc == 0:
+            return b""
+        f.seek(ro_foff)
+        if flags & 0x02:
+            ro = lz4_decompress_block(f.read(ro_comp))
+        else:
+            ro = f.read(ro_unc)
+    if len(ro) != ro_unc:
+        raise RuntimeError("NSO .rodata size mismatch in %s: got %d, expected %d" % (path, len(ro), ro_unc))
+    if (flags & 0x10) and hashlib.sha256(ro).digest() != hdr[0xc0:0xe0]:
+        raise RuntimeError("NSO .rodata SHA-256 mismatch in %s" % path)
+    return ro
+
+
+def parse_exefs_nso(exefs_path):
+    """Extract the static NVN2 shader blocks embedded in exefs/main .rodata.
+
+    In XC2 NS2 3.0.1, six NVN2 ShaderControl headers (stride 0xd0, ctrl+0x30 == 0xd0) live contiguously
+    in main .rodata, followed by zero padding and their six contiguous code blocks (aligned to 0x20 at
+    the base, 0x100 stride relative to base). One shares code with bf2.ard; the other five are the
+    exact shaders that previously required a headless runtime prefill to dump.
+    """
+    main_path = os.path.join(exefs_path, "main") if os.path.isdir(exefs_path) else exefs_path
+    if not os.path.isfile(main_path):
+        return [], []
+    ro = unpack_nso_rodata(main_path)
+    if not ro:
+        return [], []
+
+    ctrls = []
+    j = ro.find(CONTROL_MAGIC)
+    while j >= 0:
+        if j + 0xd0 <= len(ro) and struct.unpack_from("<I", ro, j + 4)[0] == CONTROL_ID:
+            clen = struct.unpack_from("<I", ro, j + 0x30)[0]
+            if clen in (0xd0, 0xd8) and j + clen <= len(ro):
+                ctrls.append((j, clen))
+        j = ro.find(CONTROL_MAGIC, j + 4)
+    if not ctrls:
+        return [], []
+
+    runs, cur = [], [ctrls[0]]
+    for off, clen in ctrls[1:]:
+        prev_off, prev_len = cur[-1]
+        if off == prev_off + prev_len:
+            cur.append((off, clen))
+        else:
+            runs.append(cur)
+            cur = [(off, clen)]
+    runs.append(cur)
+
+    entries = []
+    programs = []
+    for run in runs:
+        end = run[-1][0] + run[-1][1]
+        code_base = end
+        while code_base < len(ro) and ro[code_base] == 0:
+            code_base += 1
+        code_base &= ~0x1f
+        if code_base >= len(ro):
+            continue
+        rel = 0
+        run_items = []
+        for cj, clen in run:
+            cs = struct.unpack_from("<I", ro, cj + 0x44)[0]
+            pos = code_base + rel
+            if cs == 0 or pos + cs > len(ro):
+                break
+            code = ro[pos:pos + cs]
+            ctrl = ro[cj:cj + clen].ljust(CONTROL_SIZE, b"\x00")
+            h = hashlib.sha1(code).hexdigest()[:16]
+            st = struct.unpack_from("<H", ctrl, 0x56)[0]
+            prog_end = struct.unpack_from("<I", ctrl, 0x38)[0]
+            const_size = struct.unpack_from("<I", ctrl, 0x3c)[0]
+            const_off = struct.unpack_from("<I", ctrl, 0x40)[0]
+            row = ("run_%s\t%s\t0x0\t0x%x\t0x0\t0xd8\t0x0\t0x%x\t0x%x\t0x%x\t%s\tcode_%s.bin\tctrl_%s.bin\n"
+                   % (h, STAGE.get(st, "unknown"), cs, prog_end, const_off, const_size, h, h, h))
+            entries.append((code, ctrl, h, row))
+            run_items.append((st, int(h, 16)))
+            rel = (rel + cs + 0xff) & ~0xff
+        programs.extend(pair_programs_from_stages(run_items))
+    return entries, programs
+
+
 def main(argv):
     ap = argparse.ArgumentParser(description="Extract the NVN2 shader blocks embedded in bf2.ard.")
     ap.add_argument("--ard", required=True)
     ap.add_argument("--tsv", required=True, help="the record index from ard_index.py")
+    ap.add_argument("--exefs", default="", help="optional ExeFS folder (or main NSO) to also extract static shaders embedded in main .rodata")
     ap.add_argument("--out", default="", help="folder for the code/ctrl pairs and manifest.tsv (required unless --programs-only)")
     ap.add_argument("--programs", default="", help="optional output path for paired MPRPRG01 programs.bin")
     ap.add_argument("--programs-only", action="store_true", help="only write --programs without writing code/ctrl blocks")
@@ -349,6 +480,26 @@ def main(argv):
             except OSError:
                 pass
 
+    if a.exefs:
+        ex_entries, ex_programs = parse_exefs_nso(a.exefs)
+        base_idx = len(recs)
+        for p_idx, prog in enumerate(ex_programs):
+            if prog not in prog_seen:
+                prog_seen.add(prog)
+                prog_list.append(((base_idx, p_idx), prog))
+        for seq, (code, ctrl, h, row) in enumerate(ex_entries):
+            stat["exefs_blocks"] += 1
+            if h in known:
+                stat["known_hit"] += 1
+            if not a.programs_only and h not in seen:
+                seen.add(h)
+                stat["exefs_new"] += 1
+                with open(os.path.join(a.out, "code_%s.bin" % h), "wb") as g:
+                    g.write(code)
+                with open(os.path.join(a.out, "ctrl_%s.bin" % h), "wb") as g:
+                    g.write(ctrl)
+                manifest_rows.append(((base_idx, seq), row))
+
     if not a.programs_only:
         manifest_rows.sort(key=lambda item: item[0])
         with open(os.path.join(a.out, "manifest.tsv"), "w", encoding="utf-8", newline="\n") as man:
@@ -365,6 +516,8 @@ def main(argv):
     print("  blocks  : %d   (inflate failures: %d)" % (stat["blocks"], stat["inflate_fail"]))
     if stat["ndsr_records"]:
         print("  ndsr    : %d record(s), %d program entries" % (stat["ndsr_records"], stat["ndsr_blocks"]))
+    if stat["exefs_blocks"]:
+        print("  exefs   : %d block(s), %d new" % (stat["exefs_blocks"], stat["exefs_new"]))
     if not a.programs_only:
         print("  distinct: %d   -> %s" % (len(seen), a.out))
     if a.programs:

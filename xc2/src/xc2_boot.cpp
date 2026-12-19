@@ -1813,6 +1813,241 @@ static void apply_seam_mpf_grass_distance(uint64_t seam_all) {
     s_any_modified_fast.store(grass_on, std::memory_order_relaxed);
 }
 
+// #184 part 3: Grass instance count uint16_t overflow in DrMdoCtlMpf / DrMdoCtlSeamMpf VB builders.
+// Each grass type entry (64 B) accumulates total_instances into uint16_t at [entry+32], while per-bucket
+// counts live in 32-element uint16_t arrays at [entry+0] (primary) and [entry+16] (secondary). At high
+// grass_distance (>= 2.0x, e.g. Chapter 4 opening flashback at 2.5x), a single grass type can exceed 65535
+// instances: [entry+32] wraps mod 65536, so all 4 builders (806600/8073c0/8080a0/809de0) write the full
+// N*stride bytes via 32-bit bucket sums but advance the shared DrMdo VB cursor [vb+8] by only
+// (N & 0xFFFF)*stride. The next grass type then overwrites live transform matrices -> full-screen vertex
+// stretching. Fix: (1) guard zero-wrap (N % 65536 == 0) in 7fe2a0/7fe620/builders, (2) feed the true 32-bit
+// bucket sum into all 6 VB cursor-advance sites, (3) split merged-path (num_draws==1) >65535 draws across
+// slots [0..k-1] so uint16_t counts[0] never truncates either. Zero behavior change when true_total <= 65535.
+struct GrassBuilderTl {
+    uint64_t entry = 0;
+    uint64_t vb = 0;
+    uint32_t sum_pri = 0;
+    uint32_t sum_sec = 0;
+    uint32_t true_total = 0;
+    uint32_t stride = 0;
+    bool is_mpf_auto = false;
+    bool ran = false;
+};
+static thread_local GrassBuilderTl g_tl_grass_vb{};
+
+static bool grass_sum_entry_counts(uint64_t entry, uint32_t& out_pri, uint32_t& out_sec) {
+    out_pri = 0;
+    out_sec = 0;
+    if (entry < 0x10000ull || !nxrt::mem::is_mapped(entry, 48)) return false;
+    uint64_t pri_ptr = 0, sec_ptr = 0;
+    std::memcpy(&pri_ptr, reinterpret_cast<const void*>(entry + 0ull), 8);
+    std::memcpy(&sec_ptr, reinterpret_cast<const void*>(entry + 16ull), 8);
+    if (pri_ptr < 0x10000ull || sec_ptr < 0x10000ull ||
+        !nxrt::mem::is_mapped(pri_ptr, 64) || !nxrt::mem::is_mapped(sec_ptr, 64)) {
+        return false;
+    }
+    uint16_t pri_b[32], sec_b[32];
+    std::memcpy(pri_b, reinterpret_cast<const void*>(pri_ptr), 64);
+    std::memcpy(sec_b, reinterpret_cast<const void*>(sec_ptr), 64);
+    uint32_t sp = 0, ss = 0;
+    for (int i = 0; i < 32; ++i) {
+        sp += pri_b[i];
+        ss += sec_b[i];
+    }
+    out_pri = sp;
+    out_sec = ss;
+    return true;
+}
+
+static void grass_fix_zero_wrap(uint64_t entry) {
+    if (entry < 0x10000ull || !nxrt::mem::is_mapped(entry, 48)) return;
+    uint16_t cur16 = 0;
+    std::memcpy(&cur16, reinterpret_cast<const void*>(entry + 32ull), 2);
+    if (cur16 != 0u) return;
+    uint32_t sp = 0, ss = 0;
+    if (!grass_sum_entry_counts(entry, sp, ss)) return;
+    const uint32_t total = sp + ss;
+    if (total == 0u) return;
+    const uint16_t sentinel = 0xFFFFu;
+    std::memcpy(reinterpret_cast<void*>(entry + 32ull), &sentinel, 2);
+    static std::atomic<bool> s_logged_zwrap{false};
+    if (!s_logged_zwrap.exchange(true, std::memory_order_relaxed)) {
+        uint16_t type_idx = 0;
+        std::memcpy(&type_idx, reinterpret_cast<const void*>(entry + 36ull), 2);
+        NXLOG_I("xc2-lod", "grass entry+32 uint16 zero-wrap guarded: type=%u true_total=%u (pri=%u sec=%u) (#184)",
+                static_cast<unsigned>(type_idx), total, sp, ss);
+    }
+}
+
+static void grass_builder_enter(::Ctx* c, uint32_t stride, bool is_mpf_auto) {
+    g_tl_grass_vb = {};
+    if (!c) return;
+    const uint64_t entry = c->x[1];
+    const uint64_t vb = is_mpf_auto ? c->x[3] : c->x[2];
+    uint32_t sp = 0, ss = 0;
+    if (!grass_sum_entry_counts(entry, sp, ss)) return;
+    const uint32_t total = sp + ss;
+    if (total > 0u) {
+        uint16_t cur16 = 0;
+        std::memcpy(&cur16, reinterpret_cast<const void*>(entry + 32ull), 2);
+        if (cur16 == 0u) {
+            const uint16_t sentinel = 0xFFFFu;
+            std::memcpy(reinterpret_cast<void*>(entry + 32ull), &sentinel, 2);
+        }
+    }
+    g_tl_grass_vb.entry = entry;
+    g_tl_grass_vb.vb = vb;
+    g_tl_grass_vb.sum_pri = sp;
+    g_tl_grass_vb.sum_sec = ss;
+    g_tl_grass_vb.true_total = total;
+    g_tl_grass_vb.stride = stride;
+    g_tl_grass_vb.is_mpf_auto = is_mpf_auto;
+}
+
+static void grass_patch_cursor_reg(::Ctx* c, int reg_idx, const char* tag) {
+    if (!c) return;
+    g_tl_grass_vb.ran = true;
+    const uint32_t total = g_tl_grass_vb.true_total;
+    if (total <= 0xFFFFu) return;
+    const uint32_t orig_u16 = static_cast<uint32_t>(c->x[reg_idx]);
+    c->x[reg_idx] = static_cast<uint64_t>(total);
+    static std::atomic<uint32_t> s_peak_total{0};
+    uint32_t prev = s_peak_total.load(std::memory_order_relaxed);
+    while (total > prev && !s_peak_total.compare_exchange_weak(prev, total, std::memory_order_relaxed)) {}
+    if (total > prev) {
+        uint16_t type_idx = 0;
+        if (g_tl_grass_vb.entry >= 0x10000ull && nxrt::mem::is_mapped(g_tl_grass_vb.entry + 36ull, 2)) {
+            std::memcpy(&type_idx, reinterpret_cast<const void*>(g_tl_grass_vb.entry + 36ull), 2);
+        }
+        NXLOG_I("xc2-lod", "grass VB uint16 overflow fixed [%s]: type=%u stride=%u true_total=%u (pri=%u sec=%u, wrapped_u16=%u) (#184)",
+                tag, static_cast<unsigned>(type_idx), g_tl_grass_vb.stride, total,
+                g_tl_grass_vb.sum_pri, g_tl_grass_vb.sum_sec, orig_u16);
+    }
+}
+
+static void grass_builder_post() {
+    if (!g_tl_grass_vb.ran) return;
+    const GrassBuilderTl st = g_tl_grass_vb;
+    g_tl_grass_vb.ran = false;
+
+    if (st.vb >= 0x10000ull && nxrt::mem::is_mapped(st.vb, 32)) {
+        uint32_t vb_cap = 0, vb_used = 0;
+        std::memcpy(&vb_cap, reinterpret_cast<const void*>(st.vb + 4ull), 4);
+        std::memcpy(&vb_used, reinterpret_cast<const void*>(st.vb + 8ull), 4);
+        static std::atomic<uint32_t> s_peak_vb_mb{4};
+        const uint32_t used_mb = vb_used >> 20;
+        uint32_t prev_mb = s_peak_vb_mb.load(std::memory_order_relaxed);
+        if (used_mb >= prev_mb + 2u &&
+            s_peak_vb_mb.compare_exchange_strong(prev_mb, used_mb, std::memory_order_relaxed)) {
+            NXLOG_I("xc2-lod", "DrMdo dynamic VB true peak: %u / %u KiB (#184)",
+                    vb_used / 1024u, vb_cap / 1024u);
+        }
+        if (vb_cap > 0u && vb_used > (vb_cap - (vb_cap >> 3))) {
+            static std::atomic<bool> s_warned_cap{false};
+            if (!s_warned_cap.exchange(true, std::memory_order_relaxed)) {
+                NXLOG_W("xc2-lod", "DrMdo dynamic VB nearing capacity: %u / %u KiB (#184)",
+                        vb_used / 1024u, vb_cap / 1024u);
+            }
+        }
+    }
+
+    if (st.true_total <= 0xFFFFu) return;
+    if (st.entry < 0x10000ull || !nxrt::mem::is_mapped(st.entry, 48)) return;
+    uint16_t num_draws = 0;
+    std::memcpy(&num_draws, reinterpret_cast<const void*>(st.entry + 38ull), 2);
+    if (num_draws != 1u) return;
+
+    uint64_t pri_cnt_ptr = 0, pri_off_ptr = 0, sec_cnt_ptr = 0, sec_off_ptr = 0;
+    std::memcpy(&pri_cnt_ptr, reinterpret_cast<const void*>(st.entry + 0ull), 8);
+    std::memcpy(&pri_off_ptr, reinterpret_cast<const void*>(st.entry + 8ull), 8);
+    std::memcpy(&sec_cnt_ptr, reinterpret_cast<const void*>(st.entry + 16ull), 8);
+    std::memcpy(&sec_off_ptr, reinterpret_cast<const void*>(st.entry + 24ull), 8);
+    if (pri_cnt_ptr < 0x10000ull || pri_off_ptr < 0x10000ull ||
+        sec_cnt_ptr < 0x10000ull || sec_off_ptr < 0x10000ull ||
+        !nxrt::mem::is_mapped(pri_cnt_ptr, 64) || !nxrt::mem::is_mapped(pri_off_ptr, 128) ||
+        !nxrt::mem::is_mapped(sec_cnt_ptr, 64) || !nxrt::mem::is_mapped(sec_off_ptr, 128)) {
+        return;
+    }
+    uint16_t raw_pri = 0, raw_sec = 0;
+    uint32_t base_pri_off = 0, base_sec_off = 0;
+    std::memcpy(&raw_pri, reinterpret_cast<const void*>(pri_cnt_ptr), 2);
+    std::memcpy(&raw_sec, reinterpret_cast<const void*>(sec_cnt_ptr), 2);
+    std::memcpy(&base_pri_off, reinterpret_cast<const void*>(pri_off_ptr), 4);
+    std::memcpy(&base_sec_off, reinterpret_cast<const void*>(sec_off_ptr), 4);
+
+    uint32_t final_pri = st.sum_pri;
+    uint32_t final_sec = st.sum_sec;
+    if (st.is_mpf_auto && st.stride > 0u) {
+        const uint32_t end_off = base_pri_off + st.true_total * st.stride;
+        if (end_off >= base_sec_off) {
+            const uint32_t cand_sec = (end_off - base_sec_off) / st.stride;
+            final_sec = ((cand_sec & 0xFFFFu) == raw_sec) ? cand_sec : raw_sec;
+        } else {
+            final_sec = raw_sec;
+        }
+        const uint32_t max_pri = (st.true_total >= final_sec) ? (st.true_total - final_sec) : st.true_total;
+        const uint32_t hi = max_pri & ~0xFFFFu;
+        uint32_t cand_pri = hi | raw_pri;
+        if (cand_pri > max_pri && hi >= 0x10000u) cand_pri -= 0x10000u;
+        final_pri = cand_pri;
+    }
+
+    if (final_pri <= 65535u && final_sec <= 65535u) return;
+
+    const uint32_t kp = final_pri ? ((final_pri + 65534u) / 65535u) : 0u;
+    const uint32_t ks = final_sec ? ((final_sec + 65534u) / 65535u) : 0u;
+    const uint32_t k = (std::min)(32u, (std::max)(1u, (std::max)(kp, ks)));
+    uint32_t rem_p = final_pri, off_p = base_pri_off;
+    uint32_t rem_s = final_sec, off_s = base_sec_off;
+    for (uint32_t i = 0; i < k; ++i) {
+        const uint16_t cp = static_cast<uint16_t>((std::min)(rem_p, 65535u));
+        const uint16_t cs = static_cast<uint16_t>((std::min)(rem_s, 65535u));
+        std::memcpy(reinterpret_cast<void*>(pri_cnt_ptr + i * 2ull), &cp, 2);
+        std::memcpy(reinterpret_cast<void*>(pri_off_ptr + i * 4ull), &off_p, 4);
+        std::memcpy(reinterpret_cast<void*>(sec_cnt_ptr + i * 2ull), &cs, 2);
+        std::memcpy(reinterpret_cast<void*>(sec_off_ptr + i * 4ull), &off_s, 4);
+        off_p += static_cast<uint32_t>(cp) * st.stride;
+        off_s += static_cast<uint32_t>(cs) * st.stride;
+        rem_p -= cp;
+        rem_s -= cs;
+    }
+    const uint16_t k16 = static_cast<uint16_t>(k);
+    std::memcpy(reinterpret_cast<void*>(st.entry + 38ull), &k16, 2);
+
+    uint32_t hdr_off = 0;
+    uint16_t hdr_size = 0, hdr_stride = 0;
+    std::memcpy(&hdr_off, reinterpret_cast<const void*>(st.entry + 40ull), 4);
+    std::memcpy(&hdr_size, reinterpret_cast<const void*>(st.entry + 44ull), 2);
+    std::memcpy(&hdr_stride, reinterpret_cast<const void*>(st.entry + 46ull), 2);
+    if (hdr_size > 0u && hdr_stride > 0u && hdr_stride <= 32u &&
+        st.vb >= 0x10000ull && nxrt::mem::is_mapped(st.vb, 32)) {
+        uint32_t frame_off = 0;
+        uint64_t cpu_base = 0;
+        std::memcpy(&frame_off, reinterpret_cast<const void*>(st.vb + 16ull), 4);
+        std::memcpy(&cpu_base, reinterpret_cast<const void*>(st.vb + 24ull), 8);
+        const uint64_t hdr_base = cpu_base + static_cast<uint64_t>(frame_off) + static_cast<uint64_t>(hdr_off);
+        if (cpu_base >= 0x10000ull && nxrt::mem::is_mapped(hdr_base, hdr_size)) {
+            uint8_t h0[32];
+            std::memcpy(h0, reinterpret_cast<const void*>(hdr_base), hdr_stride);
+            for (uint32_t i = 1; i < k; ++i) {
+                const uint32_t dst_off = i * hdr_stride;
+                if (dst_off + hdr_stride <= hdr_size) {
+                    std::memcpy(reinterpret_cast<void*>(hdr_base + dst_off), h0, hdr_stride);
+                }
+            }
+        }
+    }
+
+    static std::atomic<bool> s_logged_split{false};
+    if (!s_logged_split.exchange(true, std::memory_order_relaxed)) {
+        uint16_t type_idx = 0;
+        std::memcpy(&type_idx, reinterpret_cast<const void*>(st.entry + 36ull), 2);
+        NXLOG_I("xc2-lod", "grass merged draw split: type=%u pri=%u sec=%u -> %u draws (hdr=%u/%u) (#184)",
+                static_cast<unsigned>(type_idx), final_pri, final_sec, k,
+                static_cast<unsigned>(hdr_size), static_cast<unsigned>(hdr_stride));
+    }
+}
+
 static void wrap_teardown_821b40(::Ctx* c) {
     if (grass_any_enabled()) {
         g_mpf_check_calls_last.store(g_mpf_check_calls_this_frame.exchange(0, std::memory_order_relaxed),
@@ -2085,6 +2320,112 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
     if (g_orig_821b40) {
         NXLOG_I("xc2-lod", "hooked DrMdoCtlSeamAll::update (0x821b40) + seam streaming (0x82a928/0x892790) + gated 48MB grass pool/2MB vis_list (0x832528/0x832578) + sub-tile pool/box (0x892408/0x89263c/0x893d1c/0x893f10) + pos-cache evict (0x7fedc0) + multi-ring inner (0x8029f8/0x802aa4/0x803014) + ScnObjMap foliage fade (0x82e6fc) + blade radius (0x801e18) + vanilla grass color blend");
     }
+
+    // #184: DrMdo dynamic per-frame GPU staging buffer (f_7100873130, called once at renderer init
+    // 0x71007d2a88 with x2=0x200 slots, x3=0x80000 (512 KiB/frame -> 1 MiB double-buffered), x4=0x200).
+    // f_71008732a0 allocates from this ring buffer without bounds checks, so high grass_distance (>= 1.7x)
+    // overflows the 512 KiB half-buffer into frame 1 (vertex corruption) and then into the adjacent GPU
+    // dlmalloc chunk header (0xC0000005 crash in f_7100bd62c0). Expand unconditionally to 12x (6 MiB/frame,
+    // 12 MiB double-buffered, 6144 slots) so live LOD toggling at runtime is also safe with zero stock overhead.
+    nxrt::hook_add_entry(main_base + 0x873130ull, [](::Ctx* c, uint64_t, void*) -> int {
+        if (!c) return 0;
+        if (static_cast<uint32_t>(c->x[2]) == 0x200u &&
+            static_cast<uint32_t>(c->x[3]) == 0x80000u &&
+            static_cast<uint32_t>(c->x[4]) == 0x200u) {
+            c->x[2] = 0x1800ull;   // 6144 entries (was 512; fits int16_t handle)
+            c->x[3] = 0x600000ull; // 6 MiB/frame -> 12 MiB double-buffered (was 512 KiB -> 1 MiB)
+            c->x[4] = 0x1800ull;   // 6144 entries (was 512)
+            NXLOG_I("xc2-lod", "DrMdo dynamic GPU staging buffer expanded: 512 KiB/512 slots -> 6144 KiB/6144 slots (12 MiB double-buffered) (#184)");
+        }
+        return 0;
+    });
+
+    // #184 part 2: DrMdo dynamic per-frame GPU vertex buffer (f_7100836440 -> f_71008ef840, sibling right
+    // before f_7100873130 in GPU pool 0x308BC81000). Stock size is 0x600000 (6 MiB total = 3 MiB/frame).
+    // Used by grass/foliage vertex builders (0x806674..0x817998); at high grass_distance (>= 1.7x), exceeding
+    // 3 MiB/frame overwrites the opposite frame's vertex buffer causing severe vertex explosion. Expand 6 MiB
+    // -> 32 MiB (16 MiB/frame, 5.3x stock) unconditionally.
+    nxrt::hook_add_entry(main_base + 0x8ef840ull, [](::Ctx* c, uint64_t, void*) -> int {
+        if (!c) return 0;
+        if (static_cast<uint32_t>(c->x[1]) == 0x600000u) {
+            c->x[1] = 0x2000000ull; // 32 MiB total (16 MiB/frame)
+            NXLOG_I("xc2-lod", "DrMdo dynamic GPU vertex buffer expanded: 6 MiB (3 MiB/frame) -> 32 MiB (16 MiB/frame) (#184)");
+        }
+        return 0;
+    });
+
+    // #184 part 3: Grass VB uint16_t total_instances overflow guard (helpers defined above wrap_teardown_821b40).
+    nxrt::hook_add_entry(main_base + 0x7fe2a0ull, [](::Ctx* c, uint64_t, void*) -> int {
+        if (!c || c->x[0] < 0x10000ull || !nxrt::mem::is_mapped(c->x[0] + 1460ull, 44)) return 0;
+        int32_t n_types = 0;
+        uint64_t grass_mgr = 0;
+        std::memcpy(&n_types, reinterpret_cast<const void*>(c->x[0] + 1460ull), 4);
+        std::memcpy(&grass_mgr, reinterpret_cast<const void*>(c->x[0] + 1496ull), 8);
+        if (n_types <= 0 || n_types > 2048 || grass_mgr < 0x10000ull || !nxrt::mem::is_mapped(grass_mgr + 32ull, 8)) return 0;
+        uint64_t entries = 0;
+        std::memcpy(&entries, reinterpret_cast<const void*>(grass_mgr + 32ull), 8);
+        if (entries < 0x10000ull) return 0;
+        for (int32_t i = 0; i < n_types; ++i) {
+            grass_fix_zero_wrap(entries + (static_cast<uint64_t>(i) << 6));
+        }
+        return 0;
+    });
+
+    nxrt::hook_add_entry(main_base + 0x7fe620ull, [](::Ctx* c, uint64_t, void*) -> int {
+        if (!c || c->x[0] < 0x10000ull || !nxrt::mem::is_mapped(c->x[0] + 32ull, 8)) return 0;
+        const int32_t idx = static_cast<int32_t>(static_cast<uint32_t>(c->x[1]));
+        if (idx < 0 || idx > 2048) return 0;
+        uint64_t entries = 0;
+        std::memcpy(&entries, reinterpret_cast<const void*>(c->x[0] + 32ull), 8);
+        if (entries >= 0x10000ull) {
+            grass_fix_zero_wrap(entries + (static_cast<uint64_t>(idx) << 6));
+        }
+        return 0;
+    });
+
+    nxrt::hook_add_entry(main_base + 0x806600ull, [](::Ctx* c, uint64_t, void*) -> int {
+        grass_builder_enter(c, 56u, false);
+        return 0;
+    });
+    nxrt::hook_add_entry(main_base + 0x8073c0ull, [](::Ctx* c, uint64_t, void*) -> int {
+        grass_builder_enter(c, 24u, false);
+        return 0;
+    });
+    nxrt::hook_add_entry(main_base + 0x8080a0ull, [](::Ctx* c, uint64_t, void*) -> int {
+        grass_builder_enter(c, 56u, true);
+        return 0;
+    });
+    nxrt::hook_add_entry(main_base + 0x809de0ull, [](::Ctx* c, uint64_t, void*) -> int {
+        grass_builder_enter(c, 24u, true);
+        return 0;
+    });
+
+    nxrt::hook_add_inline(main_base + 0x8068d8ull, [](::Ctx* c, uint64_t, void*) {
+        grass_patch_cursor_reg(c, 9, "806600-merged");
+    });
+    nxrt::hook_add_inline(main_base + 0x806ce4ull, [](::Ctx* c, uint64_t, void*) {
+        grass_patch_cursor_reg(c, 8, "806600-bucket");
+    });
+    nxrt::hook_add_inline(main_base + 0x8078b4ull, [](::Ctx* c, uint64_t, void*) {
+        grass_patch_cursor_reg(c, 8, "8073c0-bucket");
+    });
+    nxrt::hook_add_inline(main_base + 0x807abcull, [](::Ctx* c, uint64_t, void*) {
+        grass_patch_cursor_reg(c, 10, "8073c0-merged");
+    });
+    nxrt::hook_add_inline(main_base + 0x8084a0ull, [](::Ctx* c, uint64_t, void*) {
+        grass_patch_cursor_reg(c, 9, "8080a0");
+    });
+    nxrt::hook_add_inline(main_base + 0x80a0e8ull, [](::Ctx* c, uint64_t, void*) {
+        grass_patch_cursor_reg(c, 9, "809de0");
+    });
+
+    nxrt::hook_add_inline(main_base + 0x7fe354ull, [](::Ctx*, uint64_t, void*) {
+        grass_builder_post();
+    });
+    nxrt::hook_add_inline(main_base + 0x892af0ull, [](::Ctx*, uint64_t, void*) {
+        grass_builder_post();
+    });
+    NXLOG_I("xc2-lod", "installed grass VB uint16 overflow guard (7fe2a0/7fe620 + 806600/8073c0/8080a0/809de0) (#184)");
 }
 
 static void csm_scale_res(::Ctx* c, int cascade_idx) {
