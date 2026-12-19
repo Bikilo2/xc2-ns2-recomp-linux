@@ -294,6 +294,14 @@ struct CompUbo {
 };
 static_assert(sizeof(CompUbo) == 1600);
 
+struct DeferredUbo {
+    float c3[29 * 4];
+    float dims[4];
+    float params[4];
+    uint32_t flags[4];
+};
+static_assert(sizeof(DeferredUbo) == 512);
+
 // ---- Vulkan resource management ----------------------------------------------------------------------------------------------------
 struct TrackedTex {
     gfx::Image img;
@@ -405,7 +413,10 @@ struct TargetEntry {
 struct OutEntry {
     uint32_t w = 0, h = 0;
     TrackedTex out_color;
-    TrackedTex orig_hdr;   // Pre-translucency native HDR RT0 snapshot captured at #2409 before Stage 1 writeback
+    TrackedTex orig_hdr;       // Pre-translucency native HDR RT0 snapshot captured at #2409 before Stage 1 writeback
+    TrackedTex takeover_hdr;   // Stage 2B Phase B3: 1:1 DrShdLgtClustered compute takeover HDR output (RT0 source)
+    TrackedTex out_emissive;   // Stage 2B Phase B3: 1:1 dedicated emissive output (blitted back to native RT1 t423)
+    bool emissive_written = false;
     // Lazily allocated 7-mip energy-conserving Soft Bloom chain (zero VRAM when soft bloom is off)
     static constexpr uint32_t kBloomMips = 7;
     TrackedTex bloom_down[kBloomMips];
@@ -419,6 +430,9 @@ struct OutEntry {
     void destroy(gfx::Device& dev) {
         out_color.destroy(dev);
         orig_hdr.destroy(dev);
+        takeover_hdr.destroy(dev);
+        out_emissive.destroy(dev);
+        emissive_written = false;
         for (auto& t : bloom_down) t.destroy(dev);
         for (auto& t : bloom_up) t.destroy(dev);
         bloom_out.destroy(dev);
@@ -466,13 +480,17 @@ struct State {
     TrackedTex cloud_vol_3d;
     gfx::Buffer cloud_vol_3d_staging;
     bool cloud_vol_3d_uploaded = false;
+    TrackedTex dummy_white_2d;
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    PipeObj p_lin, p_prep, p_sky, p_ssgi, p_cs, p_ssr, p_temp, p_shadow_filter, p_csm_copy, p_froxel_inject, p_froxel_integrate, p_comp, p_probe;
+    PipeObj p_lin, p_prep, p_sky, p_ssgi, p_cs, p_ssr, p_temp, p_shadow_filter, p_csm_copy, p_froxel_inject, p_froxel_integrate, p_comp, p_deferred, p_probe;
     PipeObj p_bloom_down[OutEntry::kBloomMips];
     PipeObj p_bloom_up[OutEntry::kBloomMips - 1];
     PipeObj p_bloom_apply;
     gfx::Buffer comp_ubos[PipeObj::kRing] = {};
     gfx::Buffer shadow_ubos[PipeObj::kRing] = {};
+    gfx::Buffer deferred_ubos[PipeObj::kRing] = {};
+    gfx::Buffer cluster_ssbos[PipeObj::kRing] = {};
+    gfx::Buffer sub_cluster_ssbos[PipeObj::kRing] = {};
 
     // Render-thread frame-exact CSM 0..2 matrices & shadow tone read directly from SunShadowMask draw UBO3 (fp_c3).
     struct RtCsmFrame {
@@ -925,6 +943,7 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 5, 1, 1, sizeof(FroxelPush), kPbrFroxelInjectCs, sizeof(kPbrFroxelInjectCs), s.p_froxel_inject) ||
         !make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(FroxelIntPush), kPbrFroxelIntegrateCs, sizeof(kPbrFroxelIntegrateCs), s.p_froxel_integrate) ||
         !make_pipe_obj(*dev, s.pool, 16, 1, 1, 0, kPbrCompositeCs, sizeof(kPbrCompositeCs), s.p_comp, 2) ||
+        !make_pipe_obj(*dev, s.pool, 15, 2, 1, 0, kPbrDeferredTakeoverCs, sizeof(kPbrDeferredTakeoverCs), s.p_deferred, 2) ||
         !make_pipe_obj(*dev, s.pool, 10, 0, 1, sizeof(ProbePush), kPbrProbeCs, sizeof(kPbrProbeCs), s.p_probe, 1) ||
         !make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(BloomPush), kPbrBloomApplyCs, sizeof(kPbrBloomApplyCs), s.p_bloom_apply)) {
         NXLOG_E(kTag, "pipeline creation failed");
@@ -948,8 +967,28 @@ bool ensure_init(gfx::Device* dev) {
 
     for (uint32_t i = 0; i < PipeObj::kRing; ++i) {
         if (dev->create_buffer(sizeof(CompUbo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, gfx::MemoryUse::Upload, &s.comp_ubos[i], "pbr_comp_ubo") != VK_SUCCESS ||
-            dev->create_buffer(sizeof(ShadowFilterUbo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, gfx::MemoryUse::Upload, &s.shadow_ubos[i], "pbr_shadow_ubo") != VK_SUCCESS) {
-            NXLOG_E(kTag, "failed to create PBR UBO");
+            dev->create_buffer(sizeof(ShadowFilterUbo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, gfx::MemoryUse::Upload, &s.shadow_ubos[i], "pbr_shadow_ubo") != VK_SUCCESS ||
+            dev->create_buffer(sizeof(DeferredUbo), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, gfx::MemoryUse::Upload, &s.deferred_ubos[i], "pbr_deferred_ubo") != VK_SUCCESS ||
+            dev->create_buffer(sizeof(PbrClusterLightsBlob), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, gfx::MemoryUse::Upload, &s.cluster_ssbos[i], "pbr_cluster_ssbo") != VK_SUCCESS ||
+            dev->create_buffer(sizeof(PbrClusterLightsBlob), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, gfx::MemoryUse::Upload, &s.sub_cluster_ssbos[i], "pbr_sub_cluster_ssbo") != VK_SUCCESS) {
+            NXLOG_E(kTag, "failed to create PBR UBO/SSBO");
+            pbr_shutdown();
+            return false;
+        }
+        if (s.cluster_ssbos[i].mapped) std::memset(s.cluster_ssbos[i].mapped, 0, sizeof(PbrClusterLightsBlob));
+        if (s.sub_cluster_ssbos[i].mapped) std::memset(s.sub_cluster_ssbos[i].mapped, 0, sizeof(PbrClusterLightsBlob));
+        dev->flush_buffer(s.cluster_ssbos[i]);
+        dev->flush_buffer(s.sub_cluster_ssbos[i]);
+    }
+    {
+        gfx::ImageDesc dd;
+        dd.format = VK_FORMAT_R8G8B8A8_UNORM;
+        dd.width = 1;
+        dd.height = 1;
+        dd.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        dd.name = "pbr_dummy_white_2d";
+        if (dev->create_image(dd, &s.dummy_white_2d.img) != VK_SUCCESS) {
+            NXLOG_E(kTag, "failed to create PBR dummy 2D image");
             pbr_shutdown();
             return false;
         }
@@ -2957,7 +2996,10 @@ void dispatch_screen_space_passes(gfx::Device& dev, VkCommandBuffer cb, State& s
 bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
                           VkImage src_hdr_image, VkFormat /*src_hdr_format*/,
                           VkExtent2D scene_extent, uint32_t frame_index,
-                          uint64_t serial, uint64_t completed) {
+                          uint64_t serial, uint64_t completed,
+                          const PbrDeferredCapture* deferred_cap,
+                          bool* out_takeover_active) {
+    if (out_takeover_active) *out_takeover_active = false;
     auto* dev = static_cast<gfx::Device*>(gfx_device);
     State& s = st();
     TargetEntry* e = s.last_captured;
@@ -2976,6 +3018,7 @@ bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
 
     OutEntry* oe = get_or_create_out_entry(*dev, scene_extent.width, scene_extent.height);
     if (!oe) return false;
+    oe->emissive_written = false;
 
     if (!oe->orig_hdr.img) {
         gfx::ImageDesc od;
@@ -3073,6 +3116,118 @@ bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
         clear_tex_ro(cb, e->shadow_mask, 1.0f, 1.0f, 1.0f, 1.0f);
     }
 
+    // Stage 2B Phase B3: 1:1 DrShdLgtClustered compute takeover (zero async skew; dual RT0+RT1 writeback + live A/B toggle).
+    TrackedTex* surface_src = &oe->orig_hdr;
+    const bool want_takeover = light_live.deferred_takeover &&
+                               deferred_cap && deferred_cap->valid && deferred_cap->main_cluster != nullptr;
+    if (want_takeover) {
+        if (!oe->takeover_hdr.img) {
+            gfx::ImageDesc td;
+            td.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            td.width = scene_extent.width;
+            td.height = scene_extent.height;
+            td.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            td.name = "pbr_takeover_hdr";
+            if (dev->create_image(td, &oe->takeover_hdr.img) != VK_SUCCESS) {
+                oe->takeover_hdr.destroy(*dev);
+            }
+        }
+        if (!oe->out_emissive.img) {
+            gfx::ImageDesc ed;
+            ed.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            ed.width = scene_extent.width;
+            ed.height = scene_extent.height;
+            ed.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            ed.name = "pbr_out_emissive";
+            if (dev->create_image(ed, &oe->out_emissive.img) != VK_SUCCESS) {
+                oe->out_emissive.destroy(*dev);
+            }
+        }
+        if (oe->takeover_hdr.img && oe->out_emissive.img) {
+            if (s.dummy_white_2d.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                clear_tex_ro(cb, s.dummy_white_2d, 1.0f, 1.0f, 1.0f, 1.0f);
+            }
+            const uint32_t dslot = s.p_deferred.next;
+            s.p_deferred.next = (dslot + 1u) % PipeObj::kRing;
+
+            DeferredUbo dubo = {};
+            std::memcpy(dubo.c3, deferred_cap->c3, sizeof dubo.c3);
+            dubo.dims[0] = static_cast<float>(scene_extent.width);
+            dubo.dims[1] = static_cast<float>(scene_extent.height);
+            dubo.dims[2] = 1.0f / static_cast<float>(scene_extent.width);
+            dubo.dims[3] = 1.0f / static_cast<float>(scene_extent.height);
+            dubo.params[0] = dbg.split_x;
+            dubo.params[1] = (cfg.gtao_enable && cfg.gtao_strength > 0.001f)
+                ? std::clamp(1.0f - cfg.gtao_strength, 0.0f, 1.0f)
+                : 1.0f;
+            dubo.flags[0] = deferred_cap->class_flags;
+            dubo.flags[1] = deferred_cap->tex_mask;
+            dubo.flags[2] = (deferred_cap->has_sub && deferred_cap->sub_cluster) ? 1u : 0u;
+            dubo.flags[3] = 0u;
+
+            if (s.deferred_ubos[dslot].mapped) {
+                std::memcpy(s.deferred_ubos[dslot].mapped, &dubo, sizeof dubo);
+                dev->flush_buffer(s.deferred_ubos[dslot]);
+            }
+            if (s.cluster_ssbos[dslot].mapped) {
+                std::memcpy(s.cluster_ssbos[dslot].mapped, deferred_cap->main_cluster, sizeof(PbrClusterLightsBlob));
+                dev->flush_buffer(s.cluster_ssbos[dslot]);
+            }
+            if (dubo.flags[2] != 0u && s.sub_cluster_ssbos[dslot].mapped) {
+                std::memcpy(s.sub_cluster_ssbos[dslot].mapped, deferred_cap->sub_cluster, sizeof(PbrClusterLightsBlob));
+                dev->flush_buffer(s.sub_cluster_ssbos[dslot]);
+            }
+
+            transition_tex(cb, oe->takeover_hdr, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            transition_tex(cb, oe->out_emissive, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+            auto def_tex = [&](PbrDeferredCapture::TexSlot slot) -> std::pair<VkImageView, VkImageLayout> {
+                if ((deferred_cap->tex_mask & (1u << slot)) && deferred_cap->tex_view[slot] != VK_NULL_HANDLE) {
+                    return {deferred_cap->tex_view[slot], deferred_cap->tex_layout[slot]};
+                }
+                return {s.dummy_white_2d.img.view, s.dummy_white_2d.layout};
+            };
+
+            VkDescriptorSet dset = s.p_deferred.sets[dslot];
+            write_desc_compute(dev->device(), dset, {
+                {s.nearest, {oe->orig_hdr.img.view, oe->orig_hdr.layout}},
+                {s.nearest, {e->gbuf_col.img.view, e->gbuf_col.layout}},
+                {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
+                {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
+                {s.nearest, def_tex(PbrDeferredCapture::kDep)},
+                {s.nearest, def_tex(PbrDeferredCapture::kSpecCol)},
+                {s.nearest, def_tex(PbrDeferredCapture::kHalfDepth)},
+                {s.linear,  def_tex(PbrDeferredCapture::kTssao)},
+                {s.linear,  def_tex(PbrDeferredCapture::kDiffGibl)},
+                {s.linear,  def_tex(PbrDeferredCapture::kSpecGibl)},
+                {s.linear,  def_tex(PbrDeferredCapture::kBrdfLut)},
+                {s.linear,  def_tex(PbrDeferredCapture::kShadowMask)},
+                {s.linear,  def_tex(PbrDeferredCapture::kToonDark)},
+                {s.linear,  def_tex(PbrDeferredCapture::kToonBright)},
+                {s.linear,  def_tex(PbrDeferredCapture::kToonClamp)},
+            }, {oe->takeover_hdr.img.view, oe->out_emissive.img.view},
+               s.deferred_ubos[dslot].buffer, sizeof dubo,
+               s.cluster_ssbos[dslot].buffer, sizeof(PbrClusterLightsBlob),
+               s.sub_cluster_ssbos[dslot].buffer, sizeof(PbrClusterLightsBlob));
+
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_deferred.pipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_deferred.pl, 0, 1, &dset, 0, nullptr);
+            vkCmdDispatch(cb, (scene_extent.width + 7) / 8, (scene_extent.height + 7) / 8, 1);
+
+            transition_tex(cb, oe->takeover_hdr, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+            surface_src = &oe->takeover_hdr;
+            oe->emissive_written = true;
+            if (out_takeover_active) *out_takeover_active = true;
+        }
+    }
+
     TrackedTex& cs_dst = cfg.contact_shadows_full_res ? e->shadow_raw_full : e->shadow_raw;
     transition_tex(cb, oe->out_color, VK_IMAGE_LAYOUT_GENERAL,
                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
@@ -3080,7 +3235,7 @@ bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
 
     VkDescriptorSet cset = s.p_comp.sets[cslot];
     write_desc_compute(dev->device(), cset, {
-        {s.nearest, {oe->orig_hdr.img.view, oe->orig_hdr.layout}},
+        {s.nearest, {surface_src->img.view, surface_src->layout}},
         {s.nearest, {e->gbuf_col.img.view, e->gbuf_col.layout}},
         {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
         {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
@@ -3108,7 +3263,8 @@ bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
 
 void pbr_copy_surface_back(void* gfx_device, VkCommandBuffer cb,
                            VkImage dst_hdr_image, VkFormat /*dst_hdr_format*/,
-                           VkExtent2D scene_extent) {
+                           VkExtent2D scene_extent,
+                           VkImage dst_emissive_image, VkFormat /*dst_emissive_format*/) {
     auto* dev = static_cast<gfx::Device*>(gfx_device);
     State& s = st();
     if (!ensure_init(dev) || !cb || !dst_hdr_image || scene_extent.width < 16 || scene_extent.height < 16) return;
@@ -3127,6 +3283,15 @@ void pbr_copy_surface_back(void* gfx_device, VkCommandBuffer cb,
     vkCmdBlitImage(cb, oe->out_color.img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    dst_hdr_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    1, &blit, VK_FILTER_NEAREST);
+
+    if (oe->emissive_written && oe->out_emissive.img && dst_emissive_image != VK_NULL_HANDLE) {
+        transition_tex(cb, oe->out_emissive, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        vkCmdBlitImage(cb, oe->out_emissive.img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       dst_emissive_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       1, &blit, VK_FILTER_NEAREST);
+    }
 }
 
 void pbr_note_out_layout(VkImage image, VkImageLayout layout) {
@@ -3623,6 +3788,7 @@ void pbr_shutdown() {
     destroy_pipe_obj(d, s.p_froxel_inject);
     destroy_pipe_obj(d, s.p_froxel_integrate);
     destroy_pipe_obj(d, s.p_comp);
+    destroy_pipe_obj(d, s.p_deferred);
     destroy_pipe_obj(d, s.p_probe);
     for (auto& p : s.p_bloom_down) destroy_pipe_obj(d, p);
     for (auto& p : s.p_bloom_up) destroy_pipe_obj(d, p);
@@ -3633,6 +3799,16 @@ void pbr_shutdown() {
     for (auto& b : s.shadow_ubos) {
         if (b) { s.dev->destroy_buffer(b); b = gfx::Buffer{}; }
     }
+    for (auto& b : s.deferred_ubos) {
+        if (b) { s.dev->destroy_buffer(b); b = gfx::Buffer{}; }
+    }
+    for (auto& b : s.cluster_ssbos) {
+        if (b) { s.dev->destroy_buffer(b); b = gfx::Buffer{}; }
+    }
+    for (auto& b : s.sub_cluster_ssbos) {
+        if (b) { s.dev->destroy_buffer(b); b = gfx::Buffer{}; }
+    }
+    s.dummy_white_2d.destroy(*s.dev);
     if (s.probe_buf) {
         s.dev->destroy_buffer(s.probe_buf);
         s.probe_buf = gfx::Buffer{};

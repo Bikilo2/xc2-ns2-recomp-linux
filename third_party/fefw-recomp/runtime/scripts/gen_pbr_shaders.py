@@ -61,6 +61,7 @@ SHADERS = [
     ("kPbrFroxelInjectCs", "pbr_froxel_inject.comp"),
     ("kPbrFroxelIntegrateCs", "pbr_froxel_integrate.comp"),
     ("kPbrCompositeCs", "pbr_composite.comp"),
+    ("kPbrDeferredTakeoverCs", "pbr_deferred_takeover.comp"),
     ("kPbrProbeCs", "pbr_probe.comp"),
     ("kPbrBloomDownCs", "pbr_bloom_down.comp"),
     ("kPbrBloomUpCs", "pbr_bloom_up.comp"),

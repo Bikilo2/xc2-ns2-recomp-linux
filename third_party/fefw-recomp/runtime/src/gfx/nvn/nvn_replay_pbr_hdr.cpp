@@ -47,6 +47,19 @@ int g_pbr_late_depth_mode = 0;               // 0=none, 1=generic depth-writing 
 bool g_pbr_deferred_seen = false;            // native DrShdLgtClustered pass_kind=6 draws observed this frame
 uint32_t g_pbr_deferred_draws = 0;
 bool g_pbr_surface_done = false;             // Stage 1 (#2409 post-deferred) surface PBR already ran this frame
+// Phase B3: render-thread zero-skew native DrShdLgtClustered capture (cleared each frame & on shutdown).
+struct DeferredTexCap {
+    Ref<Texture> tex;
+    ViewRequest req;
+};
+uint32_t g_pbr_def_class_flags = 0;
+bool g_pbr_def_c3_valid = false;
+bool g_pbr_def_cluster_valid = false;
+bool g_pbr_def_sub_valid = false;
+float g_pbr_def_c3[29 * 4] = {};
+extras::PbrClusterLightsBlob g_pbr_def_cluster_main;
+extras::PbrClusterLightsBlob g_pbr_def_cluster_sub;
+DeferredTexCap g_pbr_def_tex[extras::PbrDeferredCapture::kTexCount];
 extras::CaptureStatus g_pbr_capture;
 bool g_pbr_shadow_mask_seen = false;
 // Source-level vanilla Bloom scaling (zero shader patches; preserves temporal extract history & sun god-rays):
@@ -95,6 +108,14 @@ void reset_pbr_per_frame_state(bool clear_gbuf_refs) {
     g_pbr_deferred_seen = false;
     g_pbr_deferred_draws = 0;
     g_pbr_surface_done = false;
+    g_pbr_def_class_flags = 0;
+    g_pbr_def_c3_valid = false;
+    g_pbr_def_cluster_valid = false;
+    g_pbr_def_sub_valid = false;
+    for (auto& dt : g_pbr_def_tex) {
+        dt.tex = Ref<Texture>{};
+        dt.req = ViewRequest{};
+    }
     g_pbr_shadow_mask_seen = false;
     g_pbr_shadow_mask_captured = false;
     g_pbr_gbuf_draws = 0;
@@ -308,6 +329,143 @@ void pbr_capture_shadow_mask_now(const char* trigger) {
     }
 }
 
+bool classify_deferred_fs(const std::string& h, uint32_t& cls, bool& fog, bool& wet) {
+    fog = false;
+    wet = false;
+    // Class 0: Wrap-Diffuse PBR
+    if (h == "a82946af5a3b8169") { cls = 0; fog = true;  wet = false; return true; }
+    if (h == "a598f83fdbb43038") { cls = 0; fog = true;  wet = true;  return true; }
+    if (h == "9fbe21cdf65c9170") { cls = 0; fog = false; wet = false; return true; }
+    if (h == "d6ec10f026f90a5a") { cls = 0; fog = false; wet = true;  return true; }
+    // Class 1: Standard GGX PBR
+    if (h == "fbf88d68753f0be2") { cls = 1; fog = true;  wet = false; return true; }
+    if (h == "cbf4f58f38db7955") { cls = 1; fog = true;  wet = true;  return true; }
+    if (h == "5fe69a352cf0582d") { cls = 1; fog = false; wet = false; return true; }
+    if (h == "a5b6997d6da2b515") { cls = 1; fog = false; wet = true;  return true; }
+    // Class 2: Anime Character Toon + Metal GGX
+    if (h == "90e329a8dc398009") { cls = 2; fog = true;  wet = false; return true; }
+    if (h == "0af7a514ab306999") { cls = 2; fog = false; wet = false; return true; }
+    // Class 3: Core Crystal / Glass Refraction (Walter 2007)
+    if (h == "c5416d15c2f57198") { cls = 3; fog = true;  wet = false; return true; }
+    if (h == "de2e3cb4eb897fef") { cls = 3; fog = false; wet = false; return true; }
+    // Class 4: Terrain / Grass / Foliage PBR + SSS
+    if (h == "2babdef49820bc6d") { cls = 4; fog = true;  wet = false; return true; }
+    if (h == "3046a2a519f31d8e") { cls = 4; fog = true;  wet = true;  return true; }
+    if (h == "fbb6e0044d333921") { cls = 4; fog = false; wet = false; return true; }
+    if (h == "1d852b44387647cd") { cls = 4; fog = false; wet = true;  return true; }
+    return false;
+}
+
+bool capture_deferred_cluster_buffers(const ProgLayout& pl, extras::PbrClusterLightsBlob& dst,
+                                      bool want_c3, float* out_c3, bool* out_c3_ok) {
+    bool got_s0 = false, got_s1 = false, got_s2 = false;
+    bool got_c4 = false, got_c5 = false;
+    for (const BindingDesc& d : pl.bindings) {
+        if (d.nvn_stage != kFragment || !d.shader || d.index < 0) continue;
+        const DescriptorBinding& b = d.shader->refl.bindings[d.index];
+        if (d.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b.nvn.source == NvnSource::UniformBlock) {
+            const int slot = b.nvn.index;
+            if (slot < 0 || slot >= 16) continue;
+            const ReplayUboBind u = replay_host_ubo(kFragment, static_cast<uint32_t>(slot));
+            if (!u.addr) continue;
+            const void* hp = host_ptr(u.addr);
+            if (!hp) continue;
+            const size_t avail = u.size ? static_cast<size_t>(u.size) : 65536u;
+            if (slot == 0 && want_c3 && out_c3 && avail >= 464u) {
+                std::memcpy(out_c3, hp, 464u);
+                if (out_c3_ok) *out_c3_ok = true;
+            } else if (slot == 1) {
+                const size_t n = (std::min)(avail, extras::PbrClusterLightsBlob::kPtBytes);
+                std::memcpy(dst.pt, hp, n);
+                if (n < extras::PbrClusterLightsBlob::kPtBytes) {
+                    std::memset(reinterpret_cast<uint8_t*>(dst.pt) + n, 0,
+                                extras::PbrClusterLightsBlob::kPtBytes - n);
+                }
+                got_c4 = true;
+            } else if (slot == 2) {
+                const size_t n = (std::min)(avail, extras::PbrClusterLightsBlob::kSptBytes);
+                std::memcpy(dst.spt, hp, n);
+                if (n < extras::PbrClusterLightsBlob::kSptBytes) {
+                    std::memset(reinterpret_cast<uint8_t*>(dst.spt) + n, 0,
+                                extras::PbrClusterLightsBlob::kSptBytes - n);
+                }
+                got_c5 = true;
+            }
+        } else if (d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && b.nvn.source == NvnSource::StorageBuffer) {
+            const int slot = (b.nvn.index >= 0) ? b.nvn.index
+                           : ((b.nvn.c0_offset >= 0x510) ? ((b.nvn.c0_offset - 0x510) / 0x10) : b.nvn.sb_slot);
+            const int sb = (b.nvn.sb_slot >= 0) ? b.nvn.sb_slot : slot;
+            if (slot < 0 || slot >= 16) continue;
+            const ReplayUboBind s = replay_host_ssbo(kFragment, static_cast<uint32_t>(slot));
+            if (!s.addr || s.size == 0) continue;
+            const void* hp = host_ptr(s.addr);
+            if (!hp) continue;
+            const size_t avail = static_cast<size_t>(s.size);
+            if (sb == 0) {
+                const size_t n = (std::min)(avail, extras::PbrClusterLightsBlob::kS0Bytes);
+                std::memcpy(dst.s0, hp, n);
+                if (n < extras::PbrClusterLightsBlob::kS0Bytes) {
+                    std::memset(reinterpret_cast<uint8_t*>(dst.s0) + n, 0,
+                                extras::PbrClusterLightsBlob::kS0Bytes - n);
+                }
+                got_s0 = (n >= 44u);
+            } else if (sb == 1) {
+                const size_t n = (std::min)(avail, extras::PbrClusterLightsBlob::kS1Bytes);
+                std::memcpy(dst.s1, hp, n);
+                if (n < extras::PbrClusterLightsBlob::kS1Bytes) {
+                    std::memset(reinterpret_cast<uint8_t*>(dst.s1) + n, 0,
+                                extras::PbrClusterLightsBlob::kS1Bytes - n);
+                }
+                got_s1 = (n >= 8u);
+            } else if (sb == 2) {
+                const size_t n = (std::min)(avail, extras::PbrClusterLightsBlob::kS2Bytes);
+                std::memcpy(dst.s2, hp, n);
+                if (n < extras::PbrClusterLightsBlob::kS2Bytes) {
+                    std::memset(reinterpret_cast<uint8_t*>(dst.s2) + n, 0,
+                                extras::PbrClusterLightsBlob::kS2Bytes - n);
+                }
+                got_s2 = (n >= 4u);
+            }
+        }
+    }
+    if (!got_c4) std::memset(dst.pt, 0, extras::PbrClusterLightsBlob::kPtBytes);
+    if (!got_c5) std::memset(dst.spt, 0, extras::PbrClusterLightsBlob::kSptBytes);
+    if (!got_s0 || !got_s1 || !got_s2) return false;
+    const uint64_t total_cells = static_cast<uint64_t>(dst.s0[4]) * dst.s0[5] * dst.s0[6];
+    return dst.s0[4] > 0u && dst.s0[5] > 0u && dst.s0[6] > 0u && total_cells <= 3840ull;
+}
+
+void capture_deferred_textures(const ProgLayout& pl) {
+    using Slot = extras::PbrDeferredCapture::TexSlot;
+    for (uint32_t bi : pl.sampler_binding_idx) {
+        const BindingDesc& d = pl.bindings[bi];
+        if (d.nvn_stage != kFragment || !d.shader || d.index < 0) continue;
+        const DescriptorBinding& b = d.shader->refl.bindings[d.index];
+        if (b.nvn.source != NvnSource::SamplerBinding) continue;
+        if (replay_host_view_type_for(b) != VK_IMAGE_VIEW_TYPE_2D) continue;
+        int slot = -1;
+        switch (b.nvn.word) {
+            case 0x0E: slot = Slot::kDep; break;
+            case 0x10: slot = Slot::kSpecCol; break;
+            case 0x12: slot = Slot::kHalfDepth; break;
+            case 0x26: slot = Slot::kTssao; break;
+            case 0x1C: slot = Slot::kDiffGibl; break;
+            case 0x24: slot = Slot::kSpecGibl; break;
+            case 0x1A: slot = Slot::kBrdfLut; break;
+            case 0x18: slot = Slot::kShadowMask; break;
+            case 0x1E: slot = Slot::kToonDark; break;
+            case 0x14: slot = Slot::kToonBright; break;
+            case 0x20: slot = Slot::kToonClamp; break;
+            default: continue;
+        }
+        if (g_pbr_def_tex[slot].tex) continue;
+        const TexResolved r = replay_host_resolve_texture(d);
+        if (!r.tex || !tex_gpu(r.tex)) continue;
+        g_pbr_def_tex[slot].tex = Ref<Texture>::share(r.tex);
+        g_pbr_def_tex[slot].req = replay_host_make_request(b, r);
+    }
+}
+
 void pbr_run_surface_now(const char* trigger) {
     if (!g_pbr_deferred_seen || g_pbr_surface_done) return;
     g_pbr_surface_done = true;
@@ -321,17 +479,61 @@ void pbr_run_surface_now(const char* trigger) {
 
     Frame* F = replay_host_frame();
     replay_host_end_pass();
+
+    extras::PbrDeferredCapture def_cap{};
+    if (g_pbr_def_c3_valid && g_pbr_def_cluster_valid && g_pbr_def_class_flags != 0u) {
+        std::memcpy(def_cap.c3, g_pbr_def_c3, sizeof def_cap.c3);
+        def_cap.class_flags = g_pbr_def_class_flags;
+        def_cap.main_cluster = &g_pbr_def_cluster_main;
+        if (g_pbr_def_sub_valid) {
+            def_cap.has_sub = true;
+            def_cap.sub_cluster = &g_pbr_def_cluster_sub;
+        }
+        for (uint32_t s = 0; s < extras::PbrDeferredCapture::kTexCount; ++s) {
+            Texture* t = g_pbr_def_tex[s].tex.get();
+            if (!t || !tex_gpu(t)) continue;
+            tex_ensure_current(t, *F);
+            const VkImageLayout sl = tex_sampled_layout(t);
+            tex_transition(t, *F, sl);
+            VkImageView v = tex_sampled_view(t, g_pbr_def_tex[s].req);
+            if (v) {
+                def_cap.tex_view[s] = v;
+                def_cap.tex_layout[s] = sl;
+                def_cap.tex_mask |= (1u << s);
+            }
+        }
+        def_cap.valid = ((def_cap.tex_mask & (1u << extras::PbrDeferredCapture::kDep)) != 0u);
+    }
+
     tex_ensure_current(rt0, *F);
     tex_transition(rt0, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    bool takeover_active = false;
     const bool writeback = extras::pbr_evaluate_surface(&device(), F->cb,
                                                         tex_image(rt0), tex_vk_format(rt0),
                                                         VkExtent2D{se.width, se.height},
-                                                        g_pbr_frame + 1u, F->serial, completed_serial());
+                                                        g_pbr_frame + 1u, F->serial, completed_serial(),
+                                                        def_cap.valid ? &def_cap : nullptr,
+                                                        &takeover_active);
+    bool rt1_wb = false;
     if (writeback) {
         tex_transition(rt0, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImage rt1_img = VK_NULL_HANDLE;
+        VkFormat rt1_fmt = VK_FORMAT_UNDEFINED;
+        Texture* rt1 = g_pbr_hdr_rt1.get();
+        if (takeover_active && rt1 && tex_gpu(rt1) && tex_copy_dest_ok(rt1)) {
+            const VkExtent3D e1 = tex_image_extent(rt1, 0);
+            if (e1.width == se.width && e1.height == se.height) {
+                tex_ensure_current(rt1, *F);
+                tex_transition(rt1, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                rt1_img = tex_image(rt1);
+                rt1_fmt = tex_vk_format(rt1);
+                rt1_wb = true;
+            }
+        }
         extras::pbr_copy_surface_back(&device(), F->cb,
                                       tex_image(rt0), tex_vk_format(rt0),
-                                      VkExtent2D{se.width, se.height});
+                                      VkExtent2D{se.width, se.height},
+                                      rt1_img, rt1_fmt);
     }
     replay_host_mark_dirty(kAllDirty);
 
@@ -339,9 +541,21 @@ void pbr_run_surface_now(const char* trigger) {
     if (!s_logged_s1) {
         s_logged_s1 = true;
         Texture* rt1 = g_pbr_hdr_rt1.get();
-        NXLOG_I(kTag, "pbr: Stage 1 surface pass active at post-deferred seam (rt0=t%u rt1=t%u %ux%u deferred_draws=%u writeback=%d trigger=%s)",
+        NXLOG_I(kTag, "pbr: Stage 1 surface pass active at post-deferred seam (rt0=t%u rt1=t%u %ux%u deferred_draws=%u writeback=%d takeover=%d class_flags=0x%x tex_mask=0x%x grid=%ux%ux%u sub=%d rt1_wb=%d trigger=%s)",
                 rt0->id, rt1 ? rt1->id : 0u, se.width, se.height, g_pbr_deferred_draws,
-                writeback ? 1 : 0, trigger ? trigger : "-");
+                writeback ? 1 : 0, takeover_active ? 1 : 0, def_cap.class_flags, def_cap.tex_mask,
+                g_pbr_def_cluster_valid ? g_pbr_def_cluster_main.s0[4] : 0u,
+                g_pbr_def_cluster_valid ? g_pbr_def_cluster_main.s0[5] : 0u,
+                g_pbr_def_cluster_valid ? g_pbr_def_cluster_main.s0[6] : 0u,
+                def_cap.has_sub ? 1 : 0, rt1_wb ? 1 : 0, trigger ? trigger : "-");
+    }
+    static bool s_logged_b3 = false;
+    if (takeover_active && !s_logged_b3) {
+        s_logged_b3 = true;
+        NXLOG_I(kTag, "pbr: Phase B3 deferred takeover active (class_flags=0x%x tex_mask=0x%x grid=%ux%ux%u sub=%d rt1_wb=%d)",
+                def_cap.class_flags, def_cap.tex_mask,
+                g_pbr_def_cluster_main.s0[4], g_pbr_def_cluster_main.s0[5], g_pbr_def_cluster_main.s0[6],
+                def_cap.has_sub ? 1 : 0, rt1_wb ? 1 : 0);
     }
 }
 
@@ -741,7 +955,27 @@ void replay_pbr_before_draw(const ProgLayout& pl) {
                 g_pbr_deferred_seen = true;
             }
             ++g_pbr_deferred_draws;
-        } else if (g_pbr_deferred_seen && !is_subtract_light) {
+            if (fs) {
+                uint32_t cls = 0;
+                bool fog = false, wet = false;
+                if (classify_deferred_fs(fs->hash, cls, fog, wet)) {
+                    g_pbr_def_class_flags |= (1u << cls);
+                    if (fog) g_pbr_def_class_flags |= (1u << (8u + cls));
+                    if (wet) g_pbr_def_class_flags |= (1u << (16u + cls));
+                }
+            }
+            if (!g_pbr_def_cluster_valid || !g_pbr_def_c3_valid) {
+                const bool ok = capture_deferred_cluster_buffers(pl, g_pbr_def_cluster_main,
+                                                                 !g_pbr_def_c3_valid, g_pbr_def_c3, &g_pbr_def_c3_valid);
+                if (ok) g_pbr_def_cluster_valid = true;
+            }
+            capture_deferred_textures(pl);
+        } else if (is_subtract_light) {
+            g_pbr_def_class_flags |= (1u << 24u);
+            if (!g_pbr_def_sub_valid) {
+                g_pbr_def_sub_valid = capture_deferred_cluster_buffers(pl, g_pbr_def_cluster_sub, false, nullptr, nullptr);
+            }
+        } else if (g_pbr_deferred_seen) {
             pbr_run_surface_now("post_deferred");
         }
     }

@@ -53,20 +53,69 @@ void pbr_capture_csm_cascades(void* gfx_device, VkCommandBuffer cb,
                               const VkImageView views[3], const VkImageLayout layouts[3],
                               const VkExtent2D extents[3], uint32_t count);
 
+// Render-thread zero-skew native DrShdLgtClustered buffer blob (Stage 2B Phase B3).
+// Matches ClusterBuf std430 layout byte-for-byte: s0(48) + pt(12288) + spt(16384) + s1(30720) + s2(76800) = 136,240 B.
+struct PbrClusterLightsBlob {
+    static constexpr size_t kS0Bytes = 48;
+    static constexpr size_t kPtBytes = 256 * 48;
+    static constexpr size_t kSptBytes = 256 * 64;
+    static constexpr size_t kS1Bytes = 3840 * 8;
+    static constexpr size_t kS2Bytes = 3840 * 20;
+    static constexpr size_t kTotalBytes = kS0Bytes + kPtBytes + kSptBytes + kS1Bytes + kS2Bytes;
+    uint32_t s0[12] = {};
+    float pt[256 * 12] = {};
+    float spt[256 * 16] = {};
+    uint32_t s1[3840 * 2] = {};
+    uint32_t s2[19200] = {};
+};
+static_assert(sizeof(PbrClusterLightsBlob) == PbrClusterLightsBlob::kTotalBytes);
+
+struct PbrDeferredCapture {
+    enum TexSlot : uint32_t {
+        kDep = 0,
+        kSpecCol = 1,
+        kHalfDepth = 2,
+        kTssao = 3,
+        kDiffGibl = 4,
+        kSpecGibl = 5,
+        kBrdfLut = 6,
+        kShadowMask = 7,
+        kToonDark = 8,
+        kToonBright = 9,
+        kToonClamp = 10,
+        kTexCount = 11,
+    };
+    bool valid = false;
+    bool has_sub = false;
+    uint32_t class_flags = 0;       // bits 0..4 seen, 8..12 fog, 16..20 wet, 24 subtract
+    uint32_t tex_mask = 0;          // bit (1u << TexSlot) set when tex_view[slot] is valid
+    float c3[29 * 4] = {};          // 464 B exact native fp_c3[0..28]
+    const PbrClusterLightsBlob* main_cluster = nullptr;
+    const PbrClusterLightsBlob* sub_cluster = nullptr;
+    VkImageView tex_view[kTexCount] = {};
+    VkImageLayout tex_layout[kTexCount] = {};
+};
+
 // Stage 1 (#2409 post-deferred / pre-translucency) opaque surface PBR pass.
 // `src_hdr_image` must be in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; copies native HDR into internal orig_hdr,
-// evaluates XeGTAO/SSGI/CS/SSR/Temporal + Stage 1 surface composite into OutEntry::out_color.
-// Returns true if surface color should be blitted back into the game's HDR RT0 via pbr_copy_surface_back().
+// optionally runs 1:1 DrShdLgtClustered deferred takeover (producing takeover_hdr + out_emissive), and evaluates
+// XeGTAO/SSGI/CS/SSR/Temporal + Stage 1 surface composite into OutEntry::out_color.
+// Returns true if surface color should be blitted back into the game's HDR RT0 (and RT1 when takeover ran) via pbr_copy_surface_back().
 bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
                           VkImage src_hdr_image, VkFormat src_hdr_format,
                           VkExtent2D scene_extent, uint32_t frame_index,
-                          uint64_t serial, uint64_t completed);
+                          uint64_t serial, uint64_t completed,
+                          const PbrDeferredCapture* deferred_cap = nullptr,
+                          bool* out_takeover_active = nullptr);
 
 // Blits Stage 1 PBR surface output back into the game's HDR RT0 (`dst_hdr_image` in TRANSFER_DST_OPTIMAL)
+// and, when deferred takeover wrote emissive, RT1 (`dst_emissive_image` in TRANSFER_DST_OPTIMAL)
 // before auto-exposure, sky, forward reflection copy, and forward translucent passes.
 void pbr_copy_surface_back(void* gfx_device, VkCommandBuffer cb,
                            VkImage dst_hdr_image, VkFormat dst_hdr_format,
-                           VkExtent2D scene_extent);
+                           VkExtent2D scene_extent,
+                           VkImage dst_emissive_image = VK_NULL_HANDLE,
+                           VkFormat dst_emissive_format = VK_FORMAT_UNDEFINED);
 
 // Keeps OutEntry::out_color/bloom_out tracked layout in sync when external upscalers transition the returned image.
 void pbr_note_out_layout(VkImage image, VkImageLayout layout);

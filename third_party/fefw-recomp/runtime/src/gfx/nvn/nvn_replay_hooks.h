@@ -73,6 +73,7 @@ Texture* replay_host_depth_tex();
 Ref<Texture> replay_host_depth_tex_ref();
 const ShaderInfo* replay_host_stage(int stage);
 ReplayUboBind replay_host_ubo(int stage, uint32_t slot);
+ReplayUboBind replay_host_ssbo(int stage, uint32_t slot);
 const DepthStencilInfo& replay_host_ds();
 const ColorInfo& replay_host_color_info();
 const BlendInfo& replay_host_blend(uint32_t i);

@@ -516,6 +516,7 @@ bool write_gen2_preset_file(const std::filesystem::path& p,
         std::snprintf(k, sizeof(k), "m1_r%u_spec_scale", i); wf(k, r.spec_scale);
     }
     wb("m2_enabled", m2.enabled);
+    wb("m2_deferred_takeover", m2.deferred_takeover);
     wf("m2_pt_diffuse_scale", m2.pt_diffuse_scale);
     wf("m2_pt_spec_scale", m2.pt_spec_scale);
     wf("m2_dedup", m2.native_light_dedup_strength);
@@ -621,6 +622,7 @@ bool read_gen2_preset_file(const std::filesystem::path& p,
         std::snprintf(k, sizeof(k), "m1_r%u_spec_scale", i); rf(k, r.spec_scale, 0.0f, 3.0f);
     }
     rb("m2_enabled", m2.enabled);
+    rb("m2_deferred_takeover", m2.deferred_takeover);
     rf("m2_pt_diffuse_scale", m2.pt_diffuse_scale, 0.0f, 2.0f);
     rf("m2_pt_spec_scale", m2.pt_spec_scale, 0.0f, 3.0f);
     rf("m2_dedup", m2.native_light_dedup_strength, 0.0f, 1.0f);
@@ -1480,6 +1482,7 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
             g2lt = PbrGen2LightingLive{};
             g2lt_chg = true;
         }
+        if (ue_toggle("g2lt_dtk", tr("原生延迟光照接管 (256簇灯 A/B)", "Deferred Lighting Takeover (256-Light A/B)"), &g2lt.deferred_takeover)) g2lt_chg = true;
         if (ue_slider("g2lt_pts", tr("点光源 GGX 高光倍率", "Point Light GGX Scale"), &g2lt.pt_spec_scale, 0.0f, 2.0f, 1.0f, "%.2f")) g2lt_chg = true;
         if (ue_slider("g2lt_ded", tr("原生光照去重抑制", "Native Light Dedup"), &g2lt.native_light_dedup_strength, 0.0f, 1.0f, 0.0f, "%.2f")) g2lt_chg = true;
         if (ue_slider("g2lt_nfl", tr("夜景暗部层次加深", "Night Dark-Level Anchor"), &g2lt.night_ambient_floor, 0.0f, 0.50f, 0.0f, "%.2f")) g2lt_chg = true;

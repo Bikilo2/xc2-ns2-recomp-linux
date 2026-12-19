@@ -1,0 +1,713 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_orig_hdr;
+layout(set = 0, binding = 1) uniform sampler2D u_gbuf_col;
+layout(set = 0, binding = 2) uniform sampler2D u_gbuf_etc;
+layout(set = 0, binding = 3) uniform sampler2D u_gbuf_nom;
+layout(set = 0, binding = 4) uniform sampler2D u_def_dep;
+layout(set = 0, binding = 5) uniform sampler2D u_def_speccol;
+layout(set = 0, binding = 6) uniform sampler2D u_def_halfdepth;
+layout(set = 0, binding = 7) uniform sampler2D u_def_tssao;
+layout(set = 0, binding = 8) uniform sampler2D u_def_diff_gibl;
+layout(set = 0, binding = 9) uniform sampler2D u_def_spec_gibl;
+layout(set = 0, binding = 10) uniform sampler2D u_def_brdf_lut;
+layout(set = 0, binding = 11) uniform sampler2D u_def_shadow_mask;
+layout(set = 0, binding = 12) uniform sampler2D u_def_toon_dark;
+layout(set = 0, binding = 13) uniform sampler2D u_def_toon_bright;
+layout(set = 0, binding = 14) uniform sampler2D u_def_toon_clamp;
+
+layout(set = 0, binding = 15, rgba16f) writeonly uniform image2D u_out_hdr;
+layout(set = 0, binding = 16, rgba16f) writeonly uniform image2D u_out_emissive;
+
+layout(set = 0, binding = 17, std140) uniform DeferredUbo {
+    vec4 c3[29];     // Exact native fp_c3[0..28] (464 B)
+    vec4 dims;       // x: w, y: h, z: 1/w, w: 1/h
+    vec4 params;     // x: split_x, y: tssao_scale (attenuated when XeGTAO is active), z: unused, w: unused
+    uvec4 flags;     // x: class_flags (0..4 seen, 8..12 fog, 16..20 wet, 24 subtract), y: tex_mask, z: sub_valid, w: unused
+} dubo;
+
+struct PointLight {
+    vec4 col_inner;    // xyz: linear RGB, w: inner_radius (subtract)
+    vec4 pos_rad;      // xyz: pos_vs, w: radius
+    vec4 att_params;   // x: inv_radius, y: unused, z: spec_rough_add, w: falloff_exp
+};
+
+struct SpotLight {
+    vec4 col_inner;    // xyz: linear RGB, w: inner_radius (subtract)
+    vec4 pos_rad;      // xyz: pos_vs, w: radius
+    vec4 cone_params;  // x: cos_outer, y: inv_cos_range, z: spec_rough_add, w: falloff_exp
+    vec4 dir_invrad;   // xyz: neg_dir_vs (toward light), w: inv_radius
+};
+
+layout(set = 0, binding = 18, std430) readonly buffer ClusterBuf {
+    uint s0[12];            // 48 B
+    PointLight pt[256];     // 12,288 B
+    SpotLight spt[256];     // 16,384 B
+    uvec2 s1[3840];         // 30,720 B  (.x = offset, .y = pt_count | (spt_count << 16))
+    uint s2[19200];         // 76,800 B  (packed uint8 light indices)
+} cl;
+
+layout(set = 0, binding = 19, std430) readonly buffer SubClusterBuf {
+    uint s0[12];
+    PointLight pt[256];
+    SpotLight spt[256];
+    uvec2 s1[3840];
+    uint s2[19200];
+} subcl;
+
+const float PI = 3.14159265359;
+const float INV_PI = 0.31830988618;
+
+// Texture presence bits in dubo.flags.y
+const uint kTexDep        = 1u << 0u;
+const uint kTexSpecCol    = 1u << 1u;
+const uint kTexHalfDepth  = 1u << 2u;
+const uint kTexTssao      = 1u << 3u;
+const uint kTexDiffGibl   = 1u << 4u;
+const uint kTexSpecGibl   = 1u << 5u;
+const uint kTexBrdfLut    = 1u << 6u;
+const uint kTexShadowMask = 1u << 7u;
+const uint kTexToonDark   = 1u << 8u;
+const uint kTexToonBright = 1u << 9u;
+const uint kTexToonClamp  = 1u << 10u;
+
+float safe_pow(float x, float p) {
+    return (x > 1e-6) ? pow(x, p) : 0.0;
+}
+
+vec3 safe_pow3(vec3 v, float p) {
+    return vec3(safe_pow(v.x, p), safe_pow(v.y, p), safe_pow(v.z, p));
+}
+
+float schlick5(float cos_theta) {
+    float t = clamp(1.0 - cos_theta, 0.0, 1.0);
+    float t2 = t * t;
+    return t2 * t2 * t;
+}
+
+// Native Monolith Soft GGX microfacet specular kernel (Kelemen/Smith-fast visibility, matches shd_lgt.wishp 1:1).
+float native_ggx_core(float ndh, float ldh, float rough_sq) {
+    float a = rough_sq;
+    float a2 = a * a;
+    float d_den = ndh * ndh * (a2 - 1.0) + 1.0;
+    float D = a2 / max(PI * d_den * d_den, 1e-7);
+    float V = 1.0 / (ldh * ldh * (1.0 - a) + a + 1e-5);
+    return D * V * 0.25;
+}
+
+// Native Walter 2007 GGX reflection & transmission helpers (Class 3 Core Crystal).
+float native_c3_refl(float ndv_abs, float ndl, float ndh, float ldh, float a2) {
+    float d_den = ndh * ndh * (a2 - 1.0) + 1.0;
+    float D = a2 / max(PI * d_den * d_den, 1e-7);
+    float gv = ndv_abs + sqrt(max(ndv_abs * (ndv_abs - ndv_abs * a2) + a2, 0.0));
+    float gl = ndl + sqrt(max(ndl * (ndl - ndl * a2) + a2, 0.0));
+    float F = 0.08 + 0.92 * schlick5(ldh);
+    return ndl * F * D / max(gv * gl, 1e-6);
+}
+
+float native_c3_trans(vec3 N, vec3 V_ray, vec3 L, float eta_inv, float trans_a2) {
+    // V_ray = camera -> pixel; outgoing toward eye = -V_ray; L = pixel -> light.
+    vec3 ht_raw = L - V_ray * eta_inv;
+    float ht_len2 = dot(ht_raw, ht_raw);
+    if (ht_len2 < 1e-8) return 0.0;
+    vec3 Ht = ht_raw * inversesqrt(ht_len2);
+    float ndl_neg = dot(-N, L);
+    float ndv_ray = dot(N, V_ray);
+    float ldh = dot(-Ht, L);
+    float vdh = dot(V_ray, Ht);
+    float ndh = clamp(dot(N, Ht), 0.0, 1.0);
+    float denom_ht = vdh * eta_inv + ldh;
+    float denom_ht2 = max(denom_ht * denom_ht, 1.0);
+
+    float tan2_l = max(1.0 - ndl_neg * ndl_neg, 0.0) / (ndl_neg * ndl_neg + 1e-5);
+    float tan2_v = max(1.0 - ndv_ray * ndv_ray, 0.0) / (ndv_ray * ndv_ray + 1e-5);
+    float g1_l = ((ldh * ndl_neg) > 0.0) ? (2.0 / (1.0 + sqrt(1.0 + (trans_a2 * tan2_l) * (trans_a2 * tan2_l)))) : 0.0;
+    float g1_v = ((vdh * ndv_ray) > 0.0) ? (2.0 / (1.0 + sqrt(1.0 + (trans_a2 * tan2_v) * (trans_a2 * tan2_v)))) : 0.0;
+    float G = g1_l * g1_v;
+
+    float d_den = ndh * ndh * (trans_a2 - 1.0) + 1.0;
+    float D = trans_a2 / max(PI * d_den * d_den, 1e-7);
+    float abs_lv = abs(ldh) * abs(vdh);
+    float term = G * ((1.0 / denom_ht2) * (1.0 / (abs(ndl_neg) * abs(ndv_ray) + 1e-4)) * (G * abs_lv * abs_lv)) * D;
+    float one_minus_F = 0.92 * (1.0 - schlick5(clamp(ldh, 0.0, 1.0)));
+    return term * one_minus_F * clamp(ndl_neg, 0.0, 1.0);
+}
+
+uint unpack_s2(uint idx) {
+    if (idx >= 76800u) return 0u;
+    uint w = cl.s2[idx >> 2u];
+    return (w >> ((idx & 3u) << 3u)) & 0xFFu;
+}
+
+uint unpack_sub_s2(uint idx) {
+    if (idx >= 76800u) return 0u;
+    uint w = subcl.s2[idx >> 2u];
+    return (w >> ((idx & 3u) << 3u)) & 0xFFu;
+}
+
+uint compute_cluster_idx(vec2 uv, float linear_z, uint tiles_x, uint tiles_y, uint slices_z,
+                         float logz_bias, float logz_scale, float max_slice) {
+    if (tiles_x == 0u || tiles_y == 0u || slices_z == 0u) return 0u;
+    uint tx = min(uint(max(uv.x * float(tiles_x), 0.0)), tiles_x - 1u);
+    uint ty_raw = min(uint(max(uv.y * float(tiles_y), 0.0)), tiles_y - 1u);
+    uint ty = (tiles_y - 1u) - ty_raw;
+    float zf = (log2(max(linear_z, 1e-4)) * 0.69314718 + logz_bias) * logz_scale + 1.0;
+    uint tz = uint(max(trunc(min(max_slice, max(0.0, zf))), 0.0));
+    tz = min(tz, slices_z - 1u);
+    return min(slices_z * (tx * tiles_y + ty) + tz, 3839u);
+}
+
+vec3 apply_native_fog(vec3 rgb, vec3 V_ray, float linear_z) {
+    float up_d = clamp(1.0 - abs(dot(V_ray, dubo.c3[22].xyz)), 0.0, 1.0);
+    float hor_p = safe_pow(up_d, dubo.c3[25].w);
+    float hor_f = mix(hor_p, up_d * 0.95, clamp(hor_p * 5.0 - 4.0, 0.0, 1.0));
+    float sun_f = safe_pow(clamp(dot(V_ray, dubo.c3[23].xyz), 0.0, 1.0), dubo.c3[26].w);
+    float fog_d = max(0.0, (linear_z - dubo.c3[27].x) * dubo.c3[27].y);
+    float fog_a = min(safe_pow(fog_d, dubo.c3[27].z), 1.0) * dubo.c3[27].w;
+    vec3 fog_col = dubo.c3[24].rgb + hor_f * dubo.c3[25].rgb + sun_f * dubo.c3[26].rgb;
+    return mix(rgb, fog_col, clamp(fog_a, 0.0, 1.0));
+}
+
+float eval_subtract_dark_mul(vec2 uv, vec3 view_pos, float linear_z) {
+    if (dubo.flags.z == 0u) return 1.0;
+    uint tx = subcl.s0[4], ty = subcl.s0[5], tz = subcl.s0[6];
+    if (tx == 0u || ty == 0u || tz == 0u) return 1.0;
+    uint cidx = compute_cluster_idx(uv, linear_z, tx, ty, tz,
+                                    uintBitsToFloat(subcl.s0[8]),
+                                    uintBitsToFloat(subcl.s0[9]),
+                                    uintBitsToFloat(subcl.s0[10]));
+    uvec2 hdr = subcl.s1[cidx];
+    uint base_off = hdr.x;
+    uint pt_cnt = min(hdr.y & 0xFFFFu, 256u);
+    uint spt_cnt = min(hdr.y >> 16u, 256u);
+    float dark_sum = 0.0;
+    for (uint i = 0u; i < pt_cnt; ++i) {
+        uint li = unpack_sub_s2(base_off + i);
+        PointLight pl = subcl.pt[li];
+        vec3 to_l = pl.pos_rad.xyz - view_pos;
+        float dist = length(to_l);
+        float inner = pl.col_inner.w;
+        float t = clamp(max(0.0, dist - inner) / (pl.pos_rad.w - inner + 1e-5), 0.0, 1.0);
+        float att = 1.0 - safe_pow(t, pl.att_params.w);
+        if (att > 0.0) {
+            dark_sum += att * (1.0 - pl.col_inner.x);
+        }
+    }
+    uint spt_base = base_off + pt_cnt;
+    for (uint i = 0u; i < spt_cnt; ++i) {
+        uint li = unpack_sub_s2(spt_base + i);
+        SpotLight sl = subcl.spt[li];
+        vec3 to_l = sl.pos_rad.xyz - view_pos;
+        float dist2 = dot(to_l, to_l);
+        float dist = sqrt(dist2);
+        float inner = sl.col_inner.w;
+        float t = clamp(max(0.0, dist - inner) / (sl.pos_rad.w - inner + 1e-5), 0.0, 1.0);
+        float att = 1.0 - safe_pow(t, sl.cone_params.w);
+        if (att > 0.0 && dist2 > 1e-8) {
+            vec3 L = to_l * inversesqrt(dist2);
+            float cone = clamp((dot(L, sl.dir_invrad.xyz) - sl.cone_params.x) * sl.cone_params.y, 0.0, 1.0);
+            dark_sum += (att * cone * cone) * (1.0 - sl.col_inner.x);
+        }
+    }
+    return clamp(1.0 - dark_sum, 0.0, 1.0);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(dubo.dims.x) || p.y >= int(dubo.dims.y)) return;
+
+    vec2 uv = (vec2(p) + 0.5) * dubo.dims.zw;
+    vec4 orig = texelFetch(u_orig_hdr, p, 0);
+
+    vec4 getc = textureLod(u_gbuf_etc, uv, 0.0);
+    uint flags = uint(max(trunc(getc.a * 255.0 + 0.00039215686), 0.0));
+    uint mat_class = flags & 7u;
+    uint class_flags = dubo.flags.x;
+    uint tex_mask = dubo.flags.y;
+
+    // Split-screen vanilla right half keeps native RT0 untouched and preserves exact native RT1 emissive.
+    if (uv.x > dubo.params.x) {
+        vec3 em_r = vec3(0.0);
+        if (flags != 0u && mat_class <= 4u) {
+            vec4 gcol_r = textureLod(u_gbuf_col, uv, 0.0);
+            float gamma_r = max(dubo.c3[7].x, 0.1);
+            float eff_em_r = (mat_class == 3u) ? (gcol_r.a * clamp(1.0 - getc.b, 0.0, 1.0)) : gcol_r.a;
+            em_r = safe_pow3(abs(gcol_r.rgb), gamma_r) * (eff_em_r * dubo.c3[7].y);
+        }
+        imageStore(u_out_hdr, p, orig);
+        imageStore(u_out_emissive, p, vec4(max(em_r, vec3(0.0)), 1.0));
+        return;
+    }
+
+    // Sky (flags == 0) or unseen material class: preserve native RT0 and zero RT1 emissive.
+    if (flags == 0u || mat_class > 4u || ((class_flags & (1u << mat_class)) == 0u) || ((tex_mask & kTexDep) == 0u)) {
+        imageStore(u_out_hdr, p, orig);
+        imageStore(u_out_emissive, p, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec4 gcol = textureLod(u_gbuf_col, uv, 0.0);
+    vec4 gnom = textureLod(u_gbuf_nom, uv, 0.0);
+    vec4 gdep = textureLod(u_def_dep, uv, 0.0);
+
+    float linear_z = gdep.z * 8128.125 + gdep.y * 31.875 + gdep.x * 0.125;
+    if (linear_z <= 1e-4) {
+        imageStore(u_out_hdr, p, orig);
+        imageStore(u_out_emissive, p, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    // Reconstruct exact view-space position from native C3[0..3] (invProjMatrix).
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    vec4 clip_near = vec4(ndc.x, ndc.y, -1.0, 1.0);
+    float ray_x = dot(dubo.c3[0], clip_near);
+    float ray_y = dot(dubo.c3[1], clip_near);
+    float ray_z = dot(dubo.c3[2], clip_near);
+    float ray_scale = -linear_z / (abs(ray_z) > 1e-6 ? ray_z : -1.0);
+    vec3 view_pos = vec3(ray_x * ray_scale, ray_y * ray_scale, -linear_z);
+    vec3 V_ray = normalize(view_pos);   // camera -> pixel
+    vec3 V_cam = -V_ray;                // pixel -> camera
+
+    // Bilateral half-resolution snap UV using HalfDepth (R32F, resolution-scale invariant).
+    vec2 half_uv = uv;
+    if ((tex_mask & kTexHalfDepth) != 0u) {
+        vec4 hd = textureGather(u_def_halfdepth, uv, 0);
+        float dx = abs(hd.x - linear_z);
+        float dy = abs(hd.y - linear_z);
+        float dz = abs(hd.z - linear_z);
+        float dw = abs(hd.w - linear_z);
+        float inv_sum = 2.0 / (dx + dy + dz + dw + 1.0);
+        vec2 half_dims = vec2(textureSize(u_def_halfdepth, 0));
+        vec2 inv_half = 1.0 / max(half_dims, vec2(1.0));
+        vec2 hp = uv * half_dims;
+        vec2 fhp = floor(hp);
+        vec2 frac_hp = hp - fhp;
+        float bx = clamp(inv_sum * (dx - dy - dz + dw) + frac_hp.x, 0.0, 1.0);
+        float by = clamp(inv_sum * (-dx - dy + dz + dw) + frac_hp.y, 0.0, 1.0);
+        half_uv = (fhp + vec2(bx, by) - 0.5) * inv_half;
+    }
+
+    // Decode G-Buffer normal, linear albedo, optional SpecCol (RT5), and cluster cell.
+    vec2 nxy = gnom.xy * 2.0 - 1.0;
+    float nz = (gnom.w * 2.0 - 1.0) * sqrt(max(1.0 - dot(nxy, nxy), 0.0));
+    vec3 N = normalize(vec3(nxy, nz));
+    float gbuf_ao = gnom.z;
+
+    float gamma = max(dubo.c3[7].x, 0.1);
+    vec3 albedo_lin = safe_pow3(abs(gcol.rgb), gamma);
+    bool has_speccol = ((flags & 0x10u) != 0u) && ((tex_mask & kTexSpecCol) != 0u);
+    vec3 speccol_lin = has_speccol ? safe_pow3(abs(textureLod(u_def_speccol, uv, 0.0).rgb), gamma) : albedo_lin;
+
+    float metal = getc.r;
+    float rough0 = clamp(1.0 - getc.g, 0.04, 0.995);
+
+    uint cidx = compute_cluster_idx(uv, linear_z, cl.s0[4], cl.s0[5], cl.s0[6],
+                                    uintBitsToFloat(cl.s0[8]),
+                                    uintBitsToFloat(cl.s0[9]),
+                                    uintBitsToFloat(cl.s0[10]));
+    uvec2 chdr = cl.s1[cidx];
+    uint list_off = chdr.x;
+    uint pt_cnt = min(chdr.y & 0xFFFFu, 256u);
+    uint spt_cnt = min(chdr.y >> 16u, 256u);
+
+    bool has_fog = (class_flags & (1u << (8u + mat_class))) != 0u;
+    bool has_wet = (class_flags & (1u << (16u + mat_class))) != 0u;
+
+    vec3 lit_rgb = vec3(0.0);
+    float eff_emissive = gcol.a;
+
+    // =========================================================================
+    // Classes 0, 1, 4: Native Clustered PBR (Wrap-Diffuse / Standard GGX / Foliage SSS)
+    // =========================================================================
+    if (mat_class == 0u || mat_class == 1u || mat_class == 4u) {
+        float one_m_metal = 1.0 - metal;
+        float eff_rough = rough0;
+        vec3 diff_albedo = albedo_lin * one_m_metal;
+        vec3 F0 = mix(vec3(0.04), speccol_lin, metal);
+
+        if (has_wet) {
+            if (mat_class == 1u) {
+                float puddle = getc.b * dubo.c3[21].y;
+                float wet_k = clamp(puddle + dubo.c3[20].x, 0.0, 1.0);
+                float wet_mod = clamp((rough0 - dubo.c3[20].y) * dubo.c3[21].x, 0.0, 1.0) * one_m_metal * (dubo.c3[20].z - 1.0);
+                diff_albedo = albedo_lin * one_m_metal * (1.0 + wet_k * wet_mod);
+                float r_tmp = (1.0 + wet_mod * wet_k * dubo.c3[20].w) * (rough0 - 0.04);
+                eff_rough = clamp((r_tmp + 0.04) - puddle * r_tmp, 0.04, 0.995);
+                N = normalize(mix(N, dubo.c3[19].xyz, puddle));
+                vec3 F0_dielec = mix(F0, vec3(0.02), puddle);
+                vec3 F0_metal = F0 * (1.0 - 0.02 * puddle);
+                F0 = mix(F0_dielec, F0_metal, metal);
+            } else {
+                float wet_k = clamp((1.0 - getc.b) * dubo.c3[20].x, 0.0, 1.0);
+                float wet_mod = clamp((rough0 - dubo.c3[20].y) * dubo.c3[21].x, 0.0, 1.0) * one_m_metal * (dubo.c3[20].z - 1.0);
+                diff_albedo = albedo_lin * one_m_metal * (1.0 + wet_k * wet_mod);
+                eff_rough = clamp((1.0 + wet_mod * wet_k * dubo.c3[20].w) * (rough0 - 0.04) + 0.04, 0.04, 0.995);
+            }
+        }
+
+        float NdotV = clamp(dot(N, V_cam), 0.0, 1.0);
+
+        // Native TSSAO (t447) + baked gbuf_ao (NOM.z); scaled by dubo.params.y to avoid double-darkening with XeGTAO.
+        float raw_tssao = ((tex_mask & kTexTssao) != 0u) ? textureLod(u_def_tssao, half_uv, 0.0).x : 1.0;
+        float tssao = ((flags & 0x80u) != 0u) ? 1.0 : mix(1.0, raw_tssao, dubo.params.y);
+        float ao_scale = (((flags & 0x20u) != 0u) ? dubo.c3[6].z : 1.0) * dubo.c3[6].w;
+        float diff_ao = gbuf_ao * (1.0 + (tssao - 1.0) * dubo.c3[6].x * ao_scale);
+        float spec_ao = clamp(diff_ao + safe_pow(diff_ao + NdotV, eff_rough) - 1.0, 0.0, 1.0);
+
+        vec3 one_m_F0 = 1.0 - F0;
+        float wrap = getc.b;
+        float inv_wrap_sq = 1.0 / ((1.0 + wrap) * (1.0 + wrap));
+
+        // Class 4 foliage SSS & specular tint parameters
+        float dep_w = gdep.w;
+        float sss_str = getc.b;
+        float sss_a = pow(dep_w * 0.3 + 0.7, 4.0);
+        vec3 fol_tint = vec3(1.0);
+        if (mat_class == 4u) {
+            float ft_k = sss_str * clamp((eff_rough + dubo.c3[28].x) * dubo.c3[28].y, 0.0, 1.0) * dubo.c3[28].z;
+            fol_tint = mix(vec3(1.0), albedo_lin, ft_k);
+        }
+
+        // Local Point Lights (up to 256 in cluster)
+        vec3 local_accum = vec3(0.0);
+        for (uint i = 0u; i < pt_cnt; ++i) {
+            uint li = unpack_s2(list_off + i);
+            PointLight pl = cl.pt[li];
+            vec3 to_l = pl.pos_rad.xyz - view_pos;
+            float dist2 = dot(to_l, to_l);
+            float dist = sqrt(dist2);
+            float att = safe_pow(1.0 - clamp(dist * pl.att_params.x, 0.0, 1.0), pl.att_params.w);
+            if (att <= 0.0 || dist2 <= 1e-8) continue;
+            vec3 L = to_l * inversesqrt(dist2);
+            vec3 H = normalize(L + V_cam);
+            float ndh = clamp(dot(N, H), 0.0, 1.0);
+            float ldh = clamp(dot(L, H), 0.0, 1.0);
+            float raw_ndl = dot(N, L);
+            float ndl = clamp(raw_ndl, 0.0, 1.0);
+            float r_loc = clamp(eff_rough + pl.att_params.z, 0.0, 1.0);
+            float sc = native_ggx_core(ndh, ldh, r_loc * r_loc);
+            vec3 F = F0 + one_m_F0 * schlick5(ldh);
+            vec3 contrib;
+            if (mat_class == 1u) {
+                contrib = ndl * (diff_ao * one_m_F0 * diff_albedo * INV_PI + spec_ao * F * sc);
+            } else if (mat_class == 0u) {
+                float w_ndl = clamp((raw_ndl + wrap) * inv_wrap_sq, 0.0, 1.0) * INV_PI;
+                contrib = diff_ao * one_m_F0 * diff_albedo * w_ndl + ndl * spec_ao * F * sc;
+            } else {
+                float d_ndl = mix(ndl, 0.25, dep_w) * INV_PI;
+                float back_ndl = clamp(-raw_ndl, 0.0, 1.0);
+                float vdl = clamp(dot(V_ray, L), 0.0, 1.0);
+                float s_den = vdl * vdl * (sss_a - 1.0) + 1.0;
+                float s_phase = sss_a / max(PI * s_den * s_den, 1e-7);
+                float sss_k = sss_str * mix(back_ndl, 0.25, dep_w) * s_phase;
+                contrib = diff_ao * diff_albedo * (sss_k + one_m_F0 * d_ndl) + ndl * spec_ao * fol_tint * F * sc;
+            }
+            local_accum += att * contrib * pl.col_inner.rgb;
+        }
+
+        // Local Spot Lights (up to 256 in cluster)
+        uint spt_base = list_off + pt_cnt;
+        for (uint i = 0u; i < spt_cnt; ++i) {
+            uint li = unpack_s2(spt_base + i);
+            SpotLight sl = cl.spt[li];
+            vec3 to_l = sl.pos_rad.xyz - view_pos;
+            float dist2 = dot(to_l, to_l);
+            float dist = sqrt(dist2);
+            float att = safe_pow(1.0 - clamp(dist * sl.dir_invrad.w, 0.0, 1.0), sl.cone_params.w);
+            if (att <= 0.0 || dist2 <= 1e-8) continue;
+            vec3 L = to_l * inversesqrt(dist2);
+            float cone = clamp((dot(L, sl.dir_invrad.xyz) - sl.cone_params.x) * sl.cone_params.y, 0.0, 1.0);
+            float w = att * cone * cone;
+            if (w <= 0.0) continue;
+            vec3 H = normalize(L + V_cam);
+            float ndh = clamp(dot(N, H), 0.0, 1.0);
+            float ldh = clamp(dot(L, H), 0.0, 1.0);
+            float raw_ndl = dot(N, L);
+            float ndl = clamp(raw_ndl, 0.0, 1.0);
+            float r_loc = clamp(eff_rough + sl.cone_params.z, 0.0, 1.0);
+            float sc = native_ggx_core(ndh, ldh, r_loc * r_loc);
+            vec3 F = F0 + one_m_F0 * schlick5(ldh);
+            vec3 contrib;
+            if (mat_class == 1u) {
+                contrib = ndl * (diff_ao * one_m_F0 * diff_albedo * INV_PI + spec_ao * F * sc);
+            } else if (mat_class == 0u) {
+                float w_ndl = clamp((raw_ndl + wrap) * inv_wrap_sq, 0.0, 1.0) * INV_PI;
+                contrib = diff_ao * one_m_F0 * diff_albedo * w_ndl + ndl * spec_ao * F * sc;
+            } else {
+                float d_ndl = mix(ndl, 0.25, dep_w) * INV_PI;
+                float back_ndl = clamp(-raw_ndl, 0.0, 1.0);
+                float vdl = clamp(dot(V_ray, L), 0.0, 1.0);
+                float s_den = vdl * vdl * (sss_a - 1.0) + 1.0;
+                float s_phase = sss_a / max(PI * s_den * s_den, 1e-7);
+                float sss_k = sss_str * mix(back_ndl, 0.25, dep_w) * s_phase;
+                contrib = diff_ao * diff_albedo * (sss_k + one_m_F0 * d_ndl) + ndl * spec_ao * fol_tint * F * sc;
+            }
+            local_accum += w * contrib * sl.col_inner.rgb;
+        }
+
+        // Primary (C3[13]/C3[15]) & Secondary (C3[14]/C3[16]) Directional Lights
+        float sun_shadow = ((tex_mask & kTexShadowMask) != 0u) ? textureLod(u_def_shadow_mask, half_uv, 0.0).x : 1.0;
+        float r_sq = eff_rough * eff_rough;
+
+        vec3 dir_accum = vec3(0.0);
+        for (int di = 0; di < 2; ++di) {
+            vec3 L = (di == 0) ? dubo.c3[15].xyz : dubo.c3[16].xyz;
+            vec3 lcol = (di == 0) ? (sun_shadow * dubo.c3[13].rgb) : dubo.c3[14].rgb;
+            vec3 H_raw = L + V_cam;
+            float h_len2 = dot(H_raw, H_raw);
+            vec3 H = (h_len2 > 1e-8) ? (H_raw * inversesqrt(h_len2)) : N;
+            float ndh = clamp(dot(N, H), 0.0, 1.0);
+            float ldh = clamp(dot(L, H), 0.0, 1.0);
+            float raw_ndl = dot(N, L);
+            float ndl = clamp(raw_ndl, 0.0, 1.0);
+            float sc = native_ggx_core(ndh, ldh, r_sq);
+            vec3 F = F0 + one_m_F0 * schlick5(ldh);
+            vec3 contrib;
+            if (mat_class == 1u) {
+                contrib = ndl * (diff_ao * one_m_F0 * diff_albedo * INV_PI + spec_ao * F * sc);
+            } else if (mat_class == 0u) {
+                float w_ndl = clamp((raw_ndl + wrap) * inv_wrap_sq, 0.0, 1.0) * INV_PI;
+                contrib = diff_ao * one_m_F0 * diff_albedo * w_ndl + ndl * spec_ao * F * sc;
+            } else {
+                float d_ndl = mix(ndl, 0.25, dep_w) * INV_PI;
+                float back_ndl = clamp(-raw_ndl, 0.0, 1.0);
+                float vdl = clamp(dot(V_ray, L), 0.0, 1.0);
+                float s_den = vdl * vdl * (sss_a - 1.0) + 1.0;
+                float s_phase = sss_a / max(PI * s_den * s_den, 1e-7);
+                float sss_k = sss_str * mix(back_ndl, 0.25, dep_w) * s_phase;
+                contrib = diff_ao * diff_albedo * (sss_k + one_m_F0 * d_ndl) + ndl * spec_ao * fol_tint * F * sc;
+            }
+            dir_accum += contrib * lcol;
+        }
+
+        // Native DiffGIBL + SpecGIBL via BRDF LUT
+        vec3 diff_gibl = ((tex_mask & kTexDiffGibl) != 0u) ? textureLod(u_def_diff_gibl, uv, 0.0).rgb : vec3(0.0);
+        vec3 spec_gibl = ((tex_mask & kTexSpecGibl) != 0u) ? textureLod(u_def_spec_gibl, half_uv, 0.0).rgb : vec3(0.0);
+        vec2 brdf = ((tex_mask & kTexBrdfLut) != 0u) ? textureLod(u_def_brdf_lut, vec2(NdotV, eff_rough), 0.0).xy : vec2(1.0, 0.0);
+        vec3 env_f = F0 * brdf.x + brdf.y;
+        vec3 ibl_rgb = diff_ao * diff_albedo * diff_gibl * (1.0 - env_f) + env_f * spec_ao * spec_gibl;
+
+        lit_rgb = local_accum + dir_accum + ibl_rgb;
+    }
+    // =========================================================================
+    // Class 2: Anime Character Dual-LUT Toon + Metal GGX
+    // =========================================================================
+    else if (mat_class == 2u) {
+        bool is_metal = (metal > 0.0);
+        float NdotV = clamp(dot(N, V_cam), 0.0, 1.0);
+        float spec_ao = is_metal ? clamp(gbuf_ao + safe_pow(gbuf_ao + NdotV, rough0) - 1.0, 0.0, 1.0) : 0.0;
+        vec3 F0_m = speccol_lin;
+        vec3 one_m_F0_m = 1.0 - F0_m;
+
+        float toon_row_f = floor(getc.b * 255.0 + 0.5);
+        float toon_v = toon_row_f * (1.0 / 256.0) + (0.5 / 256.0);
+
+        float sm_z = ((tex_mask & kTexShadowMask) != 0u) ? textureLod(u_def_shadow_mask, half_uv, 0.0).z : 1.0;
+        float sun_vis_c2 = mix(dubo.c3[9].y, 1.0, sm_z);
+
+        vec3 local_irrad = vec3(0.0);
+        vec3 local_dir_sum = vec3(0.0);
+        vec3 metal_spec = vec3(0.0);
+
+        for (uint i = 0u; i < pt_cnt; ++i) {
+            uint li = unpack_s2(list_off + i);
+            PointLight pl = cl.pt[li];
+            vec3 to_l = pl.pos_rad.xyz - view_pos;
+            float dist2 = dot(to_l, to_l);
+            float dist = sqrt(dist2);
+            float att = safe_pow(1.0 - clamp(dist * pl.att_params.x, 0.0, 1.0), pl.att_params.w);
+            if (att <= 0.0 || dist2 <= 1e-8) continue;
+            vec3 L = to_l * inversesqrt(dist2);
+            vec3 lcol = pl.col_inner.rgb;
+            local_irrad += gbuf_ao * att * lcol;
+            local_dir_sum += L * (att * dot(lcol, lcol));
+            if (is_metal) {
+                vec3 H = normalize(L + V_cam);
+                float ndh = clamp(dot(N, H), 0.0, 1.0);
+                float ldh = clamp(dot(L, H), 0.0, 1.0);
+                float ndl = clamp(dot(N, L), 0.0, 1.0);
+                float r_loc = clamp(rough0 + pl.att_params.z, 0.0, 1.0);
+                float sc = native_ggx_core(ndh, ldh, r_loc * r_loc);
+                vec3 F = F0_m + one_m_F0_m * schlick5(ldh);
+                metal_spec += att * (ndl * spec_ao * F * sc) * lcol;
+            }
+        }
+
+        uint spt_base = list_off + pt_cnt;
+        for (uint i = 0u; i < spt_cnt; ++i) {
+            uint li = unpack_s2(spt_base + i);
+            SpotLight sl = cl.spt[li];
+            vec3 to_l = sl.pos_rad.xyz - view_pos;
+            float dist2 = dot(to_l, to_l);
+            float dist = sqrt(dist2);
+            float att = safe_pow(1.0 - clamp(dist * sl.dir_invrad.w, 0.0, 1.0), sl.cone_params.w);
+            if (att <= 0.0 || dist2 <= 1e-8) continue;
+            vec3 L = to_l * inversesqrt(dist2);
+            float cone = clamp((dot(L, sl.dir_invrad.xyz) - sl.cone_params.x) * sl.cone_params.y, 0.0, 1.0);
+            float w = att * cone * cone;
+            if (w <= 0.0) continue;
+            vec3 lcol = sl.col_inner.rgb;
+            local_irrad += gbuf_ao * w * lcol;
+            local_dir_sum += L * (w * dot(lcol, lcol));
+            if (is_metal) {
+                vec3 H = normalize(L + V_cam);
+                float ndh = clamp(dot(N, H), 0.0, 1.0);
+                float ldh = clamp(dot(L, H), 0.0, 1.0);
+                float ndl = clamp(dot(N, L), 0.0, 1.0);
+                float r_loc = clamp(rough0 + sl.cone_params.z, 0.0, 1.0);
+                float sc = native_ggx_core(ndh, ldh, r_loc * r_loc);
+                vec3 F = F0_m + one_m_F0_m * schlick5(ldh);
+                metal_spec += w * (ndl * spec_ao * F * sc) * lcol;
+            }
+        }
+
+        // Compute toon ramp U coordinate (sun + fixed char dir + local light dir + t574 clamp).
+        float ndl_sun = dot(N, dubo.c3[15].xyz);
+        float blend_hi = clamp(dubo.c3[10].z - 0.5, 0.0, 1.0) * 0.5;
+        float dir_blend = mix(dubo.c3[10].y, 1.0, blend_hi);
+        float ndl_toon = mix(ndl_sun, dot(N, dubo.c3[11].xyz), dir_blend);
+        float dir_len = length(local_dir_sum);
+        if (dir_len > 1e-4) {
+            float ndl_loc = dot(N, local_dir_sum / dir_len);
+            float w_loc = clamp(dir_len / (dubo.c3[8].z * 7.0 + 1e-4), 0.0, 1.0) * dubo.c3[11].w;
+            ndl_toon = mix(ndl_toon, ndl_loc, w_loc);
+        }
+        float toon_u = clamp(ndl_toon * 0.5 + 0.5, 0.0, 1.0);
+        if (toon_u > dubo.c3[10].w && ((tex_mask & kTexToonClamp) != 0u)) {
+            float tc_raw = 1.0 - textureLod(u_def_toon_clamp, half_uv, 0.0).x;
+            float tc_k = clamp(tc_raw * dubo.c3[18].x + dubo.c3[18].y + dubo.c3[9].w, 0.0, 1.0);
+            toon_u = mix(dubo.c3[10].w, toon_u, tc_k);
+        }
+
+        vec3 sun_c2 = sun_vis_c2 * dubo.c3[13].rgb;
+        if (is_metal) {
+            vec3 L = dubo.c3[15].xyz;
+            vec3 H_raw = L + V_cam;
+            float h_len2 = dot(H_raw, H_raw);
+            vec3 H = (h_len2 > 1e-8) ? (H_raw * inversesqrt(h_len2)) : N;
+            float ndh = clamp(dot(N, H), 0.0, 1.0);
+            float ldh = clamp(dot(L, H), 0.0, 1.0);
+            float ndl = clamp(dot(N, L), 0.0, 1.0);
+            float sc = native_ggx_core(ndh, ldh, rough0 * rough0);
+            vec3 F = F0_m + one_m_F0_m * schlick5(ldh);
+            metal_spec += sun_c2 * (ndl * spec_ao * F * sc);
+
+            vec2 brdf = ((tex_mask & kTexBrdfLut) != 0u) ? textureLod(u_def_brdf_lut, vec2(NdotV, rough0), 0.0).xy : vec2(1.0, 0.0);
+            vec3 spec_gibl = ((tex_mask & kTexSpecGibl) != 0u) ? textureLod(u_def_spec_gibl, half_uv, 0.0).rgb : vec3(0.0);
+            metal_spec += (F0_m * brdf.x + brdf.y) * spec_gibl * spec_ao;
+        }
+
+        vec3 diff_gibl = ((tex_mask & kTexDiffGibl) != 0u) ? textureLod(u_def_diff_gibl, half_uv, 0.0).rgb : vec3(0.0);
+        vec3 irrad = (gbuf_ao * sun_c2 + local_irrad) * (dubo.c3[9].z * INV_PI) + gbuf_ao * diff_gibl * dubo.c3[9].x;
+        float irrad_l = dot(irrad, vec3(0.299, 0.587, 0.114));
+        float cap_s = min(dubo.c3[8].x / (irrad_l + 1e-5), 1.0);
+        float lut_t = clamp((irrad_l * cap_s - dubo.c3[12].x) * dubo.c3[12].y, 0.0, 1.0);
+
+        vec3 g_dark = ((tex_mask & kTexToonDark) != 0u) ? textureLod(u_def_toon_dark, vec2(toon_u, toon_v), 0.0).rgb : vec3(1.0);
+        vec3 g_bright = ((tex_mask & kTexToonBright) != 0u) ? textureLod(u_def_toon_bright, vec2(toon_u, toon_v), 0.0).rgb : vec3(1.0);
+        vec3 grad_lin = safe_pow3(abs(mix(g_dark, g_bright, lut_t)), gamma);
+
+        vec3 toon_rgb = irrad * cap_s * albedo_lin * grad_lin;
+        lit_rgb = mix(toon_rgb, metal_spec, metal);
+    }
+    // =========================================================================
+    // Class 3: Core Crystal / Glass Refraction (Walter 2007 GGX Reflection + Transmission)
+    // =========================================================================
+    else {
+        float dep_w2 = clamp(gdep.w * gdep.w, 0.0, 1.0);
+        float trans_rough = clamp(rough0 * 0.25 + (1.0 - safe_pow(1.0 - dep_w2, 5.0)) * (1.0 - getc.b), 0.0, 1.0);
+        float absorb_exp = dep_w2 * 3.3333333; // -2.31049 * -1.442695
+        vec3 trans_col = safe_pow3(max(albedo_lin, vec3(1e-4)), absorb_exp);
+        float eta_inv = 1.0 / (1.0 - clamp(metal, 0.001, 0.999));
+        float ndv_raw = dot(N, V_cam);
+        float ndv_abs = abs(ndv_raw) + 1e-5;
+        float ndv_pos = clamp(ndv_raw, 0.0, 1.0);
+
+        vec3 local_accum = vec3(0.0);
+        for (uint i = 0u; i < pt_cnt; ++i) {
+            uint li = unpack_s2(list_off + i);
+            PointLight pl = cl.pt[li];
+            vec3 to_l = pl.pos_rad.xyz - view_pos;
+            float dist2 = dot(to_l, to_l);
+            float dist = sqrt(dist2);
+            float att = safe_pow(1.0 - clamp(dist * pl.att_params.x, 0.0, 1.0), pl.att_params.w);
+            if (att <= 0.0 || dist2 <= 1e-8) continue;
+            vec3 L = to_l * inversesqrt(dist2);
+            vec3 H = normalize(L + V_cam);
+            float r_loc = clamp(rough0 + pl.att_params.z, 0.0, 1.0);
+            float a2 = (r_loc * r_loc) * (r_loc * r_loc);
+            float refl = native_c3_refl(ndv_abs, clamp(dot(N, L), 0.0, 1.0), clamp(dot(N, H), 0.0, 1.0), clamp(dot(L, H), 0.0, 1.0), a2);
+            float tr_loc = clamp(rough0 + trans_rough + pl.att_params.z, 0.001, 0.999);
+            float tr_a2 = (tr_loc * tr_loc) * (tr_loc * tr_loc);
+            float trans = native_c3_trans(N, V_ray, L, eta_inv, tr_a2);
+            local_accum += att * (vec3(refl) + trans_col * trans) * pl.col_inner.rgb;
+        }
+
+        uint spt_base = list_off + pt_cnt;
+        for (uint i = 0u; i < spt_cnt; ++i) {
+            uint li = unpack_s2(spt_base + i);
+            SpotLight sl = cl.spt[li];
+            vec3 to_l = sl.pos_rad.xyz - view_pos;
+            float dist2 = dot(to_l, to_l);
+            float dist = sqrt(dist2);
+            float att = safe_pow(1.0 - clamp(dist * sl.dir_invrad.w, 0.0, 1.0), sl.cone_params.w);
+            if (att <= 0.0 || dist2 <= 1e-8) continue;
+            vec3 L = to_l * inversesqrt(dist2);
+            float cone = clamp((dot(L, sl.dir_invrad.xyz) - sl.cone_params.x) * sl.cone_params.y, 0.0, 1.0);
+            float w = att * cone * cone;
+            if (w <= 0.0) continue;
+            vec3 H = normalize(L + V_cam);
+            float r_loc = clamp(rough0 + sl.cone_params.z, 0.0, 1.0);
+            float a2 = (r_loc * r_loc) * (r_loc * r_loc);
+            float refl = native_c3_refl(ndv_abs, clamp(dot(N, L), 0.0, 1.0), clamp(dot(N, H), 0.0, 1.0), clamp(dot(L, H), 0.0, 1.0), a2);
+            float tr_loc = clamp(rough0 + trans_rough + sl.cone_params.z, 0.001, 0.999);
+            float tr_a2 = (tr_loc * tr_loc) * (tr_loc * tr_loc);
+            float trans = native_c3_trans(N, V_ray, L, eta_inv, tr_a2);
+            local_accum += w * (vec3(refl) + trans_col * trans) * sl.col_inner.rgb;
+        }
+
+        // Primary directional light + BRDF LUT IBL
+        float sun_shadow = ((tex_mask & kTexShadowMask) != 0u) ? textureLod(u_def_shadow_mask, half_uv, 0.0).x : 1.0;
+        vec3 L0 = dubo.c3[15].xyz;
+        vec3 H0_raw = L0 + V_cam;
+        float h0_len2 = dot(H0_raw, H0_raw);
+        vec3 H0 = (h0_len2 > 1e-8) ? (H0_raw * inversesqrt(h0_len2)) : N;
+        float a2_0 = (rough0 * rough0) * (rough0 * rough0);
+        float refl0 = native_c3_refl(ndv_abs, clamp(dot(N, L0), 0.0, 1.0), clamp(dot(N, H0), 0.0, 1.0), clamp(dot(L0, H0), 0.0, 1.0), a2_0);
+        float tr0 = clamp(rough0 + trans_rough, 0.001, 0.999);
+        float trans0 = native_c3_trans(N, V_ray, L0, eta_inv, (tr0 * tr0) * (tr0 * tr0));
+
+        vec2 brdf_r = ((tex_mask & kTexBrdfLut) != 0u) ? textureLod(u_def_brdf_lut, vec2(ndv_pos, rough0), 0.0).xy : vec2(1.0, 0.0);
+        vec2 brdf_t = ((tex_mask & kTexBrdfLut) != 0u) ? textureLod(u_def_brdf_lut, vec2(1.0, trans_rough), 0.0).xy : vec2(1.0, 0.0);
+        vec3 diff_gibl = ((tex_mask & kTexDiffGibl) != 0u) ? textureLod(u_def_diff_gibl, half_uv, 0.0).rgb : vec3(0.0);
+        vec3 spec_gibl = ((tex_mask & kTexSpecGibl) != 0u) ? textureLod(u_def_spec_gibl, half_uv, 0.0).rgb : vec3(0.0);
+        float env_r = brdf_r.x * 0.08 + brdf_r.y;
+        float env_t = (brdf_t.x + brdf_t.y) * ((0.1 + 0.9 * schlick5(ndv_pos)) + (1.0 - env_r));
+
+        lit_rgb = local_accum
+                + (sun_shadow * dubo.c3[13].rgb) * (vec3(refl0) + trans_col * trans0)
+                + spec_gibl * env_r
+                + trans_col * diff_gibl * env_t;
+        eff_emissive = gcol.a * trans_rough;
+    }
+
+    // Unified native Emissive (COL.a -> RT0 mix + RT1 dedicated bloom buffer)
+    float alb_luma = dot(albedo_lin, vec3(0.299, 0.587, 0.114)) + 1e-5;
+    vec3 em_rt0 = albedo_lin * (dubo.c3[8].z / alb_luma);
+    vec3 out_rt0 = mix(lit_rgb, em_rt0, eff_emissive);
+    vec3 out_rt1 = albedo_lin * (eff_emissive * dubo.c3[7].y);
+
+    // Native Directional Fog (C3[22..27])
+    if (has_fog) {
+        out_rt0 = apply_native_fog(out_rt0, V_ray, linear_z);
+    }
+
+    // Optional Subtractive Dark Lights (subtractClustered, b0a58cada3375428)
+    if ((class_flags & (1u << 24u)) != 0u) {
+        out_rt0 *= eval_subtract_dark_mul(uv, view_pos, linear_z);
+    }
+
+    imageStore(u_out_hdr, p, vec4(max(out_rt0, vec3(0.0)), 1.0));
+    imageStore(u_out_emissive, p, vec4(max(out_rt1, vec3(0.0)), 1.0));
+}

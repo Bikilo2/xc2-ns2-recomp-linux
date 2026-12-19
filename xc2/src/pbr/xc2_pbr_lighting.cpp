@@ -482,16 +482,14 @@ void sample_xc2_light_snapshot_301(uint64_t main_base) {
         }
     };
 
-    auto sample_tiled_collector = [&]() {
-        uint64_t dr_draw = 0, dr_light_pass = 0, pos_collector = 0, tiled = 0;
+    auto sample_deferred_collector = [&]() {
+        uint64_t dr_draw = 0, dr_light_pass = 0, pos_collector = 0;
         if (!read_t(ctx + 128ull, dr_draw) || !dr_draw) return;
         if (!read_t(dr_draw + 24ull, dr_light_pass) || !dr_light_pass) return;
         if (!read_t(dr_light_pass + 80ull, pos_collector) || !pos_collector) return;
-        if (!read_t(pos_collector + 32ull, tiled) || tiled < 0x10000ull) return;
-        if (!nxrt::mem::is_mapped(tiled, 928)) return;
 
-        int32_t ring_idx = -1;
-        if (!read_t(main_base + 0x11c4f40ull, ring_idx) || ring_idx < 0 || ring_idx >= 4) return;
+        int32_t raw_ring = -1;
+        if (!read_t(main_base + 0x11c4f40ull, raw_ring) || raw_ring < 0 || raw_ring >= 4) return;
 
         uint64_t cam_man = 0, cam = 0;
         if (!read_t(ctx + 1448ull, cam_man) || !cam_man) return;
@@ -521,17 +519,7 @@ void sample_xc2_light_snapshot_301(uint64_t main_base) {
             out[2] = dx * m2[0] + dy * m2[1] + dz * m2[2];
         };
 
-        uint32_t pt_count = 0, sp_count = 0;
-        if (!read_t(tiled + 232ull, pt_count)) pt_count = 0;
-        if (!read_t(tiled + 236ull, sp_count)) sp_count = 0;
-        if (pt_count > 256u) pt_count = 256u;
-        if (sp_count > 256u) sp_count = 256u;
-
-        uint64_t pt_buf = 0, sp_buf = 0;
-        read_t(tiled + 24ull + static_cast<uint64_t>(ring_idx) * 8ull, pt_buf);
-        read_t(tiled + 80ull + static_cast<uint64_t>(ring_idx) * 8ull, sp_buf);
-
-        auto ingest_tiled_buf = [&](uint64_t buf, uint32_t count, uint64_t stride) {
+        auto ingest_light_buf = [&](uint64_t buf, uint32_t count, uint64_t stride) {
             if (buf < 0x10000ull || count == 0) return;
             if (!nxrt::mem::is_mapped(buf, static_cast<size_t>(count) * stride)) return;
             for (uint32_t i = 0; i < count; ++i) {
@@ -550,8 +538,42 @@ void sample_xc2_light_snapshot_301(uint64_t main_base) {
             }
         };
 
-        ingest_tiled_buf(pt_buf, pt_count, 48ull);
-        ingest_tiled_buf(sp_buf, sp_count, 64ull);
+        // 3.0.1 active path: ml::DrShdLgtClustered (DrMan+8008 == 1, DrShdLgtHybrid+24, double-buffered ring_idx & 1).
+        uint32_t lgt_mode = 1u;
+        read_t(ctx + 8008ull, lgt_mode);
+        if (lgt_mode == 1u) {
+            uint64_t clustered = 0;
+            if (read_t(pos_collector + 24ull, clustered) && clustered >= 0x10000ull &&
+                nxrt::mem::is_mapped(clustered, 0x6b0)) {
+                const uint64_t dbl_ring = static_cast<uint64_t>(raw_ring & 1);
+                uint32_t pt_count = 0, sp_count = 0;
+                read_t(clustered + 368ull, pt_count);
+                read_t(clustered + 372ull, sp_count);
+                if (pt_count > 256u) pt_count = 256u;
+                if (sp_count > 256u) sp_count = 256u;
+                uint64_t pt_buf = 0, sp_buf = 0;
+                read_t(clustered + 32ull + dbl_ring * 8ull, pt_buf);
+                read_t(clustered + 88ull + dbl_ring * 8ull, sp_buf);
+                ingest_light_buf(pt_buf, pt_count, 48ull);
+                ingest_light_buf(sp_buf, sp_count, 64ull);
+                if (snap.total_point_lights > 0) return;
+            }
+        }
+
+        // Legacy fallback: ml::DrShdLgtTileBasedDr (DrShdLgtHybrid+32).
+        uint64_t tiled = 0;
+        if (!read_t(pos_collector + 32ull, tiled) || tiled < 0x10000ull) return;
+        if (!nxrt::mem::is_mapped(tiled, 928)) return;
+        uint32_t pt_count = 0, sp_count = 0;
+        if (!read_t(tiled + 232ull, pt_count)) pt_count = 0;
+        if (!read_t(tiled + 236ull, sp_count)) sp_count = 0;
+        if (pt_count > 256u) pt_count = 256u;
+        if (sp_count > 256u) sp_count = 256u;
+        uint64_t pt_buf = 0, sp_buf = 0;
+        read_t(tiled + 24ull + static_cast<uint64_t>(raw_ring) * 8ull, pt_buf);
+        read_t(tiled + 80ull + static_cast<uint64_t>(raw_ring) * 8ull, sp_buf);
+        ingest_light_buf(pt_buf, pt_count, 48ull);
+        ingest_light_buf(sp_buf, sp_count, 64ull);
     };
 
     auto walk_list = [&](uint64_t head_off, uint32_t max_nodes, uint64_t col_off, uint64_t rad_off) {
@@ -578,7 +600,7 @@ void sample_xc2_light_snapshot_301(uint64_t main_base) {
         }
     };
 
-    sample_tiled_collector();
+    sample_deferred_collector();
     if (snap.total_point_lights == 0) {
         walk_list(32ull, 256u, 144ull, 156ull);  // DrPointLight list (0xc0 stride)
         walk_list(48ull, 128u, 176ull, 192ull);  // DrSpotLight list (0xf0 stride)
@@ -919,18 +941,30 @@ void arm_301(uint64_t main_base) {
         }
     });
 
-    // Sample DrLightMan (sun/moon, ambient, char light, top-8 point/spot lights) on main renderSyncSys (0xb8eaa0)
-    // and at deferred light pass entry (0x841120) right after DrEnv + DrLightMan lights are submitted to tiled collector.
+    // Sample DrLightMan + DrShdLgtClustered on main renderSyncSys (0xb8eaa0) and via zero-relift virtual
+    // dispatch intercept on ml::DrShdLgtHybrid::render (0x8ab690; replaces dead 0x841120 entry hook, §1117).
     nxrt::hook_add_entry(main_base + 0xb8eaa0ull, [](::Ctx*, uint64_t, void*) -> int {
         if (g_csm_main_base) sample_xc2_light_snapshot_301(g_csm_main_base);
         return 0;
     });
-    nxrt::hook_add_entry(main_base + 0x841120ull, [](::Ctx*, uint64_t, void*) -> int {
-        if (g_csm_main_base) sample_xc2_light_snapshot_301(g_csm_main_base);
-        return 0;
-    });
+    static nxrt::GuestFn s_orig_lgt_hybrid_render_8ab690 = nullptr;
+    static std::atomic<bool> s_logged_lgt_hybrid_8ab690{false};
+    s_orig_lgt_hybrid_render_8ab690 = nxrt::fn_lookup(main_base + 0x8ab690ull);
+    if (s_orig_lgt_hybrid_render_8ab690) {
+        nxrt::fn_register(main_base + 0x8ab690ull, [](::Ctx* c) {
+            if (s_orig_lgt_hybrid_render_8ab690) s_orig_lgt_hybrid_render_8ab690(c);
+            if (g_csm_main_base) {
+                sample_xc2_light_snapshot_301(g_csm_main_base);
+                if (!s_logged_lgt_hybrid_8ab690.exchange(true, std::memory_order_relaxed)) {
+                    NXLOG_I("xc2-csm", "DrShdLgtHybrid::render (0x8ab690) virtual hook active (DrShdLgtClustered reader)");
+                }
+            }
+        });
+    } else {
+        NXLOG_W("xc2-csm", "fn_lookup(0x8ab690) returned null; DrShdLgtHybrid::render hook not installed");
+    }
 
-    NXLOG_I("xc2-csm", "hooked CSM res/splits/bias (0x846078..0x8462cc) + true sun pitch (0x8463a8) + gDistAlpha[0] (0x8422b8) + cloud shadow (0x8429bc/a64/a80) + DrPixlShadowObjDir live resize (0x861448) + DrLightMan snapshot (0xb8eaa0, 0x841120)");
+    NXLOG_I("xc2-csm", "hooked CSM res/splits/bias (0x846078..0x8462cc) + true sun pitch (0x8463a8) + gDistAlpha[0] (0x8422b8) + cloud shadow (0x8429bc/a64/a80) + DrPixlShadowObjDir live resize (0x861448) + DrLightMan/DrShdLgtClustered (0xb8eaa0, vtable 0x8ab690)");
 }
 
 }  // namespace xc2::pbr

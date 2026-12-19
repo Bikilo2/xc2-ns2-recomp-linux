@@ -399,6 +399,7 @@ void set_pbr_gen2_material_live(const PbrGen2MaterialLive& s);
 // M2 Unified Lighting Budget (neutral defaults = exact Gen-1 behavior during M0/M1)
 struct PbrGen2LightingLive {
     bool enabled = false;
+    bool deferred_takeover = true;            // Stage 2B Phase B3: 1:1 DrShdLgtClustered compute takeover + live A/B switch
     float pt_diffuse_scale = 0.0f;            // R2 retired (point-light PBR is pure GGX spec; kept for JSON compat)
     float pt_spec_scale = 1.0f;               // 1.0 = Gen-1 GGX specular
     float native_light_dedup_strength = 0.0f; // 0.0 = off; M2 suppresses duplicate native+PBR local light energy

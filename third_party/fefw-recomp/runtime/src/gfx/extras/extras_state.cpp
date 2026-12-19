@@ -499,6 +499,12 @@ void init_pbr_live_once() {
         const std::string v = lower(gen2_env);
         want_gen2 = !(v == "0" || v == "false" || v == "off");
     }
+    const char* def_takeover_env = std::getenv("NXRT_PBR_DEFERRED_TAKEOVER");
+    bool want_def_takeover = config_get_bool("pbr", "deferred_takeover", true);
+    if (def_takeover_env && def_takeover_env[0]) {
+        const std::string v = lower(def_takeover_env);
+        want_def_takeover = !(v == "0" || v == "false" || v == "off");
+    }
     const char* csm_env = std::getenv("NXRT_CSM_FORCE_ENABLE");
     const bool force_csm = csm_env && csm_env[0] && csm_env[0] != '0';
     const char* csm_res_env = std::getenv("NXRT_CSM_FORCE_RES");
@@ -573,6 +579,7 @@ void init_pbr_live_once() {
         PbrGen2CharacterLive ch;
         PbrGen2WorldLive wd;
         apply_gen2_recommended_defaults(mat, lt, ch, wd);
+        lt.deferred_takeover = want_def_takeover;
         {
             std::lock_guard<std::mutex> lk(g_pbr_gen2_mat_mu);
             mat.version = g_pbr_gen2_mat_live.version + 1u;
@@ -595,6 +602,10 @@ void init_pbr_live_once() {
             g_pbr_gen2_world_live = wd;
             g_pbr_gen2_world_seq.fetch_add(1, std::memory_order_release);
         }
+    } else {
+        std::lock_guard<std::mutex> lk(g_pbr_gen2_light_mu);
+        g_pbr_gen2_light_live.deferred_takeover = want_def_takeover;
+        g_pbr_gen2_light_seq.fetch_add(1, std::memory_order_release);
     }
     // A headless run sets these through the environment; then the F1/End switches must not fight them.
     g_sync_lighting_env_locked = (pbr_env && pbr_env[0]) || force_on;

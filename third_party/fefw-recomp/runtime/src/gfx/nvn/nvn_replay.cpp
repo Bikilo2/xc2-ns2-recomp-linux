@@ -8750,6 +8750,10 @@ ReplayUboBind replay_host_ubo(int stage, uint32_t slot) {
     if (stage < 0 || stage >= 6 || slot >= 16) return {};
     return {S.ubo[stage][slot].addr, S.ubo[stage][slot].size};
 }
+ReplayUboBind replay_host_ssbo(int stage, uint32_t slot) {
+    if (stage < 0 || stage >= 6 || slot >= 16) return {};
+    return {S.ssbo[stage][slot].addr, S.ssbo[stage][slot].size};
+}
 const DepthStencilInfo& replay_host_ds() { return S.ds; }
 const ColorInfo& replay_host_color_info() { return S.color; }
 const BlendInfo& replay_host_blend(uint32_t i) { return S.blend[i < 8 ? i : 0]; }
