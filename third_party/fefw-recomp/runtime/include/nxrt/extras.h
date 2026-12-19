@@ -530,7 +530,7 @@ struct PbrDeepPickTex {
 struct PbrDeepPickDraw {
     uint32_t draw_index = 0;       // 0-based draw sequence in the frame
     uint64_t samples = 0;          // Hardware occlusion query passed samples at (px, py)
-    uint8_t pass_kind = 0;         // 0=Other, 1=GBuf, 2=DepthOnly, 3=ForwardBlend, 4=ForwardOpaque, 5=Post/FS
+    uint8_t pass_kind = 0;         // 0=Other, 1=GBuf, 2=DepthOnly, 3=ForwardBlend, 4=ForwardOpaque, 5=Post/FS, 6=DeferredLight
     uint8_t ncolor = 0;
     bool blend_enabled = false;
     bool depth_test = false;

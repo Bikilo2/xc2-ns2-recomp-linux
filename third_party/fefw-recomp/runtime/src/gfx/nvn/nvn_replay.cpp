@@ -37,7 +37,6 @@
 #include "nxrt/log.h"
 #include "api_dlss.h"
 #include "nvn_decoded.h"
-#include "nvn_dds.h"
 #include "nvn_enums.h"
 #include "nvn_hudless.h"
 #include "nvn_format.h"
@@ -45,14 +44,8 @@
 #include "nvn_gpu_internal.h"
 #include "nvn_tess_gen.h"
 #include "nxrt/lowlat.h"
-#include "extras/hdr_live.h"
-#include "extras/hdr_nvn.h"
-#include "extras/fsr1_spatial.h"
-#include "extras/spatial_upscaler.h"
-#include "extras/live_snapshot.h"
-#include "extras/pbr_lighting.h"
-#include "extras/temporal.h"
 #include "nvn_pipeline.h"
+#include "nvn_replay_hooks.h"
 #include "nvn_spirv_patch.h"
 #include "nvn_shaders.h"
 #include "nvn_texprep.h"
@@ -64,8 +57,6 @@ namespace {
 
 constexpr const char* kTag = "nvn.replay";
 constexpr int kMaxDepth = 8;
-
-enum Stage { kVertex = 0, kFragment = 1, kGeometry = 2, kTessCtl = 3, kTessEval = 4, kCompute = 5 };
 
 struct GState {
     const ShaderInfo* stage[6] = {};
@@ -346,10 +337,6 @@ uint64_t g_earlyz_mask_draws = 0;
 // new pass and anything that binds other pipelines sets them all (a new command buffer has no dynamic state, a new pass has other
 // formats and extents).
 // kDescUbo: only uniform buffers changed; the draw treats it as kDesc unless the uniform-only rebind applies ([nvn] ubo_only_rebind).
-enum : uint32_t {
-    kPipe = 1, kDesc = 2, kVb = 4, kDynVp = 8, kDynRaster = 16, kDynDepth = 32, kDynStencil = 64, kDynBias = 128, kDynBlend = 256, kDescUbo = 512,
-    kAllDirty = 0x3ff
-};
 uint32_t g_dirty = kAllDirty;
 // The program layout and command buffer of the last draw that bound all its descriptor sets (bind_sets): a uniform-only rebind keeps
 // those sets only while both are still the same.
@@ -684,22 +671,14 @@ void draw_occ_end(uint32_t q) {
     if (!told) { told = true; NXLOG_I(kTag, "draw_occ: queries recorded on command buffer %p", static_cast<void*>(F->cb)); }
     g_docc_list.push_back({g_trace_n, q});
 }
-struct DeepPickSavedScissor {
-    uint32_t q = 0;
-    uint32_t sc_count = 0;
-    VkRect2D sc[16] = {};
-};
-bool deep_pick_begin(DeepPickSavedScissor* out);
-void deep_pick_end(const DeepPickSavedScissor& saved);
-
 struct DrawOccScope {
     uint32_t q = 0;
     bool on = false;
     DeepPickSavedScissor dp_saved{};
     bool dp_on = false;
-    DrawOccScope() : on(draw_occ_begin(&q)), dp_on(deep_pick_begin(&dp_saved)) {}
+    DrawOccScope() : on(draw_occ_begin(&q)), dp_on(replay_workbench_draw_begin(&dp_saved)) {}
     ~DrawOccScope() {
-        if (dp_on) deep_pick_end(dp_saved);
+        if (dp_on) replay_workbench_draw_end(dp_saved);
         if (on) draw_occ_end(q);
     }
 };
@@ -1097,7 +1076,7 @@ float attach_targets(bool fix) {
         if (fix) {
             const float want = tex_scale_wanted(ts[i]);
             if (want != tex_scale(ts[i])) tex_rescale(ts[i], *F, want, "used as a render target", false);
-            if (ts[i]->is_display && extras::hdr_highlights_kept()) tex_promote_float(ts[i], *F, "the window");   // the game's highlights above 1
+            if (ts[i]->is_display && replay_hdr_highlights_kept()) tex_promote_float(ts[i], *F, "the window");   // the game's highlights above 1
         }
         const float sc = tex_scale(ts[i]);
         lo = lo == 0.0f ? sc : std::min(lo, sc);
@@ -1605,15 +1584,6 @@ void set_viewports_and_scissors() {
 }
 
 // ---- descriptor sets ---------------------------------------------------------------------------------------------------------
-struct TexResolved {
-    Texture* tex = nullptr;
-    TextureViewInfo view;
-    bool has_view = false;
-    const SamplerInfo* smp_ptr = nullptr;
-    VkSampler vk_sampler = VK_NULL_HANDLE;
-    bool has_sampler = false;
-};
-
 // Render-thread lock-free snapshots of the active TexturePool and SamplerPool:
 // Synced incrementally via changes[] only when pool->version_atomic changes (0 times during 99.9% of a frame),
 // eliminating ~10,000 std::shared_lock acquisitions, 80-byte SamplerInfo copies, and sampler_for() map lookups per frame.
@@ -2569,7 +2539,7 @@ void prepare_textures(const ProgLayout& pl) {
         }
         if (!rescaled_match && tex_scale(t) != 1.0f && std::find(g_storage_unscale.begin(), g_storage_unscale.end(), t) != g_storage_unscale.end())
             tex_rescale(t, *F, 1.0f, "bound as a storage image", tex_scale_wanted(t) != 1.0f);   // imageStore coordinates are not scaled (Ryujinx: ResScaleUnsupported)
-        if (t->is_display && extras::hdr_highlights_kept()) tex_promote_float(t, *F, "the window");
+        if (t->is_display && replay_hdr_highlights_kept()) tex_promote_float(t, *F, "the window");
         tex_ensure_current(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_GENERAL);
         tex_mark_gpu_written(t);
@@ -3086,116 +3056,6 @@ VkImageView earlyz_scratch_view(VkFormat fmt, uint32_t w, uint32_t h) {
     return g_earlyz_scratch_img.img.view;
 }
 
-Texture* g_su_tex = nullptr;                 // scene upscaler override (S14), see scene_upscale_for_draw
-VkImageView g_su_view = VK_NULL_HANDLE;
-VkImageView tex_override_lookup(Texture* t); // T3 hash texture hot-replace loader (zero overhead when no PNGs)
-Ref<Texture> g_tsr_depth;                   // temporal upscaling: the depth target of the G-buffer draw that gave this frame's camera
-Ref<Texture> g_scene_depth;                 // latest 3D G-buffer depth target for read-only overlay occlusion (nav ribbon)
-int g_scene_depth_mode = 0;                 // 0=fwd [0,1], 1=rev [0,1], 2=fwd [-1,1], 3=rev [-1,1]
-bool g_scene_vp_valid = false;              // render-thread same-frame unjittered scene VP for 3D nav overlay
-bool g_scene_vp_captured = false;
-uint32_t g_scene_vp_w = 0, g_scene_vp_h = 0;
-float g_scene_vp[16] = {};
-
-// Parse XC2's G-buffer scene camera UBO (vp_c3: 3x4 row-major V + 4x4 row-major P + 4x4 row-major VP) into an
-// unjittered column-major VP matrix matching GLSL mat4 / gf::util::getScreenPos.
-bool try_extract_scene_vp(const uint32_t* words, size_t n_words, float out_vp[16]) {
-    if (!words || n_words < 44) return false;
-    float f[44];
-    std::memcpy(f, words, sizeof f);
-    for (int i = 0; i < 44; ++i) {
-        if (!std::isfinite(f[i])) return false;
-    }
-    for (int r = 0; r < 3; ++r) {
-        const double len = static_cast<double>(f[r * 4 + 0]) * f[r * 4 + 0] +
-                           static_cast<double>(f[r * 4 + 1]) * f[r * 4 + 1] +
-                           static_cast<double>(f[r * 4 + 2]) * f[r * 4 + 2];
-        if (std::fabs(len - 1.0) > 0.02) return false;
-    }
-    const double d01 = static_cast<double>(f[0]) * f[4] + static_cast<double>(f[1]) * f[5] + static_cast<double>(f[2]) * f[6];
-    const double d02 = static_cast<double>(f[0]) * f[8] + static_cast<double>(f[1]) * f[9] + static_cast<double>(f[2]) * f[10];
-    const double d12 = static_cast<double>(f[4]) * f[8] + static_cast<double>(f[5]) * f[9] + static_cast<double>(f[6]) * f[10];
-    if (std::fabs(d01) > 0.02 || std::fabs(d02) > 0.02 || std::fabs(d12) > 0.02) return false;
-
-    const auto pat = [&](int r, int c) -> double { return static_cast<double>(f[12 + r * 4 + c]); };
-    const double s32 = pat(3, 2);
-    const bool proj_ok =
-        std::fabs(std::fabs(s32) - 1.0) < 0.01 &&
-        std::fabs(pat(0, 0)) >= 0.2 && std::fabs(pat(0, 0)) <= 8.0 &&
-        std::fabs(pat(1, 1)) >= 0.2 && std::fabs(pat(1, 1)) <= 8.0 &&
-        std::fabs(pat(0, 1)) < 1e-3 && std::fabs(pat(0, 3)) < 1e-3 &&
-        std::fabs(pat(1, 0)) < 1e-3 && std::fabs(pat(1, 3)) < 1e-3 &&
-        std::fabs(pat(2, 0)) < 1e-3 && std::fabs(pat(2, 1)) < 1e-3 &&
-        std::fabs(pat(3, 0)) < 1e-3 && std::fabs(pat(3, 1)) < 1e-3 &&
-        std::fabs(pat(3, 3)) < 1e-3;
-    if (!proj_ok) return false;
-
-    if (std::fabs(static_cast<double>(f[40]) - s32 * f[8])  >= 0.02 ||
-        std::fabs(static_cast<double>(f[41]) - s32 * f[9])  >= 0.02 ||
-        std::fabs(static_cast<double>(f[42]) - s32 * f[10]) >= 0.02 ||
-        std::fabs(static_cast<double>(f[43]) - s32 * f[11]) >= 0.05) {
-        return false;
-    }
-
-    for (int r = 0; r < 4; ++r) {
-        for (int c = 0; c < 4; ++c) {
-            out_vp[c * 4 + r] = f[28 + r * 4 + c];
-        }
-    }
-    const float j02 = f[14];
-    const float j12 = f[18];
-    if (std::fabs(j02) < 0.05f && std::fabs(j12) < 0.05f) {
-        for (int c = 0; c < 4; ++c) {
-            out_vp[c * 4 + 0] -= j02 * f[8 + c];
-            out_vp[c * 4 + 1] -= j12 * f[8 + c];
-        }
-    }
-    return true;
-}
-Ref<Texture> g_pbr_col, g_pbr_etc, g_pbr_nom, g_pbr_vel, g_pbr_depth;
-Ref<Texture> g_pbr_shadow_mask;
-Ref<Texture> g_pbr_csm_tex[4];
-uint32_t g_pbr_csm_bindings[4] = {};
-uint32_t g_pbr_csm_count = 0;
-int g_pbr_depth_mode = 0;
-bool g_pbr_gbuf_seen = false;
-bool g_pbr_gbuf_cam_captured = false;
-bool g_pbr_cloud_depth = false;
-extras::CaptureStatus g_pbr_capture;
-bool g_pbr_shadow_mask_seen = false;
-// Source-level vanilla Bloom scaling (zero shader patches; preserves temporal extract history & sun god-rays):
-// Armed after bright-pass extract FS (931dc23486c3f879 / 60e9f029daba9f13), consumed by the very first separable blur
-// pass FS (7f43f36e5aa00367) via dynamic VK_BLEND_FACTOR_CONSTANT_COLOR * src + ZERO * dst.
-bool g_vanilla_bloom_pending = false;
-float g_vanilla_bloom_draw_scale = -1.0f;
-bool g_pbr_shadow_mask_captured = false;
-uint32_t g_pbr_frame = 0;
-uint32_t g_pbr_gbuf_draws = 0;
-uint32_t g_pbr_gbuf_draws_after = 0;
-uint64_t g_tsr_frame = 0;                    // temporal upscaling: tone-map draws so far (the jitter phase of the frame being drawn)
-// Per-submission cache for vertex UBO 0 temporal jittering: avoids re-running 4x4 Gauss-Jordan parse_camera() + F->upload() + memcpy
-// thousands of times per frame on the same camera block (and keeps its upload offset stable so SetCache hits on draws 2..N).
-struct TsrUboCacheEntry {
-    uint64_t addr = 0;
-    VkDeviceSize n = 0;
-    uint32_t w = 0, h = 0;
-    uint64_t tsr_frame = 0;
-    bool jittered = false;
-    UploadAlloc u;
-};
-constexpr uint32_t kTsrCacheSlots = 16;
-TsrUboCacheEntry g_tsr_cache[kTsrCacheSlots];
-uint32_t g_tsr_cache_n = 0;
-uint32_t g_tsr_cache_next = 0;
-inline void tsr_cache_clear() { g_tsr_cache_n = 0; g_tsr_cache_next = 0; }
-// Temporal upscaling: a copy of a vertex slot 0 camera block with this frame's jitter added (extras::temporal_jitter_block). False: left alone.
-bool tsr_jitter(uint32_t* words, size_t n_words) {
-    Texture* d = S.depth_tex.get();
-    if (!d || !tex_gpu(d)) return false;
-    const VkExtent3D e = tex_image_extent(d, 0);
-    return extras::temporal_jitter_block(words, n_words, e.width, e.height, g_tsr_frame);
-}
-
 // build_set's vectors keep their capacity from call to call (allocated and freed for every set of every draw, they were ~10 % of the render
 // thread in Dagsion, notes/perf.md); a call made while another one builds takes the next scratch.
 struct SetScratch {
@@ -3306,7 +3166,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                         BufRef br = resolve_read(bind.addr, bind.size ? bind.size : 65536, kReadUniform);
                         const VkDeviceSize align = device().properties().limits.minUniformBufferOffsetAlignment;
                         const float ufs = ufs_scale_for(d, idx);
-                        const bool tsr = d.nvn_stage == kVertex && idx == 0 && bind.size >= 272 && extras::temporal_wanted() && S.depth_tex;
+                        const bool tsr = d.nvn_stage == kVertex && idx == 0 && bind.size >= 272 && replay_temporal_wanted() && S.depth_tex;
                         // The console's constants are one flat buffer: a shader reads past the size the game declared for a block
                         // without noticing. XC2's shadow caster takes the fourth row of its 4x4 light matrix from a block declared as
                         // 48 bytes (three rows), and a binding of exactly 48 makes robustBufferAccess return zeros for that row:
@@ -3314,49 +3174,8 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                         // roof (HANDOVER 28.9). Bind the block plus one matrix row of slack, taken from the same pool bytes.
                         constexpr VkDeviceSize kBlockSlack = 64;
                         const VkDeviceSize want = std::min<VkDeviceSize>((bind.size ? bind.size : 65536) + kBlockSlack, 65536);
-                        bool bound_tsr = false;
-                        if (br.ok && tsr && ufs == 1.0f) {
-                            Texture* dtex = S.depth_tex.get();
-                            const VkExtent3D de = (dtex && tex_gpu(dtex)) ? tex_image_extent(dtex, 0) : VkExtent3D{0, 0, 0};
-                            const VkDeviceSize n = std::min<VkDeviceSize>({want, br.avail, 65536});
-                            if (de.width >= 16 && de.height >= 16 && n >= 272) {
-                                int hit = -1;
-                                for (uint32_t ci = 0; ci < g_tsr_cache_n; ++ci) {
-                                    const TsrUboCacheEntry& ce = g_tsr_cache[ci];
-                                    if (ce.addr == bind.addr && ce.n == n && ce.w == de.width && ce.h == de.height && ce.tsr_frame == g_tsr_frame) {
-                                        hit = static_cast<int>(ci);
-                                        break;
-                                    }
-                                }
-                                if (hit >= 0) {
-                                    if (g_tsr_cache[hit].jittered) {
-                                        bi = {g_tsr_cache[hit].u.buffer, g_tsr_cache[hit].u.offset, n};
-                                        bound_tsr = true;
-                                    }
-                                } else {
-                                    const uint8_t* src = host_ptr(bind.addr);
-                                    if (src) {
-                                        uint32_t hdr[68];
-                                        std::memcpy(hdr, src, sizeof hdr);
-                                        const bool did_jit = extras::temporal_jitter_block(hdr, 68, de.width, de.height, g_tsr_frame);
-                                        UploadAlloc u;
-                                        if (did_jit) {
-                                            u = F->upload(n, std::max<VkDeviceSize>(align, 256));
-                                            if (u) {
-                                                std::memcpy(u.ptr, hdr, sizeof hdr);
-                                                if (n > sizeof hdr) std::memcpy(u.ptr + sizeof hdr, src + sizeof hdr, static_cast<size_t>(n - sizeof hdr));
-                                                bi = {u.buffer, u.offset, n};
-                                                bound_tsr = true;
-                                            }
-                                        }
-                                        if (!did_jit || bound_tsr) {
-                                            const uint32_t slot = g_tsr_cache_n < kTsrCacheSlots ? g_tsr_cache_n++ : (g_tsr_cache_next++ & (kTsrCacheSlots - 1));
-                                            g_tsr_cache[slot] = {bind.addr, n, de.width, de.height, g_tsr_frame, did_jit && bound_tsr, u};
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        const ReplayUboBind rbind{bind.addr, bind.size};
+                        const bool bound_tsr = tsr && replay_tsr_try_bind_ubo(d, idx, rbind, br, want, align, ufs, &bi);
                         if (bound_tsr) {
                             // already bound from the cached jittered upload copy
                         } else if (br.ok && (ufs != 1.0f || tsr)) {
@@ -3365,7 +3184,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             UploadAlloc u = F->upload(n, std::max<VkDeviceSize>(align, 256));
                             if (u) {
                                 std::memcpy(u.ptr, host_ptr(bind.addr), n);
-                                if (tsr && n >= 272) tsr_jitter(reinterpret_cast<uint32_t*>(u.ptr), static_cast<size_t>(n / 4));   // temporal upscaling
+                                if (tsr && n >= 272) replay_tsr_jitter_block(reinterpret_cast<uint32_t*>(u.ptr), static_cast<size_t>(n / 4));   // temporal upscaling
                                 const uint32_t mask = ufs != 1.0f ? nxrt::gfx::tuning().ufs_mask.load(std::memory_order_relaxed) : 0u;
                                 for (uint32_t i = 0; i < 32; ++i) {
                                     if (!(mask & (1u << i)) || (i + 1) * 4 > n) continue;
@@ -3641,10 +3460,10 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             ii.sampler = sampler_for(s);
                         }
                     }
-                    if (r.tex == g_su_tex && g_su_view) {            // the upscaled scene replaces the small one for this draw (S14)
-                        ii.imageView = g_su_view;
+                    if (VkImageView su_v = VK_NULL_HANDLE; replay_scene_upscale_override(r.tex, &su_v)) {   // upscaled/PBR scene override (S14)
+                        ii.imageView = su_v;
                         ii.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-                    } else if (VkImageView ovr = tex_override_lookup(r.tex); ovr != VK_NULL_HANDLE) {
+                    } else if (VkImageView ovr = replay_workbench_tex_override_lookup(r.tex); ovr != VK_NULL_HANDLE) {
                         ii.imageView = ovr;
                         ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                     }
@@ -4199,7 +4018,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
                                     uses_src1(static_cast<VkBlendFactor>(key.blend_src_a[i])) || uses_src1(static_cast<VkBlendFactor>(key.blend_dst_a[i]))))
             key.dual_src = 1;
     }
-    if (g_vanilla_bloom_draw_scale >= 0.0f && key.color_count > 0 && P.ncolor > 0) {
+    if (replay_vanilla_bloom_active_scale() >= 0.0f && key.color_count > 0 && P.ncolor > 0) {
         key.blend_enable[0]  = 1;
         key.blend_src_rgb[0] = VK_BLEND_FACTOR_CONSTANT_COLOR;
         key.blend_dst_rgb[0] = VK_BLEND_FACTOR_ZERO;
@@ -4208,7 +4027,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         key.blend_dst_a[0]   = VK_BLEND_FACTOR_ZERO;
         key.blend_op_a[0]    = VK_BLEND_OP_ADD;
     }
-    key.sdr_tone_map = !xfb && extras::hdr_shown_as_sdr() && fs_stage && extras::hdr_tonemap_patched(fs_stage->hash) ? 1 : 0;
+    key.sdr_tone_map = replay_hdr_sdr_tone_map(xfb, fs_stage) ? 1 : 0;
     key.xfb = xfb ? 1 : 0;
     key.depth_format = P.depth_fmt;
     key.stencil_format = P.has_stencil ? P.depth_fmt : VK_FORMAT_UNDEFINED;
@@ -4634,20 +4453,7 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
                          (mode == NVN_POLYGON_MODE_POINT && (off & NVN_POLYGON_OFFSET_ENABLE_POINT))) ? VK_TRUE : VK_FALSE;
         float units = S.bias_units;
         float factor = S.bias_factor;
-        // Resolution-adapted slope-scaled / normal-offset depth bias for high-res CSM shadow maps (square DEPTH16 / promoted D32 depth-only passes).
-        if (nxrt::extras::world_csm_enabled() &&
-            P.ncolor == 0 && P.depth.tex != nullptr &&
-            (P.depth_fmt == VK_FORMAT_D16_UNORM || (P.depth.tex->b.format == NVN_FORMAT_DEPTH16 && P.depth_fmt == VK_FORMAT_D32_SFLOAT)) &&
-            P.extent.width == P.extent.height && P.extent.width >= 256) {
-            const auto csm = nxrt::extras::world_override_live();
-            if (csm.csm_enable && csm.csm_normal_bias > 0.001f) {
-                const float nb = std::clamp(csm.csm_normal_bias, 0.0f, 4.0f);
-                const float res_ratio = std::clamp(1024.0f / static_cast<float>(P.extent.width), 0.25f, 1.0f);
-                bias = VK_TRUE;
-                factor += nb * (0.5f + 0.5f * res_ratio);
-                units += nb * 0.5f * res_ratio;
-            }
-        }
+        replay_pbr_adjust_csm_bias(&bias, &factor, &units);
         if (!g_bound_dyn.bias_enable_valid || bias != g_bound_dyn.bias_enable) {
             vkCmdSetDepthBiasEnable(cb, bias);
             g_bound_dyn.bias_enable = bias;
@@ -5005,388 +4811,6 @@ bool trigger_time_ok() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() >= min_sec;
 }
 
-// Scene upscaler (S14, src/gfx/extras/hdr_nvn.h): before a tone-map draw whose HDR scene input is smaller than its target, FSR 1 enlarges the scene
-// to the target's size and the draw samples that instead. The override lives until the next draw.
-// Temporal upscaling (FSR 3 / DLSS / DLAA, src/gfx/extras/temporal.h): a G-buffer draw (4+ colour targets and a depth target) offers its vertex
-// uniform slot 0 as the camera block; the first valid one of the frame is kept with its depth target.
-void temporal_gbuffer_note() {
-    if (S.ncolor < 4 || !S.depth_tex || !S.stage[kVertex] || extras::temporal_camera_ready()) return;
-    const GState::Bind& u = S.ubo[kVertex][0];
-    if (!u.addr || u.size < 272) return;
-    uint32_t w[68];
-    std::memcpy(w, host_ptr(u.addr), sizeof w);
-    tsr_jitter(w, 68);                                                    // the camera as the draw sees it (the bound copy is jittered the same way)
-    extras::temporal_note_gbuffer(w, 68);
-    if (extras::temporal_camera_ready()) g_tsr_depth = S.depth_tex;
-}
-
-void pbr_capture_now(const char* trigger) {
-    if (!g_pbr_gbuf_seen || !g_pbr_capture.begin()) return;
-    Texture* col = g_pbr_col.get();
-    Texture* etc = g_pbr_etc.get();
-    Texture* nom = g_pbr_nom.get();
-    Texture* vel = g_pbr_vel.get();
-    Texture* dep = g_pbr_depth.get();
-    if (!col || !etc || !nom || !dep || !tex_gpu(col) || !tex_gpu(etc) || !tex_gpu(nom) || !tex_gpu(dep)) {
-        extras::pbr_note_diag_skip("cap_not_gpu_tex");
-    } else if (!tex_copy_source_ok(col) || !tex_copy_source_ok(etc) || !tex_copy_source_ok(nom)) {
-        extras::pbr_note_diag_skip("cap_copy_src_disallowed");
-    } else {
-        const VkExtent3D ce = tex_image_extent(col, 0), ee = tex_image_extent(etc, 0),
-                         ne = tex_image_extent(nom, 0), de = tex_image_extent(dep, 0);
-        if (ce.width != ee.width || ce.height != ee.height ||
-            ce.width != ne.width || ce.height != ne.height ||
-            ce.width != de.width || ce.height != de.height) {
-            extras::pbr_note_diag_skip("cap_extent_mismatch");
-        } else {
-            end_pass();
-            tex_ensure_current(col, *F);
-            tex_ensure_current(etc, *F);
-            tex_ensure_current(nom, *F);
-            tex_ensure_current(dep, *F);
-            tex_transition(col, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            tex_transition(etc, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            tex_transition(nom, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            tex_transition(dep, *F, tex_sampled_layout(dep));
-            ViewRequest dr;
-            dr.depth_aspect = true;
-            VkImageView dv = tex_sampled_view(dep, dr);
-            if (!dv) {
-                extras::pbr_note_diag_skip("cap_null_depth_view");
-            } else {
-                VkImage vel_img = VK_NULL_HANDLE;
-                VkFormat vel_fmt = VK_FORMAT_UNDEFINED;
-                uint32_t vel_id = 0;
-                if (vel && tex_gpu(vel) && tex_copy_source_ok(vel) &&
-                    tex_vk_format(vel) == VK_FORMAT_R16G16_SFLOAT) {
-                    const VkExtent3D ve = tex_image_extent(vel, 0);
-                    if (ve.width == ce.width && ve.height == ce.height) {
-                        tex_ensure_current(vel, *F);
-                        tex_transition(vel, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-                        vel_img = tex_image(vel);
-                        vel_fmt = tex_vk_format(vel);
-                        vel_id = vel->id;
-                    }
-                }
-                static bool s_logged_mrt = false;
-                if (!s_logged_mrt) {
-                    s_logged_mrt = true;
-                    NXLOG_I(kTag, "pbr: G-Buffer MRTs (ncolor/vel): col=t%u(fmt=%d) etc=t%u(fmt=%d) nom=t%u(fmt=%d) vel=t%u(fmt=%d)",
-                            col->id, static_cast<int>(tex_vk_format(col)),
-                            etc->id, static_cast<int>(tex_vk_format(etc)),
-                            nom->id, static_cast<int>(tex_vk_format(nom)),
-                            vel_id, static_cast<int>(vel_fmt));
-                }
-                g_pbr_capture.valid = extras::pbr_capture_gbuffer(&device(), F->cb,
-                                            tex_image(col), tex_vk_format(col),
-                                            tex_image(etc), tex_vk_format(etc),
-                                            tex_image(nom), tex_vk_format(nom),
-                                            dv, tex_sampled_layout(dep),
-                                            VkExtent2D{ce.width, ce.height}, g_pbr_depth_mode,
-                                            vel_img, vel_fmt);
-                extras::pbr_note_diag_gbuf_meta(g_pbr_gbuf_draws, g_pbr_gbuf_draws_after,
-                                                col->id, etc->id, nom->id, dep->id, trigger);
-                g_dirty = kAllDirty;
-            }
-        }
-    }
-}
-
-void pbr_capture_shadow_mask_now(const char* trigger) {
-    if (!g_pbr_shadow_mask_seen || g_pbr_shadow_mask_captured) return;
-    if (g_pbr_gbuf_seen && !g_pbr_capture.attempted) pbr_capture_now("before_shadow_mask");
-    if (!g_pbr_capture.valid) return;
-    Texture* sm = g_pbr_shadow_mask.get();
-    if (!sm || !tex_gpu(sm) || !tex_copy_source_ok(sm)) return;
-    const VkExtent3D se = tex_image_extent(sm, 0);
-    if (se.width < 16 || se.height < 16) return;
-    end_pass();
-    VkImageView csm_views[3] = {};
-    VkImageLayout csm_layouts[3] = {};
-    VkExtent2D csm_extents[3] = {};
-    bool csm_ready = false;
-    const bool want_csm_copy = extras::pbr_csm_capture_wanted();
-    const bool want_csm_pcss = extras::pbr_shadow_pcss_wanted();
-    if (g_pbr_csm_count >= 3 && (want_csm_copy || want_csm_pcss)) {
-        // Pick 3 cascade textures (when 4 are bound, indices 0..2 initially; verified by binding dump + Debug View 17)
-        bool ok = true;
-        for (uint32_t i = 0; i < 3; ++i) {
-            Texture* t = g_pbr_csm_tex[i].get();
-            if (!t || !tex_gpu(t)) { ok = false; break; }
-            tex_ensure_current(t, *F);
-            const VkImageLayout sl = tex_sampled_layout(t);
-            tex_transition(t, *F, sl);
-            ViewRequest dr;
-            dr.depth_aspect = true;
-            VkImageView v = tex_sampled_view(t, dr);
-            if (!v) { ok = false; break; }
-            const VkExtent3D ext = tex_image_extent(t, 0);
-            csm_views[i] = v;
-            csm_layouts[i] = sl;
-            csm_extents[i] = {ext.width, ext.height};
-        }
-        csm_ready = ok;
-    }
-    tex_ensure_current(sm, *F);
-    tex_transition(sm, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    const bool filtered = extras::pbr_capture_shadow_mask(&device(), F->cb,
-                                                        tex_image(sm), tex_vk_format(sm),
-                                                        VkExtent2D{se.width, se.height},
-                                                        csm_ready ? csm_views : nullptr,
-                                                        csm_ready ? csm_layouts : nullptr,
-                                                        csm_ready ? csm_extents : nullptr);
-    bool wrote_back = false;
-    if (filtered && tex_copy_dest_ok(sm)) {
-        tex_transition(sm, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        extras::pbr_copy_shadow_mask_back(&device(), F->cb,
-                                          tex_image(sm), tex_vk_format(sm),
-                                          VkExtent2D{se.width, se.height});
-        wrote_back = true;
-    }
-    if (csm_ready && want_csm_copy) {
-        extras::pbr_capture_csm_cascades(&device(), F->cb, csm_views, csm_layouts, csm_extents, 3);
-    }
-    g_dirty = kAllDirty;
-    g_pbr_shadow_mask_captured = true;
-    static bool s_logged_sm = false;
-    if (!s_logged_sm) {
-        s_logged_sm = true;
-        NXLOG_I(kTag, "pbr: captured SunShadowMask t%u (%ux%u fmt=%d trigger=%s filtered=%d writeback=%d)",
-                sm->id, se.width, se.height, static_cast<int>(tex_vk_format(sm)),
-                trigger ? trigger : "-", filtered ? 1 : 0, wrote_back ? 1 : 0);
-    }
-}
-
-// The tone-map draw with a temporal mode: the largest 2D colour input is the HDR scene; the SDK's result (target size) replaces it for this draw.
-void temporal_for_draw(const ProgLayout& pl, Texture* pbr_tex = nullptr, VkImageView pbr_view = VK_NULL_HANDLE, VkImage pbr_img = VK_NULL_HANDLE) {
-    ++g_tsr_frame;                                                        // one tone-map draw per frame: the next frame's jitter phase
-    tsr_cache_clear();
-    Texture* target = S.color_tex[0].get();
-    Texture* depth = g_tsr_depth.get();
-    static bool told_intercept = false, told_input = false, told_depth = false;
-    if (!told_intercept) {
-        told_intercept = true;
-        NXLOG_I(kTag, "temporal: tone-map draw %s intercepted (target %ux%u)", S.stage[kFragment]->hash.c_str(), target ? target->b.width : 0,
-                target ? target->b.height : 0);
-    }
-    if (!extras::temporal_camera_ready()) {                              // counts the frames without a camera (warns after 120)
-        extras::temporal_evaluate(nullptr, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, {}, {}, false);
-        return;
-    }
-    if (!tex_gpu(target) || !depth || !tex_gpu(depth)) {
-        if (!told_depth) {
-            told_depth = true;
-            NXLOG_W(kTag, "temporal: camera found but no usable target / G-buffer depth texture at the tone-map draw");
-        }
-        return;
-    }
-    const BindingDesc* best = nullptr;
-    TexResolved best_r{};
-    uint64_t best_area = 0;
-    for (const BindingDesc& d : pl.bindings) {
-        if (d.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) continue;
-        const DescriptorBinding& b = d.shader->refl.bindings[d.index];
-        if (b.nvn.source != NvnSource::SamplerBinding && b.nvn.source != NvnSource::HandleInUniform) continue;
-        if (view_type_for(b) != VK_IMAGE_VIEW_TYPE_2D) continue;
-        TexResolved r = resolve_texture(d);
-        if (!r.tex || !tex_gpu(r.tex) || tex_is_depth(r.tex) || shares_image(r.tex, depth)) continue;
-        const VkExtent3D e = tex_image_extent(r.tex, 0);
-        const uint64_t area = static_cast<uint64_t>(e.width) * e.height;
-        if (area > best_area) { best_area = area; best = &d; best_r = r; }
-    }
-    if (!best) {
-        if (!told_input) {
-            told_input = true;
-            NXLOG_W(kTag, "temporal: the tone-map draw samples no 2D colour texture to use as the scene");
-        }
-        return;
-    }
-    const DescriptorBinding& b = best->shader->refl.bindings[best->index];
-    const VkExtent3D ce = tex_image_extent(best_r.tex, 0), de = tex_image_extent(depth, 0), te = tex_image_extent(target, 0);
-    const VkExtent2D render{std::min(ce.width, de.width), std::min(ce.height, de.height)};
-    end_pass();                                                           // compute work cannot run inside a render pass
-    VkImageView src = VK_NULL_HANDLE;
-    if (pbr_tex == best_r.tex && pbr_view && pbr_img) {
-        VkImageMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-        mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-        mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        mb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-        mb.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        mb.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        mb.srcQueueFamilyIndex = mb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        mb.image = pbr_img;
-        mb.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        di.imageMemoryBarrierCount = 1;
-        di.pImageMemoryBarriers = &mb;
-        vkCmdPipelineBarrier2(F->cb, &di);
-        src = pbr_view;
-    } else {
-        tex_ensure_current(best_r.tex, *F);
-        tex_transition(best_r.tex, *F, tex_sampled_layout(best_r.tex));
-        src = tex_sampled_view(best_r.tex, make_request(b, best_r));
-    }
-    tex_transition(depth, *F, tex_sampled_layout(depth));
-    ViewRequest dr;
-    dr.depth_aspect = true;
-    VkImageView dv = tex_sampled_view(depth, dr);
-    if (!src || !dv) return;
-    VkImageView out = extras::temporal_evaluate(&device(), F->cb, src, dv, tex_sampled_layout(depth), render, VkExtent2D{te.width, te.height},
-                                                S.depth_mode == NVN_DEPTH_MODE_NEAR_IS_MINUS_W);
-    g_dirty = kAllDirty;                                                  // the SDKs bind their own compute state
-    if (out) {
-        g_su_tex = best_r.tex;
-        g_su_view = out;
-    }
-}
-
-void scene_upscale_for_draw(const ProgLayout& pl) {
-    g_su_tex = nullptr;
-    g_su_view = VK_NULL_HANDLE;
-    const ShaderInfo* fs = S.stage[kFragment];
-    const bool is_generic_tm = fs && S.ncolor > 0 && S.color_tex[0] && extras::hdr_is_tonemap(fs->spirv, fs->hash);
-    const bool is_xc2_tm = fs && S.ncolor > 0 && S.color_tex[0] && extras::hdr_is_xc2_tonemap(fs->spirv, fs->hash);
-    if (!is_generic_tm && !is_xc2_tm) return;
-
-    Texture* pbr_tex = nullptr;
-    VkImageView pbr_view = VK_NULL_HANDLE;
-    VkImage pbr_img = VK_NULL_HANDLE;
-    if (extras::pbr_lighting_wanted()) {
-        extras::pbr_note_diag_tonemap(fs->hash.c_str());
-        if (g_pbr_gbuf_seen && !g_pbr_capture.attempted) {
-            pbr_capture_now("tonemap");
-        }
-        if (g_pbr_shadow_mask_seen && !g_pbr_shadow_mask_captured) {
-            pbr_capture_shadow_mask_now("tonemap");
-        }
-        if (!g_pbr_capture.valid) {
-            if (!g_pbr_capture.attempted) extras::pbr_note_diag_skip("tm_no_gbuf");
-        } else {
-            TexResolved best_r{};
-            const DescriptorBinding* best_b = nullptr;
-            uint64_t best_area = 0;
-            for (const BindingDesc& d : pl.bindings) {
-                if (d.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) continue;
-                const DescriptorBinding& b = d.shader->refl.bindings[d.index];
-                if (b.nvn.source != NvnSource::SamplerBinding && b.nvn.source != NvnSource::HandleInUniform) continue;
-                if (view_type_for(b) != VK_IMAGE_VIEW_TYPE_2D) continue;
-                TexResolved r = resolve_texture(d);
-                if (!r.tex || !tex_gpu(r.tex) || tex_is_depth(r.tex) || shares_image(r.tex, S.depth_tex.get())) continue;
-                const VkExtent3D e = tex_image_extent(r.tex, 0);
-                const uint64_t area = static_cast<uint64_t>(e.width) * e.height;
-                if (area > best_area) { best_area = area; best_b = &b; best_r = r; }
-            }
-            if (!best_b || !best_r.tex) {
-                extras::pbr_note_diag_skip("tm_no_2d_src");
-            } else {
-                extras::pbr_note_diag_scene_tex(best_r.tex->id);
-                if (g_pbr_col) {
-                    extras::pbr_note_diag_gbuf_meta(g_pbr_gbuf_draws, g_pbr_gbuf_draws_after,
-                                                    g_pbr_col->id, g_pbr_etc ? g_pbr_etc->id : 0,
-                                                    g_pbr_nom ? g_pbr_nom->id : 0, g_pbr_depth ? g_pbr_depth->id : 0, nullptr);
-                }
-                const VkExtent3D se = tex_image_extent(best_r.tex, 0);
-                end_pass();
-                tex_ensure_current(best_r.tex, *F);
-                tex_transition(best_r.tex, *F, tex_sampled_layout(best_r.tex));
-                VkImageView src = tex_sampled_view(best_r.tex, make_request(*best_b, best_r));
-                if (!src) {
-                    extras::pbr_note_diag_skip("tm_null_src_view");
-                } else {
-                    VkImageView late = VK_NULL_HANDLE;
-                    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-                    Texture* dep = g_pbr_depth.get();
-                    if (g_pbr_cloud_depth && dep && tex_gpu(dep) && !shares_image(dep, S.depth_tex.get())) {
-                        tex_ensure_current(dep, *F);
-                        layout = tex_sampled_layout(dep);
-                        tex_transition(dep, *F, layout);
-                        ViewRequest req;
-                        req.depth_aspect = true;
-                        late = tex_sampled_view(dep, req);
-                    }
-                    pbr_view = extras::pbr_evaluate(&device(), F->cb, src, tex_sampled_layout(best_r.tex),
-                                                    late, layout,
-                                                    VkExtent2D{se.width, se.height}, ++g_pbr_frame, F->serial, completed_serial(), &pbr_img);
-                    g_dirty = kAllDirty;
-                    if (pbr_view) {
-                        pbr_tex = best_r.tex;
-                        g_su_tex = pbr_tex;
-                        g_su_view = pbr_view;
-                    }
-                }
-            }
-        }
-    }
-    g_pbr_shadow_mask = Ref<Texture>{};
-    for (auto& ct : g_pbr_csm_tex) ct = Ref<Texture>{};
-    g_pbr_csm_count = 0;
-    g_pbr_vel = Ref<Texture>{};
-    g_pbr_gbuf_seen = false;
-    g_pbr_gbuf_cam_captured = false;
-    g_pbr_capture = {};
-    g_pbr_cloud_depth = false;
-    g_pbr_shadow_mask_seen = false;
-    g_pbr_shadow_mask_captured = false;
-    g_pbr_gbuf_draws = 0;
-    g_pbr_gbuf_draws_after = 0;
-    g_vanilla_bloom_pending = false;
-
-    if (!is_generic_tm) return;
-
-    if (extras::temporal_wanted()) {
-        temporal_for_draw(pl, pbr_tex, pbr_view, pbr_img);
-        return;
-    }
-    if (!extras::scene_upscale_wanted()) return;
-    Texture* target = S.color_tex[0].get();
-    if (!tex_gpu(target)) return;
-    const VkExtent3D te = tex_extent(target, 0);
-    for (const BindingDesc& d : pl.bindings) {
-        if (d.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) continue;
-        const DescriptorBinding& b = d.shader->refl.bindings[d.index];
-        if (b.nvn.source != NvnSource::SamplerBinding && b.nvn.source != NvnSource::HandleInUniform) continue;
-        if (view_type_for(b) != VK_IMAGE_VIEW_TYPE_2D) continue;
-        TexResolved r = resolve_texture(d);
-        if (!r.tex || !tex_gpu(r.tex) || shares_image(r.tex, S.depth_tex.get())) continue;
-        const VkExtent3D se = tex_extent(r.tex, 0);
-        if (se.width >= te.width && se.height >= te.height) return;          // nothing to enlarge
-        extras::SpatialUpscaler* su = extras::scene_upscaler(&device(), VkExtent2D{se.width, se.height}, VkExtent2D{te.width, te.height});
-        if (!su) return;
-        end_pass();                                                           // compute work cannot run inside a render pass
-        VkImageView src = VK_NULL_HANDLE;
-        if (pbr_tex == r.tex && pbr_view && pbr_img) {
-            VkImageMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-            mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-            mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            mb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-            mb.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-            mb.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            mb.srcQueueFamilyIndex = mb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            mb.image = pbr_img;
-            mb.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-            di.imageMemoryBarrierCount = 1;
-            di.pImageMemoryBarriers = &mb;
-            vkCmdPipelineBarrier2(F->cb, &di);
-            src = pbr_view;
-        } else {
-            tex_ensure_current(r.tex, *F);
-            tex_transition(r.tex, *F, tex_sampled_layout(r.tex));
-            src = tex_sampled_view(r.tex, make_request(b, r));
-        }
-        if (!src) return;
-        VkImageView up = su->upscale(F->cb, src, VkExtent2D{se.width, se.height}, VkExtent2D{se.width, se.height}, VkExtent2D{te.width, te.height}, true,
-                                     extras::scene_upscale_prescale(), extras::upscale_sharpness());
-        if (up) {
-            g_su_tex = r.tex;
-            g_su_view = up;
-        }
-        return;
-    }
-}
-
 // Evaluation-only programs (NVN tessellates with the fixed SetInner/OuterTessellationLevels): a generated pass-through control shader
 // (nvn_tess_gen.h), one per (vertex shader, evaluation shader, patch size). It copies each per-vertex input of the evaluation shader from the
 // vertex shader output at the same location (zero where the vertex shader writes none) and gl_Position, zeroes the per-patch inputs, and reads
@@ -5535,182 +4959,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         ubo_fast = !(g_dirty & kDesc) && pl->ubo_only && pl == g_sets_pl && F->cb == g_sets_cb && !g_fb_seen && ubo_only_rebind_on();
         if (!ubo_fast) g_dirty |= kDesc;
     }
-    if (extras::temporal_wanted()) temporal_gbuffer_note();
-    if (S.ncolor >= 4 && S.depth_tex && S.depth_tex->b.width >= 320 && S.ds.depth_test && S.ds.depth_write) {
-        g_scene_depth = S.depth_tex;
-        const bool neg1 = (S.depth_mode == NVN_DEPTH_MODE_NEAR_IS_MINUS_W);
-        const int dfn = effective_depth_func();
-        const bool rev = (dfn == NVN_DEPTH_FUNC_GREATER || dfn == NVN_DEPTH_FUNC_GEQUAL);
-        g_scene_depth_mode = (neg1 ? 2 : 0) + (rev ? 1 : 0);
-        const uint32_t dw = S.depth_tex->b.width;
-        const uint32_t dh = S.depth_tex->b.height;
-        if (!g_scene_vp_captured || dw > g_scene_vp_w || dh > g_scene_vp_h) {
-            for (uint32_t bi = 0; bi < 16; ++bi) {
-                const GState::Bind& u = S.ubo[kVertex][bi];
-                if (u.addr && u.size >= 176) {
-                    if (const void* hp = host_ptr(u.addr)) {
-                        if (try_extract_scene_vp(reinterpret_cast<const uint32_t*>(hp), u.size / 4, g_scene_vp)) {
-                            g_scene_vp_valid = true;
-                            g_scene_vp_captured = true;
-                            g_scene_vp_w = dw;
-                            g_scene_vp_h = dh;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if (extras::pbr_lighting_wanted()) {
-        // XC2 Cloud Sea composite. Only trust late depth when this draw writes
-        // the same attachment that supplied the opaque PBR capture.
-        if (g_pbr_gbuf_seen && S.ds.depth_write && S.ds.depth_test && S.stage[kFragment] &&
-            S.stage[kFragment]->hash == "f55686deaf0d98a0" && shares_image(S.depth_tex.get(), g_pbr_depth.get())) {
-            g_pbr_cloud_depth = true;
-        }
-        const bool is_pbr_gbuf =
-            (S.ncolor >= 4 && S.depth_tex && S.depth_tex->b.width >= 320 && S.ds.depth_test &&
-             S.color_tex[0] && S.color_tex[1] && S.color_tex[2] &&
-             S.color_tex[0]->b.width == S.depth_tex->b.width && S.color_tex[0]->b.height == S.depth_tex->b.height);
-        if (is_pbr_gbuf) {
-            if (!g_pbr_capture.attempted) {
-                if (!g_pbr_gbuf_seen) extras::pbr_note_diag_gbuf_seen();
-                ++g_pbr_gbuf_draws;
-                g_pbr_col = S.color_tex[0];
-                g_pbr_etc = S.color_tex[1];
-                g_pbr_nom = S.color_tex[2];
-                g_pbr_vel = Ref<Texture>{};
-                for (uint32_t i = 3; i < S.ncolor && i < 8; ++i) {
-                    Texture* ct = S.color_tex[i].get();
-                    if (ct && tex_gpu(ct) &&
-                        ct->b.width == S.depth_tex->b.width &&
-                        ct->b.height == S.depth_tex->b.height &&
-                        tex_vk_format(ct) == VK_FORMAT_R16G16_SFLOAT) {
-                        g_pbr_vel = S.color_tex[i];
-                        break;
-                    }
-                }
-                g_pbr_depth = S.depth_tex;
-                const bool neg1 = (S.depth_mode == NVN_DEPTH_MODE_NEAR_IS_MINUS_W);
-                const int dfn = effective_depth_func();
-                const bool rev = (dfn == NVN_DEPTH_FUNC_GREATER || dfn == NVN_DEPTH_FUNC_GEQUAL);
-                g_pbr_depth_mode = (neg1 ? 2 : 0) + (rev ? 1 : 0);
-                g_pbr_gbuf_seen = true;
-                if (!g_pbr_gbuf_cam_captured) {
-                    for (uint32_t bi = 0; bi < 16 && !g_pbr_gbuf_cam_captured; ++bi) {
-                        const GState::Bind& u = S.ubo[kVertex][bi];
-                        if (u.addr && u.size >= 128) {
-                            if (const void* hp = host_ptr(u.addr)) {
-                                if (extras::pbr_note_gbuffer_camera(reinterpret_cast<const uint32_t*>(hp), u.size / 4)) {
-                                    g_pbr_gbuf_cam_captured = true;
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                ++g_pbr_gbuf_draws_after;
-            }
-        } else if (g_pbr_gbuf_seen && !g_pbr_capture.attempted) {
-            const char* trig = nullptr;
-            for (uint32_t i = 0; i < S.ncolor; ++i) {
-                Texture* ct = S.color_tex[i].get();
-                if (!ct) continue;
-                if (ct == g_pbr_col.get()) { trig = "overwrite_col"; break; }
-                if (ct == g_pbr_etc.get()) { trig = "overwrite_etc"; break; }
-                if (ct == g_pbr_nom.get()) { trig = "overwrite_nom"; break; }
-                if (ct == g_pbr_vel.get()) { trig = "overwrite_vel"; break; }
-            }
-            if (trig) pbr_capture_now(trig);
-        }
-        if (g_pbr_shadow_mask_seen && !g_pbr_shadow_mask_captured) {
-            if (S.ncolor == 0 || S.color_tex[0].get() != g_pbr_shadow_mask.get()) {
-                pbr_capture_shadow_mask_now("next_pass");
-            }
-        } else if (g_pbr_gbuf_seen && !g_pbr_shadow_mask_seen && S.ncolor == 1 && S.color_tex[0] && !S.ds.depth_write) {
-            Texture* ct = S.color_tex[0].get();
-            if (tex_gpu(ct) && tex_vk_format(ct) == VK_FORMAT_R8G8B8A8_UNORM && g_pbr_col) {
-                const uint32_t gw = g_pbr_col->b.width;
-                const uint32_t gh = g_pbr_col->b.height;
-                const bool full_match = (ct->b.width == gw && ct->b.height == gh);
-                const bool half_match = (std::abs(static_cast<int>(ct->b.width) - static_cast<int>(gw / 2)) <= 1 &&
-                                         std::abs(static_cast<int>(ct->b.height) - static_cast<int>(gh / 2)) <= 1);
-                if (full_match || half_match) {
-                    uint32_t d16_sq = 0;
-                    Texture* seen_d16[8] = {};
-                    uint32_t seen_bind[8] = {};
-                    for (uint32_t bi : pl->sampler_binding_idx) {
-                        const BindingDesc& d = pl->bindings[bi];
-                        if (d.nvn_stage != kFragment) continue;
-                        const DescriptorBinding& b = d.shader->refl.bindings[d.index];
-                        if (view_type_for(b) != VK_IMAGE_VIEW_TYPE_2D) continue;
-                        const TexResolved r = resolve_texture(d);
-                        if (!r.tex || !tex_gpu(r.tex)) continue;
-                        const VkFormat rfmt = tex_vk_format(r.tex);
-                        if (rfmt != VK_FORMAT_D16_UNORM &&
-                            !(r.tex->b.format == NVN_FORMAT_DEPTH16 && rfmt == VK_FORMAT_D32_SFLOAT)) continue;
-                        const VkExtent3D ext = tex_image_extent(r.tex, 0);
-                        if (ext.width != ext.height || ext.width < 256) continue;
-                        bool dup = false;
-                        for (uint32_t k = 0; k < d16_sq; ++k) {
-                            if (seen_d16[k] == r.tex) { dup = true; break; }
-                        }
-                        if (!dup && d16_sq < 8) {
-                            seen_d16[d16_sq] = r.tex;
-                            seen_bind[d16_sq] = b.binding;
-                            ++d16_sq;
-                        }
-                    }
-                    if (d16_sq >= 2) {
-                        for (uint32_t i = 1; i < d16_sq; ++i) {
-                            uint32_t kb = seen_bind[i];
-                            Texture* kt = seen_d16[i];
-                            uint32_t j = i;
-                            while (j > 0 && seen_bind[j - 1] > kb) {
-                                seen_bind[j] = seen_bind[j - 1];
-                                seen_d16[j] = seen_d16[j - 1];
-                                --j;
-                            }
-                            seen_bind[j] = kb;
-                            seen_d16[j] = kt;
-                        }
-                        g_pbr_csm_count = (std::min)(d16_sq, 4u);
-                        for (uint32_t k = 0; k < g_pbr_csm_count; ++k) {
-                            g_pbr_csm_tex[k] = Ref<Texture>::share(seen_d16[k]);
-                            g_pbr_csm_bindings[k] = seen_bind[k];
-                        }
-                        static bool s_logged_csm_binds = false;
-                        if (!s_logged_csm_binds) {
-                            s_logged_csm_binds = true;
-                            char buf[384] = {};
-                            int pos = 0;
-                            for (uint32_t k = 0; k < d16_sq && pos < 340; ++k) {
-                                const VkExtent3D ce = tex_image_extent(seen_d16[k], 0);
-                                pos += std::snprintf(buf + pos, sizeof(buf) - pos,
-                                                     "%s[%u]b%u=t%u(%ux%u,f%d)",
-                                                     k ? " " : "", k, seen_bind[k], seen_d16[k]->id,
-                                                     ce.width, ce.height, static_cast<int>(tex_vk_format(seen_d16[k])));
-                            }
-                            NXLOG_I(kTag, "pbr: SunShadowMask d16_sq=%u fs=%s %s",
-                                    d16_sq, S.stage[kFragment] ? S.stage[kFragment]->hash.c_str() : "-", buf);
-                        }
-                        g_pbr_shadow_mask = S.color_tex[0];
-                        g_pbr_shadow_mask_seen = true;
-                        for (uint32_t slot = 0; slot < 8; ++slot) {
-                            const GState::Bind& su = S.ubo[kFragment][slot];
-                            if (su.addr && su.size >= 480) {
-                                if (const void* hp = host_ptr(su.addr)) {
-                                    if (extras::pbr_note_shadow_mask_ubo(reinterpret_cast<const float*>(hp), su.size / 4)) {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    replay_pbr_before_draw(*pl);
     rs_mark(kRsHead);
     if (g_dirty & (kDesc | kPipe)) {
         ++g_rs.draws_desc;
@@ -5789,7 +5038,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                 }
             }
         }
-        scene_upscale_for_draw(*pl);
+        replay_scene_upscale_for_draw(*pl);
         rs_mark(kRsPrepUpscale);
     }
     rs_mark(kRsPrep);
@@ -5825,28 +5074,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (g_prog_writes || g_xfb_active) g_pass_unsafe = true;
     rs_mark(kRsPass);
     const VkPrimitiveTopology topo = vk_topology(mode);
-    g_vanilla_bloom_draw_scale = -1.0f;
-    const float vbloom_scale = extras::pbr_vanilla_bloom_scale();
-    if (vbloom_scale < 0.999f) {
-        if (const ShaderInfo* fs = S.stage[kFragment];
-            fs && P.ncolor == 1 && P.color_fmt[0] == VK_FORMAT_R16G16B16A16_SFLOAT && S.color.blend_enable_mask == 0) {
-            if (fs->hash == "931dc23486c3f879" || fs->hash == "60e9f029daba9f13") {
-                g_vanilla_bloom_pending = true;
-            } else if (g_vanilla_bloom_pending && fs->hash == "7f43f36e5aa00367") {
-                g_vanilla_bloom_pending = false;
-                g_vanilla_bloom_draw_scale = vbloom_scale;
-                g_dirty |= kPipe;
-                static bool logged_once = false;
-                if (!logged_once) {
-                    logged_once = true;
-                    NXLOG_I(kTag, "pbr: vanilla Bloom source scaling active (scale=%.2f on first blur pass 7f43f36e5aa00367)",
-                            static_cast<double>(vbloom_scale));
-                }
-            }
-        }
-    } else {
-        g_vanilla_bloom_pending = false;
-    }
+    replay_vanilla_bloom_prepare_draw();
     if (g_draw_uint_samplers != (g_pipe_key_valid ? g_pipe_key.uint_samplers : 0ull)) g_dirty |= kPipe;
     if (g_dirty & kPipe) ++g_rs.draws_pipe;
     if ((g_dirty & kPipe) || topo != g_pipe_topo || !g_pipe) {
@@ -5868,9 +5096,9 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                 g_key_inst_mask |= 1u << b;
         }
     }
-    if (!g_pipe) { g_vanilla_bloom_draw_scale = -1.0f; return false; }
+    if (!g_pipe) { replay_vanilla_bloom_abort_draw(); return false; }
     // a draw inside a stream-out section that has no stream-out variant and nothing to render to has no effect
-    if (g_xfb_active && !g_pipe_xfb && !P.ncolor && !S.depth_tex) { g_vanilla_bloom_draw_scale = -1.0f; return false; }
+    if (g_xfb_active && !g_pipe_xfb && !P.ncolor && !S.depth_tex) { replay_vanilla_bloom_abort_draw(); return false; }
     if (g_trace) {
         char a[96], b[96], c[96];
         std::string line;
@@ -6105,8 +5333,8 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     rs_mark(kRsPipe);
     if (want_ultrawide_center_ui() != g_vp_centered) g_dirty |= kDynVp;
     set_dynamic_state(g_dirty, topo, indexed, index_type);
-    if (g_vanilla_bloom_draw_scale >= 0.0f) {
-        const float bc[4] = {g_vanilla_bloom_draw_scale, g_vanilla_bloom_draw_scale, g_vanilla_bloom_draw_scale, 1.0f};
+    if (const float vb_scale = replay_vanilla_bloom_active_scale(); vb_scale >= 0.0f) {
+        const float bc[4] = {vb_scale, vb_scale, vb_scale, 1.0f};
         vkCmdSetBlendConstants(F->cb, bc);
         std::memcpy(g_bound_dyn.blend_color, bc, sizeof(bc));
         g_bound_dyn.blend_valid = true;
@@ -6230,10 +5458,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         }
     }
     g_dirty = g_mirror_stale ? (kVb | kDesc) : 0;     // a storage buffer of this draw made copied pages stale: the next draw binds again
-    if (g_vanilla_bloom_draw_scale >= 0.0f) {
-        g_vanilla_bloom_draw_scale = -1.0f;
-        g_dirty |= kPipe | kDynBlend;
-    }
+    replay_vanilla_bloom_finish_draw();
     g_vb_dirty_mask = g_mirror_stale ? 0xFFFF : 0;
     g_mirror_stale = false;
     *topo_out = topo;
@@ -6712,1603 +5937,6 @@ void snapshot_instances(uint32_t first_instance, uint32_t instances) {
                     (unsigned long long)g_snap_draws, (unsigned long long)(g_snap_bytes >> 20), (unsigned long long)g_snap_big);
         }
     }
-}
-
-// ---- T1.2 Single-Frame On-Demand Deep Pick (zero cost when idle, strictly non-blocking) --------------------------------------
-constexpr uint32_t kDeepPickMax = 8192;
-enum class DeepPickPhase : uint8_t { Idle = 0, Recording = 1, WaitingReadback = 2 };
-VkQueryPool g_dpick_pool = VK_NULL_HANDLE;
-gfx::Buffer g_dpick_buf;
-DeepPickPhase g_dpick_phase = DeepPickPhase::Idle;
-int64_t g_dpick_frame = -1;
-uint64_t g_dpick_last_serial = 0;
-uint32_t g_dpick_wait_ticks = 0;
-uint32_t g_dpick_req_id = 0;
-float g_dpick_qx = 0.0f;
-float g_dpick_qy = 0.0f;
-uint32_t g_dpick_total_draws = 0;
-uint32_t g_dpick_used = 0;
-uint32_t g_dpick_submit_start = 0;
-uint32_t g_dpick_skip_occ = 0, g_dpick_skip_ncolor = 0, g_dpick_skip_ext = 0, g_dpick_skip_sc = 0;
-
-struct DeepPickRec {
-    uint32_t query = 0;
-    extras::PbrDeepPickDraw draw;
-};
-std::vector<DeepPickRec> g_dpick_recs;
-std::unordered_map<std::string, uint32_t> g_dpick_fs_uses;
-std::unordered_map<uint32_t, uint32_t> g_dpick_tex_uses;
-std::unordered_map<uint32_t, uint64_t> g_dpick_tex_hashes;
-std::unordered_map<uint32_t, Ref<Texture>> g_dpick_tex_refs;
-
-uint64_t compute_tex_content_hash_raw(const Texture* t) {
-    if (!t || !t->mem || t->storage_size == 0) return 0;
-    uint64_t h = 14695981039346656037ull;
-    auto mix_u64 = [&](uint64_t v) {
-        for (int i = 0; i < 8; ++i) {
-            h ^= (v >> (i * 8)) & 0xFFu;
-            h *= 1099511628211ull;
-        }
-    };
-    mix_u64((static_cast<uint64_t>(t->b.width) << 32) | static_cast<uint64_t>(t->b.height));
-    mix_u64((static_cast<uint64_t>(t->b.format) << 32) | static_cast<uint64_t>(t->storage_size));
-    const uint8_t* p = t->mem;
-    const size_t n = static_cast<size_t>(t->storage_size);
-    const size_t head = std::min<size_t>(n, 2048u);
-    for (size_t i = 0; i < head; ++i) {
-        h ^= p[i];
-        h *= 1099511628211ull;
-    }
-    if (n > head) {
-        const size_t tail = std::min<size_t>(n - head, 2048u);
-        const size_t off = n - tail;
-        for (size_t i = 0; i < tail; ++i) {
-            h ^= p[off + i];
-            h *= 1099511628211ull;
-        }
-    }
-    return h;
-}
-
-uint64_t deep_pick_tex_content_hash(const Texture* t) {
-    if (!t || !t->mem || t->storage_size == 0) return 0;
-    auto it = g_dpick_tex_hashes.find(t->id);
-    if (it != g_dpick_tex_hashes.end()) return it->second;
-    const uint64_t h = compute_tex_content_hash_raw(t);
-    g_dpick_tex_hashes.emplace(t->id, h);
-    return h;
-}
-
-void deep_pick_reset_scratch() {
-    g_dpick_phase = DeepPickPhase::Idle;
-    g_dpick_last_serial = 0;
-    g_dpick_wait_ticks = 0;
-    g_dpick_recs.clear();
-    g_dpick_fs_uses.clear();
-    g_dpick_tex_uses.clear();
-    g_dpick_tex_hashes.clear();
-    g_dpick_total_draws = 0;
-    g_dpick_used = 0;
-    g_dpick_submit_start = 0;
-    g_dpick_skip_occ = g_dpick_skip_ncolor = g_dpick_skip_ext = g_dpick_skip_sc = 0;
-}
-
-void deep_pick_try_readback() {
-    if (g_dpick_phase != DeepPickPhase::WaitingReadback) return;
-    // Poll the live GPU timeline semaphore asynchronously until the captured command buffer(s) retire.
-    const uint64_t done = poll_completed();
-    if (g_dpick_last_serial != 0 && done < g_dpick_last_serial) {
-        if (++g_dpick_wait_ticks < 240) return;
-        NXLOG_W("dpick", "req#%u serial_timeout (done=%llu < want=%llu, queried=%u)",
-                g_dpick_req_id, static_cast<unsigned long long>(done),
-                static_cast<unsigned long long>(g_dpick_last_serial), g_dpick_used);
-        extras::PbrDeepPickResult err{};
-        err.request_id = g_dpick_req_id;
-        err.qx = g_dpick_qx;
-        err.qy = g_dpick_qy;
-        std::snprintf(err.status, sizeof err.status, "serial_timeout (%llu/%llu)",
-                      static_cast<unsigned long long>(done),
-                      static_cast<unsigned long long>(g_dpick_last_serial));
-        extras::pbr_deep_pick_publish(err);
-        deep_pick_reset_scratch();
-        return;
-    }
-
-    extras::PbrDeepPickResult res{};
-    res.request_id = g_dpick_req_id;
-    res.qx = g_dpick_qx;
-    res.qy = g_dpick_qy;
-    res.total_frame_draws = g_dpick_total_draws;
-    res.queried_draws = g_dpick_used;
-    const extras::WorldEnvDebugSnapshot env = extras::world_env_debug_snapshot();
-    res.env_valid = env.valid;
-    res.map_id = env.map_id;
-    res.weather_id = env.current_weather_id;
-    res.weather_slot = env.current_slot;
-    res.time_hour = env.hour;
-    res.time_minute = env.minute;
-    std::snprintf(res.map_name, sizeof res.map_name, "%s", env.map_name);
-    std::snprintf(res.map_res, sizeof res.map_res, "%s", env.map_res);
-
-    if (g_dpick_pool != VK_NULL_HANDLE && g_dpick_used > 0 && g_dpick_buf && g_dpick_buf.mapped) {
-        uint32_t pk_cnt[6] = {};
-        for (const DeepPickRec& rec : g_dpick_recs) {
-            if (rec.draw.pass_kind < 6) ++pk_cnt[rec.draw.pass_kind];
-        }
-        device().invalidate_buffer(g_dpick_buf);
-        const uint64_t* counts = reinterpret_cast<const uint64_t*>(g_dpick_buf.mapped);
-        NXLOG_I("dpick", "diag: copied=%u/%u skips(occ=%u ncolor=%u ext=%u sc=%u) passes(gbuf=%u depth=%u fwdB=%u fwdO=%u post=%u other=%u)",
-                g_dpick_submit_start, g_dpick_used,
-                g_dpick_skip_occ, g_dpick_skip_ncolor, g_dpick_skip_ext, g_dpick_skip_sc,
-                pk_cnt[1], pk_cnt[2], pk_cnt[3], pk_cnt[4], pk_cnt[5], pk_cnt[0]);
-        std::vector<extras::PbrDeepPickDraw> all_hits;
-        for (const DeepPickRec& rec : g_dpick_recs) {
-            if (rec.query >= g_dpick_submit_start) continue;
-            const uint64_t smp = counts[rec.query];
-            if (smp == 0) continue;
-            extras::PbrDeepPickDraw d = rec.draw;
-            d.samples = smp;
-            if (d.fs_hash[0]) {
-                auto it = g_dpick_fs_uses.find(d.fs_hash);
-                if (it != g_dpick_fs_uses.end()) d.fs_frame_uses = it->second;
-            }
-            for (uint32_t ti = 0; ti < d.tex_count; ++ti) {
-                auto it = g_dpick_tex_uses.find(d.tex[ti].tex_id);
-                if (it != g_dpick_tex_uses.end()) d.tex[ti].frame_uses = it->second;
-            }
-            all_hits.push_back(d);
-        }
-        // Prioritize scene geometry & forward transparents (water/cloud sea/VFX) ahead of fullscreen post passes.
-        auto pass_rank = [](uint8_t k) -> int {
-            switch (k) {
-                case 1: return 0;  // GBuf (opaque character/world)
-                case 4: return 1;  // ForwardOpaque
-                case 3: return 2;  // ForwardBlend (water, cloud sea, particles, crystal)
-                case 2: return 3;  // DepthOnly
-                case 5: return 4;  // Post / Fullscreen / UI
-                default: return 5;
-            }
-        };
-        std::stable_sort(all_hits.begin(), all_hits.end(), [&](const auto& a, const auto& b) {
-            const int ra = pass_rank(a.pass_kind), rb = pass_rank(b.pass_kind);
-            if (ra != rb) return ra < rb;
-            return a.draw_index < b.draw_index;
-        });
-        const uint32_t total_hits = static_cast<uint32_t>(all_hits.size());
-        for (uint32_t i = 0; i < total_hits && res.hit_count < extras::PbrDeepPickResult::kMaxHits; ++i) {
-            res.hits[res.hit_count++] = all_hits[i];
-        }
-        res.valid = true;
-        std::snprintf(res.status, sizeof res.status, "ok (%u/%u hits, %u of %u queried)",
-                      res.hit_count, total_hits, g_dpick_submit_start, res.queried_draws);
-        NXLOG_I("dpick", "req#%u done: %s (total_draws=%u)", g_dpick_req_id, res.status, res.total_frame_draws);
-    } else {
-        res.valid = true;
-        std::snprintf(res.status, sizeof res.status, "no_queries (total=%u)", g_dpick_total_draws);
-        NXLOG_I("dpick", "req#%u done: %s", g_dpick_req_id, res.status);
-    }
-
-    extras::pbr_deep_pick_publish(res);
-    // Live workbench bridge: persist the latest clicked pixel's hit layers to work/scene_scan/picked_asset.json
-    if (res.valid) {
-        std::filesystem::path tex_work_subdir(const char* sub);
-        const auto dir = tex_work_subdir("scene_scan");
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-        const auto tmp_path = dir / "picked_asset.json.tmp";
-        const auto out_path = dir / "picked_asset.json";
-        if (FILE* fp = std::fopen(tmp_path.string().c_str(), "wb")) {
-            std::fprintf(fp, "{\n  \"request_id\": %u,\n  \"map_id\": %d,\n  \"map_res\": \"%s\",\n  \"map_name\": \"%s\",\n  \"weather_id\": %d,\n  \"qx\": %.5f,\n  \"qy\": %.5f,\n  \"status\": \"%s\",\n  \"hits\": [\n",
-                         res.request_id, res.map_id, res.map_res, res.map_name, res.weather_id,
-                         res.qx, res.qy, res.status);
-            for (uint32_t i = 0; i < res.hit_count; ++i) {
-                const auto& d = res.hits[i];
-                std::fprintf(fp, "    {\"layer\": %u, \"pass_kind\": %u, \"draw_index\": %u, \"ncolor\": %u, \"blend\": %d, \"fs_hash\": \"%s\", \"vs_hash\": \"%s\", \"fs_frame_uses\": %u, \"rt_w\": %u, \"rt_h\": %u, \"textures\": [\n",
-                             i, static_cast<unsigned>(d.pass_kind), d.draw_index, static_cast<unsigned>(d.ncolor),
-                             d.blend_enabled ? 1 : 0, d.fs_hash, d.vs_hash, d.fs_frame_uses, d.rt_w, d.rt_h);
-                for (uint32_t ti = 0; ti < d.tex_count; ++ti) {
-                    const auto& t = d.tex[ti];
-                    std::fprintf(fp, "      {\"slot\": \"s%ub%u\", \"tex_id\": %u, \"width\": %u, \"height\": %u, \"fmt\": \"%s\", \"hash\": \"%016llx\", \"is_rt\": %s, \"frame_uses\": %u}%s\n",
-                                 static_cast<unsigned>(t.set), static_cast<unsigned>(t.binding), t.tex_id, t.width, t.height,
-                                 t.fmt, static_cast<unsigned long long>(t.content_hash),
-                                 t.is_rt ? "true" : "false", t.frame_uses,
-                                 (ti + 1 < d.tex_count) ? "," : "");
-                }
-                std::fprintf(fp, "    ]}%s\n", (i + 1 < res.hit_count) ? "," : "");
-            }
-            std::fprintf(fp, "  ]\n}\n");
-            std::fclose(fp);
-            std::filesystem::rename(tmp_path, out_path, ec);
-            if (ec) {
-                std::filesystem::copy_file(tmp_path, out_path, std::filesystem::copy_options::overwrite_existing, ec);
-                std::filesystem::remove(tmp_path, ec);
-            }
-        }
-    }
-    deep_pick_reset_scratch();
-}
-
-void deep_pick_frame_begin(Frame& f) {
-    const int64_t now_frame = static_cast<int64_t>(counters().presents.load());
-    if (g_dpick_phase == DeepPickPhase::Recording) {
-        if (now_frame != g_dpick_frame) {
-            g_dpick_phase = DeepPickPhase::WaitingReadback;
-            g_dpick_wait_ticks = 0;
-        } else {
-            // Another submission within the same captured frame: track its latest serial.
-            if (f.serial > g_dpick_last_serial) g_dpick_last_serial = f.serial;
-            return;
-        }
-    }
-    if (g_dpick_phase == DeepPickPhase::WaitingReadback) {
-        deep_pick_try_readback();
-        if (g_dpick_phase != DeepPickPhase::Idle) return;
-    }
-
-    uint32_t req_id = 0;
-    float qx = 0.0f, qy = 0.0f;
-    if (!extras::pbr_deep_pick_consume(&req_id, &qx, &qy)) return;
-    g_dpick_tex_refs.clear();
-
-    if (g_dpick_pool == VK_NULL_HANDLE) {
-        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-        qi.queryType = VK_QUERY_TYPE_OCCLUSION;
-        qi.queryCount = kDeepPickMax;
-        if (vkCreateQueryPool(vkdev(), &qi, nullptr, &g_dpick_pool) != VK_SUCCESS) {
-            g_dpick_pool = VK_NULL_HANDLE;
-            extras::PbrDeepPickResult err{};
-            err.request_id = req_id;
-            std::snprintf(err.status, sizeof err.status, "pool_create_fail");
-            extras::pbr_deep_pick_publish(err);
-            return;
-        }
-    }
-    g_dpick_phase = DeepPickPhase::Recording;
-    g_dpick_frame = now_frame;
-    g_dpick_last_serial = f.serial;
-    g_dpick_wait_ticks = 0;
-    g_dpick_req_id = req_id;
-    g_dpick_qx = qx;
-    g_dpick_qy = qy;
-    g_dpick_total_draws = 0;
-    g_dpick_used = 0;
-    g_dpick_submit_start = 0;
-    g_dpick_skip_occ = g_dpick_skip_ncolor = g_dpick_skip_ext = g_dpick_skip_sc = 0;
-    g_dpick_recs.clear();
-    g_dpick_fs_uses.clear();
-    g_dpick_tex_uses.clear();
-    g_dpick_tex_hashes.clear();
-    vkCmdResetQueryPool(f.cb, g_dpick_pool, 0, kDeepPickMax);
-}
-
-void scene_scan_record_draw();
-bool g_sscan_recording = false;
-
-bool deep_pick_begin(DeepPickSavedScissor* out) {
-    if (g_sscan_recording) scene_scan_record_draw();
-    if (g_dpick_phase != DeepPickPhase::Recording || !F || g_dpick_pool == VK_NULL_HANDLE) return false;
-    const uint32_t draw_idx = g_dpick_total_draws++;
-
-    // Count blast-radius usage across the whole frame (only runs on the 1 deep-pick frame).
-    if (S.stage[kFragment] && !S.stage[kFragment]->hash.empty()) {
-        g_dpick_fs_uses[S.stage[kFragment]->hash]++;
-    }
-    if (g_pl) {
-        for (uint32_t bi : g_pl->sampler_binding_idx) {
-            const BindingDesc& d = g_pl->bindings[bi];
-            TexResolved tmp;
-            const TexResolved& r = resolve_texture_ref(d, tmp);
-            if (r.tex) g_dpick_tex_uses[r.tex->id]++;
-        }
-    }
-
-    // Never nest an occlusion query while the game's own occlusion query or draw_occ is active (Vulkan VUID-00800).
-    if (g_occ_active >= 0 || (g_docc_on && g_trace)) { ++g_dpick_skip_occ; return false; }
-
-    // Only probe screen-like color passes (skip shadow maps / cubemaps / tiny LUTs).
-    if (S.ncolor == 0) { ++g_dpick_skip_ncolor; return false; }
-    if (P.extent.width < 320 || P.extent.height < 180 || P.extent.width <= P.extent.height) { ++g_dpick_skip_ext; return false; }
-    if (g_dpick_used >= kDeepPickMax || !g_bound_dyn.sc_valid || g_bound_dyn.sc_count == 0) { ++g_dpick_skip_sc; return false; }
-
-    const int32_t px = std::clamp<int32_t>(static_cast<int32_t>(std::floor(g_dpick_qx * static_cast<float>(P.extent.width))),
-                                           0, static_cast<int32_t>(P.extent.width) - 1);
-    const int32_t py = std::clamp<int32_t>(static_cast<int32_t>(std::floor(g_dpick_qy * static_cast<float>(P.extent.height))),
-                                           0, static_cast<int32_t>(P.extent.height) - 1);
-    const VkRect2D& sc0 = g_bound_dyn.sc[0];
-    if (px < sc0.offset.x || py < sc0.offset.y ||
-        px >= sc0.offset.x + static_cast<int32_t>(sc0.extent.width) ||
-        py >= sc0.offset.y + static_cast<int32_t>(sc0.extent.height)) {
-        return false;
-    }
-
-    if (F->serial > g_dpick_last_serial) g_dpick_last_serial = F->serial;
-    const uint32_t q = g_dpick_used++;
-    out->q = q;
-    out->sc_count = std::min<uint32_t>(g_bound_dyn.sc_count, 16u);
-    std::memcpy(out->sc, g_bound_dyn.sc, out->sc_count * sizeof(VkRect2D));
-
-    VkRect2D one[16];
-    for (uint32_t i = 0; i < out->sc_count; ++i) one[i] = {{px, py}, {1u, 1u}};
-    vkCmdSetScissorWithCount(F->cb, out->sc_count, one);
-    vkCmdBeginQuery(F->cb, g_dpick_pool, q,
-                    device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
-
-    DeepPickRec rec{};
-    rec.query = q;
-    rec.draw.draw_index = draw_idx;
-    rec.draw.ncolor = static_cast<uint8_t>(std::min<uint32_t>(S.ncolor, 8u));
-    rec.draw.blend_enabled = (S.color.blend_enable_mask != 0);
-    rec.draw.depth_test = S.ds.depth_test;
-    rec.draw.depth_write = S.ds.depth_write;
-    rec.draw.rt_w = P.extent.width;
-    rec.draw.rt_h = P.extent.height;
-    if (S.ncolor >= 4 && S.depth_tex && S.ds.depth_test) {
-        rec.draw.pass_kind = 1;  // GBuf
-    } else if (S.ncolor == 0 && S.depth_tex) {
-        rec.draw.pass_kind = 2;  // DepthOnly
-    } else if (!S.ds.depth_test) {
-        rec.draw.pass_kind = 5;  // Post / Fullscreen / UI
-    } else if (rec.draw.blend_enabled) {
-        rec.draw.pass_kind = 3;  // ForwardBlend (water, cloud sea, particles, glass)
-    } else {
-        rec.draw.pass_kind = 4;  // ForwardOpaque
-    }
-    if (S.stage[kVertex]) {
-        std::snprintf(rec.draw.vs_hash, sizeof rec.draw.vs_hash, "%s", S.stage[kVertex]->hash.c_str());
-    }
-    if (S.stage[kFragment]) {
-        std::snprintf(rec.draw.fs_hash, sizeof rec.draw.fs_hash, "%s", S.stage[kFragment]->hash.c_str());
-    }
-    if (g_pl) {
-        for (uint32_t bi : g_pl->sampler_binding_idx) {
-            if (rec.draw.tex_count >= extras::PbrDeepPickDraw::kMaxTex) break;
-            const BindingDesc& d = g_pl->bindings[bi];
-            TexResolved tmp;
-            const TexResolved& r = resolve_texture_ref(d, tmp);
-            if (!r.tex) continue;
-            extras::PbrDeepPickTex& dt = rec.draw.tex[rec.draw.tex_count++];
-            dt.set = static_cast<uint8_t>(d.set);
-            dt.binding = static_cast<uint8_t>(d.binding);
-            dt.tex_id = r.tex->id;
-            dt.width = r.tex->b.width;
-            dt.height = r.tex->b.height;
-            dt.levels = r.tex->levels;
-            dt.is_rt = (r.tex->mem == nullptr || r.tex->storage_size == 0);
-            dt.content_hash = dt.is_rt ? 0ull : deep_pick_tex_content_hash(r.tex);
-            std::snprintf(dt.fmt, sizeof dt.fmt, "%s", (r.tex->fmt && r.tex->fmt->name) ? r.tex->fmt->name : "?");
-            if (!dt.is_rt && r.tex->b.target == NVN_TEXTURE_TARGET_2D) {
-                g_dpick_tex_refs[r.tex->id] = Ref<Texture>::share(r.tex);
-            }
-        }
-    }
-    g_dpick_recs.push_back(std::move(rec));
-    return true;
-}
-
-void deep_pick_end(const DeepPickSavedScissor& saved) {
-    vkCmdEndQuery(F->cb, g_dpick_pool, saved.q);
-    vkCmdSetScissorWithCount(F->cb, saved.sc_count, saved.sc);
-}
-
-void deep_pick_end_submit(Frame& f) {
-    if (g_dpick_phase != DeepPickPhase::Recording || g_dpick_pool == VK_NULL_HANDLE) return;
-    if (g_dpick_used <= g_dpick_submit_start) return;
-    if (!g_dpick_buf) {
-        if (device().create_buffer(kDeepPickMax * sizeof(uint64_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                   gfx::MemoryUse::Readback, &g_dpick_buf, "dpick_readback") != VK_SUCCESS) {
-            return;
-        }
-    }
-    const uint32_t first = g_dpick_submit_start;
-    const uint32_t count = g_dpick_used - first;
-    vkCmdCopyQueryPoolResults(f.cb, g_dpick_pool, first, count, g_dpick_buf.buffer,
-                              static_cast<VkDeviceSize>(first) * sizeof(uint64_t), sizeof(uint64_t),
-                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    vkCmdPipelineBarrier(f.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                         0, 1, &mb, 0, nullptr, 0, nullptr);
-    g_dpick_submit_start = g_dpick_used;
-    if (f.serial > g_dpick_last_serial) g_dpick_last_serial = f.serial;
-}
-
-void deep_pick_shutdown() {
-    deep_pick_reset_scratch();
-    g_dpick_tex_refs.clear();
-    if (g_dpick_buf) {
-        device().destroy_buffer(g_dpick_buf);
-        g_dpick_buf = gfx::Buffer();
-    }
-    if (g_dpick_pool != VK_NULL_HANDLE && vkdev() != VK_NULL_HANDLE) {
-        vkDestroyQueryPool(vkdev(), g_dpick_pool, nullptr);
-    }
-    g_dpick_pool = VK_NULL_HANDLE;
-}
-
-// ---- T2 One-Click GPU-Blit Texture Export (PNG) & T3 Hash Texture Hot-Replace Loader ------------------------------------------
-bool tex_is_srgb_vk(VkFormat f) {
-    switch (f) {
-        case VK_FORMAT_R8_SRGB:
-        case VK_FORMAT_R8G8_SRGB:
-        case VK_FORMAT_R8G8B8_SRGB:
-        case VK_FORMAT_B8G8R8_SRGB:
-        case VK_FORMAT_R8G8B8A8_SRGB:
-        case VK_FORMAT_B8G8R8A8_SRGB:
-        case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
-        case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
-        case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
-        case VK_FORMAT_BC2_SRGB_BLOCK:
-        case VK_FORMAT_BC3_SRGB_BLOCK:
-        case VK_FORMAT_BC7_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_5x4_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_5x5_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_6x5_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_6x6_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_8x5_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_8x6_SRGB_BLOCK:
-        case VK_FORMAT_ASTC_8x8_SRGB_BLOCK:
-            return true;
-        default:
-            return false;
-    }
-}
-
-std::filesystem::path tex_work_subdir(const char* sub) {
-    const std::string save_dir = config_get_str("fs", "save_dir", "");
-    std::filesystem::path base;
-    if (!save_dir.empty()) {
-        std::filesystem::path p(save_dir);
-        if (p.has_parent_path()) base = p.parent_path();
-    }
-    if (base.empty()) base = "work";
-    return base / sub;
-}
-
-struct TexExportJob {
-    bool active = false;
-    uint64_t serial = 0;
-    uint32_t tex_id = 0;
-    uint64_t hash = 0;
-    uint32_t w = 0, h = 0;
-    bool srgb = false;
-    std::string out_path;
-    gfx::Image tmp_img;
-    gfx::Buffer rb_buf;
-};
-TexExportJob g_tex_exp;
-
-void tex_export_cleanup() {
-    if (g_tex_exp.tmp_img) {
-        device().destroy_image(g_tex_exp.tmp_img);
-        g_tex_exp.tmp_img = gfx::Image{};
-    }
-    if (g_tex_exp.rb_buf) {
-        device().destroy_buffer(g_tex_exp.rb_buf);
-        g_tex_exp.rb_buf = gfx::Buffer{};
-    }
-    g_tex_exp.active = false;
-}
-
-void tex_export_tick(Frame& f) {
-    if (g_tex_exp.active) {
-        if (poll_completed() < g_tex_exp.serial) return;
-        device().invalidate_buffer(g_tex_exp.rb_buf);
-        std::error_code ec;
-        std::filesystem::create_directories(std::filesystem::path(g_tex_exp.out_path).parent_path(), ec);
-        const bool ok = g_tex_exp.rb_buf.mapped &&
-                        gfx::save_png_rgba(g_tex_exp.out_path, static_cast<const uint8_t*>(g_tex_exp.rb_buf.mapped),
-                                           g_tex_exp.w, g_tex_exp.h);
-        extras::TexExportStatus st{};
-        st.ok = ok;
-        st.pending = false;
-        st.tex_id = g_tex_exp.tex_id;
-        st.content_hash = g_tex_exp.hash;
-        std::snprintf(st.path, sizeof st.path, "%s", g_tex_exp.out_path.c_str());
-        if (ok) {
-            std::snprintf(st.message, sizeof st.message, "exported %ux%u (%s)", g_tex_exp.w, g_tex_exp.h,
-                          g_tex_exp.srgb ? "sRGB" : "UNORM");
-            NXLOG_I("nvn.tex", "T2 exported t%u (%016llx) %ux%u %s -> %s", g_tex_exp.tex_id,
-                    static_cast<unsigned long long>(g_tex_exp.hash), g_tex_exp.w, g_tex_exp.h,
-                    g_tex_exp.srgb ? "sRGB" : "UNORM", g_tex_exp.out_path.c_str());
-        } else {
-            std::snprintf(st.message, sizeof st.message, "save_png_rgba failed");
-        }
-        extras::pbr_publish_tex_export_status(st);
-        tex_export_cleanup();
-        return;
-    }
-
-    uint32_t req_id = 0;
-    uint64_t req_hash = 0;
-    if (!extras::pbr_take_tex_export_request(&req_id, &req_hash)) return;
-
-    auto fail = [&](const char* msg) {
-        extras::TexExportStatus st{};
-        st.ok = false;
-        st.pending = false;
-        st.tex_id = req_id;
-        st.content_hash = req_hash;
-        std::snprintf(st.message, sizeof st.message, "%s", msg);
-        extras::pbr_publish_tex_export_status(st);
-    };
-
-    auto it = g_dpick_tex_refs.find(req_id);
-    if (it == g_dpick_tex_refs.end() || !it->second) { fail("texture handle expired (re-pick first)"); return; }
-    Texture* t = it->second.get();
-    if (!tex_gpu(t)) { fail("texture has no GPU image"); return; }
-    const VkImage src_img = tex_image(t);
-    if (src_img == VK_NULL_HANDLE) { fail("texture has null VkImage"); return; }
-    tex_ensure_current(t, f);
-    const VkExtent3D e = tex_image_extent(t, 0);
-    if (e.width == 0 || e.height == 0) { fail("zero texture extent"); return; }
-
-    // Same-space alignment prevents double-gamma: *_SRGB -> R8G8B8A8_SRGB, *_UNORM -> R8G8B8A8_UNORM.
-    const bool is_srgb = tex_is_srgb_vk(t->fmt ? t->fmt->vk : VK_FORMAT_UNDEFINED);
-    gfx::ImageDesc id;
-    id.format = is_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-    id.width = e.width;
-    id.height = e.height;
-    id.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    id.create_view = false;
-    id.name = "tex_export_tmp";
-    if (device().create_image(id, &g_tex_exp.tmp_img) != VK_SUCCESS) { fail("create tmp image failed"); return; }
-
-    const VkDeviceSize rb_bytes = static_cast<VkDeviceSize>(e.width) * e.height * 4u;
-    if (device().create_buffer(rb_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback,
-                               &g_tex_exp.rb_buf, "tex_export_rb") != VK_SUCCESS) {
-        tex_export_cleanup();
-        fail("create readback buffer failed");
-        return;
-    }
-
-    const VkImageLayout prev_lay = tex_layout(t);
-    tex_transition(t, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-
-    VkImageMemoryBarrier2 b0{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-    b0.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-    b0.dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
-    b0.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    b0.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    b0.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    b0.image = g_tex_exp.tmp_img.image;
-    b0.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    VkDependencyInfo di0{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    di0.imageMemoryBarrierCount = 1;
-    di0.pImageMemoryBarriers = &b0;
-    vkCmdPipelineBarrier2(f.cb, &di0);
-
-    VkImageBlit blit{};
-    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.srcOffsets[1] = {static_cast<int32_t>(e.width), static_cast<int32_t>(e.height), 1};
-    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.dstOffsets[1] = {static_cast<int32_t>(e.width), static_cast<int32_t>(e.height), 1};
-    vkCmdBlitImage(f.cb, src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   g_tex_exp.tmp_img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
-
-    tex_transition(t, f, prev_lay == VK_IMAGE_LAYOUT_UNDEFINED ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : prev_lay);
-
-    VkImageMemoryBarrier2 b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-    b1.srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
-    b1.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    b1.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-    b1.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
-    b1.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    b1.image = g_tex_exp.tmp_img.image;
-    b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    VkDependencyInfo di1{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    di1.imageMemoryBarrierCount = 1;
-    di1.pImageMemoryBarriers = &b1;
-    vkCmdPipelineBarrier2(f.cb, &di1);
-
-    VkBufferImageCopy cp{};
-    cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    cp.imageExtent = {e.width, e.height, 1};
-    vkCmdCopyImageToBuffer(f.cb, g_tex_exp.tmp_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           g_tex_exp.rb_buf.buffer, 1, &cp);
-
-    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-    mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-    mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
-    mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
-    VkDependencyInfo di2{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    di2.memoryBarrierCount = 1;
-    di2.pMemoryBarriers = &mb;
-    vkCmdPipelineBarrier2(f.cb, &di2);
-
-    char fname[96];
-    std::snprintf(fname, sizeof fname, "%016llx_t%u.png", static_cast<unsigned long long>(req_hash), req_id);
-    g_tex_exp.active = true;
-    g_tex_exp.serial = f.serial;
-    g_tex_exp.tex_id = req_id;
-    g_tex_exp.hash = req_hash;
-    g_tex_exp.w = e.width;
-    g_tex_exp.h = e.height;
-    g_tex_exp.srgb = is_srgb;
-    g_tex_exp.out_path = (tex_work_subdir("tex_export") / fname).string();
-}
-
-struct TexOvrKey {
-    uint64_t hash = 0;
-    bool srgb = false;
-    bool operator==(const TexOvrKey& o) const { return hash == o.hash && srgb == o.srgb; }
-};
-struct TexOvrKeyHash {
-    size_t operator()(const TexOvrKey& k) const {
-        return static_cast<size_t>(k.hash ^ (k.srgb ? 0x9e3779b97f4a7c15ull : 0ull));
-    }
-};
-struct TexOvrFile {
-    std::string path;
-    bool is_dds = false;
-    int priority = 0;
-    std::string pack_name;
-};
-struct TexOvrEntry {
-    gfx::Image img;
-    uint32_t w = 0, h = 0, mips = 1;
-    uint64_t vram_bytes = 0;
-    const char* fmt_name = "RGBA8";
-    bool failed = false;
-};
-struct RetiredImg { uint64_t serial = 0; gfx::Image img; };
-struct RetiredBuf { uint64_t serial = 0; gfx::Buffer buf; };
-
-bool g_tex_ovr_active = false;
-uint32_t g_tex_ovr_last_seq = 0;
-uint32_t g_tex_ovr_pack_count = 0;
-std::string g_tex_ovr_dir;
-std::unordered_map<uint64_t, TexOvrFile> g_tex_ovr_files;
-std::unordered_map<uint32_t, uint64_t> g_tex_ovr_id_hash;
-std::unordered_map<TexOvrKey, TexOvrEntry, TexOvrKeyHash> g_tex_ovr_gpu;
-std::unordered_set<TexOvrKey, TexOvrKeyHash> g_tex_ovr_queued;
-std::vector<TexOvrKey> g_tex_ovr_pending;
-std::unordered_set<uint64_t> g_tex_ovr_hit_hashes;
-std::vector<RetiredImg> g_tex_ovr_retire_imgs;
-std::vector<RetiredBuf> g_tex_ovr_retire_bufs;
-
-bool parse_hex16_prefix(const std::string& stem, uint64_t* out) {
-    if (stem.size() < 16) return false;
-    uint64_t v = 0;
-    for (int i = 0; i < 16; ++i) {
-        const unsigned char c = static_cast<unsigned char>(stem[i]);
-        uint64_t d = 0;
-        if (c >= '0' && c <= '9') d = c - '0';
-        else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
-        else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
-        else return false;
-        v = (v << 4) | d;
-    }
-    if (stem.size() > 16 && stem[16] != '_' && stem[16] != '-' && stem[16] != '.') return false;
-    *out = v;
-    return true;
-}
-
-void tex_override_publish_stats(const char* msg = nullptr) {
-    extras::TexOverrideStats st{};
-    st.enabled = extras::pbr_tex_override_enabled();
-    st.scanned_files = static_cast<uint32_t>(g_tex_ovr_files.size());
-    uint32_t dds_cnt = 0, png_cnt = 0;
-    for (const auto& kv : g_tex_ovr_files) {
-        if (kv.second.is_dds) ++dds_cnt;
-        else ++png_cnt;
-    }
-    st.scanned_dds = dds_cnt;
-    st.scanned_png = png_cnt;
-    st.pack_count = g_tex_ovr_pack_count;
-    uint32_t ok_gpu = 0;
-    uint64_t vram_sum = 0;
-    for (const auto& kv : g_tex_ovr_gpu) {
-        if (!kv.second.failed && kv.second.img) {
-            ++ok_gpu;
-            vram_sum += kv.second.vram_bytes;
-        }
-    }
-    st.loaded_gpu = ok_gpu;
-    st.vram_bytes = vram_sum;
-    st.active_hits = static_cast<uint32_t>(g_tex_ovr_hit_hashes.size());
-    st.generation = g_tex_ovr_last_seq;
-    std::snprintf(st.dir, sizeof st.dir, "%s", g_tex_ovr_dir.c_str());
-    if (msg) std::snprintf(st.last_msg, sizeof st.last_msg, "%s", msg);
-    extras::pbr_publish_tex_override_stats(st);
-}
-
-void tex_override_reclaim_retired() {
-    const uint64_t done = poll_completed();
-    for (auto it = g_tex_ovr_retire_bufs.begin(); it != g_tex_ovr_retire_bufs.end();) {
-        if (done >= it->serial) {
-            device().destroy_buffer(it->buf);
-            it = g_tex_ovr_retire_bufs.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    for (auto it = g_tex_ovr_retire_imgs.begin(); it != g_tex_ovr_retire_imgs.end();) {
-        if (done >= it->serial) {
-            device().destroy_image(it->img);
-            it = g_tex_ovr_retire_imgs.erase(it);
-        } else {
-            ++it;
-        }
-    }
-}
-
-std::filesystem::path tex_override_root_dir() {
-    if (const char* env_dir = std::getenv("NXRT_TEX_OVERRIDE_DIR"); env_dir && env_dir[0]) {
-        return std::filesystem::path(env_dir);
-    }
-    std::error_code ec;
-    const std::filesystem::path local_dir = std::filesystem::current_path(ec) / "tex_override";
-    if (!ec && std::filesystem::is_directory(local_dir, ec)) {
-        return local_dir;
-    }
-    const std::string save_dir = config_get_str("fs", "save_dir", "");
-    if (!save_dir.empty()) {
-        std::filesystem::path p(save_dir);
-        if (p.has_parent_path()) {
-            const std::filesystem::path parent = p.parent_path();
-            if (!parent.empty() && parent != ".") {
-                return parent / "tex_override";
-            }
-        }
-    }
-    // Packaged installs use relative `save_dir = save` next to xc2_boot.exe -> resolve to `<install_root>/tex_override`.
-    return local_dir.empty() ? std::filesystem::path("tex_override") : local_dir;
-}
-
-void tex_override_scan(uint64_t retire_serial) {
-    for (auto& kv : g_tex_ovr_gpu) {
-        if (kv.second.img) g_tex_ovr_retire_imgs.push_back({retire_serial, kv.second.img});
-    }
-    g_tex_ovr_gpu.clear();
-    g_tex_ovr_queued.clear();
-    g_tex_ovr_pending.clear();
-    g_tex_ovr_files.clear();
-    g_tex_ovr_id_hash.clear();
-    g_tex_ovr_hit_hashes.clear();
-    g_tex_ovr_pack_count = 0;
-
-    const std::filesystem::path dir = tex_override_root_dir();
-    g_tex_ovr_dir = dir.string();
-    std::error_code ec;
-
-    auto ends_with_ci = [](const std::string& s, const char* suf) {
-        const size_t sl = std::strlen(suf);
-        if (s.size() < sl) return false;
-        for (size_t i = 0; i < sl; ++i) {
-            if (std::tolower(static_cast<unsigned char>(s[s.size() - sl + i])) != suf[i]) return false;
-        }
-        return true;
-    };
-
-    auto register_candidate = [&](const std::filesystem::path& p, int layer_order, const std::string& pack_name) {
-        std::string ext = p.extension().string();
-        for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        const bool is_dds = (ext == ".dds");
-        const bool is_png = (ext == ".png");
-        if (!is_dds && !is_png) return;
-        uint64_t h = 0;
-        if (!parse_hex16_prefix(p.stem().string(), &h)) return;
-        auto it = g_tex_ovr_files.find(h);
-        if (it == g_tex_ovr_files.end()) {
-            g_tex_ovr_files.emplace(h, TexOvrFile{p.string(), is_dds, layer_order, pack_name});
-            return;
-        }
-        // Higher layer always overrides lower layer; within the same layer, .dds beats .png.
-        if (layer_order > it->second.priority || (layer_order == it->second.priority && is_dds && !it->second.is_dds)) {
-            it->second = TexOvrFile{p.string(), is_dds, layer_order, pack_name};
-        }
-    };
-
-    if (std::filesystem::exists(dir, ec) && std::filesystem::is_directory(dir, ec)) {
-        // Optional launcher-managed _order.json: {"order": ["top_wins", ...], "disabled": ["off_pack", ...]}.
-        dds::OrderConfig order_cfg{};
-        const std::filesystem::path order_path = dir / "_order.json";
-        if (std::filesystem::is_regular_file(order_path, ec)) {
-            std::ifstream oifs(order_path, std::ios::binary);
-            if (oifs) {
-                std::string otxt((std::istreambuf_iterator<char>(oifs)), std::istreambuf_iterator<char>());
-                dds::parse_order_json(otxt, &order_cfg);
-            }
-        }
-        std::unordered_map<std::string, int> order_rank;
-        if (order_cfg.present) {
-            for (size_t i = 0; i < order_cfg.order.size(); ++i) {
-                order_rank.emplace(order_cfg.order[i], static_cast<int>(i));
-            }
-        }
-        std::unordered_set<std::string> disabled_set(order_cfg.disabled.begin(), order_cfg.disabled.end());
-
-        struct PackDir {
-            std::filesystem::path path;
-            std::string dir_name;
-            dds::PackMeta meta;
-            int order_idx = -1;  // >=0 when listed in _order.json (0 = highest priority)
-        };
-        std::vector<PackDir> packs;
-        std::vector<std::filesystem::path> root_files;
-
-        for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
-            const std::filesystem::path p = ent.path();
-            if (ent.is_regular_file(ec)) {
-                root_files.push_back(p);
-                continue;
-            }
-            if (!ent.is_directory(ec)) continue;
-            const std::string dname = p.filename().string();
-            if (dname.empty() || dname[0] == '.' || ends_with_ci(dname, "_disabled") || ends_with_ci(dname, ".disabled")) {
-                continue;
-            }
-            dds::PackMeta meta{};
-            meta.name = dname;
-            const std::filesystem::path meta_path = p / "pack.json";
-            if (std::filesystem::is_regular_file(meta_path, ec)) {
-                std::ifstream ifs(meta_path, std::ios::binary);
-                if (ifs) {
-                    std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-                    dds::parse_pack_meta(txt, &meta);
-                }
-            }
-            int oidx = -1;
-            if (order_cfg.present) {
-                if (disabled_set.count(dname)) continue;
-                auto oit = order_rank.find(dname);
-                if (oit != order_rank.end()) {
-                    oidx = oit->second;
-                } else if (!meta.enabled) {
-                    continue;
-                }
-            } else if (!meta.enabled) {
-                continue;
-            }
-            packs.push_back({p, dname, std::move(meta), oidx});
-        }
-
-        // Deterministic pack load order (lowest priority first, highest priority last so higher layer_order wins):
-        // - Unlisted packs load first in ascending (priority, dir_name) order.
-        // - Packs listed in _order.json load after unlisted packs in reverse order index (index 0 loads last and wins).
-        std::sort(packs.begin(), packs.end(), [](const PackDir& a, const PackDir& b) {
-            const bool a_ord = a.order_idx >= 0;
-            const bool b_ord = b.order_idx >= 0;
-            if (a_ord != b_ord) return !a_ord;  // unlisted before ordered
-            if (a_ord) return a.order_idx > b.order_idx;  // larger index first, index 0 last (highest priority)
-            if (a.meta.priority != b.meta.priority) return a.meta.priority < b.meta.priority;
-            return a.dir_name < b.dir_name;
-        });
-
-        int layer_order = 1;
-        for (const auto& pk : packs) {
-            std::vector<std::filesystem::path> pk_files;
-            std::error_code rec_ec;
-            for (const auto& ent : std::filesystem::recursive_directory_iterator(
-                     pk.path, std::filesystem::directory_options::skip_permission_denied, rec_ec)) {
-                if (ent.is_regular_file(rec_ec)) pk_files.push_back(ent.path());
-            }
-            std::sort(pk_files.begin(), pk_files.end());
-            uint32_t pk_dds = 0, pk_png = 0;
-            for (const auto& f : pk_files) {
-                std::string ext = f.extension().string();
-                for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                uint64_t h = 0;
-                if ((ext == ".dds" || ext == ".png") && parse_hex16_prefix(f.stem().string(), &h)) {
-                    if (ext == ".dds") ++pk_dds;
-                    else ++pk_png;
-                }
-                register_candidate(f, layer_order, pk.meta.name);
-            }
-            if (pk_dds > 0 || pk_png > 0) {
-                ++g_tex_ovr_pack_count;
-                NXLOG_I("nvn.tex", "T3 tex_override: pack %s: %u file(s) (%u DDS, %u PNG)",
-                        pk.dir_name.c_str(), pk_dds + pk_png, pk_dds, pk_png);
-            }
-            ++layer_order;
-        }
-
-        // Root loose files always have highest priority for rapid developer iteration.
-        std::sort(root_files.begin(), root_files.end());
-        for (const auto& f : root_files) {
-            register_candidate(f, layer_order + 1000, "root");
-        }
-    }
-
-    uint32_t dds_cnt = 0, png_cnt = 0;
-    for (const auto& kv : g_tex_ovr_files) {
-        if (kv.second.is_dds) ++dds_cnt;
-        else ++png_cnt;
-    }
-    g_tex_ovr_active = extras::pbr_tex_override_enabled() && !g_tex_ovr_files.empty();
-    char msg[128];
-    std::snprintf(msg, sizeof msg, "scanned %u DDS + %u PNG (%u packs)", dds_cnt, png_cnt, g_tex_ovr_pack_count);
-    tex_override_publish_stats(msg);
-    if (!g_tex_ovr_files.empty()) {
-        NXLOG_I("nvn.tex", "T3 tex_override: indexed %zu override(s) (%u DDS, %u PNG, %u pack(s)) in %s",
-                g_tex_ovr_files.size(), dds_cnt, png_cnt, g_tex_ovr_pack_count, g_tex_ovr_dir.c_str());
-    }
-}
-
-void tex_override_upload_one(Frame& f, const TexOvrKey& key) {
-    TexOvrEntry& ent = g_tex_ovr_gpu[key];
-    auto fit = g_tex_ovr_files.find(key.hash);
-    if (fit == g_tex_ovr_files.end()) { ent.failed = true; return; }
-
-    const auto t0 = std::chrono::steady_clock::now();
-    const TexOvrFile& src = fit->second;
-
-    if (src.is_dds) {
-        std::ifstream ifs(src.path, std::ios::binary | std::ios::ate);
-        if (!ifs) {
-            ent.failed = true;
-            NXLOG_W("nvn.tex", "T3 tex_override: failed to open DDS %s", src.path.c_str());
-            return;
-        }
-        const std::streamoff fsz = ifs.tellg();
-        if (fsz < 128) {
-            ent.failed = true;
-            NXLOG_W("nvn.tex", "T3 tex_override: DDS too small (%lld B): %s", static_cast<long long>(fsz), src.path.c_str());
-            return;
-        }
-        std::vector<uint8_t> raw(static_cast<size_t>(fsz));
-        ifs.seekg(0, std::ios::beg);
-        if (!ifs.read(reinterpret_cast<char*>(raw.data()), fsz)) {
-            ent.failed = true;
-            NXLOG_W("nvn.tex", "T3 tex_override: failed to read DDS %s", src.path.c_str());
-            return;
-        }
-
-        dds::ParsedImage parsed{};
-        std::string derr;
-        if (!dds::parse_dds(raw.data(), raw.size(), &parsed, &derr)) {
-            ent.failed = true;
-            NXLOG_W("nvn.tex", "T3 tex_override: invalid DDS %s: %s", src.path.c_str(), derr.c_str());
-            return;
-        }
-        if (parsed.block_dim > 1 && !device().features().bc) {
-            ent.failed = true;
-            NXLOG_W("nvn.tex", "T3 tex_override: GPU lacks BCn support for %s (%s)", src.path.c_str(), parsed.fmt_name);
-            return;
-        }
-
-        const VkFormat vk_fmt = (key.srgb && parsed.has_srgb) ? parsed.vk_srgb : parsed.vk_unorm;
-        const uint32_t levels = static_cast<uint32_t>(parsed.mips.size());
-
-        std::vector<VkDeviceSize> stg_offs(levels);
-        VkDeviceSize total_bytes = 0;
-        VkDeviceSize payload_bytes = 0;
-        for (uint32_t l = 0; l < levels; ++l) {
-            total_bytes = (total_bytes + 15ull) & ~15ull;  // 16-byte aligned for BCn VkBufferImageCopy
-            stg_offs[l] = total_bytes;
-            total_bytes += static_cast<VkDeviceSize>(parsed.mips[l].byte_size);
-            payload_bytes += static_cast<VkDeviceSize>(parsed.mips[l].byte_size);
-        }
-
-        gfx::Buffer stg;
-        if (device().create_buffer(total_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload, &stg, "tex_ovr_dds_stg") != VK_SUCCESS) {
-            ent.failed = true;
-            return;
-        }
-        uint8_t* dst_ptr = static_cast<uint8_t*>(stg.mapped);
-        for (uint32_t l = 0; l < levels; ++l) {
-            std::memcpy(dst_ptr + stg_offs[l], raw.data() + parsed.mips[l].file_offset, parsed.mips[l].byte_size);
-        }
-        device().flush_buffer(stg);
-
-        gfx::ImageDesc id;
-        id.format = vk_fmt;
-        id.width = parsed.width;
-        id.height = parsed.height;
-        id.mip_levels = levels;
-        id.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        id.flags = 0;
-        id.create_view = true;
-        id.name = "tex_override_dds";
-        if (device().create_image(id, &ent.img) != VK_SUCCESS) {
-            device().destroy_buffer(stg);
-            ent.failed = true;
-            return;
-        }
-
-        VkImageMemoryBarrier2 b0{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-        b0.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-        b0.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-        b0.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        b0.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        b0.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        b0.image = ent.img.image;
-        b0.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
-        VkDependencyInfo di0{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        di0.imageMemoryBarrierCount = 1;
-        di0.pImageMemoryBarriers = &b0;
-        vkCmdPipelineBarrier2(f.cb, &di0);
-
-        std::vector<VkBufferImageCopy> copies(levels);
-        for (uint32_t l = 0; l < levels; ++l) {
-            copies[l].bufferOffset = stg_offs[l];
-            copies[l].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
-            copies[l].imageExtent = {parsed.mips[l].w, parsed.mips[l].h, 1};
-        }
-        vkCmdCopyBufferToImage(f.cb, stg.buffer, ent.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                               levels, copies.data());
-
-        VkImageMemoryBarrier2 b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-        b1.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-        b1.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        b1.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        b1.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-        b1.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        b1.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        b1.image = ent.img.image;
-        b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
-        VkDependencyInfo di1{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        di1.imageMemoryBarrierCount = 1;
-        di1.pImageMemoryBarriers = &b1;
-        vkCmdPipelineBarrier2(f.cb, &di1);
-
-        g_tex_ovr_retire_bufs.push_back({f.serial, stg});
-        ent.w = parsed.width;
-        ent.h = parsed.height;
-        ent.mips = levels;
-        ent.vram_bytes = static_cast<uint64_t>(payload_bytes);
-        ent.fmt_name = parsed.fmt_name;
-        ent.failed = false;
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        NXLOG_I("nvn.tex", "T3 tex_override: loaded DDS %016llx (%ux%u, %u mips, %s %s, %.2f MB, %.1f ms) [%s] from %s",
-                static_cast<unsigned long long>(key.hash), parsed.width, parsed.height, levels, parsed.fmt_name,
-                (key.srgb && parsed.has_srgb) ? "sRGB" : "UNORM",
-                static_cast<double>(payload_bytes) / (1024.0 * 1024.0), ms, src.pack_name.c_str(), src.path.c_str());
-        return;
-    }
-
-    std::vector<uint8_t> rgba;
-    uint32_t w = 0, h = 0;
-    if (!gfx::load_png_rgba(src.path, &rgba, &w, &h) || w == 0 || h == 0 || rgba.size() < static_cast<size_t>(w) * h * 4u) {
-        ent.failed = true;
-        NXLOG_W("nvn.tex", "T3 tex_override: failed to decode %s", src.path.c_str());
-        return;
-    }
-
-    // Build full CPU mipmap chain (box filter) so 2048/4096 overrides never shimmer and need no mid-pass blits.
-    uint32_t levels = 1;
-    for (uint32_t m = std::max(w, h); m > 1; m >>= 1) ++levels;
-    struct MipInfo { uint32_t w, h; VkDeviceSize off; };
-    std::vector<MipInfo> mips;
-    mips.reserve(levels);
-    std::vector<std::vector<uint8_t>> mip_data;
-    mip_data.reserve(levels);
-    mip_data.push_back(std::move(rgba));
-    VkDeviceSize total_bytes = static_cast<VkDeviceSize>(w) * h * 4u;
-    mips.push_back({w, h, 0});
-    uint32_t cw = w, ch = h;
-    for (uint32_t l = 1; l < levels; ++l) {
-        const uint32_t nw = std::max(1u, cw >> 1);
-        const uint32_t nh = std::max(1u, ch >> 1);
-        const std::vector<uint8_t>& prev = mip_data.back();
-        std::vector<uint8_t> cur(static_cast<size_t>(nw) * nh * 4u);
-        for (uint32_t y = 0; y < nh; ++y) {
-            const uint32_t y0 = std::min(y * 2u, ch - 1u);
-            const uint32_t y1 = std::min(y * 2u + 1u, ch - 1u);
-            for (uint32_t x = 0; x < nw; ++x) {
-                const uint32_t x0 = std::min(x * 2u, cw - 1u);
-                const uint32_t x1 = std::min(x * 2u + 1u, cw - 1u);
-                const uint8_t* p00 = &prev[(static_cast<size_t>(y0) * cw + x0) * 4u];
-                const uint8_t* p10 = &prev[(static_cast<size_t>(y0) * cw + x1) * 4u];
-                const uint8_t* p01 = &prev[(static_cast<size_t>(y1) * cw + x0) * 4u];
-                const uint8_t* p11 = &prev[(static_cast<size_t>(y1) * cw + x1) * 4u];
-                uint8_t* dst = &cur[(static_cast<size_t>(y) * nw + x) * 4u];
-                for (int c = 0; c < 4; ++c) {
-                    dst[c] = static_cast<uint8_t>((uint32_t(p00[c]) + p10[c] + p01[c] + p11[c] + 2u) >> 2);
-                }
-            }
-        }
-        mips.push_back({nw, nh, total_bytes});
-        total_bytes += static_cast<VkDeviceSize>(nw) * nh * 4u;
-        mip_data.push_back(std::move(cur));
-        cw = nw;
-        ch = nh;
-    }
-
-    gfx::Buffer stg;
-    if (device().create_buffer(total_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload, &stg, "tex_ovr_stg") != VK_SUCCESS) {
-        ent.failed = true;
-        return;
-    }
-    uint8_t* dst_ptr = static_cast<uint8_t*>(stg.mapped);
-    for (uint32_t l = 0; l < levels; ++l) {
-        std::memcpy(dst_ptr + mips[l].off, mip_data[l].data(), mip_data[l].size());
-    }
-    device().flush_buffer(stg);
-
-    gfx::ImageDesc id;
-    id.format = key.srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-    id.width = w;
-    id.height = h;
-    id.mip_levels = levels;
-    id.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    id.flags = 0;
-    id.create_view = true;
-    id.name = "tex_override";
-    if (device().create_image(id, &ent.img) != VK_SUCCESS) {
-        device().destroy_buffer(stg);
-        ent.failed = true;
-        return;
-    }
-
-    VkImageMemoryBarrier2 b0{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-    b0.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-    b0.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-    b0.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    b0.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    b0.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    b0.image = ent.img.image;
-    b0.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
-    VkDependencyInfo di0{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    di0.imageMemoryBarrierCount = 1;
-    di0.pImageMemoryBarriers = &b0;
-    vkCmdPipelineBarrier2(f.cb, &di0);
-
-    std::vector<VkBufferImageCopy> copies(levels);
-    for (uint32_t l = 0; l < levels; ++l) {
-        copies[l].bufferOffset = mips[l].off;
-        copies[l].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
-        copies[l].imageExtent = {mips[l].w, mips[l].h, 1};
-    }
-    vkCmdCopyBufferToImage(f.cb, stg.buffer, ent.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           levels, copies.data());
-
-    VkImageMemoryBarrier2 b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-    b1.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-    b1.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    b1.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    b1.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-    b1.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    b1.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    b1.image = ent.img.image;
-    b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
-    VkDependencyInfo di1{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    di1.imageMemoryBarrierCount = 1;
-    di1.pImageMemoryBarriers = &b1;
-    vkCmdPipelineBarrier2(f.cb, &di1);
-
-    g_tex_ovr_retire_bufs.push_back({f.serial, stg});
-    ent.w = w;
-    ent.h = h;
-    ent.mips = levels;
-    ent.vram_bytes = static_cast<uint64_t>(total_bytes);
-    ent.fmt_name = "RGBA8";
-    ent.failed = false;
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    NXLOG_I("nvn.tex", "T3 tex_override: loaded PNG %016llx (%ux%u, %u mips, RGBA8 %s, %.2f MB, %.1f ms) [%s] from %s",
-            static_cast<unsigned long long>(key.hash), w, h, levels, key.srgb ? "sRGB" : "UNORM",
-            static_cast<double>(total_bytes) / (1024.0 * 1024.0), ms, src.pack_name.c_str(), src.path.c_str());
-}
-
-// ---- T1.5 Single-Frame Scene Scanner (zero idle cost; 1-frame draw/material-group census + JSON export) ----
-struct SceneScanAcc {
-    extras::SceneScanGroup grp{};
-    uint32_t max_dim = 0;
-};
-int64_t g_sscan_frame = -1;
-uint32_t g_sscan_total_draws = 0;
-std::unordered_map<std::string, SceneScanAcc> g_sscan_groups;
-std::unordered_map<uint64_t, uint32_t> g_sscan_hash_uses;
-
-void scene_scan_record_draw() {
-    if (!g_sscan_recording || !F) return;
-    if (S.ncolor == 0 || P.extent.width < 320 || P.extent.height < 180 || P.extent.width <= P.extent.height) return;
-    if (!S.stage[kFragment] || S.stage[kFragment]->hash.empty() || !g_pl) return;
-    ++g_sscan_total_draws;
-
-    uint8_t pk = 4;
-    if (S.ncolor >= 4 && S.depth_tex && S.ds.depth_test) pk = 1;       // GBuf
-    else if (!S.ds.depth_test) pk = 5;                                 // Post
-    else if (S.color.blend_enable_mask != 0) pk = 3;                   // FwdBlend
-    else pk = 4;                                                       // FwdOpaque
-
-    extras::PbrDeepPickTex bound[extras::PbrDeepPickDraw::kMaxTex] = {};
-    uint32_t bcnt = 0;
-    uint32_t max_dim = 0;
-    std::string key = S.stage[kFragment]->hash;
-    key.push_back('|');
-    key.push_back(static_cast<char>('0' + pk));
-
-    auto is_pow2_tex = [](uint32_t v) { return v >= 16 && (v & (v - 1)) == 0; };
-    for (uint32_t bi : g_pl->sampler_binding_idx) {
-        if (bcnt >= extras::PbrDeepPickDraw::kMaxTex) break;
-        const BindingDesc& d = g_pl->bindings[bi];
-        TexResolved tmp;
-        const TexResolved& r = resolve_texture_ref(d, tmp);
-        if (!r.tex) continue;
-        const bool is_rt = (r.tex->mem == nullptr || r.tex->storage_size == 0);
-        if (is_rt || r.tex->b.target != NVN_TEXTURE_TARGET_2D) continue;
-        if (!is_pow2_tex(r.tex->b.width) || !is_pow2_tex(r.tex->b.height)) continue;
-
-        const uint64_t h = deep_pick_tex_content_hash(r.tex);
-        if (h == 0) continue;
-        g_sscan_hash_uses[h]++;
-        g_dpick_tex_refs[r.tex->id] = Ref<Texture>::share(r.tex);
-
-        extras::PbrDeepPickTex& dt = bound[bcnt++];
-        dt.set = static_cast<uint8_t>(d.set);
-        dt.binding = static_cast<uint8_t>(d.binding);
-        dt.tex_id = r.tex->id;
-        dt.width = r.tex->b.width;
-        dt.height = r.tex->b.height;
-        dt.levels = r.tex->levels;
-        dt.is_rt = false;
-        dt.content_hash = h;
-        std::snprintf(dt.fmt, sizeof dt.fmt, "%s", (r.tex->fmt && r.tex->fmt->name) ? r.tex->fmt->name : "?");
-        max_dim = std::max(max_dim, std::max(dt.width, dt.height));
-
-        char hbuf[24];
-        std::snprintf(hbuf, sizeof hbuf, ",%016llx", static_cast<unsigned long long>(h));
-        key += hbuf;
-    }
-    if (bcnt == 0) return;
-
-    auto it = g_sscan_groups.find(key);
-    if (it == g_sscan_groups.end()) {
-        SceneScanAcc acc{};
-        acc.grp.pass_kind = pk;
-        acc.grp.ncolor = static_cast<uint8_t>(std::min<uint32_t>(S.ncolor, 8u));
-        acc.grp.blend_enabled = (S.color.blend_enable_mask != 0);
-        std::snprintf(acc.grp.fs_hash, sizeof acc.grp.fs_hash, "%s", S.stage[kFragment]->hash.c_str());
-        acc.grp.draw_count = 1;
-        acc.grp.tex_count = bcnt;
-        for (uint32_t i = 0; i < bcnt; ++i) acc.grp.tex[i] = bound[i];
-        acc.max_dim = max_dim;
-        g_sscan_groups.emplace(std::move(key), std::move(acc));
-    } else {
-        it->second.grp.draw_count++;
-    }
-}
-
-void scene_scan_finish() {
-    g_sscan_recording = false;
-    std::vector<SceneScanAcc> list;
-    list.reserve(g_sscan_groups.size());
-    for (auto& kv : g_sscan_groups) {
-        SceneScanAcc& acc = kv.second;
-        for (uint32_t i = 0; i < acc.grp.tex_count; ++i) {
-            acc.grp.tex[i].frame_uses = g_sscan_hash_uses[acc.grp.tex[i].content_hash];
-        }
-        const uint32_t pass_w = (acc.grp.pass_kind == 1) ? 4u : (acc.grp.pass_kind == 3 ? 2u : 1u);
-        const uint32_t res_w = std::max(1u, acc.max_dim / 256u);
-        acc.grp.score = acc.grp.draw_count * res_w * pass_w;
-        list.push_back(std::move(acc));
-    }
-    std::sort(list.begin(), list.end(), [](const SceneScanAcc& a, const SceneScanAcc& b) {
-        if (a.grp.score != b.grp.score) return a.grp.score > b.grp.score;
-        return a.grp.draw_count > b.grp.draw_count;
-    });
-
-    extras::SceneScanResult res{};
-    res.valid = true;
-    res.pending = false;
-    res.total_draws = g_sscan_total_draws;
-    res.total_groups = static_cast<uint32_t>(list.size());
-    res.group_count = std::min<uint32_t>(static_cast<uint32_t>(list.size()), extras::kPbrSceneScanMaxGroups);
-    const extras::WorldEnvDebugSnapshot wenv = extras::world_env_debug_snapshot();
-    res.map_id = static_cast<int32_t>(wenv.map_id);
-    res.weather_id = static_cast<int32_t>(wenv.current_weather_id);
-    std::snprintf(res.map_name, sizeof res.map_name, "%s", wenv.map_name);
-    std::snprintf(res.map_res, sizeof res.map_res, "%s", wenv.map_res[0] ? wenv.map_res : "map");
-    for (uint32_t i = 0; i < res.group_count; ++i) {
-        res.groups[i] = list[i].grp;
-    }
-
-    const auto dir = tex_work_subdir("scene_scan");
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    const std::time_t now_t = std::time(nullptr);
-    std::tm tm_loc{};
-#ifdef _WIN32
-    localtime_s(&tm_loc, &now_t);
-#else
-    localtime_r(&now_t, &tm_loc);
-#endif
-    char ts_file[32] = {};
-    char ts_iso[32] = {};
-    std::strftime(ts_file, sizeof ts_file, "%Y%m%d_%H%M%S", &tm_loc);
-    std::strftime(ts_iso, sizeof ts_iso, "%Y-%m-%dT%H:%M:%S", &tm_loc);
-    char fname[128];
-    std::snprintf(fname, sizeof fname, "%s_w%d_%s.json", res.map_res, res.weather_id, ts_file);
-    auto jpath = dir / fname;
-    for (int seq = 1; std::filesystem::exists(jpath, ec) && seq < 100; ++seq) {
-        std::snprintf(fname, sizeof fname, "%s_w%d_%s_%02d.json", res.map_res, res.weather_id, ts_file, seq);
-        jpath = dir / fname;
-    }
-    if (FILE* fp = std::fopen(jpath.string().c_str(), "wb")) {
-        std::fprintf(fp, "{\n  \"timestamp\": \"%s\",\n  \"map_id\": %d,\n  \"map_res\": \"%s\",\n  \"map_name\": \"%s\",\n  \"weather_id\": %d,\n",
-                     ts_iso, res.map_id, res.map_res, res.map_name, res.weather_id);
-        std::fprintf(fp, "  \"total_draws\": %u,\n  \"total_groups\": %u,\n  \"groups\": [\n",
-                     res.total_draws, res.total_groups);
-        const uint32_t dump_n = std::min<uint32_t>(static_cast<uint32_t>(list.size()), 128u);
-        for (uint32_t i = 0; i < dump_n; ++i) {
-            const auto& g = list[i].grp;
-            std::fprintf(fp, "    {\"rank\": %u, \"pass_kind\": %u, \"ncolor\": %u, \"blend\": %d, \"fs_hash\": \"%s\", \"draw_count\": %u, \"score\": %u, \"textures\": [\n",
-                         i + 1, static_cast<unsigned>(g.pass_kind), static_cast<unsigned>(g.ncolor),
-                         g.blend_enabled ? 1 : 0, g.fs_hash, g.draw_count, g.score);
-            for (uint32_t ti = 0; ti < g.tex_count; ++ti) {
-                const auto& t = g.tex[ti];
-                std::fprintf(fp, "      {\"slot\": \"s%ub%u\", \"tex_id\": %u, \"width\": %u, \"height\": %u, \"fmt\": \"%s\", \"hash\": \"%016llx\", \"frame_uses\": %u}%s\n",
-                             static_cast<unsigned>(t.set), static_cast<unsigned>(t.binding), t.tex_id, t.width, t.height,
-                             t.fmt, static_cast<unsigned long long>(t.content_hash), t.frame_uses,
-                             (ti + 1 < g.tex_count) ? "," : "");
-            }
-            std::fprintf(fp, "    ]}%s\n", (i + 1 < dump_n) ? "," : "");
-        }
-        std::fprintf(fp, "  ]\n}\n");
-        std::fclose(fp);
-        std::snprintf(res.json_path, sizeof res.json_path, "%s", jpath.string().c_str());
-    }
-    std::snprintf(res.status, sizeof res.status, "ok (%u groups / %u draws)", res.total_groups, res.total_draws);
-    extras::pbr_scene_scan_publish(res);
-    NXLOG_I("nvn.tex", "T1.5 scene_scan: %u material groups (%u draws) -> %s", res.total_groups, res.total_draws, res.json_path);
-    g_sscan_groups.clear();
-    g_sscan_hash_uses.clear();
-}
-
-void scene_scan_frame_begin(Frame&) {
-    const int64_t now_frame = static_cast<int64_t>(counters().presents.load());
-    if (g_sscan_recording && now_frame != g_sscan_frame) {
-        scene_scan_finish();
-    }
-    if (!g_sscan_recording && extras::pbr_scene_scan_consume()) {
-        g_sscan_recording = true;
-        g_sscan_frame = now_frame;
-        g_sscan_total_draws = 0;
-        g_sscan_groups.clear();
-        g_sscan_hash_uses.clear();
-    }
-}
-
-uint32_t g_tex_hl_last_seq = 0;
-extras::TexHighlightState g_tex_hl{};
-gfx::Image g_tex_hl_img[2];  // 0=UNORM, 1=sRGB (4x4 pure solid neon magenta diagnostic highlight)
-
-void tex_highlight_ensure_imgs(Frame& f) {
-    if (g_tex_hl_img[0] && g_tex_hl_img[1]) return;
-    uint8_t px[4 * 4 * 4];
-    for (int i = 0; i < 4 * 4; ++i) {
-        uint8_t* p = &px[i * 4];
-        p[0] = 255;
-        p[1] = 0;
-        p[2] = 255;
-        p[3] = 255;
-    }
-    for (int s = 0; s < 2; ++s) {
-        if (g_tex_hl_img[s]) continue;
-        gfx::Buffer stg;
-        if (device().create_buffer(sizeof px, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload, &stg, "tex_hl_stg") != VK_SUCCESS) continue;
-        std::memcpy(stg.mapped, px, sizeof px);
-        device().flush_buffer(stg);
-        gfx::ImageDesc id;
-        id.format = (s == 1) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-        id.width = 4;
-        id.height = 4;
-        id.mip_levels = 1;
-        id.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        id.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-        id.create_view = true;
-        id.name = "tex_hl_diag";
-        if (device().create_image(id, &g_tex_hl_img[s]) != VK_SUCCESS) {
-            device().destroy_buffer(stg);
-            continue;
-        }
-        VkImageMemoryBarrier2 b0{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-        b0.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-        b0.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-        b0.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        b0.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        b0.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        b0.image = g_tex_hl_img[s].image;
-        b0.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        VkDependencyInfo di0{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        di0.imageMemoryBarrierCount = 1;
-        di0.pImageMemoryBarriers = &b0;
-        vkCmdPipelineBarrier2(f.cb, &di0);
-        VkBufferImageCopy cp{};
-        cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        cp.imageExtent = {4, 4, 1};
-        vkCmdCopyBufferToImage(f.cb, stg.buffer, g_tex_hl_img[s].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
-        VkImageMemoryBarrier2 b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-        b1.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-        b1.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        b1.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        b1.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-        b1.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        b1.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        b1.image = g_tex_hl_img[s].image;
-        b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        VkDependencyInfo di1{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        di1.imageMemoryBarrierCount = 1;
-        di1.pImageMemoryBarriers = &b1;
-        vkCmdPipelineBarrier2(f.cb, &di1);
-        g_tex_ovr_retire_bufs.push_back({f.serial, stg});
-    }
-}
-
-uint32_t g_wb_cmd_poll_tick = 0;
-std::filesystem::file_time_type g_wb_cmd_last_mtime{};
-bool g_wb_cmd_has_mtime = false;
-
-void workbench_cmd_poll() {
-    if ((++g_wb_cmd_poll_tick % 12u) != 0u) return;
-    const auto cmd_path = tex_work_subdir("scene_scan") / "workbench_cmd.json";
-    std::error_code ec;
-    if (!std::filesystem::exists(cmd_path, ec)) return;
-    const auto mt = std::filesystem::last_write_time(cmd_path, ec);
-    if (ec) return;
-    if (g_wb_cmd_has_mtime && mt == g_wb_cmd_last_mtime) return;
-    g_wb_cmd_last_mtime = mt;
-    g_wb_cmd_has_mtime = true;
-
-    FILE* fp = std::fopen(cmd_path.string().c_str(), "rb");
-    if (!fp) return;
-    char buf[4096];
-    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);
-    std::fclose(fp);
-    buf[n] = '\0';
-    const std::string body(buf, n);
-
-    auto extract_str = [&](const char* key) -> std::string {
-        std::string pat = std::string("\"") + key + "\"";
-        size_t pos = body.find(pat);
-        if (pos == std::string::npos) return {};
-        pos = body.find(':', pos + pat.size());
-        if (pos == std::string::npos) return {};
-        pos = body.find('"', pos + 1);
-        if (pos == std::string::npos) return {};
-        size_t end = body.find('"', pos + 1);
-        if (end == std::string::npos) return {};
-        return body.substr(pos + 1, end - pos - 1);
-    };
-
-    const std::string action = extract_str("action");
-    if (action == "clear_highlight") {
-        extras::pbr_tex_highlight_clear();
-        NXLOG_I("nvn.tex", "workbench_cmd: clear_highlight");
-    } else if (action == "reload") {
-        extras::pbr_tex_override_set_enabled(true);
-        extras::pbr_tex_override_request_reload();
-        NXLOG_I("nvn.tex", "workbench_cmd: reload tex_override (auto-enabled T3)");
-    } else if (action == "scene_scan") {
-        extras::pbr_scene_scan_request();
-        NXLOG_I("nvn.tex", "workbench_cmd: scene_scan");
-    } else if (action == "highlight") {
-        uint64_t hs[extras::PbrDeepPickDraw::kMaxTex] = {};
-        uint32_t hn = 0;
-        size_t pos = body.find("\"hashes\"");
-        if (pos != std::string::npos) {
-            size_t lb = body.find('[', pos);
-            size_t rb = (lb != std::string::npos) ? body.find(']', lb) : std::string::npos;
-            if (lb != std::string::npos && rb != std::string::npos) {
-                size_t cur = lb + 1;
-                while (cur < rb && hn < extras::PbrDeepPickDraw::kMaxTex) {
-                    size_t q1 = body.find('"', cur);
-                    if (q1 == std::string::npos || q1 >= rb) break;
-                    size_t q2 = body.find('"', q1 + 1);
-                    if (q2 == std::string::npos || q2 > rb) break;
-                    std::string hex = body.substr(q1 + 1, q2 - q1 - 1);
-                    if (hex.size() == 16) {
-                        char* endp = nullptr;
-                        uint64_t hv = std::strtoull(hex.c_str(), &endp, 16);
-                        if (endp && *endp == '\0' && hv != 0) hs[hn++] = hv;
-                    }
-                    cur = q2 + 1;
-                }
-            }
-        }
-        const std::string fs = extract_str("fs_hash");
-        if (hn > 0) {
-            extras::pbr_tex_highlight_set_group(fs.empty() ? nullptr : fs.c_str(), hs, hn);
-            NXLOG_I("nvn.tex", "workbench_cmd: highlight %u hash(es) (fs='%s')", hn, fs.c_str());
-        } else {
-            extras::pbr_tex_highlight_clear();
-        }
-    }
-}
-
-void tex_override_tick(Frame& f) {
-    tex_override_reclaim_retired();
-    workbench_cmd_poll();
-    const uint32_t hl_seq = extras::pbr_tex_highlight_seq();
-    if (hl_seq != g_tex_hl_last_seq) {
-        g_tex_hl_last_seq = hl_seq;
-        g_tex_hl = extras::pbr_tex_highlight_state();
-        // Clear cached texture-id -> hash map so streamed-in high-mip textures always match freshly
-        g_tex_ovr_id_hash.clear();
-    }
-    if (g_tex_hl.active) {
-        tex_highlight_ensure_imgs(f);
-    }
-    const uint32_t seq = extras::pbr_tex_override_reload_seq();
-    if (seq != g_tex_ovr_last_seq) {
-        g_tex_ovr_last_seq = seq;
-        g_tex_ovr_id_hash.clear();
-        tex_override_scan(f.serial);
-    }
-    g_tex_ovr_active = extras::pbr_tex_override_enabled() && !g_tex_ovr_files.empty();
-    if (!g_tex_ovr_pending.empty()) {
-        std::vector<TexOvrKey> batch;
-        batch.swap(g_tex_ovr_pending);
-        for (const TexOvrKey& k : batch) {
-            tex_override_upload_one(f, k);
-        }
-        tex_override_publish_stats("override uploaded");
-    }
-}
-
-VkImageView tex_override_lookup(Texture* t) {
-    if ((!g_tex_ovr_active && !g_tex_hl.active) || !t || !t->mem || t->storage_size == 0 || t->b.target != NVN_TEXTURE_TARGET_2D) {
-        return VK_NULL_HANDLE;
-    }
-    uint64_t h = 0;
-    auto hit = g_tex_ovr_id_hash.find(t->id);
-    if (hit != g_tex_ovr_id_hash.end()) {
-        h = hit->second;
-    } else {
-        h = compute_tex_content_hash_raw(t);
-        g_tex_ovr_id_hash.emplace(t->id, h);
-    }
-    if (h == 0) return VK_NULL_HANDLE;
-    const bool srgb = tex_is_srgb_vk(t->fmt ? t->fmt->vk : VK_FORMAT_UNDEFINED);
-    if (g_tex_hl.active) {
-        bool fs_ok = (g_tex_hl.fs_hash[0] == '\0');
-        if (!fs_ok && S.stage[kFragment] && S.stage[kFragment]->hash == g_tex_hl.fs_hash) {
-            fs_ok = true;
-        }
-        if (fs_ok) {
-            for (uint32_t i = 0; i < g_tex_hl.count; ++i) {
-                if (g_tex_hl.hashes[i] == h) {
-                    const gfx::Image& hi = g_tex_hl_img[srgb ? 1 : 0];
-                    if (hi) return hi.view;
-                    break;
-                }
-            }
-        }
-    }
-    if (!g_tex_ovr_active || g_tex_ovr_files.find(h) == g_tex_ovr_files.end()) return VK_NULL_HANDLE;
-    const TexOvrKey key{h, srgb};
-    auto git = g_tex_ovr_gpu.find(key);
-    if (git != g_tex_ovr_gpu.end()) {
-        if (git->second.failed || !git->second.img) return VK_NULL_HANDLE;
-        if (g_tex_ovr_hit_hashes.insert(h).second) {
-            tex_override_publish_stats("active");
-        }
-        return git->second.img.view;
-    }
-    if (g_tex_ovr_queued.insert(key).second) {
-        g_tex_ovr_pending.push_back(key);
-    }
-    return VK_NULL_HANDLE;
-}
-
-void tex_override_shutdown() {
-    tex_export_cleanup();
-    for (int s = 0; s < 2; ++s) {
-        if (g_tex_hl_img[s]) { device().destroy_image(g_tex_hl_img[s]); g_tex_hl_img[s] = {}; }
-    }
-    g_tex_hl = {};
-    g_tex_hl_last_seq = 0;
-    for (auto& kv : g_tex_ovr_gpu) {
-        if (kv.second.img) device().destroy_image(kv.second.img);
-    }
-    g_tex_ovr_gpu.clear();
-    for (auto& r : g_tex_ovr_retire_imgs) device().destroy_image(r.img);
-    g_tex_ovr_retire_imgs.clear();
-    for (auto& r : g_tex_ovr_retire_bufs) device().destroy_buffer(r.buf);
-    g_tex_ovr_retire_bufs.clear();
-    g_tex_ovr_files.clear();
-    g_tex_ovr_id_hash.clear();
-    g_tex_ovr_queued.clear();
-    g_tex_ovr_pending.clear();
-    g_tex_ovr_hit_hashes.clear();
-    g_tex_ovr_pack_count = 0;
-    g_tex_ovr_active = false;
-    g_tex_ovr_last_seq = 0;
 }
 
 void do_draw_arrays(const P_DrawArrays& p) {
@@ -8875,7 +6503,7 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     if (try_bypass_upscaled_output_compute(*cs, *pl, indirect)) return;
     prepare_textures(*pl);
     end_pass();
-    tsr_cache_clear();
+    replay_tsr_cache_clear();
     if (g_trace) {   // the compute bindings: buffers (source, slot, address), texel buffers and textures, and the first words of each uniform block
         for (const BindingDesc& d : pl->bindings) {
             const DescriptorBinding& b = d.shader->refl.bindings[d.index];
@@ -9349,18 +6977,7 @@ void do_clear_color(const P_ClearColor& p) {
     if (!S.render_enable) return;   // render enable gates clears as it gates draws (yuzu DrawManager::Clear)
     if (p.target >= 8 || !S.color_tex[p.target]) return;
     if (p.mask == 0) return;
-    if (g_pbr_gbuf_seen && !g_pbr_capture.attempted && extras::pbr_lighting_wanted()) {
-        Texture* ct = S.color_tex[p.target].get();
-        if (ct == g_pbr_col.get() || ct == g_pbr_etc.get() || ct == g_pbr_nom.get() || ct == g_pbr_vel.get()) {
-            pbr_capture_now("clear_color");
-        }
-    }
-    if (g_pbr_shadow_mask_seen && !g_pbr_shadow_mask_captured && extras::pbr_lighting_wanted()) {
-        Texture* ct = S.color_tex[p.target].get();
-        if (ct == g_pbr_shadow_mask.get()) {
-            pbr_capture_shadow_mask_now("clear_color");
-        }
-    }
+    replay_pbr_before_clear_target(S.color_tex[p.target].get(), "clear_color");
     if (!ensure_pass()) return;
     if (!P.color_fmt[p.target]) return;
     if (p.mask != 0xf) {
@@ -9449,16 +7066,7 @@ void do_clear_texture(const P_ClearTexture& p) {
         }
         TRACE("clear texture %s kind %u value %s", tex_desc(p.tex, a, sizeof a), p.kind, v);
     }
-    if (g_pbr_gbuf_seen && !g_pbr_capture.attempted && extras::pbr_lighting_wanted()) {
-        if (t == g_pbr_col.get() || t == g_pbr_etc.get() || t == g_pbr_nom.get() || t == g_pbr_vel.get()) {
-            pbr_capture_now("clear_tex");
-        }
-    }
-    if (g_pbr_shadow_mask_seen && !g_pbr_shadow_mask_captured && extras::pbr_lighting_wanted()) {
-        if (t == g_pbr_shadow_mask.get()) {
-            pbr_capture_shadow_mask_now("clear_tex");
-        }
-    }
+    replay_pbr_before_clear_target(t, "clear_tex");
     end_pass();
     SubRes s = sub_of(p.view, p.has_view);
     tex_ensure_current(t, *F);
@@ -9710,7 +7318,7 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size) {
     } else if (!had_barrier) {
         transfer_pre_barrier(F->cb);
     }
-    tsr_cache_clear();
+    replay_tsr_cache_clear();
     BufRef b = resolve_buffer(gpu_addr, size);
     if (b.ok) {
         gpu_wrote(gpu_addr, size, kWriteUpdate);
@@ -10337,7 +7945,7 @@ void run_list(const CmdList& list, int depth) {
             case Op::ClearBuffer: {
                 const auto& p = r.payload<P_ClearBuffer>();
                 end_pass();
-                tsr_cache_clear();
+                replay_tsr_cache_clear();
                 BufRef b = resolve_buffer(p.address, p.size);
                 const uint64_t total = p.size & ~3ull;
                 uint64_t done = 0;
@@ -10373,7 +7981,7 @@ void run_list(const CmdList& list, int depth) {
             case Op::CopyBufferToBuffer: {
                 const auto& p = r.payload<P_CopyBufferToBuffer>();
                 end_pass();
-                tsr_cache_clear();
+                replay_tsr_cache_clear();
                 BufRef s = held_or_pool(p.src, p.size, kOutBufferRead, true), d = resolve_buffer(p.dst, p.size);
                 uint64_t done = 0;
                 if (s.ok && d.ok) {
@@ -10486,7 +8094,7 @@ void run_list(const CmdList& list, int depth) {
             }
             case Op::ResetCounter: {
                 const auto& p = r.payload<P_Counter>();
-                if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready() && g_dpick_phase != DeepPickPhase::Recording) {
+                if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready() && !replay_workbench_deep_pick_recording()) {
                     end_pass(true);
                     if (g_occ_active >= 0) vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
                     const uint32_t slot = g_occ_next++ % kOccSlots;
@@ -10700,7 +8308,7 @@ void replay_begin_submit(Frame& f) {
     note_frame_for_pacing();
     rs_report();
     F = &f;
-    tsr_cache_clear();
+    replay_tsr_cache_clear();
     tex_poll_cpu_writes();
     if (extras::LowLatency* ll = extras::lowlat()) ll->submit_begin();     // RENDERSUBMIT_START of the frame (S14)
     if (g_trace_frame == -2) {
@@ -10756,10 +8364,7 @@ void replay_begin_submit(Frame& f) {
             occ_frame = now_frame;
             draw_occ_frame_begin(f.cb);
         }
-        deep_pick_frame_begin(f);
-        scene_scan_frame_begin(f);
-        tex_override_tick(f);
-        tex_export_tick(f);
+        replay_workbench_begin_submit(f);
     }
     {   // S38: device-local pool copies and tracked barriers. [nvn] gpuperf_ab = N: both are off in even windows of N presents and on in odd
         // ones (the paired-window measurement of S29); without it they follow their own settings.
@@ -10999,7 +8604,7 @@ void replay_end_submit(Frame& f) {
     }
     flush_pending_reports();
     end_pass();
-    deep_pick_end_submit(f);
+    replay_workbench_end_submit(f);
     flush_rt_cpu_readback();
     if (mirror_capture_on()) mirror_capture_end(F->cb);   // GPU writes in the copies back to the pools before the serial signals
     mirror_end_submit();
@@ -11031,7 +8636,7 @@ void replay_abort_submit() {
     P.open = false;
     P.targets_clean = false;
     invalidate_bound_state();
-    tsr_cache_clear();
+    replay_tsr_cache_clear();
     g_xfb_began = false;
     g_pending.clear();
     g_occ_next = (g_occ_next + kOccBlock - 1u) & ~(kOccBlock - 1u);
@@ -11100,37 +8705,14 @@ void replay_shutdown() {
     }
     g_shadows.clear();
     g_set_cache.clear();
-    tsr_cache_clear();
+    replay_tsr_cache_clear();
     g_fb_use.clear();
     g_fb_valid.clear();
     g_fb_clone.clear();
     g_vol3d_use.clear();
     g_vol3d.clear();
-    g_scene_depth = Ref<Texture>{};
-    g_scene_vp_valid = false;
-    g_scene_vp_captured = false;
-    g_scene_vp_w = 0;
-    g_scene_vp_h = 0;
-    g_pbr_col = Ref<Texture>{};
-    g_pbr_etc = Ref<Texture>{};
-    g_pbr_nom = Ref<Texture>{};
-    g_pbr_vel = Ref<Texture>{};
-    g_pbr_depth = Ref<Texture>{};
-    g_pbr_shadow_mask = Ref<Texture>{};
-    for (auto& ct : g_pbr_csm_tex) ct = Ref<Texture>{};
-    g_pbr_csm_count = 0;
-    g_pbr_gbuf_seen = false;
-    g_pbr_gbuf_cam_captured = false;
-    g_pbr_capture = {};
-    g_pbr_cloud_depth = false;
-    g_pbr_shadow_mask_seen = false;
-    g_pbr_shadow_mask_captured = false;
-    g_pbr_gbuf_draws = 0;
-    g_pbr_gbuf_draws_after = 0;
-    g_vanilla_bloom_pending = false;
-    deep_pick_shutdown();
-    tex_override_shutdown();
-    extras::pbr_shutdown();
+    replay_pbr_hdr_shutdown();
+    replay_workbench_shutdown();
     g_fb_clone_n.store(0, std::memory_order_relaxed);
 }
 
@@ -11145,45 +8727,45 @@ struct ReplayGauges {
 ReplayGauges g_replay_gauges;
 }  // namespace
 
-Ref<Texture> take_scene_depth(int* out_depth_mode) {
-    g_pbr_shadow_mask = Ref<Texture>{};
-    for (auto& ct : g_pbr_csm_tex) ct = Ref<Texture>{};
-    g_pbr_csm_count = 0;
-    g_pbr_vel = Ref<Texture>{};
-    g_pbr_gbuf_seen = false;
-    g_pbr_gbuf_cam_captured = false;
-    g_pbr_capture = {};
-    g_pbr_cloud_depth = false;
-    g_pbr_shadow_mask_seen = false;
-    g_pbr_shadow_mask_captured = false;
-    g_pbr_gbuf_draws = 0;
-    g_pbr_gbuf_draws_after = 0;
-    g_vanilla_bloom_pending = false;
-    if (out_depth_mode) *out_depth_mode = g_scene_depth_mode;
-    return g_scene_depth;
-}
+// ---- Core host accessors for nvn_replay_hooks.h extensions ---------------------------------------------------------------------
+Frame* replay_host_frame() { return F; }
+const ProgLayout* replay_host_layout() { return g_pl; }
+bool replay_host_end_pass(bool to_pass) { return end_pass(to_pass); }
+void replay_host_mark_dirty(uint32_t mask) { g_dirty |= mask; }
 
-bool take_scene_camera(float out_vp[16], bool consume) {
-    if (!out_vp) return false;
-    if (g_scene_vp_captured) {
-        std::memcpy(out_vp, g_scene_vp, sizeof g_scene_vp);
-        if (consume) {
-            g_scene_vp_captured = false;
-            g_scene_vp_w = 0;
-            g_scene_vp_h = 0;
-        }
-        return true;
-    }
-    if (!consume && g_scene_vp_valid) {
-        std::memcpy(out_vp, g_scene_vp, sizeof g_scene_vp);
-        return true;
-    }
-    if (consume) {
-        g_scene_vp_valid = false;
-        g_scene_vp_w = 0;
-        g_scene_vp_h = 0;
-    }
-    return false;
+TexResolved replay_host_resolve_texture(const BindingDesc& d) { return resolve_texture(d); }
+const TexResolved& replay_host_resolve_texture_ref(const BindingDesc& d, TexResolved& tmp) { return resolve_texture_ref(d, tmp); }
+ViewRequest replay_host_make_request(const DescriptorBinding& b, const TexResolved& r) { return make_request(b, r); }
+VkImageViewType replay_host_view_type_for(const DescriptorBinding& b) { return view_type_for(b); }
+bool replay_host_shares_image(Texture* a, const Texture* b) { return shares_image(a, b); }
+int replay_host_effective_depth_func() { return effective_depth_func(); }
+
+uint32_t replay_host_ncolor() { return S.ncolor; }
+Texture* replay_host_color_tex(uint32_t i) { return i < 8 ? S.color_tex[i].get() : nullptr; }
+Ref<Texture> replay_host_color_tex_ref(uint32_t i) { return i < 8 ? S.color_tex[i] : Ref<Texture>{}; }
+Texture* replay_host_depth_tex() { return S.depth_tex.get(); }
+Ref<Texture> replay_host_depth_tex_ref() { return S.depth_tex; }
+const ShaderInfo* replay_host_stage(int stage) { return (stage >= 0 && stage < 6) ? S.stage[stage] : nullptr; }
+ReplayUboBind replay_host_ubo(int stage, uint32_t slot) {
+    if (stage < 0 || stage >= 6 || slot >= 16) return {};
+    return {S.ubo[stage][slot].addr, S.ubo[stage][slot].size};
 }
+const DepthStencilInfo& replay_host_ds() { return S.ds; }
+const ColorInfo& replay_host_color_info() { return S.color; }
+const BlendInfo& replay_host_blend(uint32_t i) { return S.blend[i < 8 ? i : 0]; }
+int replay_host_depth_mode() { return S.depth_mode; }
+
+VkExtent2D replay_host_pass_extent() { return P.extent; }
+uint32_t replay_host_pass_ncolor() { return P.ncolor; }
+VkFormat replay_host_pass_color_fmt(uint32_t i) { return i < 8 ? P.color_fmt[i] : VK_FORMAT_UNDEFINED; }
+Texture* replay_host_pass_depth_tex() { return P.depth.tex; }
+VkFormat replay_host_pass_depth_fmt() { return P.depth_fmt; }
+bool replay_host_bound_scissor(uint32_t* out_count, const VkRect2D** out_rects) {
+    if (!g_bound_dyn.sc_valid || g_bound_dyn.sc_count == 0) return false;
+    if (out_count) *out_count = g_bound_dyn.sc_count;
+    if (out_rects) *out_rects = g_bound_dyn.sc;
+    return true;
+}
+bool replay_host_occ_busy() { return g_occ_active >= 0 || (g_docc_on && g_trace); }
 
 }  // namespace nxrt::nvn::be::gpu
