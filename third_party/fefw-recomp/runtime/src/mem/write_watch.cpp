@@ -96,6 +96,12 @@ bool os_write_overlaps(uint64_t lo, uint64_t hi) {
     return false;
 }
 
+// [memory] ww_gap_words (default 16 = 4 MiB, clamped 0..256): empty 64-page bitmap words bridged per GetWriteWatch span (REP-04).
+uint64_t ww_gap_words() {
+    static const uint64_t gap = static_cast<uint64_t>(std::clamp<int64_t>(nxrt::config_get_int("memory", "ww_gap_words", 16), 0, 256));
+    return gap;
+}
+
 uint64_t bit(uint64_t page) { return uint64_t{1} << (page & 63); }
 
 bool test(const std::atomic<uint64_t>* bm, uint64_t page) { return (bm[page >> 6].load(std::memory_order_acquire) & bit(page)) != 0; }
@@ -431,8 +437,8 @@ void poll_write_watch(Region* r) {
     // GPU kept showing an old frame). Kept as a switch so it can be bisected from a player's install.
     static const bool span_enabled = nxrt::config_get_bool("memory", "ww_span", true);
     if (span_enabled) {
-        // Coalesce armed words across gaps <= 1 word (256 KiB) so GetWriteWatch skips dead holes between armed slices.
-        constexpr uint64_t kMaxGapWords = 1;
+        // Coalesce armed words across gaps <= ww_gap_words() (default 16 words = 4 MiB) to reduce GetWriteWatch syscalls (REP-04).
+        const uint64_t max_gap_words = ww_gap_words();
         bool span_ok = true;
         for (uint64_t w0 = w_first; w0 <= w_last && span_ok;) {
             const uint64_t first_bits = r->prot[w0].load(std::memory_order_acquire);
@@ -443,7 +449,7 @@ void poll_write_watch(Region* r) {
             for (uint64_t w = w0 + 1; w <= w_last; ++w) {
                 const uint64_t nb = r->prot[w].load(std::memory_order_acquire);
                 if (nb) { w1 = w; last_bits = nb; gap = 0; }
-                else if (++gap > kMaxGapWords) break;
+                else if (++gap > max_gap_words) break;
             }
             const uint64_t p_lo = w0 * 64 + static_cast<uint64_t>(std::countr_zero(first_bits));
             const uint64_t p_hi = std::min<uint64_t>(r->npages, w1 * 64 + (64 - static_cast<uint64_t>(std::countl_zero(last_bits))));
@@ -768,8 +774,8 @@ void capture_poll(Region* r, std::vector<uint64_t>& out) {
     // Same switch as poll_write_watch above ([mem] ww_span).
     static const bool span_enabled = nxrt::config_get_bool("memory", "ww_span", true);
     if (span_enabled) {
-    // Coalesce armed words across gaps <= 1 word (256 KiB) so GetWriteWatch skips dead holes between armed slices.
-    constexpr uint64_t kMaxGapWords = 1;
+    // Coalesce armed words across gaps <= ww_gap_words() (default 16 words = 4 MiB) to reduce GetWriteWatch syscalls (REP-04).
+    const uint64_t max_gap_words = ww_gap_words();
     bool span_ok = true;
     for (uint64_t w0 = w_first; w0 <= w_last && span_ok;) {
         const uint64_t first_bits = r->prot[w0].load(std::memory_order_acquire);
@@ -780,7 +786,7 @@ void capture_poll(Region* r, std::vector<uint64_t>& out) {
         for (uint64_t w = w0 + 1; w <= w_last; ++w) {
             const uint64_t nb = r->prot[w].load(std::memory_order_acquire);
             if (nb) { w1 = w; last_bits = nb; gap = 0; }
-            else if (++gap > kMaxGapWords) break;
+            else if (++gap > max_gap_words) break;
         }
         const uint64_t p_lo = w0 * 64 + static_cast<uint64_t>(std::countr_zero(first_bits));
         const uint64_t p_hi = std::min<uint64_t>(r->npages, w1 * 64 + (64 - static_cast<uint64_t>(std::countl_zero(last_bits))));
