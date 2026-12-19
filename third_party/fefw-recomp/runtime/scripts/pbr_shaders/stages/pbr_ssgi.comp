@@ -1,0 +1,167 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_lin_depth;
+layout(set = 0, binding = 1) uniform sampler2D u_gbuf_nom;
+layout(set = 0, binding = 2) uniform sampler2D u_gbuf_etc;
+layout(set = 0, binding = 3) uniform sampler2D u_radiance_half;
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D u_gi_raw;
+
+layout(push_constant) uniform Push {
+    vec4 dims;     // x: half_w, y: half_h, z: 1/half_w, w: 1/half_h
+    vec4 proj_xy;  // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
+    vec4 params0;  // x: radius, y: falloff_mul, z: frame_idx, w: temporal_on
+    vec4 params1;  // x: ssgi_enable, y: gi_radius_mul, z: flip_nom_y, w: emissive_boost
+} pc;
+
+const float PI = 3.14159265359;
+
+float ign(vec2 p, float frame) {
+    vec2 pf = p + vec2(frame * 5.588238, frame * 5.588238);
+    return fract(52.9829189 * fract(dot(pf, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 uv_to_view(vec2 uv, float dist) {
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    return vec3((ndc.x - pc.proj_xy.z) * dist * pc.proj_xy.x,
+                (ndc.y - pc.proj_xy.w) * dist * pc.proj_xy.y,
+                -dist);
+}
+
+vec3 unpack_normal(vec2 g) {
+    float nx = g.x * 2.0 - 1.0;
+    float ny = g.y * 2.0 - 1.0;
+    if (pc.params1.z > 0.5) ny = -ny;
+    float nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.0));
+    return normalize(vec3(nx, ny, nz));
+}
+
+void main() {
+    ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
+    if (hp.x >= int(pc.dims.x) || hp.y >= int(pc.dims.y)) return;
+
+    vec2 uv = (vec2(hp) + 0.5) * pc.dims.zw;
+    float center_z = textureLod(u_lin_depth, uv, 0.0).r;
+    if (center_z <= 0.01 || center_z > 2000.0) {
+        imageStore(u_gi_raw, hp, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec4 etc = textureLod(u_gbuf_etc, uv, 0.0);
+    vec2 nom_rg = textureLod(u_gbuf_nom, uv, 0.0).rg;
+    uint mat_id = uint(etc.a * 255.0 + 0.1) & 3u;
+    if ((mat_id == 0u && center_z > 120.0) || (nom_rg.x + nom_rg.y) < 0.002) {
+        imageStore(u_gi_raw, hp, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3 view_pos = uv_to_view(uv, center_z);
+    vec3 view_dir = normalize(-view_pos);
+    vec3 normal_vs = unpack_normal(nom_rg);
+
+    float radius = max(pc.params0.x, 0.1);
+    float screen_radius_px = (radius / max(center_z * pc.proj_xy.x, 0.01)) * 0.5 * pc.dims.x;
+    if (screen_radius_px < 1.5) {
+        imageStore(u_gi_raw, hp, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    bool do_gi = pc.params1.x > 0.5;
+    float march_radius_px = do_gi ? min(screen_radius_px * 1.4, 136.0) : min(screen_radius_px, 96.0);
+
+    float rot_f = (pc.params0.w > 0.5) ? pc.params0.z : 0.0;
+    float noise_slice = ign(vec2(hp), rot_f);
+    float noise_step = ign(vec2(hp) + vec2(17.0, 31.0), rot_f);
+
+    const int kSlices = 4;
+    const int kSteps = 6;
+    float vis_sum = 0.0;
+    vec3 gi_sum = vec3(0.0);
+    float falloff_range = radius * max(pc.params0.y, 0.2);
+    float falloff_from = radius * 0.35;
+    float gi_max_d = radius * max(pc.params1.y, 1.0);
+
+    for (int s = 0; s < kSlices; ++s) {
+        float phi = (float(s) + noise_slice) * (PI / float(kSlices));
+        vec2 omega = vec2(cos(phi), sin(phi));
+        vec3 dir_vs = vec3(omega.x, omega.y, 0.0);
+        vec3 ortho_dir = dir_vs - dot(dir_vs, view_dir) * view_dir;
+        vec3 axis = normalize(cross(view_dir, ortho_dir));
+        vec3 proj_n = normal_vs - axis * dot(normal_vs, axis);
+        float proj_n_len = length(proj_n);
+        float sign_n = sign(dot(ortho_dir, proj_n));
+        float cos_n = clamp(dot(proj_n, view_dir) / max(proj_n_len, 1e-5), -1.0, 1.0);
+        float n_angle = sign_n * acos(cos_n);
+
+        float max_h[2];
+        max_h[0] = n_angle - PI * 0.5;
+        max_h[1] = n_angle + PI * 0.5;
+        float h0 = cos(max_h[0]);
+        float h1 = cos(max_h[1]);
+
+        for (int side = 0; side < 2; ++side) {
+            float dir_sign = (side == 0) ? 1.0 : -1.0;
+            float c_horizon = -1.0;
+            float gi_horizon = -1.0;
+            vec2 step_uv = vec2(omega.x, -omega.y) * dir_sign * pc.dims.zw;
+
+            for (int i = 0; i < kSteps; ++i) {
+                float t = (float(i) + noise_step) / float(kSteps);
+                t = t * t;
+                vec2 sample_uv = uv + step_uv * (1.2 + t * march_radius_px);
+                if (any(lessThan(sample_uv, vec2(0.0))) || any(greaterThan(sample_uv, vec2(1.0)))) continue;
+
+                float sz = textureLod(u_lin_depth, sample_uv, 0.0).r;
+                vec3 s_pos = uv_to_view(sample_uv, sz);
+                vec3 delta = s_pos - view_pos;
+                float d_len = length(delta);
+                if (d_len < 1e-4) continue;
+
+                float sh_raw = dot(delta, view_dir) / d_len;
+                float weight = clamp((falloff_from + falloff_range - d_len) / max(falloff_range, 1e-4), 0.0, 1.0);
+                if (d_len > radius * 1.35) weight = 0.0;
+                float sh = mix(-1.0, sh_raw, weight);
+                c_horizon = max(c_horizon, sh);
+
+                if (do_gi && sz > 0.01 && sz < 1500.0 && d_len < gi_max_d && sh_raw > gi_horizon) {
+                    vec3 dir = delta / d_len;
+                    float cos_in = max(dot(normal_vs, dir), 0.0);
+                    if (cos_in > 1e-4) {
+                        vec3 s_nom = unpack_normal(textureLod(u_gbuf_nom, sample_uv, 0.0).rg);
+                        float cos_out = clamp(dot(s_nom, -dir) * 0.65 + 0.35, 0.0, 1.0);
+                        float d_h = max(sh_raw - max(gi_horizon, -0.25), 0.0);
+                        vec3 s_rad = textureLod(u_radiance_half, sample_uv, 0.0).rgb;
+                        if (pc.params1.w > 0.001) {
+                            float r_peak = max(s_rad.r, max(s_rad.g, s_rad.b));
+                            float r_min = min(s_rad.r, min(s_rad.g, s_rad.b));
+                            float r_sat = (r_peak - r_min) / max(r_peak, 1e-4);
+                            float em_w = smoothstep(0.22, 0.95, r_peak) * mix(0.65, 1.65, smoothstep(0.12, 0.50, r_sat));
+                            s_rad = min(s_rad * (1.0 + em_w * pc.params1.w * 3.0), vec3(12.0));
+                        }
+                        float dist_att = 1.0 / (1.0 + d_len * d_len * 0.12);
+                        float gi_w = clamp((gi_max_d - d_len) / max(gi_max_d * 0.4, 0.1), 0.0, 1.0);
+                        gi_sum += s_rad * (cos_in * cos_out * d_h * gi_w * dist_att);
+                    }
+                    gi_horizon = sh_raw;
+                }
+            }
+
+            float h_angle = acos(clamp(c_horizon, -1.0, 1.0));
+            if (side == 0) {
+                h1 = n_angle + clamp(h_angle - n_angle, -PI * 0.5, PI * 0.5);
+            } else {
+                h0 = n_angle + clamp(-h_angle - n_angle, -PI * 0.5, PI * 0.5);
+            }
+        }
+
+        float arc0 = (cos_n + 2.0 * h0 * sin(n_angle) - cos(2.0 * h0 - n_angle)) * 0.25;
+        float arc1 = (cos_n + 2.0 * h1 * sin(n_angle) - cos(2.0 * h1 - n_angle)) * 0.25;
+        float slice_vis = proj_n_len * (arc0 + arc1);
+        vis_sum += clamp(slice_vis, 0.0, 1.0);
+    }
+
+    float ao = clamp(vis_sum / float(kSlices), 0.0, 1.0);
+    float dist_fade = (1.0 - smoothstep(350.0, 1400.0, center_z)) * smoothstep(1.5, 4.5, screen_radius_px);
+    ao = mix(1.0, ao, dist_fade);
+    vec3 gi_rgb = do_gi ? (gi_sum * (2.2 / float(kSlices)) * dist_fade) : vec3(0.0);
+    imageStore(u_gi_raw, hp, vec4(gi_rgb, ao));
+}

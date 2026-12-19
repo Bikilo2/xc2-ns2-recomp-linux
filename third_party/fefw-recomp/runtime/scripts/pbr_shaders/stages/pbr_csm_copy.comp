@@ -1,0 +1,18 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_src;
+layout(set = 0, binding = 1, r32f) writeonly uniform image2D u_dst;
+
+layout(push_constant) uniform Push {
+    vec4 dims; // dst_w, dst_h, 1/dst_w, 1/dst_h
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = ivec2(pc.dims.xy + 0.5);
+    if (p.x >= sz.x || p.y >= sz.y) return;
+    vec2 uv = (vec2(p) + 0.5) * pc.dims.zw;
+    float d = textureLod(u_src, uv, 0.0).r;
+    imageStore(u_dst, p, vec4(d, 0.0, 0.0, 1.0));
+}

@@ -20,7 +20,7 @@ their path; components fetched at build time by CMake (`FetchContent`, see
 | Kenney input prompts | `third_party/fefw-recomp/runtime/assets/prompts` | CC0 |
 | nxnative Opus HLE (ported into `x2_opus301.cpp`) | `xc2/src/x2_opus301.cpp` | **MIT** (see `LICENSE.nxnative.MIT`) |
 | miniz (inflate for 3D navigation mesh) | `third_party/miniz` | MIT (see its `LICENSE`) |
-| Skyrim Community Shaders (only the six-line multi-bounce AO approximation from its `package/Shaders/Common/Shading.hlsli` is derived; that formula is Jimenez et al. 2016) | `third_party/fefw-recomp/runtime/scripts/gen_pbr_shaders.py` | **GPL-3.0** (see the upstream `COPYING`: <https://github.com/doodlum/skyrim-community-shaders/blob/dev/COPYING>) |
+| Skyrim Community Shaders (only the six-line multi-bounce AO approximation from its `package/Shaders/Common/Shading.hlsli` is derived; that formula is Jimenez et al. 2016) | `third_party/fefw-recomp/runtime/scripts/pbr_shaders/common/shading_math.glsl` | **GPL-3.0** (see the upstream `COPYING`: <https://github.com/doodlum/skyrim-community-shaders/blob/dev/COPYING>) |
 
 ## Shipped in the release package
 

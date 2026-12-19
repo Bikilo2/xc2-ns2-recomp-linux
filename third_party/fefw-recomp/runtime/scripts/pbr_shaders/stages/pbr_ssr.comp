@@ -1,0 +1,167 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_lin_depth;
+layout(set = 0, binding = 1) uniform sampler2D u_gbuf_nom;
+layout(set = 0, binding = 2) uniform sampler2D u_gbuf_etc;
+layout(set = 0, binding = 3) uniform sampler2D u_radiance_half;
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D u_ssr_raw;
+layout(set = 0, binding = 5, std140) uniform CompUbo {
+// @include "common/comp_ubo_body.glsl"
+} ubo;
+
+// @include "common/gen2_material.glsl"
+
+layout(push_constant) uniform Push {
+    vec4 dims;     // x: half_w, y: half_h, z: 1/half_w, w: 1/half_h
+    vec4 proj_xy;  // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
+    vec4 params0;  // x: max_roughness, y: frame_idx, z: temporal_on, w: toon_protection
+    vec4 params1;  // x: thickness, y: max_dist, z: flip_nom_y, w: unused
+} pc;
+
+float ign(vec2 p, float frame) {
+    vec2 pf = p + vec2(frame * 5.588238, frame * 5.588238);
+    return fract(52.9829189 * fract(dot(pf, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 uv_to_view(vec2 uv, float dist) {
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    return vec3((ndc.x - pc.proj_xy.z) * dist * pc.proj_xy.x,
+                (ndc.y - pc.proj_xy.w) * dist * pc.proj_xy.y,
+                -dist);
+}
+
+vec2 view_to_uv(vec3 vpos) {
+    float dist = max(-vpos.z, 0.01);
+    float ndc_x = vpos.x / (dist * pc.proj_xy.x) + pc.proj_xy.z;
+    float ndc_y = vpos.y / (dist * pc.proj_xy.y) + pc.proj_xy.w;
+    return vec2(ndc_x * 0.5 + 0.5, 0.5 - ndc_y * 0.5);
+}
+
+vec3 unpack_normal(vec2 g) {
+    float nx = g.x * 2.0 - 1.0;
+    float ny = g.y * 2.0 - 1.0;
+    if (pc.params1.z > 0.5) ny = -ny;
+    float nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.0));
+    return normalize(vec3(nx, ny, nz));
+}
+
+void main() {
+    ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
+    if (hp.x >= int(pc.dims.x) || hp.y >= int(pc.dims.y)) return;
+
+    vec2 uv = (vec2(hp) + 0.5) * pc.dims.zw;
+    float center_z = textureLod(u_lin_depth, uv, 0.0).r;
+    if (center_z <= 0.01 || center_z > 800.0) {
+        imageStore(u_ssr_raw, hp, vec4(0.0));
+        return;
+    }
+
+    vec4 getc = textureLod(u_gbuf_etc, uv, 0.0);
+    Gen2MatResult gm = pbr_eval_material(getc);
+    float metalness = gm.m1;
+    float roughness = gm.r1;
+    uint flags = gm.flags;
+    uint mat_id = gm.mat_id;
+    if (mat_id == 2u && metalness < 0.45 && pc.params0.w > 0.2) {
+        imageStore(u_ssr_raw, hp, vec4(0.0));
+        return;
+    }
+
+    vec3 view_pos = uv_to_view(uv, center_z);
+    vec3 V = normalize(-view_pos);
+    vec3 N = unpack_normal(textureLod(u_gbuf_nom, uv, 0.0).rg);
+    if (ubo.gen2_world_cfg0.x > 0.5 && ubo.gen2_world_cfg0.y > 0.005 && mat_id == 1u) {
+        float n_ws_y = dot(ubo.inv_v_row1.xyz, N);
+        float m4_wet = ubo.gen2_world_cfg0.y * smoothstep(0.25, 0.80, n_ws_y) * (1.0 - smoothstep(120.0, 350.0, center_z));
+        roughness = mix(roughness, 0.06, m4_wet * clamp(ubo.gen2_world_cfg0.z, 0.0, 1.0));
+    }
+    if (roughness > pc.params0.x) {
+        imageStore(u_ssr_raw, hp, vec4(0.0));
+        return;
+    }
+    vec3 R = reflect(-V, N);
+    if (R.z > 0.85) {
+        imageStore(u_ssr_raw, hp, vec4(0.0));
+        return;
+    }
+
+    float rot_f = (pc.params0.z > 0.5) ? pc.params0.y : 0.0;
+    vec3 up = abs(R.z) < 0.99 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 T = normalize(cross(up, R));
+    vec3 B = cross(R, T);
+    float j1 = ign(vec2(hp), rot_f) - 0.5;
+    float j2 = ign(vec2(hp) + vec2(19.0, 37.0), rot_f) - 0.5;
+    float j_ray = ign(vec2(hp) + vec2(41.0, 13.0), rot_f);
+    float cone = roughness * roughness * 0.30;
+    R = normalize(R + (T * j1 + B * j2) * cone);
+    if (R.z > 0.85) {
+        imageStore(u_ssr_raw, hp, vec4(0.0));
+        return;
+    }
+
+    const int kSteps = 24;
+    float max_ray_len = min(center_z * 2.5 + 4.0, pc.params1.y);
+    vec3 ray_start = view_pos + N * (0.03 * clamp(center_z * 0.08, 0.2, 3.0));
+    vec3 prev_pos = ray_start;
+    bool hit = false;
+    vec2 hit_uv = uv;
+    float hit_t = 0.0;
+
+    for (int i = 0; i < kSteps; ++i) {
+        float t = pow((float(i) + 0.15 + 0.85 * j_ray) / float(kSteps), 1.5);
+        vec3 sample_pos = ray_start + R * (t * max_ray_len);
+        float ray_dist = -sample_pos.z;
+        if (ray_dist <= 0.02) break;
+
+        vec2 suv = view_to_uv(sample_pos);
+        if (any(lessThan(suv, vec2(0.002))) || any(greaterThan(suv, vec2(0.998)))) break;
+
+        float scene_dist = textureLod(u_lin_depth, suv, 0.0).r;
+        float depth_diff = ray_dist - scene_dist;
+        float thick = max(pc.params1.x, 0.05) * (0.5 + 0.08 * ray_dist);
+        if (depth_diff > 0.015 && depth_diff < thick) {
+            vec3 lo = prev_pos;
+            vec3 hi = sample_pos;
+            vec2 best_uv = suv;
+            for (int r = 0; r < 4; ++r) {
+                vec3 mid = (lo + hi) * 0.5;
+                vec2 muv = view_to_uv(mid);
+                if (any(lessThan(muv, vec2(0.002))) || any(greaterThan(muv, vec2(0.998)))) break;
+                float mz = textureLod(u_lin_depth, muv, 0.0).r;
+                if (-mid.z > mz) {
+                    hi = mid;
+                    best_uv = muv;
+                } else {
+                    lo = mid;
+                }
+            }
+            hit = true;
+            hit_uv = best_uv;
+            hit_t = t;
+            break;
+        }
+        prev_pos = sample_pos;
+    }
+
+    if (!hit) {
+        imageStore(u_ssr_raw, hp, vec4(0.0));
+        return;
+    }
+
+    vec3 hit_nom = unpack_normal(textureLod(u_gbuf_nom, hit_uv, 0.0).rg);
+    if (dot(hit_nom, -R) < -0.3) {
+        imageStore(u_ssr_raw, hp, vec4(0.0));
+        return;
+    }
+
+    vec2 edge_d = min(hit_uv, 1.0 - hit_uv);
+    float edge_fade = smoothstep(0.0, 0.08, min(edge_d.x, edge_d.y));
+    float ray_fade = 1.0 - smoothstep(0.75, 1.0, hit_t);
+    float rough_fade = 1.0 - smoothstep(pc.params0.x * 0.65, pc.params0.x, roughness);
+    float cam_fade = 1.0 - smoothstep(0.55, 0.85, R.z);
+    float dist_fade = 1.0 - smoothstep(250.0, 750.0, center_z);
+    float alpha = clamp(edge_fade * ray_fade * rough_fade * cam_fade * dist_fade, 0.0, 1.0);
+    vec3 refl = textureLod(u_radiance_half, hit_uv, 0.0).rgb;
+    imageStore(u_ssr_raw, hp, vec4(refl, alpha));
+}
