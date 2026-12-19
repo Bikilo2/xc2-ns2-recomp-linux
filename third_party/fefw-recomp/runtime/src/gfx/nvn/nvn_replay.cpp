@@ -3266,30 +3266,17 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                         if (!br.ok && read_only_gfx && bind.size > 0 && br.buffer && br.buffer != dummy_buffer()) {
                             // Cross-chunk read-only graphics SSBO fallback: assemble into a temporary GPU buffer in the prologue
                             // so disjoint chunks never silently truncate a read-only SSBO binding.
+                            bi = {dummy_buffer(), 0, 65536};
+                            const auto copies = plan_pool_copy(bind.addr, bind.size, br, false, resolve_buffer);
+                            VkCommandBuffer pc = copies.empty() ? VK_NULL_HANDLE : F->prologue();
                             gfx::Buffer tmp;
-                            if (device().create_buffer(bind.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            if (pc && device().create_buffer(bind.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                                        gfx::MemoryUse::GpuOnly, &tmp, "nvn cross-chunk ro ssbo") == VK_SUCCESS) {
-                                VkCommandBuffer pc = F->prologue();
-                                const VkBuffer dummy = dummy_buffer();
-                                uint64_t done = 0;
-                                if (pc) {
-                                    while (done < bind.size) {
-                                        const uint64_t rem = bind.size - done;
-                                        const BufRef ss = (done == 0) ? br : resolve_buffer(bind.addr + done, rem);
-                                        const uint64_t take = std::min<uint64_t>(rem, ss.avail);
-                                        if (!ss.buffer || ss.buffer == dummy || !take) break;
-                                        const VkBufferCopy cp{ss.offset, done, take};
-                                        vkCmdCopyBuffer(pc, ss.buffer, tmp.buffer, 1, &cp);
-                                        done += take;
-                                    }
-                                }
-                                if (done == bind.size) {
-                                    memory_barrier(pc);
-                                    bi = {tmp.buffer, 0, bind.size};
-                                    F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
-                                } else {
-                                    device().destroy_buffer(tmp);
-                                }
+                                for (const auto& copy : copies)
+                                    vkCmdCopyBuffer(pc, copy.buffer, tmp.buffer, 1, &copy.region);
+                                memory_barrier(pc);
+                                bi = {tmp.buffer, 0, bind.size};
+                                F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
                             }
                         }
                         if (br.ok && !read_only_gfx) gpu_wrote(bind.addr, bi.range, kWriteStorage);      // a storage buffer may be written by the shader
@@ -7137,10 +7124,13 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     BufRef br = to_texture ? held_or_pool(p.address, buf_bytes, kOutBufferRead, true) : resolve_buffer(p.address, buf_bytes);
     c.bufferOffset = br.offset;
     gfx::Buffer tmp;
+    std::vector<PoolCopyRegion> copies;
     if (!br.ok) {
-        const VkBuffer dummy = dummy_buffer();
-        if (!br.buffer || br.buffer == dummy || !buf_bytes) {
-            log_once("copy-buf-tex-unmapped", "CopyBufferToTexture/CopyTextureToBuffer skipped: buffer is not in an importable pool");
+        copies = plan_pool_copy(p.address, buf_bytes, br, !to_texture, [to_texture](uint64_t addr, uint64_t size) {
+            return to_texture ? held_or_pool(addr, size, kOutBufferRead, true) : resolve_buffer(addr, size);
+        });
+        if (copies.empty()) {
+            log_once("copy-buf-tex-unmapped", "Buffer/texture transfer skipped: incomplete pool range");
             return;
         }
         if (device().create_buffer(buf_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -7149,22 +7139,8 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
             return;
         }
         if (to_texture) {
-            uint64_t done = 0;
-            while (done < buf_bytes) {
-                const uint64_t rem = buf_bytes - done;
-                const BufRef ss = (done == 0) ? br : held_or_pool(p.address + done, rem, kOutBufferRead, true);
-                const uint64_t take = std::min<uint64_t>(rem, ss.avail);
-                if (!ss.buffer || ss.buffer == dummy || !take) break;
-                const VkBufferCopy cp{ss.offset, done, take};
-                vkCmdCopyBuffer(F->cb, ss.buffer, tmp.buffer, 1, &cp);
-                done += take;
-            }
-            if (done < buf_bytes) {
-                device().destroy_buffer(tmp);
-                NXLOG_W(kTag, "cross-chunk CopyBufferToTexture aborted: resolved %llu of %llu bytes",
-                        static_cast<unsigned long long>(done), static_cast<unsigned long long>(buf_bytes));
-                return;
-            }
+            for (const auto& copy : copies)
+                vkCmdCopyBuffer(F->cb, copy.buffer, tmp.buffer, 1, &copy.region);
             memory_barrier(F->cb);
         }
         br.buffer = tmp.buffer;
@@ -7183,21 +7159,10 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         vkCmdCopyImageToBuffer(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, br.buffer, 1, &c);
         if (tmp.buffer) {
             memory_barrier(F->cb);
-            const VkBuffer dummy = dummy_buffer();
-            uint64_t done = 0;
-            while (done < buf_bytes) {
-                const uint64_t rem = buf_bytes - done;
-                const BufRef dd = resolve_buffer(p.address + done, rem);
-                const uint64_t take = std::min<uint64_t>(rem, dd.avail);
-                if (!dd.buffer || dd.buffer == dummy || !take) break;
-                const VkBufferCopy cp{done, dd.offset, take};
-                vkCmdCopyBuffer(F->cb, tmp.buffer, dd.buffer, 1, &cp);
-                done += take;
-            }
-            if (done) gpu_wrote(p.address, done, kWriteImageCopy);
-        } else {
-            gpu_wrote(p.address, buf_bytes, kWriteImageCopy);
+            for (const auto& copy : copies)
+                vkCmdCopyBuffer(F->cb, tmp.buffer, copy.buffer, 1, &copy.region);
         }
+        gpu_wrote(p.address, buf_bytes, kWriteImageCopy);
     }
     if (tmp.buffer) F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
     memory_barrier(F->cb);
