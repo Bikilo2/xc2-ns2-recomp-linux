@@ -25,8 +25,3 @@ vec3 toon_grad_color(uint row, float u, float day_w, bool dlc) {
 float toon_grad_day_w(float auto_w) {
     return (ubo.toon_cfg.w >= 0.0) ? clamp(ubo.toon_cfg.w, 0.0, 1.0) : clamp(auto_w, 0.0, 1.0);
 }
-
-// XC3's hair "SNN" (symmetric nearest neighbour) post filter: compare a pixel with a pair of opposite neighbours and
-// keep the one closer in colour, horizontally only (the game's own performance optimisation, see the research repo's
-// hair page). Here it smooths the scene base under hair pixels before the character shading, so 4.5e's anisotropic
-// highlight stays sharp on top of a calmer base. The row list is the subset of XC2 hair material ids that no non-hair

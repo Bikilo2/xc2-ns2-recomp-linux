@@ -12,13 +12,12 @@
         if (dbg == 1) {
             vis = gcol.rgb;
         } else if (dbg == 2) {
-            vis = unpack_normal(gnom.rg) * 0.5 + 0.5;
+            vis = center_N * 0.5 + 0.5;
         } else if (dbg == 3) {
             vis = vec3(clamp(1.0 - getc.g, 0.04, 0.995));
         } else if (dbg == 4) {
             vis = vec3(getc.r);
         } else if (dbg == 5) {
-            uint flags = uint(getc.a * 255.0 + 0.1);
             uint mid = flags & 3u;
             if (mid == 0u) vis = vec3(0.25, 0.25, 0.28);
             else if (mid == 1u) vis = vec3(0.20, 0.85, 0.35);
@@ -103,6 +102,11 @@
             return;
         }
         vec3 sky_out = dbg == 0 ? composite_volume(scene.rgb, uv, 260.0) : scene.rgb;
+        if (dbg == 0) {
+            float y_sky_vol = dot(max(sky_out, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+            probe_write_stages(p, probe_y_base, probe_y_base, probe_y_base, probe_y_base,
+                               probe_y_base, y_sky_vol, ao, 0.0, center_N, 1.0);
+        }
         imageStore(u_out, p, vec4(max(sky_out, vec3(0.0)), scene.a));
         return;
     }
@@ -183,8 +187,6 @@
         return;
     }
 
-    uint flags = uint(getc.a * 255.0 + 0.1);
-    uint mat_id = flags & 3u;
     // mat_id is flags & 3 and, measured over five frames (handover 202), it splits as
     //   0 = sky/background (flags 0x00) and terrain/grass (0x04, 0x84 - the grass lands here, not in 3),
     //   1 = world props (0x01, 0x11), 2 = characters (0x02, 0x12, 0x42, 0x52; 0x42 is the hair pass, toon row 123),
@@ -207,21 +209,26 @@
         } else if (band == 1) {
             vis = flags7_palette(flags & 7u);
         } else {
-            vis = vec3(floor(clamp(getc.b, 0.0, 1.0) * 255.0 + 0.5) / 255.0);
+            vis = vec3(float(unpack_etc_b(getc.b)) / 255.0);
         }
         imageStore(u_out, p, vec4(vis, 1.0));
         return;
     }
-    if (mat_id == 0u && center_z > 120.0 && dbg != 11 && dbg != 12 && dbg != 19) {
+    if (mat_id == 0u && center_z > 150.0 && dbg != 11 && dbg != 12 && dbg != 19) {
         vec4 far_color = scene;
-        if (dbg == 0) far_color.rgb = composite_volume(scene.rgb, uv, center_z);
+        if (dbg == 0) {
+            far_color.rgb = composite_volume(scene.rgb, uv, center_z);
+            float y_far_vol = dot(max(far_color.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+            probe_write_stages(p, probe_y_base, probe_y_base, probe_y_base, probe_y_base,
+                               probe_y_base, y_far_vol, ao, 0.0, center_N, 1.0);
+        }
         imageStore(u_out, p, (dbg == 16) ? vec4(0.0, 0.0, 0.0, 1.0) : far_color);
         return;
     }
     bool is_clay = (dbg == 13);
 
     if (dbg == 21) {
-        const uint eye_dbg_row = uint(clamp(floor(getc.b * 255.0 + 0.5), 0.0, 255.0));
+        uint eye_dbg_row = unpack_etc_b(getc.b);
         vec3 eye_dbg = vec3(0.04, 0.04, 0.05);
         if (eye_dbg_row == 1u) eye_dbg = vec3(0.85, 0.75, 0.10);
         if (eye_dbg_row == 1u && mat_id == 2u) {
@@ -239,7 +246,7 @@
 
     vec3 view_pos = uv_to_view(uv, center_z);
     vec3 V_vs = normalize(-view_pos);
-    vec3 N_vs = unpack_normal(gnom.rg);
+    vec3 N_vs = center_N;
     vec3 R_vs = reflect(-V_vs, N_vs);
     vec3 N_ws = vs_to_ws(N_vs);
     vec3 R_ws = vs_to_ws(R_vs);
@@ -252,7 +259,7 @@
             imageStore(u_out, p, vec4(0.0, 0.0, 0.0, 1.0));
             return;
         }
-        uint drow = uint(clamp(floor(getc.b * 255.0 + 0.5), 0.0, 255.0));
+        uint drow = unpack_etc_b(getc.b);
         vec3 dbg_key = normalize(mix(eng_chr_d, eng_sun_d, smoothstep(0.02, 0.25, sun_w)));
         float dtu = clamp(dot(N_ws, dbg_key) * 0.5 + 0.5, 0.0, 1.0);
         vec3 dgrad = toon_grad_color(drow, dtu, toon_grad_day_w(smoothstep(0.08, 0.30, sun_w)), ubo.toon_cfg.z > 0.5);

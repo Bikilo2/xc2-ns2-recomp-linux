@@ -1,7 +1,7 @@
     // 4.5) Single-Source Character Shading: Official XC2 ToonGrad (mode 1), Layered Eye, and Gen-2 M3 Sub-Materials
     // (Retired Gen-1 relink_mode block and Gen-1 4.5e Pyra/Mythra-only angel ring.)
     if (!is_clay && mat_id == 2u) {
-        uint toon_row = uint(getc.b * 256.0);
+        uint toon_row = gm.etc_b;
         float pt_w_char = clamp(best_pt_score * 3.5, 0.0, 1.0) * (1.0 - smoothstep(0.05, 0.30, sun_w));
         float day_b = smoothstep(0.08, 0.30, sun_w);
         vec3 d_key_col = mix(vec3(1.0), clamp(sun_tint, vec3(0.75), vec3(1.35)), 0.75);
@@ -22,10 +22,9 @@
 
         // 4.5a) Official XC2 toon gradient (mode 1 finished-rgb multiply; mode 2 already applied to albedo_lin above)
         if (ubo.toon_cfg.x > 0.5 && ubo.toon_cfg.x < 1.5) {
-            uint trow = uint(clamp(floor(getc.b * 255.0 + 0.5), 0.0, 255.0));
             float tu = clamp(dot(N_ws, k_dir) * 0.5 + 0.5, 0.0, 1.0);
             float tg_day = toon_grad_day_w(day_b);
-            vec3 grad_lin = pow(max(toon_grad_color(trow, tu, tg_day, ubo.toon_cfg.z > 0.5), vec3(0.0)), vec3(2.2));
+            vec3 grad_lin = pow(max(toon_grad_color(toon_row, tu, tg_day, ubo.toon_cfg.z > 0.5), vec3(0.0)), vec3(2.2));
             out_rgb *= mix(vec3(1.0), grad_lin, clamp(ubo.toon_cfg.y, 0.0, 1.0));
         }
 
@@ -200,8 +199,8 @@
                     if (abs(fz - center_z) > fz_tol) continue;
                     vec4 f_etc = textureLod(u_gbuf_etc, fuv, 0.0);
                     uint f_fl = uint(f_etc.a * 255.0 + 0.1);
-                    if ((f_fl & 3u) != 2u || uint(f_etc.b * 256.0) == 1u || (f_fl & 0x40u) != 0u) continue;
-                    n_acc += vs_to_ws(unpack_normal(textureLod(u_gbuf_nom, fuv, 0.0).rg));
+                    if ((f_fl & 3u) != 2u || unpack_etc_b(f_etc.b) == 1u || (f_fl & 0x40u) != 0u) continue;
+                    n_acc += vs_to_ws(unpack_normal_rgba(textureLod(u_gbuf_nom, fuv, 0.0), true, false));
                 }
                 N_face = normalize(mix(N_ws, normalize(n_acc), m3_face_soft * 0.72 * m3_skin));
             }
@@ -234,7 +233,7 @@
                     vec4 s_etc = textureLod(u_gbuf_etc, suv, 0.0);
                     uint s_flags = uint(s_etc.a * 255.0 + 0.1);
                     uint s_mid = s_flags & 3u;
-                    uint s_row = uint(s_etc.b * 256.0);
+                    uint s_row = unpack_etc_b(s_etc.b);
                     if (s_mid != 2u || s_row == 1u || (s_flags & 0x40u) != 0u || s_etc.r > 0.12) continue;
                     vec3 s_gcol = textureLod(u_gbuf_col, suv, 0.0).rgb;
                     float s_luma = dot(s_gcol, luma_w);
@@ -385,7 +384,7 @@
 
     // 4.6) Character Core Crystal Micro-Refraction (mat_id == 2 only; world water/crystal owned solely by M4 4.7c)
     if (!is_clay && ubo.cfg11.y > 0.001 && center_z < 35.0 && mat_id == 2u) {
-        uint toon_row_c = uint(getc.b * 256.0);
+        uint toon_row_c = gm.etc_b;
         float c_max = max(gcol.r, max(gcol.g, gcol.b));
         float c_min = min(gcol.r, min(gcol.g, gcol.b));
         float c_sat = (c_max - c_min) / max(c_max, 1e-4);

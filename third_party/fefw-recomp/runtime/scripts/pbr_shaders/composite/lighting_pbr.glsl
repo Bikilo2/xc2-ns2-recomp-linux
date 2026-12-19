@@ -8,8 +8,9 @@
         float sat_ok = 1.0 - smoothstep(0.42, 0.65, gcol.r - gcol.b);
         char_skin = nonmetal * warm_rg * warm_gb * bright_r * sat_ok;
     }
-    uint char_toon_row_early = uint(getc.b * 256.0);
-    bool is_char_eye_early = (!is_clay && mat_id == 2u && char_toon_row_early == 1u && metalness < 0.15 && center_z < 10.0);
+    float raw_albedo_luma = max(dot(pow(max(gcol.rgb, vec3(0.0)), vec3(2.2)), luma_w), 0.04);
+    uint char_toon_row_early = gm.etc_b;
+    bool is_char_eye_early = (!is_clay && mat_id == 2u && char_toon_row_early == 1u && metalness < 0.15 && center_z < 8.0 && raw_albedo_luma > 0.015);
     float eye_exempt = (is_char_eye_early && ubo.gen2_char_cfg0.x > 0.5) ? 1.0 : 0.0;
 
     float char_armor_spec = max(ubo.cfg9.y, 0.5);
@@ -24,12 +25,12 @@
         ? mix(mix(char_scale, char_scale * 0.65, char_skin), max(char_scale, 0.85), char_metal) * mix(1.0, 0.15, eye_exempt)
         : 1.0;
 
-    float raw_albedo_luma = max(dot(pow(max(gcol.rgb, vec3(0.0)), vec3(2.2)), luma_w), 0.04);
     float est_lit = clamp(raw_scene_luma / raw_albedo_luma, 0.0, 2.0);
     vec3 out_rgb = is_clay ? vec3(0.42 * clamp(est_lit, 0.15, 1.35)) : (scene.rgb * macro_col_mul * micro_shade_mul * rock_col_mul * veg_col_mul);
     if (!is_clay) {
         out_rgb += rock_spec_add / (vec3(1.0) + max(out_rgb, vec3(0.0)) * 0.85);
     }
+    float probe_y_detail = dot(max(out_rgb, vec3(0.0)), luma_w);
 
     // World Detail Item 3: Gentle De-lighting Shadow Recovery (prevents double-darkening with GTAO)
     if (!is_clay && ubo.cfg10.w > 0.001) {
@@ -48,7 +49,8 @@
         float eff_ao = mix(1.0, ao, clamp(ubo.cfg0.x * char_ao_scale, 0.0, 1.0));
         out_rgb *= multi_bounce_ao(is_clay ? vec3(0.5) : gcol.rgb, eff_ao);
     }
-    if (ubo.cfg1.z > 0.5 && ubo.cfg0.y > 0.001) {
+    bool skip_char_pass1_cs = (mat_id == 2u && !is_clay && ubo.gen2_char_cfg0.x > 0.5);
+    if (!skip_char_pass1_cs && ubo.cfg1.z > 0.5 && ubo.cfg0.y > 0.001) {
         float eff_cs = mix(1.0, cs, clamp(ubo.cfg0.y * char_cs_scale, 0.0, 1.0));
         out_rgb *= eff_cs;
     }
@@ -91,10 +93,13 @@
         float gi_char = (mat_id == 2u) ? mix(0.20, 1.0, char_scale) * mix(1.0, 0.18, eye_exempt) : 1.0;
         out_rgb += gi_sat * albedo_wet * (1.0 - metalness * 0.85) * ubo.cfg2.x * gi_char;
     }
+    float probe_y_occ_gi = dot(max(out_rgb, vec3(0.0)), luma_w);
 
     // 4) Unified Sky IBL + SSR specular reflections
     vec3 F0 = mix(vec3(0.04), albedo_wet, metalness);
-    float NdotV = clamp(dot(N_vs, V_vs), 0.0, 1.0);
+    float NdotV = (ubo.inv_v_row0.w > 0.5)
+        ? clamp(dot(N_ws, -V_ray_ws), 0.0, 1.0)
+        : clamp(dot(N_vs, V_vs), 0.0, 1.0);
     vec3 F = F0 + (max(vec3(1.0 - eff_rough), F0) - F0) * pow(1.0 - NdotV, 5.0);
 
     float smooth_f = clamp(1.0 - eff_rough, 0.0, 1.0);
@@ -194,7 +199,7 @@
                 float lmax = max(raw_lcol.r, max(raw_lcol.g, raw_lcol.b));
                 vec3 lcol = raw_lcol / (1.0 + lmax * 0.15);
                 if (!(rad > 45.0 && ubo.pt_col_int[i].w < 0.15)) {
-                    float pt_sc = ubo.pt_col_int[i].w * att;
+                    float pt_sc = ubo.pt_col_int[i].w * att * mix(0.35, 1.0, max(raw_nl, 0.0));
                     if (pt_sc > best_pt_score) {
                         best_pt_score = pt_sc;
                         best_pt_dir_ws = L_ws;
@@ -242,3 +247,4 @@
             out_rgb *= mix(1.0, 1.0 - 0.28 * g2_dedup, lit_band);
         }
     }
+    float probe_y_spec_pt = dot(max(out_rgb, vec3(0.0)), luma_w);

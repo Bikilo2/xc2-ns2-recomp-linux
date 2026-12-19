@@ -896,7 +896,7 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(CsmCopyPush), kPbrCsmCopyCs, sizeof(kPbrCsmCopyCs), s.p_csm_copy) ||
         !make_pipe_obj(*dev, s.pool, 5, 1, 1, sizeof(FroxelPush), kPbrFroxelInjectCs, sizeof(kPbrFroxelInjectCs), s.p_froxel_inject) ||
         !make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(FroxelIntPush), kPbrFroxelIntegrateCs, sizeof(kPbrFroxelIntegrateCs), s.p_froxel_integrate) ||
-        !make_pipe_obj(*dev, s.pool, 16, 1, 1, 0, kPbrCompositeCs, sizeof(kPbrCompositeCs), s.p_comp, 1) ||
+        !make_pipe_obj(*dev, s.pool, 16, 1, 1, 0, kPbrCompositeCs, sizeof(kPbrCompositeCs), s.p_comp, 2) ||
         !make_pipe_obj(*dev, s.pool, 10, 0, 1, sizeof(ProbePush), kPbrProbeCs, sizeof(kPbrProbeCs), s.p_probe, 1) ||
         !make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(BloomPush), kPbrBloomApplyCs, sizeof(kPbrBloomApplyCs), s.p_bloom_apply)) {
         NXLOG_E(kTag, "pipeline creation failed");
@@ -937,6 +937,17 @@ bool ensure_init(gfx::Device* dev) {
         std::memset(s.toon_grad_buf.mapped, 0, static_cast<size_t>(s.toon_grad_buf.size));
     }
     dev->flush_buffer(s.toon_grad_buf);
+
+    if (dev->create_buffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, gfx::MemoryUse::Readback,
+                           &s.probe_buf, "pbr_probe_readback") != VK_SUCCESS) {
+        NXLOG_E(kTag, "failed to create the PBR probe readback buffer");
+        pbr_shutdown();
+        return false;
+    }
+    if (s.probe_buf.mapped) {
+        std::memset(s.probe_buf.mapped, 0, static_cast<size_t>(s.probe_buf.size));
+    }
+    dev->flush_buffer(s.probe_buf);
 
     // Precompute tileable 64x64x64 RGBA8 3D Perlin-Worley cloud noise volume (1 MB, L2-resident)
     {
@@ -1188,9 +1199,10 @@ void write_desc_compute(VkDevice d, VkDescriptorSet set,
                         const std::vector<std::pair<VkSampler, std::pair<VkImageView, VkImageLayout>>>& samplers,
                         const std::vector<VkImageView>& storage_views,
                         VkBuffer ubo = VK_NULL_HANDLE, VkDeviceSize ubo_size = 0,
-                        VkBuffer ssbo = VK_NULL_HANDLE, VkDeviceSize ssbo_size = 0) {
+                        VkBuffer ssbo = VK_NULL_HANDLE, VkDeviceSize ssbo_size = 0,
+                        VkBuffer ssbo2 = VK_NULL_HANDLE, VkDeviceSize ssbo2_size = 0) {
     const size_t total = samplers.size() + storage_views.size();
-    const size_t buffers = (ubo ? 1u : 0u) + (ssbo ? 1u : 0u);
+    const size_t buffers = (ubo ? 1u : 0u) + (ssbo ? 1u : 0u) + (ssbo2 ? 1u : 0u);
     std::vector<VkDescriptorImageInfo> infos(total);
     std::vector<VkWriteDescriptorSet> writes(total + buffers);
     for (size_t i = 0; i < samplers.size(); ++i) {
@@ -1214,6 +1226,7 @@ void write_desc_compute(VkDevice d, VkDescriptorSet set,
     }
     VkDescriptorBufferInfo buf_info = {ubo, 0, ubo_size};
     VkDescriptorBufferInfo ssbo_info = {ssbo, 0, ssbo_size};
+    VkDescriptorBufferInfo ssbo2_info = {ssbo2, 0, ssbo2_size};
     uint32_t next_binding = static_cast<uint32_t>(total);
     if (ubo != VK_NULL_HANDLE) {
         VkWriteDescriptorSet& w = writes[next_binding];
@@ -1228,10 +1241,19 @@ void write_desc_compute(VkDevice d, VkDescriptorSet set,
         VkWriteDescriptorSet& w = writes[next_binding];
         w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstSet = set;
-        w.dstBinding = next_binding;
+        w.dstBinding = next_binding++;
         w.descriptorCount = 1;
         w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         w.pBufferInfo = &ssbo_info;
+    }
+    if (ssbo2 != VK_NULL_HANDLE) {
+        VkWriteDescriptorSet& w = writes[next_binding];
+        w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = set;
+        w.dstBinding = next_binding++;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w.pBufferInfo = &ssbo2_info;
     }
 
     vkUpdateDescriptorSets(d, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
@@ -2113,16 +2135,22 @@ void flags_hist_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e, const
     s.has_flags_hist_req = true;
 }
 
-void probe_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e,
-                VkImageView scene_color, VkImageLayout scene_layout,
-                const TrackedTex& gi_ao, const TrackedTex& cs_tex,
-                const TrackedTex& ssr_tex, const TrackedTex& sky_probe_tex,
-                const TrackedTex& out_color_tex,
-                VkExtent2D scene_extent, uint32_t cslot, uint64_t serial, uint64_t completed) {
-    State& s = st();
-    if (!e || !cb || dev.device_lost()) return;
+struct ProbeJob {
+    bool active = false;
+    uint32_t req_id = 0;
+    float qx = 0.0f;
+    float qy = 0.0f;
+    float px = -1.0f;
+    float py = -1.0f;
+    float u = 0.0f;
+    float v = 0.0f;
+    float sw = 1.0f;
+    float sh = 1.0f;
+};
 
-    // 1) Retire any completed single-pixel probe readback.
+void probe_retire_completed(gfx::Device& dev, uint64_t completed) {
+    State& s = st();
+    if (dev.device_lost()) return;
     if (s.probe_inflight.retire(completed)) {
         if (s.probe_buf && s.probe_buf.mapped) {
             dev.invalidate_buffer(s.probe_buf);
@@ -2179,50 +2207,58 @@ void probe_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e,
             }
         }
     }
+}
 
-    // 2) Dispatch a queued probe request if no readback is currently in-flight.
-    if (s.probe_inflight.serial || !serial) return;
-    bool have_req = false;
-    uint32_t req_id = 0;
-    float qx = 0.0f, qy = 0.0f;
+ProbeJob probe_dequeue_job(VkExtent2D scene_extent, uint64_t serial) {
+    State& s = st();
+    ProbeJob job;
+    if (s.probe_inflight.serial || !serial || !s.probe_buf) return job;
     {
         std::lock_guard<std::mutex> lk(s.probe_mu);
-        if (s.probe_has_req) {
-            have_req = true;
-            req_id = s.probe_req_id;
-            qx = s.probe_req_qx;
-            qy = s.probe_req_qy;
-            s.probe_has_req = false;
-        }
+        if (!s.probe_has_req) return job;
+        job.active = true;
+        job.req_id = s.probe_req_id;
+        job.qx = s.probe_req_qx;
+        job.qy = s.probe_req_qy;
+        s.probe_has_req = false;
     }
-    if (!have_req) return;
+    job.sw = static_cast<float>(std::max(1u, scene_extent.width));
+    job.sh = static_cast<float>(std::max(1u, scene_extent.height));
+    job.px = std::clamp(std::floor(job.qx * job.sw), 0.0f, job.sw - 1.0f);
+    job.py = std::clamp(std::floor(job.qy * job.sh), 0.0f, job.sh - 1.0f);
+    job.u = (job.px + 0.5f) / job.sw;
+    job.v = (job.py + 0.5f) / job.sh;
+    return job;
+}
 
-    if (!s.probe_buf) {
-        if (dev.create_buffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, gfx::MemoryUse::Readback,
-                              &s.probe_buf, "pbr_probe_readback") != VK_SUCCESS) {
-            std::lock_guard<std::mutex> lk(s.probe_mu);
-            if (s.probe_res.request_id == req_id) {
-                s.probe_res.pending = false;
-                copy_str(s.probe_res.status, sizeof s.probe_res.status, "alloc_fail");
-            }
-            return;
-        }
-    }
+void probe_dispatch(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e,
+                    const ProbeJob& job,
+                    VkImageView scene_color, VkImageLayout scene_layout,
+                    const TrackedTex& gi_ao, const TrackedTex& cs_tex,
+                    const TrackedTex& ssr_tex, const TrackedTex& sky_probe_tex,
+                    const TrackedTex& out_color_tex,
+                    VkExtent2D scene_extent, uint32_t cslot, uint64_t serial) {
+    State& s = st();
+    if (!job.active || !e || !cb || dev.device_lost() || !s.probe_buf) return;
 
-    const float sw = static_cast<float>(std::max(1u, scene_extent.width));
-    const float sh = static_cast<float>(std::max(1u, scene_extent.height));
-    const float px = std::clamp(std::floor(qx * sw), 0.0f, sw - 1.0f);
-    const float py = std::clamp(std::floor(qy * sh), 0.0f, sh - 1.0f);
-    const float u = (px + 0.5f) / sw;
-    const float v = (py + 0.5f) / sh;
+    // Synchronize COMPOSITE_COMP's stage writeback (data[8..10]) into s.probe_buf before PROBE_COMP reads it.
+    VkMemoryBarrier2 ssbo_mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    ssbo_mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    ssbo_mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    ssbo_mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    ssbo_mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    VkDependencyInfo ssbo_di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    ssbo_di.memoryBarrierCount = 1;
+    ssbo_di.pMemoryBarriers = &ssbo_mb;
+    vkCmdPipelineBarrier2(cb, &ssbo_di);
 
     ProbePush ppc = {};
-    ppc.uv_dims[0] = u;
-    ppc.uv_dims[1] = v;
+    ppc.uv_dims[0] = job.u;
+    ppc.uv_dims[1] = job.v;
     ppc.uv_dims[2] = static_cast<float>(e->w);
     ppc.uv_dims[3] = static_cast<float>(e->h);
-    ppc.scene_info[0] = sw;
-    ppc.scene_info[1] = sh;
+    ppc.scene_info[0] = job.sw;
+    ppc.scene_info[1] = job.sh;
     ppc.scene_info[2] = 0.0f;
     ppc.scene_info[3] = 0.0f;
 
@@ -2253,14 +2289,14 @@ void probe_tick(gfx::Device& dev, VkCommandBuffer cb, TargetEntry* e,
                          1, &host, 0, nullptr, 0, nullptr);
 
     s.probe_inflight.serial = serial;
-    s.probe_inflight_id = req_id;
+    s.probe_inflight_id = job.req_id;
     s.probe_inflight_cap_gen = s.capture_gen;
     s.probe_inflight_sw = scene_extent.width;
     s.probe_inflight_sh = scene_extent.height;
     s.probe_inflight_gw = e->w;
     s.probe_inflight_gh = e->h;
-    s.probe_inflight_qx = qx;
-    s.probe_inflight_qy = qy;
+    s.probe_inflight_qx = job.qx;
+    s.probe_inflight_qy = job.qy;
 }
 
 VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
@@ -2406,8 +2442,11 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     ubo.cfg2[3] = std::clamp(cfg.ssr_strength, 0.0f, 2.0f);
     ubo.cfg3[0] = cfg.ibl_enable ? 1.0f : 0.0f;
     ubo.cfg3[1] = std::clamp(cfg.ibl_strength, 0.0f, 2.5f);
-    ubo.cfg3[2] = 0.0f;  // R1 retired Gen-1 permanent wetness (owned by M4)
-    ubo.cfg3[3] = 0.0f;  // R2 merged Skylighting into unified Sky IBL (cfg3[0])
+    // Retire any finished probe readback BEFORE dequeueing a new one so COMPOSITE_COMP never overwrites an in-flight buffer.
+    probe_retire_completed(*dev, completed);
+    const ProbeJob probe_job = probe_dequeue_job(scene_extent, serial);
+    ubo.cfg3[2] = probe_job.active ? probe_job.px : -1.0f;
+    ubo.cfg3[3] = probe_job.active ? probe_job.py : -1.0f;
     ubo.cfg4[0] = std::clamp(cfg.skylight_strength, 0.0f, 2.0f);
     ubo.cfg4[1] = std::clamp(cfg.shadow_contrast, 0.0f, 1.0f);
     ubo.cfg4[2] = cfg.atmo_enable ? 1.0f : 0.0f;
@@ -2530,7 +2569,7 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         ubo.gen2_rule_ext[i][3] = 0.0f;
     }
     ubo.gen2_light_cfg0[0] = light_live.enabled ? 1.0f : 0.0f;
-    ubo.gen2_light_cfg0[1] = std::clamp(light_live.pt_diffuse_scale, 0.0f, 2.0f);
+    ubo.gen2_light_cfg0[1] = 0.0f;  // R2 retired pt_diffuse_scale
     ubo.gen2_light_cfg0[2] = std::clamp(light_live.pt_spec_scale, 0.0f, 2.0f);
     ubo.gen2_light_cfg0[3] = std::clamp(light_live.native_light_dedup_strength, 0.0f, 1.0f);
     ubo.gen2_light_cfg1[0] = std::clamp(light_live.night_ambient_floor, 0.0f, 0.5f);
@@ -3102,7 +3141,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                      late_depth ? late_layout : e->lin_depth.layout}},
         {s.repeat_linear, {s.cloud_vol_3d.img.view, s.cloud_vol_3d.layout}},
     }, {oe->out_color.img.view}, s.comp_ubos[cslot].buffer, sizeof ubo,
-       s.toon_grad_buf.buffer, s.toon_grad_buf.size);
+       s.toon_grad_buf.buffer, s.toon_grad_buf.size,
+       s.probe_buf.buffer, s.probe_buf.size);
 
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_comp.pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_comp.pl, 0, 1, &cset, 0, nullptr);
@@ -3254,10 +3294,10 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         }
     }
 
-    // Read-only single-pixel G-Buffer + 4-item energy breakdown probe (zero GPU work unless user clicked to pick).
-    probe_tick(*dev, cb, e, scene_color, scene_layout,
-               e->gi_hist[curr_idx], cs_dst, e->ssr_hist[curr_idx], e->sky_probe[curr_idx], *final_out,
-               scene_extent, cslot, serial, completed);
+    // Read-only single-pixel G-Buffer + true 4-item energy breakdown probe (zero GPU work unless user clicked to pick).
+    probe_dispatch(*dev, cb, e, probe_job, scene_color, scene_layout,
+                   e->gi_hist[curr_idx], cs_dst, e->ssr_hist[curr_idx], e->sky_probe[curr_idx], *final_out,
+                   scene_extent, cslot, serial);
 
     e->prev_cam = cam;
     e->hist_valid = true;

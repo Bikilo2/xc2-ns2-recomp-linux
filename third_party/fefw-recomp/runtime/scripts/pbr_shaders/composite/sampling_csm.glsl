@@ -17,13 +17,6 @@ vec3 vs_to_ws(vec3 v) {
     return normalize(vs_to_ws_vec(v));
 }
 
-vec3 unpack_normal(vec2 g) {
-    float nx = g.x * 2.0 - 1.0;
-    float ny = g.y * 2.0 - 1.0;
-    float nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.0));
-    return normalize(vec3(nx, ny, nz));
-}
-
 void bilateral_sample(vec2 uv, float center_z, out vec4 out_gi, out vec4 out_ssr) {
     vec2 half_texel = ubo.dims.zw * 2.0;
     float w_sum = 0.0;
@@ -58,7 +51,7 @@ float sample_contact_shadow(vec2 uv, float center_z, vec3 center_N, bool full_re
         for (int dx = -1; dx <= 1; ++dx) {
             vec2 suv = clamp(uv + vec2(float(dx), float(dy)) * step_uv, vec2(0.0), vec2(1.0));
             float sz = textureLod(u_lin_depth, suv, 0.0).r;
-            vec3 sample_N = unpack_normal(textureLod(u_gbuf_nom, suv, 0.0).rg);
+            vec3 sample_N = unpack_normal_rgba(textureLod(u_gbuf_nom, suv, 0.0), sz > 0.01 && sz <= 2000.0, false);
             float dz = abs(sz - center_z) * z_scale;
             float w_sp = (dx == 0 && dy == 0) ? 1.5 : ((dx == 0 || dy == 0) ? 1.0 : 0.7);
             float w_z = exp(-dz * dz);
@@ -69,11 +62,6 @@ float sample_contact_shadow(vec2 uv, float center_z, vec3 center_N, bool full_re
         }
     }
     return cs_sum / max(w_sum, 1e-5);
-}
-
-vec3 hdr_debug_map(vec3 c) {
-    vec3 v = max(c, vec3(0.0));
-    return (v / (vec3(1.0) + v)) * 0.55;
 }
 
 bool draw_light_swatches(ivec2 p, vec3 sun_dir_ws, float sun_w, out vec3 sw_out) {

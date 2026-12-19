@@ -14,7 +14,7 @@
     vec4 cfg0;             // x: gtao_strength, y: cs_strength, z: toon_protection, w: split_x
     vec4 cfg1;             // x: debug_view, y: gtao_enable, z: cs_enable, w: ssgi_enable
     vec4 cfg2;             // x: ssgi_strength, y: ssgi_saturation, z: ssr_enable, w: ssr_strength
-    vec4 cfg3;             // x: ibl_enable, y: ibl_strength, z: wetness, w: skylight_enable
+    vec4 cfg3;             // x: ibl_enable, y: ibl_strength, z: probe_px (-1 when idle), w: probe_py (-1 when idle)
     vec4 cfg4;             // x: skylight_strength, y: shadow_contrast, z: atmo_enable, w: atmo_strength
     vec4 cfg5;             // x: (retired atmo_density), y: (retired atmo_sun_halo), z: (retired atmo_start_dist), w: (retired relink_mode)
     vec4 cfg6;             // x: relink_ao_tint, y: relink_shadow_tint, z: relink_shadow_sat, w: relink_terminator_sss
@@ -38,7 +38,7 @@
     vec4 gen2_rule_gate[8];    // x: r0_min, y: r0_max, z: m0_min, w: m0_max
     vec4 gen2_rule_adj[8];     // x: rough_scale, y: rough_bias, z: rough_min, w: rough_max
     vec4 gen2_rule_ext[8];     // x: metal_bias, y: spec_scale, z: 0, w: 0
-    vec4 gen2_light_cfg0;      // x: enabled, y: pt_diffuse_scale, z: pt_spec_scale, w: native_light_dedup
+    vec4 gen2_light_cfg0;      // x: enabled, y: (retired pt_diffuse_scale, always 0), z: pt_spec_scale, w: native_light_dedup
     vec4 gen2_light_cfg1;      // x: night_ambient_floor, y: indoor_outdoor_blend, z: cloud_sea_shore_fog, w: 0
     // ---- Gen-2 M3 Stylized Character Sub-Material & Shading ----
     vec4 gen2_char_cfg0;       // x: enabled, y: show_submat_mask, z: skin_sss_strength, w: skin_shadow_lift

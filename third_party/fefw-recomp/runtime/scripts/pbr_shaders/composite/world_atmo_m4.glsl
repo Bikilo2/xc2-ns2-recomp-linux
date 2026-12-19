@@ -46,7 +46,7 @@
             float wc_fres = pow(1.0 - NdotV, 3.5);
             vec3 wc_sky = mix(hor, zen, clamp(N_ws.y * 0.5 + 0.5, 0.0, 1.0)) * mix(0.28, 1.0, sun_w);
             vec3 H_wc = normalize(sun_dir_ws + (-V_ray_ws));
-            float wc_glint = pow(max(dot(N_ws, H_wc), 0.0), 80.0) * 0.45 * mix(0.25, 1.0, sun_w);
+            float wc_glint = pow(max(dot(N_ws, H_wc), 0.0), mix(128.0, 24.0, eff_rough)) * 0.45 * mix(0.25, 1.0, sun_w);
             out_rgb += min((wc_sky * wc_fres * 0.38 + sun_tint * wc_glint) * m4_wc * wc_dist, vec3(0.95));
         }
 
@@ -82,7 +82,9 @@
         return;
     }
 
+    float probe_y_stylized = dot(max(out_rgb, vec3(0.0)), luma_w);
     out_rgb = composite_volume(out_rgb, uv, center_z);
+    float probe_y_vol = dot(max(out_rgb, vec3(0.0)), luma_w);
 
     // M0/M1 Rule Hit Mask diagnostic overlay (preserves scene luminance underneath; does not modify history)
     if (dbg == 0 && ubo.gen2_mat_cfg.y > 0.5 && gm.hit_rule >= 0) {
@@ -99,7 +101,7 @@
     // M3 Character Sub-Material diagnostic mask (Peach=Skin, Blue=Hair, Green=Cloth, Gold=Metal, White=Eye)
     // Pure linear-safe color shaded only by normal (no out_rgb bleed) so bright armor/skin never clips to white in HDR.
     if (dbg == 0 && ubo.gen2_char_cfg0.y > 0.5 && (mat_id == 2u || (mat_id == 3u && metalness > 0.45 && center_z < 20.0))) {
-        uint tr_m = uint(getc.b * 256.0);
+        uint tr_m = gm.etc_b;
         Gen2CharSubmat sm = pbr_eval_char_submat(mat_id, flags, tr_m, roughness, metalness, center_z, raw_albedo_luma, char_metal, char_skin);
         vec3 cmask = vec3(0.95, 0.95, 0.95) * sm.eye
                    + vec3(0.05, 0.30, 0.95) * sm.hair

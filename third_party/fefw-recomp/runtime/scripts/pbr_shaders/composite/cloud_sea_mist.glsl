@@ -147,14 +147,14 @@ vec3 apply_volumetric_shore_mist(vec3 in_col, ivec2 pix, vec2 uv, float center_z
     // Clamp max march segment so grazing horizontal rays stay crisp and fast
     t1 = min(t1, t0 + 90.0);
     float dt = (t1 - t0) / 8.0;
-    float ign = fract(52.9829189 * fract(dot(vec2(pix), vec2(0.06711056, 0.00583715))));
+    float dither = ign(vec2(pix), 0.0);
     float time_s = ubo.eye_cfg3.w;
     vec3 wind = vec3(time_s * 0.009, 0.0, time_s * 0.0055);
     float h_scale = 4.2 + 3.8 * shore_str;
 
     float od = 0.0;
     for (int i = 0; i < 8; ++i) {
-        float t = t0 + (float(i) + ign) * dt;
+        float t = t0 + (float(i) + dither) * dt;
         vec3 P = ro + rd * t;
         float h_above = max(P.y - sea_y, 0.0);
         float h_env = exp(-h_above / h_scale) * smoothstep(mist_top, mist_top * 0.25, h_above);
@@ -185,16 +185,4 @@ vec3 composite_volume(vec3 color, vec2 uv, float depth) {
     vec3 scatter = max(fvol.rgb * strength, vec3(0.0));
     float trans = mix(1.0, fvol.a, clamp(strength * 0.15, 0.0, 0.28));
     return color * trans + scatter / (vec3(1.0) + scatter * 1.4);
-}
-
-vec3 flags7_palette(uint v) {
-    // Eight distinct colours for the low three bits of the material flags byte (debug view 20, middle band).
-    if (v == 0u) return vec3(0.22, 0.22, 0.24);
-    if (v == 1u) return vec3(0.15, 0.85, 0.30);
-    if (v == 2u) return vec3(0.10, 0.80, 0.95);
-    if (v == 3u) return vec3(0.95, 0.85, 0.15);
-    if (v == 4u) return vec3(0.85, 0.20, 0.75);
-    if (v == 5u) return vec3(0.25, 0.35, 0.95);
-    if (v == 6u) return vec3(0.95, 0.50, 0.12);
-    return vec3(0.95, 0.95, 0.95);
 }

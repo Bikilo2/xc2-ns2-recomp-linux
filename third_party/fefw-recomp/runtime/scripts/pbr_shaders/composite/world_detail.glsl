@@ -13,7 +13,7 @@
     // 4.5a-2b) Official ramp placement: the game multiplies the base albedo, so only the diffuse terms are graded and
     // specular/IBL keep their own colour. Mode 2 of toon_cfg.x selects this; mode 1 multiplies the finished rgb below.
     if (!is_clay && mat_id == 2u && ubo.toon_cfg.x > 1.5) {
-        uint tg_row = uint(clamp(floor(getc.b * 255.0 + 0.5), 0.0, 255.0));
+        uint tg_row = gm.etc_b;
         vec3 tg_key = normalize(mix(eng_chr_d, eng_sun_d, smoothstep(0.02, 0.25, sun_w)));
         float tg_u = clamp(dot(N_ws, tg_key) * 0.5 + 0.5, 0.0, 1.0);
         float tg_day = toon_grad_day_w(smoothstep(0.08, 0.30, sun_w));
@@ -28,19 +28,11 @@
     // Gen-2 M4 World Wetness & Foliage Softness (single source; retired Gen-1 cfg3.z wetness & relink_rough_floor)
     float m4_wet_mask = 0.0;
     bool m4_is_foliage = (mat_id == 0u && (flags & 0x04u) != 0u);
-    if (!is_clay && ubo.gen2_world_cfg0.x > 0.5) {
-        float m4_w = clamp(ubo.gen2_world_cfg0.y, 0.0, 1.0);
-        if (m4_w > 0.005 && mat_id != 2u && mat_id != 3u) {
-            float up_w = smoothstep(0.20, 0.80, N_ws.y);
-            float dist_w = 1.0 - smoothstep(140.0, 420.0, center_z);
-            m4_wet_mask = m4_w * up_w * dist_w * (m4_is_foliage ? 0.30 : 1.0);
-            eff_rough = mix(eff_rough, 0.06, m4_wet_mask * clamp(ubo.gen2_world_cfg0.z, 0.0, 1.0));
-            albedo_wet *= mix(1.0, 1.0 - clamp(ubo.gen2_world_cfg0.w, 0.0, 0.6), m4_wet_mask * (1.0 - metalness));
-        }
-        if (m4_is_foliage && ubo.gen2_world_cfg2.y > 0.005) {
-            float f_soft = clamp(ubo.gen2_world_cfg2.y, 0.0, 1.0);
-            eff_rough = max(eff_rough, mix(0.48, 0.84, f_soft));
-        }
+    if (!is_clay) {
+        Gen2M4WetResult m4w = pbr_eval_m4_wetness(flags, mat_id, roughness, metalness, N_ws.y, center_z);
+        m4_wet_mask = m4w.wet_mask;
+        eff_rough = m4w.eff_rough;
+        albedo_wet *= m4w.albedo_mul;
     }
 
     // World Detail Item 1: Terrain Macro Variation (break grass/rock tiling via world_pos.xz)

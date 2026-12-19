@@ -13,7 +13,7 @@ struct Gen2MatResult {
 Gen2MatResult pbr_eval_material(vec4 getc) {
     Gen2MatResult res;
     res.flags = uint(getc.a * 255.0 + 0.1);
-    res.etc_b = uint(clamp(floor(getc.b * 255.0 + 0.5), 0.0, 255.0));
+    res.etc_b = unpack_etc_b(getc.b);
     res.mat_id = res.flags & 3u;
     res.m0 = getc.r;
     res.r0 = clamp(1.0 - getc.g, 0.04, 0.995);
@@ -81,4 +81,35 @@ Gen2CharSubmat pbr_eval_char_submat(uint mat_id, uint flags, uint toon_row, floa
     s.skin = (!is_acc_metal && s.eye < 0.5 && s.hair < 0.5) ? max(eff_char_skin, skin_row) * (1.0 - s.metal) : 0.0;
     s.cloth = clamp(1.0 - s.eye - s.hair - s.metal - s.skin, 0.0, 1.0);
     return s;
+}
+
+struct Gen2M4WetResult {
+    float wet_mask;
+    float eff_rough;
+    float albedo_mul;
+    bool is_foliage;
+};
+
+Gen2M4WetResult pbr_eval_m4_wetness(uint flags, uint mat_id, float base_rough, float metalness,
+                                    float n_ws_y, float center_z) {
+    Gen2M4WetResult r;
+    r.wet_mask = 0.0;
+    r.eff_rough = base_rough;
+    r.albedo_mul = 1.0;
+    r.is_foliage = (mat_id == 0u && (flags & 0x04u) != 0u);
+    if (ubo.gen2_world_cfg0.x > 0.5) {
+        float m4_w = clamp(ubo.gen2_world_cfg0.y, 0.0, 1.0);
+        if (m4_w > 0.005 && flags != 0u && mat_id != 2u && mat_id != 3u) {
+            float up_w = smoothstep(0.20, 0.80, n_ws_y);
+            float dist_w = 1.0 - smoothstep(140.0, 420.0, center_z);
+            r.wet_mask = m4_w * up_w * dist_w * (r.is_foliage ? 0.30 : 1.0);
+            r.eff_rough = mix(r.eff_rough, 0.06, r.wet_mask * clamp(ubo.gen2_world_cfg0.z, 0.0, 1.0));
+            r.albedo_mul = mix(1.0, 1.0 - clamp(ubo.gen2_world_cfg0.w, 0.0, 0.6), r.wet_mask * (1.0 - metalness));
+        }
+        if (r.is_foliage && ubo.gen2_world_cfg2.y > 0.005) {
+            float f_soft = clamp(ubo.gen2_world_cfg2.y, 0.0, 1.0);
+            r.eff_rough = max(r.eff_rough, mix(0.48, 0.84, f_soft));
+        }
+    }
+    return r;
 }

@@ -29,18 +29,10 @@ shared vec4 s_tile[8][8]; // rgb = pre-denoise shadow mask, a = linear depth
 
 const float kGoldenAngle = 2.39996323;
 
-vec3 unpack_normal(vec2 g) {
-    float nx = g.x * 2.0 - 1.0;
-    float ny = g.y * 2.0 - 1.0;
-    float nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.0));
-    return normalize(vec3(nx, ny, nz));
-}
+// @include "common/gbuffer_decode.glsl"
 
 vec3 sf_uv_to_view(vec2 uv, float dist) {
-    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    return vec3((ndc.x - ubo.proj_xy.z) * dist * ubo.proj_xy.x,
-                (ndc.y - ubo.proj_xy.w) * dist * ubo.proj_xy.y,
-                -dist);
+    return uv_to_view_proj(uv, dist, ubo.proj_xy);
 }
 
 vec3 sf_geom_normal(ivec2 p, vec2 uv, float z_c, vec3 N_fallback) {
@@ -172,7 +164,7 @@ vec3 sf_bilateral_mask(vec2 uv, vec3 sm_c_rgb, float z_c, vec3 N_c, float rot, i
         vec2 suv = clamp(uv + off_px * ubo.dims.zw, vec2(0.0), vec2(1.0));
 
         float sz = textureLod(u_lin_depth, suv, 0.0).r;
-        vec3 N_s = unpack_normal(textureLod(u_gbuf_nom, suv, 0.0).rg);
+        vec3 N_s = unpack_normal_rgba(textureLod(u_gbuf_nom, suv, 0.0), sz > 0.01 && sz <= 2000.0, false);
         vec3 sm_s = textureLod(u_shadow_mask_raw, suv, 0.0).rgb;
 
         float w_sp = exp(-r_norm * r_norm * 1.6);
@@ -205,14 +197,14 @@ void main() {
 
         if (z_c > 0.01 && z_c <= 2000.0) {
             vec2 uv = (vec2(p) + 0.5) * ubo.dims.zw;
-            vec3 N_c = unpack_normal(texelFetch(u_gbuf_nom, p, 0).rg);
-            float rot = fract(52.9829189 * fract(dot(vec2(p), vec2(0.06711056, 0.00583715)))) * 6.2831853;
+            uint flags = uint(texelFetch(u_gbuf_etc, p, 0).a * 255.0 + 0.1);
+            vec3 N_c = unpack_normal_rgba(texelFetch(u_gbuf_nom, p, 0), flags != 0u, false);
+            float rot = ign(vec2(p), 0.0) * 6.2831853;
 
             bool want_pcss = (ubo.pcss_params.x > 0.5) && (ubo.csm_dist.w > 0.5) && (ubo.csm_zdepth.w >= 0.05);
             if (!want_pcss) {
                 out_rgb = sf_bilateral_mask(uv, sm_c.rgb, z_c, N_c, rot, 12);
             } else {
-                uint flags = uint(texelFetch(u_gbuf_etc, p, 0).a * 255.0 + 0.1);
                 uint mat_id = flags & 3u;
                 bool is_char = (mat_id == 2u || mat_id == 3u);
                 vec3 N_geom = sf_geom_normal(p, uv, z_c, N_c);

@@ -45,31 +45,14 @@ layout(push_constant) uniform Push {
     vec4 params;        // x: thickness, y: frame_idx, z: flip_nom_y, w: mode (0=manual, 1=sky_probe, 2=engine_dir, 3=engine_pt)
 } pc;
 
-float ign(vec2 p, float frame) {
-    vec2 pf = p + vec2(frame * 5.588238, frame * 5.588238);
-    return fract(52.9829189 * fract(dot(pf, vec2(0.06711056, 0.00583715))));
-}
+// @include "common/gbuffer_decode.glsl"
 
 vec3 uv_to_view(vec2 uv, float dist) {
-    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    return vec3((ndc.x - pc.proj_xy.z) * dist * pc.proj_xy.x,
-                (ndc.y - pc.proj_xy.w) * dist * pc.proj_xy.y,
-                -dist);
+    return uv_to_view_proj(uv, dist, pc.proj_xy);
 }
 
 vec2 view_to_uv(vec3 vpos) {
-    float dist = max(-vpos.z, 0.01);
-    float ndc_x = vpos.x / (dist * pc.proj_xy.x) + pc.proj_xy.z;
-    float ndc_y = vpos.y / (dist * pc.proj_xy.y) + pc.proj_xy.w;
-    return vec2(ndc_x * 0.5 + 0.5, 0.5 - ndc_y * 0.5);
-}
-
-vec3 unpack_normal(vec2 g) {
-    float nx = g.x * 2.0 - 1.0;
-    float ny = g.y * 2.0 - 1.0;
-    if (pc.params.z > 0.5) ny = -ny;
-    float nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.0));
-    return normalize(vec3(nx, ny, nz));
+    return view_to_uv_proj(vpos, pc.proj_xy);
 }
 
 vec3 vs_to_ws_vec_cs(vec3 v) {
@@ -97,13 +80,14 @@ void main() {
         return;
     }
 
-    uint mat_id = uint(textureLod(u_gbuf_etc, uv, 0.0).a * 255.0 + 0.1) & 3u;
-    if (mat_id == 0u && center_z > 120.0) {
+    uint flags = uint(textureLod(u_gbuf_etc, uv, 0.0).a * 255.0 + 0.1);
+    uint mat_id = flags & 3u;
+    if (mat_id == 0u && center_z > 150.0) {
         imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
         return;
     }
 
-    vec3 normal_vs = unpack_normal(textureLod(u_gbuf_nom, uv, 0.0).rg);
+    vec3 normal_vs = unpack_normal_rgba(textureLod(u_gbuf_nom, uv, 0.0), flags != 0u, pc.params.z > 0.5);
     vec3 view_pos = uv_to_view(uv, center_z);
     vec3 ldir = normalize(pc.light_dir_vs.xyz);
     float pt_fade = 1.0;
