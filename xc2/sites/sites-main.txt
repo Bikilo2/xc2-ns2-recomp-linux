@@ -123,6 +123,8 @@ inline 71008029f8      # DrMdoCtlMpfAuto::updateGrid multi-ring dense grass KEEP
 inline 7100802aa4      # DrMdoCtlMpfAuto::updateGrid multi-ring span base (set s0 = -s12 before fadd s9, s14, s0)
 inline 7100803014      # DrMdoCtlMpfAuto::updateGrid multi-ring dense grass GENERATE radius (set s0 = inner_r after fmov s0, #30.0)
 inline 710082e6fc      # ScnObjMap foliage/clutter fade distance (before fadd s2, s0, s0 -> scale s0 by m)
+entryhook 7100873130   # DrMdo dynamic per-frame GPU staging buffer init (expand 512 KiB/512 slots -> 6 MiB/6144 slots, #184)
+entryhook 71008ef840   # DrMdo dynamic per-frame GPU vertex buffer init (expand 6 MiB -> 32 MiB double-buffered, #184)
 
 # Cascaded Shadow Map (CSM) upgrade hooks (3.0.1)
 inline 7100846078      # DrPixlShadowCacheMan::update C0 resolution before cmp w9,w8
