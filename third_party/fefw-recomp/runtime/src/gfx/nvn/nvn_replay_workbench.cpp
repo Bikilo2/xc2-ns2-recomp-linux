@@ -251,9 +251,8 @@ void deep_pick_try_readback() {
             return a.draw_index < b.draw_index;
         });
         const uint32_t total_hits = static_cast<uint32_t>(all_hits.size());
-        for (uint32_t i = 0; i < total_hits && res.hit_count < extras::PbrDeepPickResult::kMaxHits; ++i) {
-            res.hits[res.hit_count++] = all_hits[i];
-        }
+        res.hits = std::move(all_hits);
+        res.hit_count = total_hits;
         res.valid = true;
         std::snprintf(res.status, sizeof res.status, "ok (%u/%u hits, %u of %u queried)",
                       res.hit_count, total_hits, g_dpick_submit_start, res.queried_draws);
@@ -278,9 +277,19 @@ void deep_pick_try_readback() {
                          res.qx, res.qy, res.status);
             for (uint32_t i = 0; i < res.hit_count; ++i) {
                 const auto& d = res.hits[i];
-                std::fprintf(fp, "    {\"layer\": %u, \"pass_kind\": %u, \"draw_index\": %u, \"ncolor\": %u, \"blend\": %d, \"fs_hash\": \"%s\", \"vs_hash\": \"%s\", \"fs_frame_uses\": %u, \"rt_w\": %u, \"rt_h\": %u, \"textures\": [\n",
+                std::fprintf(fp, "    {\"layer\": %u, \"pass_kind\": %u, \"draw_index\": %u, \"ncolor\": %u, \"blend\": %d, \"fs_hash\": \"%s\", \"vs_hash\": \"%s\", \"fs_frame_uses\": %u, \"rt_w\": %u, \"rt_h\": %u, \"targets\": [",
                              i, static_cast<unsigned>(d.pass_kind), d.draw_index, static_cast<unsigned>(d.ncolor),
                              d.blend_enabled ? 1 : 0, d.fs_hash, d.vs_hash, d.fs_frame_uses, d.rt_w, d.rt_h);
+                for (uint32_t j = 0; j < d.target_count; ++j) {
+                    const auto& t = d.targets[j];
+                    std::fprintf(fp, "%s{\"vk_format\":%u,\"write_mask\":%u,\"blend\":%u,"
+                                 "\"rgb_src_dst_op\":[%u,%u,%u],\"alpha_src_dst_op\":[%u,%u,%u]}",
+                                 j ? "," : "", t.format, unsigned(t.mask), unsigned(t.blend),
+                                 unsigned(t.src_rgb), unsigned(t.dst_rgb), unsigned(t.op_rgb),
+                                 unsigned(t.src_a), unsigned(t.dst_a), unsigned(t.op_a));
+                }
+                std::fprintf(fp, "], \"depth_test\":%d, \"depth_write\":%d, \"samples\":%llu, \"textures\": [\n",
+                             int(d.depth_test), int(d.depth_write), static_cast<unsigned long long>(d.samples));
                 for (uint32_t ti = 0; ti < d.tex_count; ++ti) {
                     const auto& t = d.tex[ti];
                     std::fprintf(fp, "      {\"slot\": \"s%ub%u\", \"tex_id\": %u, \"width\": %u, \"height\": %u, \"fmt\": \"%s\", \"hash\": \"%016llx\", \"is_rt\": %s, \"frame_uses\": %u}%s\n",
@@ -1587,6 +1596,22 @@ bool replay_workbench_draw_begin(DeepPickSavedScissor* out) {
     rec.draw.draw_index = draw_idx;
     rec.draw.ncolor = static_cast<uint8_t>(std::min<uint32_t>(ncolor, 8u));
     rec.draw.blend_enabled = (replay_host_color_info().blend_enable_mask != 0);
+    if (const auto* bound_key = replay_host_graphics_key()) {
+        const auto& key = *bound_key;
+        rec.draw.target_count = std::min<uint32_t>(key.color_count, 8u);
+        for (uint32_t i = 0; i < rec.draw.target_count; ++i) {
+            auto& t = rec.draw.targets[i];
+            t.format = key.color_format[i];
+            t.mask = key.write_mask[i];
+            t.blend = key.blend_enable[i];
+            t.src_rgb = key.blend_src_rgb[i];
+            t.dst_rgb = key.blend_dst_rgb[i];
+            t.op_rgb = key.blend_op_rgb[i];
+            t.src_a = key.blend_src_a[i];
+            t.dst_a = key.blend_dst_a[i];
+            t.op_a = key.blend_op_a[i];
+        }
+    }
     rec.draw.depth_test = ds.depth_test;
     rec.draw.depth_write = ds.depth_write;
     rec.draw.rt_w = pext.width;

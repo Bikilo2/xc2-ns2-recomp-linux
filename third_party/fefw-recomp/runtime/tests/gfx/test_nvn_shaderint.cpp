@@ -24,6 +24,7 @@
 #include "nvn_impl.h"
 #include "nvn_shaders.h"
 #include "nxrt/config.h"
+#include "nxrt/extras.h"
 #include "shaderint_spirv.inc"
 NXTEST_GROUP(gfx_nvn_shaderint)
 
@@ -423,6 +424,68 @@ NXTEST(push_constants_are_recorded_as_the_driver_sends_them) {
 }
 
 // ---- scenes on the GPU -------------------------------------------------------------------------------------------------
+
+NXTEST(deep_pick_preserves_all_49_layers_and_target_state) {
+    REQUIRE(cache_ready());
+    App app;
+    App::Opts opts;
+    opts.width = 320;
+    opts.height = 180;
+    REQUIRE_WHY(app.init(opts), app.error.c_str());
+    auto vs = blob(vs_block(), "vertex");
+    auto fs = blob(push_fs_block(), "fragment");
+    auto prog = app.make_program({&vs, &fs});
+    REQUIRE(prog);
+    auto push = nvn2_proc<PushFn>("nvnCommandBufferPushGraphicsConstants");
+    REQUIRE(push);
+    auto& api = app.api;
+    const auto save_dir = (std::filesystem::temp_directory_path() / "nxrt_test_shaderint" / "save").string();
+    const auto prior_save = nxrt::config_get_str("fs", "save_dir", "");
+    nxrt::config_set("fs", "save_dir", save_dir.c_str());
+    const auto request = nxrt::extras::pbr_deep_pick_request(0.625f, 0.48611f);
+    for (int frame = 0; frame < 4; ++frame) {
+        const int idx = app.acquire();
+        REQUIRE(idx >= 0);
+        auto cb = app.make_cmdbuf();
+        REQUIRE(cb);
+        auto* c = cb->obj.get();
+        NVNtexture* rt = app.window_textures[idx]->obj.get();
+        api.nvnCommandBufferBeginRecording(c);
+        api.nvnCommandBufferSetRenderTargets(c, 1, &rt, nullptr, nullptr, nullptr);
+        api.nvnCommandBufferSetViewport(c, 0, 0, opts.width, opts.height);
+        api.nvnCommandBufferSetScissor(c, 0, 0, opts.width, opts.height);
+        States states;
+        states.bind(app, c);
+        api.nvnColorStateSetBlendEnable(&states.cs, 0, 1);
+        api.nvnBlendStateSetBlendFunc(&states.bs, NVN_BLEND_FUNC_SRC_ALPHA, NVN_BLEND_FUNC_ONE,
+                                      NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO);
+        api.nvnCommandBufferBindBlendState(c, &states.bs);
+        api.nvnCommandBufferBindColorState(c, &states.cs);
+        api.nvnCommandBufferBindProgram(c, prog.get(), NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+        const float rgba[4] = {1, 1, 1, 1};
+        push(c, 0, 16, sizeof rgba, rgba);
+        for (int i = 0; i < (frame == 0 ? 49 : 1); ++i)
+            api.nvnCommandBufferDrawArrays(c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+        app.end_and_submit(*cb);
+        api.nvnQueuePresentTexture(app.queue.get(), app.window.get(), idx);
+        app.finish();
+        if (nxrt::extras::pbr_deep_pick_result().valid) break;
+    }
+    app.dev->wait_idle();
+    nxrt::config_set("fs", "save_dir", prior_save.c_str());
+    const auto result = nxrt::extras::pbr_deep_pick_result();
+    nxrt::extras::pbr_deep_pick_clear();
+    CHECK_EQ(result.request_id, request);
+    REQUIRE_WHY(result.valid && result.hits.size() == 49, result.status);
+    CHECK_EQ(result.hits.back().draw_index, 48u);
+    CHECK_EQ(result.hits.back().target_count, 1u);
+    const auto& target = result.hits.back().targets[0];
+    CHECK_EQ(target.mask, 15u);
+    CHECK_EQ(target.blend, 1u);
+    CHECK_EQ(target.src_rgb, VK_BLEND_FACTOR_SRC_ALPHA);
+    CHECK_EQ(target.dst_rgb, VK_BLEND_FACTOR_ONE);
+    CHECK_EQ(app.validation().errors, 0ull);
+}
 
 NXTEST(graphics_push_constants_reach_bank_24) {
     REQUIRE(cache_ready());

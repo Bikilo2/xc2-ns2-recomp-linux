@@ -646,3 +646,7 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 ## preserve oversized pools and stage complete split transfers
 
 - Split pools above maxBufferSize and validate every segment before recording temporary-buffer copies. Exercise a split 4K NV12 transfer beyond 2 GiB.
+
+## Preserve every Deep Pick layer
+
+- Export all successful pixel queries and per-target Vulkan blend state. Add a 49-layer GPU regression test.

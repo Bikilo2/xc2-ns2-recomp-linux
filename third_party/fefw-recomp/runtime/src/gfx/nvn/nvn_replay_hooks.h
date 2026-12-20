@@ -17,6 +17,8 @@
 
 namespace nxrt::nvn::be::gpu {
 
+const GraphicsKey* replay_host_graphics_key();
+
 enum Stage { kVertex = 0, kFragment = 1, kGeometry = 2, kTessCtl = 3, kTessEval = 4, kCompute = 5 };
 
 enum : uint32_t {
