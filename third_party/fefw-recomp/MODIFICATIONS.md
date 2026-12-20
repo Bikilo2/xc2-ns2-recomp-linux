@@ -650,3 +650,7 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 ## Preserve every Deep Pick layer
 
 - Export all successful pixel queries and per-target Vulkan blend state. Add a 49-layer GPU regression test.
+
+## retain contact shadows behind character blockers
+
+- Use bounded character thickness for point-light contact shadows on scene surfaces. Regenerate the contact-shadow shader.

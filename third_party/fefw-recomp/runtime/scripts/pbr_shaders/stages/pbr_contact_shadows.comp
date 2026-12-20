@@ -310,6 +310,19 @@ void main() {
             ? (base_thick * (0.35 + 0.06 * ray_dist) * seg_thick)
             : (base_thick * (0.30 + 0.055 * ray_dist) * (0.65 + 0.60 * t));
         float min_bias = (0.010 + 0.0022 * ray_dist) * (1.0 + 0.6 * (1.0 - n_dot_l));
+        // The depth buffer stores only the front of the blocker. Near the
+        // receiver the thin surface test can reject even the middle of a
+        // character. Use the point-shadow thickness budget for that volume,
+        // tapering it at silhouettes. Keep distant foreground objects separate.
+        if (is_night_pt && (flags & 3u) != 2u && depth_diff > thickness * 0.65 &&
+            depth_diff < base_thick * 2.0) {
+            uint blocker = uint(textureLod(u_gbuf_etc, suv, 0.0).a * 255.0 + 0.1) & 3u;
+            if (blocker == 2u) {
+                vec3 blocker_n = unpack_normal_rgba(textureLod(u_gbuf_nom, suv, 0.0), true, pc.params.z > 0.5);
+                float facing = abs(dot(blocker_n, normalize(sample_pos_vs)));
+                thickness = max(thickness, 2.0 * base_thick * facing);
+            }
+        }
         if (depth_diff > min_bias && depth_diff < thickness) {
             float edge = 1.0 - smoothstep(0.78, 1.0, t);
             float soft_in = smoothstep(min_bias, min_bias + 0.035, depth_diff);
