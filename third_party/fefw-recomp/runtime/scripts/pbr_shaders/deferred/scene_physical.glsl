@@ -20,12 +20,19 @@
         diff_albedo *= m4w.albedo_mul;
 
         if (has_wet && m4_wet_mask < 0.01) {
-            float up_w = clamp((dot(N, dubo.c3[19].xyz) - dubo.c3[19].w) * dubo.c3[21].y, 0.0, 1.0);
-            float wrap_w = (mat_class == 0u) ? clamp((1.0 - getc.b) * dubo.c3[20].x, 0.0, 1.0)
-                                             : clamp(up_w * dubo.c3[20].x, 0.0, 1.0);
+            // Exact native Class 1/0/4 Wet fallback (matches cbf4f58f38db7955.frag: puddle factor = ETC.b * C3[21].y)
+            float puddle_f = (mat_class == 1u) ? (getc.b * dubo.c3[21].y) : 0.0;
+            float wet_w = (mat_class == 1u)
+                ? clamp(puddle_f + dubo.c3[20].x, 0.0, 1.0)
+                : clamp((dot(N, dubo.c3[19].xyz) - dubo.c3[19].w) * dubo.c3[21].y * dubo.c3[20].x, 0.0, 1.0);
             float w_r = clamp((eff_rough - dubo.c3[20].y) * dubo.c3[21].x, 0.0, 1.0) * one_m_metal * (dubo.c3[20].z - 1.0);
-            eff_rough = clamp((w_r * wrap_w * dubo.c3[20].w + 1.0) * (eff_rough - 0.04) + 0.04, 0.04, 0.995);
-            diff_albedo *= clamp(1.0 + wrap_w * w_r, 0.25, 1.0);
+            eff_rough = clamp((w_r * wet_w * dubo.c3[20].w + 1.0) * (eff_rough - 0.04) + 0.04, 0.04, 0.995);
+            diff_albedo *= clamp(1.0 + wet_w * w_r, 0.25, 1.0);
+            if (puddle_f > 1e-4) {
+                N = normalize(mix(N, dubo.c3[19].xyz, clamp(puddle_f, 0.0, 1.0)));
+                N_ws = vs_to_ws(N);
+                R_ws = reflect(V_ray_ws, N_ws);
+            }
         }
 
         // 2) Pre-Lighting World Detail (modifies albedo, roughness, and actual shading normal N BEFORE lighting!)
@@ -453,7 +460,7 @@
         direct_lit_rgb = dir_accum + local_accum;
 
         // 6) Energy-Conserving Split-Sum Indirect Lighting (Native GIBL + SSGI + Sky IBL + SSR; NO mix*0.65!)
-        vec3 diff_gibl = ((tex_mask & kTexDiffGibl) != 0u) ? textureLod(u_def_diff_gibl, uv, 0.0).rgb : vec3(0.0);
+        vec3 diff_gibl = ((tex_mask & kTexDiffGibl) != 0u) ? textureLod(u_def_diff_gibl, half_uv, 0.0).rgb : vec3(0.0);
         vec3 spec_gibl = ((tex_mask & kTexSpecGibl) != 0u) ? textureLod(u_def_spec_gibl, half_uv, 0.0).rgb : vec3(0.0);
         vec2 brdf = ((tex_mask & kTexBrdfLut) != 0u) ? textureLod(u_def_brdf_lut, vec2(NdotV, eff_rough), 0.0).xy : vec2(1.0, 0.0);
         vec3 env_f = clamp((F0 * brdf.x + brdf.y) * spec_scale, vec3(0.0), vec3(0.98));

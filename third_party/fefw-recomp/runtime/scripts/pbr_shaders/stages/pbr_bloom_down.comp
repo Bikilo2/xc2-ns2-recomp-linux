@@ -2,11 +2,13 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 0) uniform sampler2D u_src;
-layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D u_dst;
+layout(set = 0, binding = 1) uniform sampler2D u_emissive;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D u_dst;
 
 layout(push_constant) uniform Push {
     vec4 dims;    // x: dst_w, y: dst_h, z: 1/src_w, w: 1/src_h
     vec4 params;  // x: is_first_mip (1/0), y: threshold, z: knee, w: clamp_max
+    vec4 extra;   // x: rt1_emissive_gain (0 on mip>0 or when RT1 unavailable), y: split_x, zw: unused
 } pc;
 
 float karis_w(vec3 c) {
@@ -26,6 +28,20 @@ vec3 prefilter(vec3 c, float thresh, float knee, float cmax) {
     return c * contrib;
 }
 
+vec3 sample_mip0(vec2 suv, float th, float kn, float cm, float em_gain) {
+    vec3 c = prefilter(textureLod(u_src, suv, 0.0).rgb, th, kn, cm);
+    if (em_gain > 0.001) {
+        vec3 em = textureLod(u_emissive, suv, 0.0).rgb;
+        if (!any(isnan(em)) && !any(isinf(em))) {
+            em = max(em, vec3(0.0));
+            float ep = max(em.r, max(em.g, em.b));
+            if (ep > cm) em *= (cm / ep);
+            c += em * em_gain;
+        }
+    }
+    return c;
+}
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= int(pc.dims.x) || p.y >= int(pc.dims.y)) return;
@@ -33,31 +49,26 @@ void main() {
     vec2 uv = (vec2(p) + 0.5) / pc.dims.xy;
     vec2 ts = pc.dims.zw;
 
-    // 13-tap Jimenez 2014 (CoD:AW) energy-preserving downsample
-    vec3 a = textureLod(u_src, uv + vec2(-2.0,  2.0) * ts, 0.0).rgb;
-    vec3 b = textureLod(u_src, uv + vec2( 0.0,  2.0) * ts, 0.0).rgb;
-    vec3 c = textureLod(u_src, uv + vec2( 2.0,  2.0) * ts, 0.0).rgb;
-    vec3 d = textureLod(u_src, uv + vec2(-2.0,  0.0) * ts, 0.0).rgb;
-    vec3 e = textureLod(u_src, uv,                         0.0).rgb;
-    vec3 f = textureLod(u_src, uv + vec2( 2.0,  0.0) * ts, 0.0).rgb;
-    vec3 g = textureLod(u_src, uv + vec2(-2.0, -2.0) * ts, 0.0).rgb;
-    vec3 h = textureLod(u_src, uv + vec2( 0.0, -2.0) * ts, 0.0).rgb;
-    vec3 i = textureLod(u_src, uv + vec2( 2.0, -2.0) * ts, 0.0).rgb;
-    vec3 j = textureLod(u_src, uv + vec2(-1.0,  1.0) * ts, 0.0).rgb;
-    vec3 k = textureLod(u_src, uv + vec2( 1.0,  1.0) * ts, 0.0).rgb;
-    vec3 l = textureLod(u_src, uv + vec2(-1.0, -1.0) * ts, 0.0).rgb;
-    vec3 m = textureLod(u_src, uv + vec2( 1.0, -1.0) * ts, 0.0).rgb;
-
     vec3 out_c;
     if (pc.params.x > 0.5) {
         float th = max(pc.params.y, 0.05);
         float kn = max(pc.params.z, 0.05);
         float cm = max(pc.params.w, 1.0);
-        a = prefilter(a, th, kn, cm); b = prefilter(b, th, kn, cm); c = prefilter(c, th, kn, cm);
-        d = prefilter(d, th, kn, cm); e = prefilter(e, th, kn, cm); f = prefilter(f, th, kn, cm);
-        g = prefilter(g, th, kn, cm); h = prefilter(h, th, kn, cm); i = prefilter(i, th, kn, cm);
-        j = prefilter(j, th, kn, cm); k = prefilter(k, th, kn, cm); l = prefilter(l, th, kn, cm);
-        m = prefilter(m, th, kn, cm);
+        float eg = max(pc.extra.x, 0.0);
+        // 13-tap Jimenez 2014 (CoD:AW) Karis-averaged prefilter + unthresholded RT1 self-emissive handoff
+        vec3 a = sample_mip0(uv + vec2(-2.0,  2.0) * ts, th, kn, cm, eg);
+        vec3 b = sample_mip0(uv + vec2( 0.0,  2.0) * ts, th, kn, cm, eg);
+        vec3 c = sample_mip0(uv + vec2( 2.0,  2.0) * ts, th, kn, cm, eg);
+        vec3 d = sample_mip0(uv + vec2(-2.0,  0.0) * ts, th, kn, cm, eg);
+        vec3 e = sample_mip0(uv,                         th, kn, cm, eg);
+        vec3 f = sample_mip0(uv + vec2( 2.0,  0.0) * ts, th, kn, cm, eg);
+        vec3 g = sample_mip0(uv + vec2(-2.0, -2.0) * ts, th, kn, cm, eg);
+        vec3 h = sample_mip0(uv + vec2( 0.0, -2.0) * ts, th, kn, cm, eg);
+        vec3 i = sample_mip0(uv + vec2( 2.0, -2.0) * ts, th, kn, cm, eg);
+        vec3 j = sample_mip0(uv + vec2(-1.0,  1.0) * ts, th, kn, cm, eg);
+        vec3 k = sample_mip0(uv + vec2( 1.0,  1.0) * ts, th, kn, cm, eg);
+        vec3 l = sample_mip0(uv + vec2(-1.0, -1.0) * ts, th, kn, cm, eg);
+        vec3 m = sample_mip0(uv + vec2( 1.0, -1.0) * ts, th, kn, cm, eg);
         vec3 g0 = (a + b + d + e) * 0.25;
         vec3 g1 = (b + c + e + f) * 0.25;
         vec3 g2 = (d + e + g + h) * 0.25;
@@ -70,6 +81,20 @@ void main() {
         float w4 = karis_w(g4) * 0.500;
         out_c = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-5);
     } else {
+        // 13-tap Jimenez 2014 energy-preserving downsample
+        vec3 a = textureLod(u_src, uv + vec2(-2.0,  2.0) * ts, 0.0).rgb;
+        vec3 b = textureLod(u_src, uv + vec2( 0.0,  2.0) * ts, 0.0).rgb;
+        vec3 c = textureLod(u_src, uv + vec2( 2.0,  2.0) * ts, 0.0).rgb;
+        vec3 d = textureLod(u_src, uv + vec2(-2.0,  0.0) * ts, 0.0).rgb;
+        vec3 e = textureLod(u_src, uv,                         0.0).rgb;
+        vec3 f = textureLod(u_src, uv + vec2( 2.0,  0.0) * ts, 0.0).rgb;
+        vec3 g = textureLod(u_src, uv + vec2(-2.0, -2.0) * ts, 0.0).rgb;
+        vec3 h = textureLod(u_src, uv + vec2( 0.0, -2.0) * ts, 0.0).rgb;
+        vec3 i = textureLod(u_src, uv + vec2( 2.0, -2.0) * ts, 0.0).rgb;
+        vec3 j = textureLod(u_src, uv + vec2(-1.0,  1.0) * ts, 0.0).rgb;
+        vec3 k = textureLod(u_src, uv + vec2( 1.0,  1.0) * ts, 0.0).rgb;
+        vec3 l = textureLod(u_src, uv + vec2(-1.0, -1.0) * ts, 0.0).rgb;
+        vec3 m = textureLod(u_src, uv + vec2( 1.0, -1.0) * ts, 0.0).rgb;
         out_c = e * 0.125
               + (a + c + g + i) * 0.03125
               + (b + d + f + h) * 0.0625

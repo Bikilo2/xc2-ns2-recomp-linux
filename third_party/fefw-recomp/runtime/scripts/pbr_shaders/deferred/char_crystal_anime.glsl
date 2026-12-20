@@ -170,6 +170,7 @@
         }
 
         // 4) Native Dual-LUT Toon Ramp U driven by N_face_vs + XC3 +/-40 deg skin key elevation clamp
+        // Exact 1:1 match to native 90e329a8dc398009.frag (half-Lambert + C3[8].z*7 local dir weight + C3[10].w/t574 remap).
         vec3 sun_vs_for_toon = dubo.c3[15].xyz;
         if (m3_on && m3_skin > 0.05 && m3_eye < 0.5 && m3_face_soft > 0.005) {
             vec3 s_ws = vs_to_ws(sun_vs_for_toon);
@@ -178,37 +179,47 @@
         }
         float ndl_sun = dot(N_face_vs, sun_vs_for_toon);
         float blend_hi = clamp(dubo.c3[10].z - 0.5, 0.0, 1.0) * 0.5;
-        float blend_lo = clamp(dubo.c3[10].z, 0.0, 0.5) * 0.5;
+        float char_w = mix(dubo.c3[10].y, 1.0, blend_hi);
         float ndl_char = dot(N_face_vs, dubo.c3[11].xyz);
-        float ndl_mix = mix(ndl_sun, mix(ndl_sun, ndl_char, dubo.c3[10].y), dubo.c3[11].w);
+        float ndl_mix = mix(ndl_sun, ndl_char, char_w);
         float ldir_len2 = dot(local_dir_sum, local_dir_sum);
-        if (ldir_len2 > 1e-8) {
-            float ndl_loc = dot(N_face_vs, local_dir_sum * inversesqrt(ldir_len2));
-            ndl_mix = mix(ndl_mix, ndl_loc, clamp(ldir_len2 * 0.25, 0.0, 0.65));
+        float ldir_len = sqrt(ldir_len2);
+        if (ldir_len > 1e-4) {
+            float ndl_loc = dot(N_face_vs, local_dir_sum / ldir_len);
+            float loc_w = clamp(ldir_len / (dubo.c3[8].z * 7.0 + 1e-4), 0.0, 1.0) * dubo.c3[11].w;
+            ndl_mix = mix(ndl_mix, ndl_loc, loc_w);
         }
-        float u_base = clamp(mix(ndl_mix * 0.5 + 0.5, clamp(ndl_mix, 0.0, 1.0), blend_hi + blend_lo), 0.0, 1.0);
-        float t574 = ((tex_mask & kTexToonClamp) != 0u) ? textureLod(u_def_toon_clamp, half_uv, 0.0).x : 0.0;
-        float clamp_f = clamp((1.0 - t574) * dubo.c3[18].x + dubo.c3[18].y + dubo.c3[9].w, 0.0, 1.0);
+        float u_base = clamp(ndl_mix * 0.5 + 0.5, 0.0, 1.0);
+        float u_toon = u_base;
+        if (u_base > dubo.c3[10].w) {
+            float t574 = ((tex_mask & kTexToonClamp) != 0u) ? textureLod(u_def_toon_clamp, half_uv, 0.0).x : 0.0;
+            float clamp_f = clamp((1.0 - t574) * dubo.c3[18].x + dubo.c3[18].y + dubo.c3[9].w, 0.0, 1.0);
+            u_toon = mix(dubo.c3[10].w, u_base, clamp_f);
+        }
         // Apply soft Contact Shadow pull on toon U for non-eye/cloth crevices
-        float u_toon = min(u_base * mix(1.0, char_cs_vis, (1.0 - m3_skin * 0.65) * 0.35), mix(dubo.c3[10].w, 1.0, clamp_f));
+        u_toon *= mix(1.0, char_cs_vis, (1.0 - m3_skin * 0.65) * 0.30);
 
-        vec3 t_dark   = ((tex_mask & kTexToonDark)   != 0u) ? textureLod(u_def_toon_dark,   vec2(u_toon, toon_v), 0.0).rgb : vec3(u_toon);
-        vec3 t_bright = ((tex_mask & kTexToonBright) != 0u) ? textureLod(u_def_toon_bright, vec2(u_toon, toon_v), 0.0).rgb : vec3(u_toon);
-        float lut_blend = clamp((dubo.c3[17].x + dubo.c3[12].x) * dubo.c3[12].y, 0.0, 1.0);
-        vec3 toon_lut_col = mix(t_dark, t_bright, lut_blend);
-
-        // 5) Unified Physical Irradiance (Sun + Secondary + 256-Cluster + DiffGIBL + SSGI)
-        vec3 diff_gibl_c2 = ((tex_mask & kTexDiffGibl) != 0u) ? textureLod(u_def_diff_gibl, uv, 0.0).rgb : vec3(0.0);
+        // 5) Unified Physical Irradiance (exact native C3[9].z*INV_PI, gbuf_ao on DiffGIBL, hue-preserving C3[8].x cap,
+        //    exact C3[12].xy lut_blend, and sRGB->linear pow(gamma) decode on Dual-LUT ToonDark/Bright)
+        vec3 diff_gibl_c2 = ((tex_mask & kTexDiffGibl) != 0u) ? textureLod(u_def_diff_gibl, half_uv, 0.0).rgb : vec3(0.0);
         vec3 ssgi_irrad_c2 = vec3(0.0);
         if (ubo.cfg1.w > 0.5 && ubo.cfg2.x > 0.001) {
             vec3 gi_rgb = max(gi_sample.rgb, vec3(0.0));
             float gi_l = dot(gi_rgb, kLumaW);
             float gi_char = mix(0.20, 1.0, char_scale) * mix(1.0, 0.18, eye_exempt);
-            ssgi_irrad_c2 = max(mix(vec3(gi_l), gi_rgb, ubo.cfg2.y), vec3(0.0)) * ubo.cfg2.x * gi_char;
+            ssgi_irrad_c2 = gbuf_ao * max(mix(vec3(gi_l), gi_rgb, ubo.cfg2.y), vec3(0.0)) * (ubo.cfg2.x * gi_char * 0.45);
         }
-        vec3 direct_irrad = gbuf_ao * sun_vis_c2 * dubo.c3[13].rgb + dubo.c3[14].rgb + local_irrad;
-        vec3 amb_irrad = dubo.c3[9].x * diff_gibl_c2 + ssgi_irrad_c2;
-        vec3 total_irrad = min(dubo.c3[9].z * direct_irrad + amb_irrad, vec3(dubo.c3[8].x));
+        vec3 direct_irrad = (gbuf_ao * sun_vis_c2 * dubo.c3[13].rgb + local_irrad) * (dubo.c3[9].z * INV_PI);
+        vec3 amb_irrad = gbuf_ao * dubo.c3[9].x * diff_gibl_c2 + ssgi_irrad_c2;
+        vec3 raw_irrad = direct_irrad + amb_irrad;
+        float irrad_luma = dot(max(raw_irrad, vec3(0.0)), vec3(0.299, 0.587, 0.114));
+        float cap_scale = min(dubo.c3[8].x / (irrad_luma + 1e-5), 1.0);
+        vec3 total_irrad = raw_irrad * cap_scale;
+
+        vec3 t_dark   = ((tex_mask & kTexToonDark)   != 0u) ? textureLod(u_def_toon_dark,   vec2(u_toon, toon_v), 0.0).rgb : vec3(u_toon);
+        vec3 t_bright = ((tex_mask & kTexToonBright) != 0u) ? textureLod(u_def_toon_bright, vec2(u_toon, toon_v), 0.0).rgb : vec3(u_toon);
+        float lut_blend = clamp((irrad_luma * cap_scale - dubo.c3[12].x) * dubo.c3[12].y, 0.0, 1.0);
+        vec3 toon_lut_col = safe_pow3(abs(mix(t_dark, t_bright, lut_blend)), gamma);
         vec3 shaded_irrad = total_irrad * toon_lut_col * char_ao_rgb;
 
         // Character key direction & color in WS for M3 Eye / Hair / Skin / Rim
@@ -225,7 +236,10 @@
         float m3_nl = dot(N_face_ws, k_dir);
         float m3_lit = smoothstep(-0.18, 0.38, m3_nl) * k_vis;
         float m3_back = 1.0 - m3_lit;
-        float m3_energy = max(max(sun_w, pt_w_char * 0.85), 0.22);
+        // Anchor M3 additive energy strictly to actual local irradiance so dark night/cavern scenes never blow out after Auto-Exposure.
+        float local_irrad_ref = clamp(dot(max(total_irrad, vec3(0.0)), kLumaW), 0.0, 2.5);
+        float m3_env_cap = clamp(local_irrad_ref * 1.15, 0.015, 1.25);
+        float m3_energy = min(max(max(sun_w, pt_w_char * 0.85), 0.22), m3_env_cap);
 
         vec3 sky_tint_src = mix(zen, hor, 0.35) + vec3(0.04, 0.08, 0.20);
         vec3 cool_hue = clamp(sky_tint_src / max(dot(sky_tint_src, kLumaW), 1e-4), vec3(0.72), vec3(1.28));
@@ -243,11 +257,11 @@
                 vec3 warm_lift = mix(vec3(1.0), vec3(1.22, 1.10, 1.05), clamp(sh_band * sss_soft * m3_skin * 0.60, 0.0, 0.60));
                 shaded_irrad *= warm_lift;
 
-                // XC3 2-Light Cool Shadow Fill on shadow side of key light
+                // XC3 2-Light Cool Shadow Fill on shadow side of key light (scaled to actual local irradiance)
                 vec3 k_dir2 = normalize(vec3(-k_dir.x, 0.48, -k_dir.z));
                 float fill2 = smoothstep(-0.10, 0.65, dot(N_face_ws, k_dir2)) * m3_back;
                 vec3 fill2_col = mix(cool_hue, mix(hor, zen, 0.35), 0.45);
-                shaded_irrad += fill2_col * fill2 * 0.13 * m3_face_soft * m3_skin * max(m3_energy, 0.30) * skin_hi_atten;
+                shaded_irrad += fill2_col * fill2 * 0.13 * m3_face_soft * m3_skin * m3_energy * skin_hi_atten;
 
                 // XC3 Porcelain Skin Bloom & Velvet Peach-Fuzz
                 vec3 bloom_tint = mix(vec3(1.05, 0.94, 0.89), k_col, 0.42);
@@ -290,18 +304,18 @@
         }
 
         // Track ProbeOut Stage 1 breakdown cleanly
-        float direct_frac = clamp(dot(max(dubo.c3[9].z * direct_irrad, vec3(0.0)), kLumaW)
+        float direct_frac = clamp(dot(max(direct_irrad * cap_scale, vec3(0.0)), kLumaW)
                                 / max(dot(max(total_irrad, vec3(0.0)), kLumaW), 1e-4), 0.0, 1.0);
         direct_lit_rgb = diff_lit_c2 * direct_frac;
         indirect_diff_rgb = diff_lit_c2 * (1.0 - direct_frac);
 
-        // 7) Character Metal / Armor GGX + SpecGIBL + SSR
+        // 7) Character Metal / Armor GGX + SpecGIBL + SSR (exact native primary directional light C3[13]/C3[15] + cluster lights)
         vec3 spec_c2 = vec3(0.0);
         if (is_metal) {
             float r_sq_m = rough0 * rough0;
-            for (int di = 0; di < 2; ++di) {
-                vec3 L = (di == 0) ? dubo.c3[15].xyz : dubo.c3[16].xyz;
-                vec3 lcol = (di == 0) ? (sun_vis_c2 * dubo.c3[13].rgb) : dubo.c3[14].rgb;
+            {
+                vec3 L = dubo.c3[15].xyz;
+                vec3 lcol = sun_vis_c2 * dubo.c3[13].rgb;
                 vec3 H_raw = L + V_cam;
                 float h_len2 = dot(H_raw, H_raw);
                 vec3 H = (h_len2 > 1e-8) ? (H_raw * inversesqrt(h_len2)) : N;
@@ -325,7 +339,8 @@
 
         // 8) M3 Eye Jewel 2.1 (4.5d — cfg8.x toggle/strength remains authoritative per #240!)
         float eye_str = clamp(ubo.cfg8.x, 0.0, 1.5);
-        float eye_light_floor = m3_on ? max(max(sun_w, pt_w_char), 0.58) : max(max(sun_w, pt_w_char), 0.25);
+        float eye_floor_raw = m3_on ? max(max(sun_w, pt_w_char), 0.58) : max(max(sun_w, pt_w_char), 0.25);
+        float eye_light_floor = min(eye_floor_raw, max(local_irrad_ref * 1.8, 0.08));
         if (toon_row == 1u && metal < 0.15 && linear_z < 8.0 && raw_albedo_luma > 0.015 && eye_str > 0.001) {
             float gcol_max = max(gcol.r, max(gcol.g, gcol.b));
             float gcol_min = min(gcol.r, min(gcol.g, gcol.b));

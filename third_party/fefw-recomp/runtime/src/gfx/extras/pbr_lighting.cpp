@@ -238,6 +238,13 @@ struct BloomPush {
 };
 static_assert(sizeof(BloomPush) == 32);
 
+struct BloomDownPush {
+    float dims[4];
+    float params[4];
+    float extra[4];
+};
+static_assert(sizeof(BloomDownPush) == 48);
+
 struct CompUbo {
     float dims[4];
     float proj_xy[4];
@@ -949,7 +956,7 @@ bool ensure_init(gfx::Device* dev) {
         return false;
     }
     for (uint32_t i = 0; i < OutEntry::kBloomMips; ++i) {
-        if (!make_pipe_obj(*dev, s.pool, 1, 1, 0, sizeof(BloomPush), kPbrBloomDownCs, sizeof(kPbrBloomDownCs), s.p_bloom_down[i])) {
+        if (!make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(BloomDownPush), kPbrBloomDownCs, sizeof(kPbrBloomDownCs), s.p_bloom_down[i])) {
             NXLOG_E(kTag, "bloom down pipeline creation failed");
             pbr_shutdown();
             return false;
@@ -3643,19 +3650,33 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
             const float b_radius = std::clamp(light_live.soft_bloom_radius, 0.2f, 1.2f);
             const float b_str = std::clamp(light_live.soft_bloom_strength, 0.0f, 1.5f);
 
-            // 5-mip Jimenez downsample chain (mip 0 uses Karis average + soft knee prefilter)
+            const bool have_rt1_emissive = stage1_ran && oe->emissive_written && static_cast<bool>(oe->out_emissive.img);
+            const float vbloom_active = pbr_vanilla_bloom_scale();
+            const float rt1_em_gain = have_rt1_emissive ? (2.6f * std::clamp(1.0f - vbloom_active, 0.0f, 1.0f)) : 0.0f;
+            if (have_rt1_emissive) {
+                transition_tex(cb, oe->out_emissive, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                               VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            }
+
+            // 5-mip Jimenez downsample chain (mip 0 uses Karis average + soft knee prefilter + unthresholded RT1 self-emissive)
             for (uint32_t i = 0; i < OutEntry::kBloomMips; ++i) {
                 TrackedTex& dst = oe->bloom_down[i];
                 const VkImageView src_view = (i == 0) ? oe->out_color.img.view : oe->bloom_down[i - 1].img.view;
                 const VkImageLayout src_lay = (i == 0) ? oe->out_color.layout : oe->bloom_down[i - 1].layout;
+                const VkImageView em_view = (i == 0 && have_rt1_emissive) ? oe->out_emissive.img.view : src_view;
+                const VkImageLayout em_lay = (i == 0 && have_rt1_emissive) ? oe->out_emissive.layout : src_lay;
                 const uint32_t sw = (i == 0) ? scene_extent.width : oe->bloom_w[i - 1];
                 const uint32_t sh = (i == 0) ? scene_extent.height : oe->bloom_h[i - 1];
                 transition_tex(cb, dst, VK_IMAGE_LAYOUT_GENERAL,
                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
                 VkDescriptorSet dset = s.p_bloom_down[i].sets[cslot];
-                write_desc_compute(dev->device(), dset, {{s.linear, {src_view, src_lay}}}, {dst.img.view});
-                BloomPush bp = {};
+                write_desc_compute(dev->device(), dset,
+                                   {{s.linear, {src_view, src_lay}}, {s.linear, {em_view, em_lay}}},
+                                   {dst.img.view});
+                BloomDownPush bp = {};
                 bp.dims[0] = static_cast<float>(oe->bloom_w[i]);
                 bp.dims[1] = static_cast<float>(oe->bloom_h[i]);
                 bp.dims[2] = 1.0f / static_cast<float>(std::max(sw, 1u));
@@ -3664,6 +3685,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                 bp.params[1] = b_thresh;
                 bp.params[2] = b_knee;
                 bp.params[3] = 12.0f;
+                bp.extra[0] = (i == 0) ? rt1_em_gain : 0.0f;
+                bp.extra[1] = ubo.cfg0[3];
                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_down[i].pipe);
                 vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_down[i].pl, 0, 1, &dset, 0, nullptr);
                 vkCmdPushConstants(cb, s.p_bloom_down[i].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof bp, &bp);
