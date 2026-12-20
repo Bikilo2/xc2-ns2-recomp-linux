@@ -732,7 +732,13 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
         static const bool auto_mip_bias = config_get_bool("upscale", "auto_mip_bias", true);
         float want_bias = 0.0f;
         if (auto_mip_bias && u != Upscaler::Bilinear && in_img.width > 0 && out_img.width > 0) {
-            const float raw = std::log2(static_cast<float>(in_img.width) / static_cast<float>(out_img.width)) - 1.0f;
+            const float ratio_bias = std::log2(static_cast<float>(in_img.width) / static_cast<float>(out_img.width));
+            // At native 1:1 (in == out), applying -1.0 forces normal/gloss maps 1 mip sharper than Nyquist and
+            // induces granular metallic-edge specular shimmer (especially on TAAU without ML de-aliasing).
+            // TAAU uses exact Nyquist ratio_bias (0 at 1:1, negative only when upscaling); DLSS/FSR3 use -0.5 at
+            // native AA and keep the full ratio_bias - 1.0 when upscaling (#79).
+            const float extra = (u == Upscaler::Taau) ? 0.0f : ((in_img.width >= out_img.width) ? -0.5f : -1.0f);
+            const float raw = ratio_bias + extra;
             want_bias = std::clamp(std::round(raw * 4.0f) * 0.25f, -3.0f, 0.0f);
         }
         const float prev_bias = gfx::tuning().upscale_lod_bias.exchange(want_bias, std::memory_order_relaxed);

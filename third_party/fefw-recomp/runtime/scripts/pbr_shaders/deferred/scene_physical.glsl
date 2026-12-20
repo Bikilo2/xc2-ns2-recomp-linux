@@ -333,6 +333,7 @@
         }
 
         // 4) Full 256-Point + 256-Spot Clustered Direct Lighting (single pass — retires top-8 pt_pbr & g2_dedup)
+        float spec_rough = def_spec_aa_rough(eff_rough, N, linear_z, uv);
         vec3 local_accum = vec3(0.0);
         for (uint i = 0u; i < pt_cnt; ++i) {
             uint li = unpack_s2(list_off + i);
@@ -348,7 +349,7 @@
             float ldh = clamp(dot(L, H), 0.0, 1.0);
             float raw_ndl = dot(N, L);
             float ndl = clamp(raw_ndl, 0.0, 1.0);
-            float r_loc = clamp(eff_rough + pl.att_params.z, 0.0, 1.0);
+            float r_loc = clamp(spec_rough + pl.att_params.z, 0.0, 1.0);
             float sc = native_ggx_core(ndh, ldh, r_loc * r_loc);
             vec3 F = F0 + one_m_F0 * schlick5(ldh);
             vec3 contrib;
@@ -387,7 +388,7 @@
             float ldh = clamp(dot(L, H), 0.0, 1.0);
             float raw_ndl = dot(N, L);
             float ndl = clamp(raw_ndl, 0.0, 1.0);
-            float r_loc = clamp(eff_rough + sl.cone_params.z, 0.0, 1.0);
+            float r_loc = clamp(spec_rough + sl.cone_params.z, 0.0, 1.0);
             float sc = native_ggx_core(ndh, ldh, r_loc * r_loc);
             vec3 F = F0 + one_m_F0 * schlick5(ldh);
             vec3 contrib;
@@ -413,7 +414,7 @@
         // 5) Primary (C3[13]/C3[15]) & Secondary (C3[14]/C3[16]) Directional Lights
         float sun_shadow = ((tex_mask & kTexShadowMask) != 0u) ? textureLod(u_def_shadow_mask, half_uv, 0.0).x : 1.0;
         float sun_vis_eff = sun_shadow * eff_cs;
-        float r_sq = eff_rough * eff_rough;
+        float r_sq = spec_rough * spec_rough;
         vec3 dir_accum = vec3(0.0);
         for (int di = 0; di < 2; ++di) {
             vec3 L = (di == 0) ? dubo.c3[15].xyz : dubo.c3[16].xyz;

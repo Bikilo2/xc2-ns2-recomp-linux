@@ -169,7 +169,7 @@ Gen2M4WetResult pbr_eval_m4_wetness(uint flags, uint mat_id, float base_rough, f
             float up_w = smoothstep(0.20, 0.80, n_ws_y);
             float dist_w = 1.0 - smoothstep(140.0, 420.0, center_z);
             r.wet_mask = m4_w * up_w * dist_w * (r.is_foliage ? 0.30 : 1.0);
-            r.eff_rough = mix(r.eff_rough, 0.06, r.wet_mask * clamp(ubo.gen2_world_cfg0.z, 0.0, 1.0));
+            r.eff_rough = mix(r.eff_rough, mix(0.06, 0.16, metalness), r.wet_mask * clamp(ubo.gen2_world_cfg0.z, 0.0, 1.0) * (1.0 - metalness * 0.65));
             r.albedo_mul = mix(1.0, 1.0 - clamp(ubo.gen2_world_cfg0.w, 0.0, 0.6), r.wet_mask * (1.0 - metalness));
         }
         if (r.is_foliage && ubo.gen2_world_cfg2.y > 0.005) {

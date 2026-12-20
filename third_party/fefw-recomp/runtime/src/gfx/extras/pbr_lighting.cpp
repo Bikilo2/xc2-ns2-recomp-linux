@@ -3668,7 +3668,7 @@ void dispatch_screen_space_passes(gfx::Device& dev, VkCommandBuffer cb, State& s
         s.p_temp.next = (s.p_temp.next + 1) % PipeObj::kRing;
         write_desc_compute(dev.device(), set, {
             {s.nearest, {e->lin_depth_half[curr_idx].img.view, e->lin_depth_half[curr_idx].layout}},
-            {s.linear, {e->lin_depth_half[prev_idx].img.view, e->lin_depth_half[prev_idx].layout}},
+            {s.nearest, {e->lin_depth_half[prev_idx].img.view, e->lin_depth_half[prev_idx].layout}},
             {s.nearest, {e->gi_raw.img.view, e->gi_raw.layout}},
             {s.linear, {e->gi_hist[prev_idx].img.view, e->gi_hist[prev_idx].layout}},
             {s.nearest, {e->ssr_raw.img.view, e->ssr_raw.layout}},

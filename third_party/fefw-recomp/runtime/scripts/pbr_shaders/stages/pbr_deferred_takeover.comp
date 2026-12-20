@@ -204,7 +204,7 @@ void main() {
     // Sample screen-space PBR buffers (XeGTAO + SSGI, Contact Shadows, SSR, SkyProbe).
     vec4 gi_sample = vec4(0.0, 0.0, 0.0, 1.0);
     vec4 ssr_sample = vec4(0.0);
-    def_bilateral_sample(uv, center_z, gi_sample, ssr_sample);
+    def_bilateral_sample(uv, center_z, N, gi_sample, ssr_sample);
     float ao = clamp(gi_sample.a, 0.0, 1.0);
     float cs = def_sample_contact_shadow(uv, center_z, N, ubo.cfg9.z > 0.5);
 

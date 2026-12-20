@@ -87,7 +87,8 @@
             }
         }
 
-        float spec_ao = is_metal ? clamp(gbuf_ao * eff_char_ao + safe_pow(gbuf_ao * eff_char_ao + NdotV, rough0) - 1.0, 0.0, 1.0) : 0.0;
+        float rough_m_aa = is_metal ? def_spec_aa_rough(rough0, N, linear_z, uv) : rough0;
+        float spec_ao = is_metal ? clamp(gbuf_ao * eff_char_ao + safe_pow(gbuf_ao * eff_char_ao + NdotV, rough_m_aa) - 1.0, 0.0, 1.0) : 0.0;
         vec3 F0_m = speccol_lin;
         vec3 one_m_F0_m = 1.0 - F0_m;
 
@@ -127,7 +128,7 @@
                 float ndh = clamp(dot(N, H), 0.0, 1.0);
                 float ldh = clamp(dot(L, H), 0.0, 1.0);
                 float ndl = clamp(dot(N, L), 0.0, 1.0);
-                float r_loc = clamp(rough0 + pl.att_params.z, 0.0, 1.0);
+                float r_loc = clamp(rough_m_aa + pl.att_params.z, 0.0, 1.0);
                 float sc = native_ggx_core(ndh, ldh, r_loc * r_loc);
                 vec3 F = F0_m + one_m_F0_m * schlick5(ldh);
                 metal_spec += att * (ndl * spec_ao * F * sc) * lcol;
@@ -162,7 +163,7 @@
                 float ndh = clamp(dot(N, H), 0.0, 1.0);
                 float ldh = clamp(dot(L, H), 0.0, 1.0);
                 float ndl = clamp(dot(N, L), 0.0, 1.0);
-                float r_loc = clamp(rough0 + sl.cone_params.z, 0.0, 1.0);
+                float r_loc = clamp(rough_m_aa + sl.cone_params.z, 0.0, 1.0);
                 float sc = native_ggx_core(ndh, ldh, r_loc * r_loc);
                 vec3 F = F0_m + one_m_F0_m * schlick5(ldh);
                 metal_spec += w * (ndl * spec_ao * F * sc) * lcol;
@@ -312,7 +313,7 @@
         // 7) Character Metal / Armor GGX + SpecGIBL + SSR (exact native primary directional light C3[13]/C3[15] + cluster lights)
         vec3 spec_c2 = vec3(0.0);
         if (is_metal) {
-            float r_sq_m = rough0 * rough0;
+            float r_sq_m = rough_m_aa * rough_m_aa;
             {
                 vec3 L = dubo.c3[15].xyz;
                 vec3 lcol = sun_vis_c2 * dubo.c3[13].rgb;

@@ -55,13 +55,58 @@ vec3 ws_to_vs(vec3 w) {
 }
 
 // Native Monolith Soft GGX microfacet specular kernel (Kelemen/Smith-fast visibility, matches shd_lgt.wishp 1:1).
+// Softly cap extreme sub-pixel spikes to prevent 1-px HDR fireflies on razor-thin silhouette bevels.
 float native_ggx_core(float ndh, float ldh, float rough_sq) {
     float a = rough_sq;
     float a2 = a * a;
     float d_den = ndh * ndh * (a2 - 1.0) + 1.0;
     float D = a2 / max(PI * d_den * d_den, 1e-7);
     float V = 1.0 / (ldh * ldh * (1.0 - a) + a + 1e-5);
-    return D * V * 0.25;
+    return min(D * V * 0.25, 48.0);
+}
+
+// Depth-gated Tokuyoshi & Kaplanyan (2019) Geometric Specular Anti-Aliasing.
+// Widens GGX roughness^4 strictly where 1-px G-Buffer normal curvature is high on the same surface
+// (sharp metallic weapon bevels, brazier rims, architectural metal trim); flat polished metal is untouched.
+float def_spec_aa_rough(float r, vec3 N_vs, float linear_z, vec2 uv) {
+    if (r >= 0.55) return r;
+    vec2 px = dubo.dims.zw;
+    float z_tol = max(linear_z * 0.035, 0.03);
+    vec2 uvx0 = clamp(uv - vec2(px.x, 0.0), vec2(0.0), vec2(1.0));
+    vec2 uvx1 = clamp(uv + vec2(px.x, 0.0), vec2(0.0), vec2(1.0));
+    vec2 uvy0 = clamp(uv - vec2(0.0, px.y), vec2(0.0), vec2(1.0));
+    vec2 uvy1 = clamp(uv + vec2(0.0, px.y), vec2(0.0), vec2(1.0));
+
+    vec4 d0 = textureLod(u_def_dep, uvx0, 0.0);
+    vec4 d1 = textureLod(u_def_dep, uvx1, 0.0);
+    vec4 d2 = textureLod(u_def_dep, uvy0, 0.0);
+    vec4 d3 = textureLod(u_def_dep, uvy1, 0.0);
+    float zx0 = d0.z * 8128.125 + d0.y * 31.875 + d0.x * 0.125;
+    float zx1 = d1.z * 8128.125 + d1.y * 31.875 + d1.x * 0.125;
+    float zy0 = d2.z * 8128.125 + d2.y * 31.875 + d2.x * 0.125;
+    float zy1 = d3.z * 8128.125 + d3.y * 31.875 + d3.x * 0.125;
+
+    bool vx0 = (zx0 > 1e-4 && abs(zx0 - linear_z) <= z_tol);
+    bool vx1 = (zx1 > 1e-4 && abs(zx1 - linear_z) <= z_tol);
+    bool vy0 = (zy0 > 1e-4 && abs(zy0 - linear_z) <= z_tol);
+    bool vy1 = (zy1 > 1e-4 && abs(zy1 - linear_z) <= z_tol);
+
+    vec3 nx0 = vx0 ? unpack_normal_rgba(textureLod(u_gbuf_nom, uvx0, 0.0), true, false) : N_vs;
+    vec3 nx1 = vx1 ? unpack_normal_rgba(textureLod(u_gbuf_nom, uvx1, 0.0), true, false) : N_vs;
+    vec3 ny0 = vy0 ? unpack_normal_rgba(textureLod(u_gbuf_nom, uvy0, 0.0), true, false) : N_vs;
+    vec3 ny1 = vy1 ? unpack_normal_rgba(textureLod(u_gbuf_nom, uvy1, 0.0), true, false) : N_vs;
+
+    vec3 dndx = (vx0 && vx1) ? (0.5 * (nx1 - nx0)) : (nx1 - nx0);
+    vec3 dndy = (vy0 && vy1) ? (0.5 * (ny1 - ny0)) : (ny1 - ny0);
+    vec3 rdx = (vx0 && vx1) ? (0.5 * (nx0 + nx1) - N_vs) : vec3(0.0);
+    vec3 rdy = (vy0 && vy1) ? (0.5 * (ny0 + ny1) - N_vs) : vec3(0.0);
+    float var_n = max(max(dot(dndx, dndx), dot(dndy, dndy)), max(dot(rdx, rdx), dot(rdy, rdy)));
+
+    float a = r * r;
+    float a2 = a * a;
+    float kernel_a2 = min(0.5 * var_n, 0.18);
+    float a2_aa = clamp(a2 + kernel_a2, a2, 1.0);
+    return sqrt(sqrt(a2_aa));
 }
 
 // Native Walter 2007 GGX reflection & transmission helpers (Class 3 Core Crystal).
@@ -71,7 +116,7 @@ float native_c3_refl(float ndv_abs, float ndl, float ndh, float ldh, float a2) {
     float gv = ndv_abs + sqrt(max(ndv_abs * (ndv_abs - ndv_abs * a2) + a2, 0.0));
     float gl = ndl + sqrt(max(ndl * (ndl - ndl * a2) + a2, 0.0));
     float F = 0.08 + 0.92 * schlick5(ldh);
-    return ndl * F * D / max(gv * gl, 1e-6);
+    return min(ndl * F * D / max(gv * gl, 1e-6), 48.0);
 }
 
 float native_c3_trans(vec3 N, vec3 V_ray, vec3 L, float eta_inv, float trans_a2) {
@@ -180,9 +225,10 @@ float eval_subtract_dark_mul(vec2 uv, vec3 view_pos, float linear_z) {
     return clamp(1.0 - dark_sum, 0.0, 1.0);
 }
 
-void def_bilateral_sample(vec2 uv, float center_z, out vec4 out_gi, out vec4 out_ssr) {
+void def_bilateral_sample(vec2 uv, float center_z, vec3 center_N, out vec4 out_gi, out vec4 out_ssr) {
     vec2 half_texel = ubo.dims.zw * 2.0;
-    float w_sum = 0.0;
+    float gi_w_sum = 0.0;
+    float ssr_w_sum = 0.0;
     vec4 gi_sum = vec4(0.0);
     vec4 ssr_sum = vec4(0.0);
     float z_scale = 1.0 / max(center_z * 0.05, 0.05);
@@ -192,14 +238,17 @@ void def_bilateral_sample(vec2 uv, float center_z, out vec4 out_gi, out vec4 out
             float sz = textureLod(u_lin_depth, suv, 0.0).r;
             float dz = abs(sz - center_z) * z_scale;
             float w = exp(-dz * dz) * ((dx == 0 && dy == 0) ? 1.5 : 1.0);
+            vec3 sample_N = unpack_normal_rgba(textureLod(u_gbuf_nom, suv, 0.0), sz > 0.01 && sz <= 2000.0, false);
+            float w_n = pow(max(dot(center_N, sample_N), 0.0), 4.0);
+            float w_ssr = w * ((dx == 0 && dy == 0) ? 1.0 : w_n);
             gi_sum += textureLod(u_gi_hist, suv, 0.0) * w;
-            ssr_sum += textureLod(u_ssr_hist, suv, 0.0) * w;
-            w_sum += w;
+            gi_w_sum += w;
+            ssr_sum += textureLod(u_ssr_hist, suv, 0.0) * w_ssr;
+            ssr_w_sum += w_ssr;
         }
     }
-    float inv_w = 1.0 / max(w_sum, 1e-5);
-    out_gi = gi_sum * inv_w;
-    out_ssr = ssr_sum * inv_w;
+    out_gi = gi_sum / max(gi_w_sum, 1e-5);
+    out_ssr = ssr_sum / max(ssr_w_sum, 1e-5);
 }
 
 float def_sample_contact_shadow(vec2 uv, float center_z, vec3 center_N, bool full_res) {
