@@ -7,6 +7,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <unordered_map>
+#include <vector>
 
 #include "nxrt/extras.h"
 #include "nxrt/log.h"
@@ -67,11 +71,114 @@ bool g_pbr_shadow_mask_seen = false;
 // pass FS (7f43f36e5aa00367) via dynamic VK_BLEND_FACTOR_CONSTANT_COLOR * src + ZERO * dst.
 bool g_vanilla_bloom_pending = false;
 float g_vanilla_bloom_draw_scale = -1.0f;
+// Live native Auto-Exposure / Bloom UBO capture from 931dc23486c3f879/60e9f029daba9f13 fp_c3[18..19]
+// (used to run Soft Bloom in exposure-adapted space across dark caverns like Uraya and bright daytime plains).
+float g_pbr_bloom_exp = 0.0f;
+float g_pbr_bloom_thresh = 0.0f;
+float g_pbr_bloom_rt1_mul = 0.0f;
 bool g_pbr_shadow_mask_captured = false;
 uint32_t g_pbr_frame = 0;
 uint32_t g_pbr_gbuf_draws = 0;
 uint32_t g_pbr_gbuf_draws_after = 0;
 uint64_t g_tsr_frame = 0;                    // temporal upscaling: tone-map draws so far (the jitter phase of the frame being drawn)
+
+// §1122 Phase 1.5: Semantic Material ID table (work/scene_scan/semantic_mat.bin) + O(1) tex_id cache + slot-7 R8_UINT RT.
+#pragma pack(push, 1)
+struct SemanticMatDiskHeader {
+    char magic[4];
+    uint32_t version;
+    uint32_t count;
+    uint32_t reserved;
+};
+struct SemanticMatDiskEntry {
+    uint64_t hash;
+    uint8_t sem_id;
+    uint8_t conf;
+    uint16_t flags;   // bit0=char_model, bit1=non_albedo_map, bit2=foliage_src, bit3=emissive_hint
+};
+#pragma pack(pop)
+static_assert(sizeof(SemanticMatDiskHeader) == 16);
+static_assert(sizeof(SemanticMatDiskEntry) == 12);
+
+struct SemanticTexHit {
+    uint8_t sem_id = 0;
+    uint8_t conf = 0;
+    uint16_t flags = 0;
+};
+
+bool g_sem_table_tried = false;
+std::vector<SemanticMatDiskEntry> g_sem_table;
+std::unordered_map<uint32_t, SemanticTexHit> g_sem_tex_cache;
+gfx::Image g_pbr_sem_img;
+VkImageLayout g_pbr_sem_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+uint32_t g_pbr_sem_w = 0, g_pbr_sem_h = 0;
+bool g_pbr_sem_used_this_frame = false;
+
+void sem_transition(VkCommandBuffer cb, VkImageLayout new_layout) {
+    if (!g_pbr_sem_img || g_pbr_sem_layout == new_layout) return;
+    VkImageMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    mb.oldLayout = g_pbr_sem_layout;
+    mb.newLayout = new_layout;
+    mb.srcQueueFamilyIndex = mb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    mb.image = g_pbr_sem_img.image;
+    mb.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.imageMemoryBarrierCount = 1;
+    di.pImageMemoryBarriers = &mb;
+    vkCmdPipelineBarrier2(cb, &di);
+    g_pbr_sem_layout = new_layout;
+}
+
+void ensure_sem_table_loaded() {
+    if (g_sem_table_tried) return;
+    g_sem_table_tried = true;
+    const std::string primary = replay_workbench_scene_scan_file("semantic_mat.bin");
+    const std::filesystem::path candidates[] = {
+        std::filesystem::path(primary),
+        std::filesystem::path("work/scene_scan/semantic_mat.bin"),
+        std::filesystem::path("../work/scene_scan/semantic_mat.bin"),
+        std::filesystem::path("../../work/scene_scan/semantic_mat.bin"),
+        std::filesystem::path("../../../work/scene_scan/semantic_mat.bin"),
+    };
+    std::error_code ec;
+    for (const auto& p : candidates) {
+        if (p.empty() || !std::filesystem::is_regular_file(p, ec)) continue;
+        std::ifstream f(p, std::ios::binary);
+        if (!f) continue;
+        SemanticMatDiskHeader hdr{};
+        if (!f.read(reinterpret_cast<char*>(&hdr), sizeof hdr)) continue;
+        if (std::memcmp(hdr.magic, "XCSM", 4) != 0 || hdr.version != 1u || hdr.count == 0u || hdr.count > 1000000u) continue;
+        std::vector<SemanticMatDiskEntry> entries(hdr.count);
+        if (!f.read(reinterpret_cast<char*>(entries.data()), static_cast<std::streamsize>(entries.size() * sizeof(SemanticMatDiskEntry)))) continue;
+        g_sem_table = std::move(entries);
+        NXLOG_I(kTag, "pbr.sem: loaded %zu semantic material entries from %s", g_sem_table.size(), p.string().c_str());
+        return;
+    }
+    NXLOG_W(kTag, "pbr.sem: semantic_mat.bin not found (looked in %s); slot-7 sem_id will stamp 0 (Unknown)", primary.c_str());
+}
+
+SemanticTexHit lookup_sem_for_tex(const Texture* t) {
+    if (!t || g_sem_table.empty()) return {};
+    if (auto it = g_sem_tex_cache.find(t->id); it != g_sem_tex_cache.end()) return it->second;
+    SemanticTexHit hit{};
+    const uint64_t h = replay_workbench_tex_content_hash(t);
+    if (h != 0u) {
+        auto it = std::lower_bound(g_sem_table.begin(), g_sem_table.end(), h,
+                                   [](const SemanticMatDiskEntry& e, uint64_t key) { return e.hash < key; });
+        if (it != g_sem_table.end() && it->hash == h) {
+            hit.sem_id = it->sem_id;
+            hit.conf = it->conf;
+            hit.flags = it->flags;
+        }
+    }
+    if (g_sem_tex_cache.size() >= 65536u) g_sem_tex_cache.clear();
+    g_sem_tex_cache.emplace(t->id, hit);
+    return hit;
+}
 
 // Per-submission cache for vertex UBO 0 temporal jittering: avoids re-running 4x4 Gauss-Jordan parse_camera() + F->upload() + memcpy
 // thousands of times per frame on the same camera block (and keeps its upload offset stable so SetCache hits on draws 2..N).
@@ -118,9 +225,13 @@ void reset_pbr_per_frame_state(bool clear_gbuf_refs) {
     }
     g_pbr_shadow_mask_seen = false;
     g_pbr_shadow_mask_captured = false;
+    g_pbr_bloom_exp = 0.0f;
+    g_pbr_bloom_thresh = 0.0f;
+    g_pbr_bloom_rt1_mul = 0.0f;
     g_pbr_gbuf_draws = 0;
     g_pbr_gbuf_draws_after = 0;
     g_vanilla_bloom_pending = false;
+    g_pbr_sem_used_this_frame = false;
 }
 
 // Parse XC2's G-buffer scene camera UBO (vp_c3: 3x4 row-major V + 4x4 row-major P + 4x4 row-major VP) into an
@@ -248,13 +359,19 @@ void pbr_capture_now(const char* trigger) {
                             nom->id, static_cast<int>(tex_vk_format(nom)),
                             vel_id, static_cast<int>(vel_fmt));
                 }
+                VkImage sem_img = VK_NULL_HANDLE;
+                if (g_pbr_sem_used_this_frame && g_pbr_sem_img &&
+                    g_pbr_sem_w == ce.width && g_pbr_sem_h == ce.height) {
+                    sem_transition(F->cb, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                    sem_img = g_pbr_sem_img.image;
+                }
                 g_pbr_capture.valid = extras::pbr_capture_gbuffer(&device(), F->cb,
                                             tex_image(col), tex_vk_format(col),
                                             tex_image(etc), tex_vk_format(etc),
                                             tex_image(nom), tex_vk_format(nom),
                                             dv, tex_sampled_layout(dep),
                                             VkExtent2D{ce.width, ce.height}, g_pbr_depth_mode,
-                                            vel_img, vel_fmt);
+                                            vel_img, vel_fmt, sem_img);
                 extras::pbr_note_diag_gbuf_meta(g_pbr_gbuf_draws, g_pbr_gbuf_draws_after,
                                                 col->id, etc->id, nom->id, dep->id, trigger);
                 replay_host_mark_dirty(kAllDirty);
@@ -490,6 +607,7 @@ void pbr_run_surface_now(const char* trigger) {
             def_cap.sub_cluster = &g_pbr_def_cluster_sub;
         }
         for (uint32_t s = 0; s < extras::PbrDeferredCapture::kTexCount; ++s) {
+            if (s == extras::PbrDeferredCapture::kLiveRt1) continue;
             Texture* t = g_pbr_def_tex[s].tex.get();
             if (!t || !tex_gpu(t)) continue;
             tex_ensure_current(t, *F);
@@ -500,6 +618,22 @@ void pbr_run_surface_now(const char* trigger) {
                 def_cap.tex_view[s] = v;
                 def_cap.tex_layout[s] = sl;
                 def_cap.tex_mask |= (1u << s);
+            }
+        }
+        // Pass live post-deferred RT1 (t423/t519) read-only into Stage 1 deferred takeover so 7-MRT pre-deferred
+        // RT5/RT6 self-emissive pixels (e.g. Uraya glowing blue pods under stencil 0xCB) keep their full RT0 core.
+        if (Texture* rt1_live = g_pbr_hdr_rt1.get();
+            rt1_live && tex_gpu(rt1_live) && !replay_host_shares_image(rt1_live, rt0)) {
+            const VkExtent3D e1 = tex_image_extent(rt1_live, 0);
+            if (e1.width == se.width && e1.height == se.height) {
+                tex_ensure_current(rt1_live, *F);
+                const VkImageLayout sl1 = tex_sampled_layout(rt1_live);
+                tex_transition(rt1_live, *F, sl1);
+                if (VkImageView v1 = tex_sampled_view(rt1_live, ViewRequest{})) {
+                    def_cap.tex_view[extras::PbrDeferredCapture::kLiveRt1] = v1;
+                    def_cap.tex_layout[extras::PbrDeferredCapture::kLiveRt1] = sl1;
+                    def_cap.tex_mask |= (1u << extras::PbrDeferredCapture::kLiveRt1);
+                }
             }
         }
         def_cap.valid = ((def_cap.tex_mask & (1u << extras::PbrDeferredCapture::kDep)) != 0u);
@@ -514,26 +648,16 @@ void pbr_run_surface_now(const char* trigger) {
                                                         g_pbr_frame + 1u, F->serial, completed_serial(),
                                                         def_cap.valid ? &def_cap : nullptr,
                                                         &takeover_active);
-    bool rt1_wb = false;
+    // Preserve native live g_pbr_hdr_rt1 at Stage 1: native DrShdLgtClustered already accumulated (ONE, ONE, ADD)
+    // identical deferred emissive on top of pre-deferred 7-MRT RT6 glowing flora/crystal emissive (stencil 0xCB).
+    // Skipping RT1 overwrite preserves 7-MRT RT6 + deferred + subsequent forward/VFX RT1 writes and saves a full-res blit.
+    constexpr bool rt1_wb = false;
     if (writeback) {
         tex_transition(rt0, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        VkImage rt1_img = VK_NULL_HANDLE;
-        VkFormat rt1_fmt = VK_FORMAT_UNDEFINED;
-        Texture* rt1 = g_pbr_hdr_rt1.get();
-        if (takeover_active && rt1 && tex_gpu(rt1) && tex_copy_dest_ok(rt1)) {
-            const VkExtent3D e1 = tex_image_extent(rt1, 0);
-            if (e1.width == se.width && e1.height == se.height) {
-                tex_ensure_current(rt1, *F);
-                tex_transition(rt1, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-                rt1_img = tex_image(rt1);
-                rt1_fmt = tex_vk_format(rt1);
-                rt1_wb = true;
-            }
-        }
         extras::pbr_copy_surface_back(&device(), F->cb,
                                       tex_image(rt0), tex_vk_format(rt0),
                                       VkExtent2D{se.width, se.height},
-                                      rt1_img, rt1_fmt);
+                                      VK_NULL_HANDLE, VK_FORMAT_UNDEFINED);
     }
     replay_host_mark_dirty(kAllDirty);
 
@@ -1049,10 +1173,56 @@ void replay_scene_upscale_for_draw(const ProgLayout& pl) {
                         req.depth_aspect = true;
                         late = tex_sampled_view(dep, req);
                     }
+                    VkImageView rt1_view = VK_NULL_HANDLE;
+                    VkImageLayout rt1_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    Texture* rt1 = g_pbr_hdr_rt1.get();
+                    if (rt1 && tex_gpu(rt1) && !replay_host_shares_image(rt1, target) &&
+                        !replay_host_shares_image(rt1, best_r.tex) && !replay_host_shares_image(rt1, cur_depth)) {
+                        const VkExtent3D e1 = tex_image_extent(rt1, 0);
+                        if (e1.width >= 16 && e1.height >= 16) {
+                            tex_ensure_current(rt1, *F);
+                            rt1_layout = tex_sampled_layout(rt1);
+                            tex_transition(rt1, *F, rt1_layout);
+                            rt1_view = tex_sampled_view(rt1, ViewRequest{});
+                        }
+                    }
+                    float tm_c3_3x = 0.0f;
+                    if (fs->hash == "fc98f9a31ceeadc3") {
+                        const ReplayUboBind u = replay_host_ubo(kFragment, 0);
+                        if (u.addr && (u.size == 0 || u.size >= 64u)) {
+                            if (const void* hp = host_ptr(u.addr)) {
+                                float c3_tm[16] = {};
+                                std::memcpy(c3_tm, hp, sizeof c3_tm);
+                                if (std::isfinite(c3_tm[12]) && c3_tm[12] > 0.001f && c3_tm[12] < 200.0f) {
+                                    tm_c3_3x = c3_tm[12];
+                                }
+                            }
+                        }
+                    }
+                    // Effective exposure accounts for both explicit exposure multipliers (c3[18].w / fc98f9a3 c3[3].x)
+                    // and map-lowered native bloom thresholds (c3[18].x < 1.0 in dark caverns).
+                    const float base_exp = (std::max)(g_pbr_bloom_exp, tm_c3_3x);
+                    const float th_norm = (g_pbr_bloom_thresh > 0.05f && g_pbr_bloom_thresh < 4.0f) ? g_pbr_bloom_thresh : 1.0f;
+                    const float eff_bloom_exp = (base_exp > 0.05f) ? std::clamp(base_exp / th_norm, 0.20f, 48.0f) : 0.0f;
+                    static float s_last_logged_eff_exp = -1.0f;
+                    static float s_last_logged_rt1_mul = -1.0f;
+                    if (eff_bloom_exp > 0.0f &&
+                        (s_last_logged_eff_exp < 0.0f ||
+                         std::fabs(eff_bloom_exp - s_last_logged_eff_exp) > s_last_logged_eff_exp * 0.20f ||
+                         std::fabs(g_pbr_bloom_rt1_mul - s_last_logged_rt1_mul) > 1.5f)) {
+                        s_last_logged_eff_exp = eff_bloom_exp;
+                        s_last_logged_rt1_mul = g_pbr_bloom_rt1_mul;
+                        NXLOG_I(kTag, "pbr: bloom exposure live eff=%.3f (vbloom_exp=%.3f th=%.3f rt1=%.2f tm_c3_3x=%.3f)",
+                                static_cast<double>(eff_bloom_exp), static_cast<double>(g_pbr_bloom_exp),
+                                static_cast<double>(g_pbr_bloom_thresh), static_cast<double>(g_pbr_bloom_rt1_mul),
+                                static_cast<double>(tm_c3_3x));
+                    }
                     pbr_view = extras::pbr_evaluate(&device(), F->cb, src, tex_sampled_layout(best_r.tex),
                                                     late, layout,
                                                     VkExtent2D{se.width, se.height}, ++g_pbr_frame, F->serial, completed_serial(), &pbr_img,
-                                                    late ? g_pbr_late_depth_mode : 0);
+                                                    late ? g_pbr_late_depth_mode : 0,
+                                                    rt1_view, rt1_layout,
+                                                    eff_bloom_exp, g_pbr_bloom_rt1_mul);
                     replay_host_mark_dirty(kAllDirty);
                     if (pbr_view) {
                         pbr_tex = best_r.tex;
@@ -1130,24 +1300,53 @@ bool replay_scene_upscale_override(const Texture* tex, VkImageView* out_view) {
 
 void replay_vanilla_bloom_prepare_draw() {
     g_vanilla_bloom_draw_scale = -1.0f;
+    const ShaderInfo* fs = replay_host_stage(kFragment);
+    const bool is_vbloom_pass = fs && replay_host_pass_ncolor() == 1 &&
+                                replay_host_pass_color_fmt(0) == VK_FORMAT_R16G16B16A16_SFLOAT &&
+                                replay_host_color_info().blend_enable_mask == 0;
+    const bool is_vbloom_extract = is_vbloom_pass &&
+                                   (fs->hash == "931dc23486c3f879" || fs->hash == "60e9f029daba9f13");
+    if (is_vbloom_extract) {
+        // Capture XC2's own live Auto-Exposure bloom scale (fp_c3[18].w) unconditionally on extract pass.
+        const ReplayUboBind u = replay_host_ubo(kFragment, 0);
+        if (u.addr && (u.size == 0 || u.size >= 320u)) {
+            if (const void* hp = host_ptr(u.addr)) {
+                float c3_18[4] = {}, c3_19[4] = {};
+                std::memcpy(c3_18, static_cast<const uint8_t*>(hp) + 18u * 16u, sizeof c3_18);
+                std::memcpy(c3_19, static_cast<const uint8_t*>(hp) + 19u * 16u, sizeof c3_19);
+                if (std::isfinite(c3_18[3]) && c3_18[3] > 0.05f && c3_18[3] < 120.0f) {
+                    g_pbr_bloom_exp = c3_18[3];
+                    if (std::isfinite(c3_18[0]) && c3_18[0] > 0.01f && c3_18[0] < 16.0f) {
+                        g_pbr_bloom_thresh = c3_18[0];
+                    }
+                    if (std::isfinite(c3_18[2]) && c3_18[2] > 0.1f && c3_18[2] < 120.0f) {
+                        g_pbr_bloom_rt1_mul = c3_18[2];
+                    }
+                    static bool s_logged_vbloom_exp = false;
+                    if (!s_logged_vbloom_exp) {
+                        s_logged_vbloom_exp = true;
+                        NXLOG_I(kTag, "pbr: captured native bloom exposure c3[18]=(th=%.3f, sl=%.3f, rt1=%.3f, exp=%.3f) c3[19].w=%.3f",
+                                static_cast<double>(c3_18[0]), static_cast<double>(c3_18[1]),
+                                static_cast<double>(c3_18[2]), static_cast<double>(c3_18[3]),
+                                static_cast<double>(c3_19[3]));
+                    }
+                }
+            }
+        }
+    }
     const float vbloom_scale = extras::pbr_vanilla_bloom_scale();
     if (vbloom_scale < 0.999f) {
-        if (const ShaderInfo* fs = replay_host_stage(kFragment);
-            fs && replay_host_pass_ncolor() == 1 &&
-            replay_host_pass_color_fmt(0) == VK_FORMAT_R16G16B16A16_SFLOAT &&
-            replay_host_color_info().blend_enable_mask == 0) {
-            if (fs->hash == "931dc23486c3f879" || fs->hash == "60e9f029daba9f13") {
-                g_vanilla_bloom_pending = true;
-            } else if (g_vanilla_bloom_pending && fs->hash == "7f43f36e5aa00367") {
-                g_vanilla_bloom_pending = false;
-                g_vanilla_bloom_draw_scale = vbloom_scale;
-                replay_host_mark_dirty(kPipe);
-                static bool logged_once = false;
-                if (!logged_once) {
-                    logged_once = true;
-                    NXLOG_I(kTag, "pbr: vanilla Bloom source scaling active (scale=%.2f on first blur pass 7f43f36e5aa00367)",
-                            static_cast<double>(vbloom_scale));
-                }
+        if (is_vbloom_extract) {
+            g_vanilla_bloom_pending = true;
+        } else if (g_vanilla_bloom_pending && is_vbloom_pass && fs->hash == "7f43f36e5aa00367") {
+            g_vanilla_bloom_pending = false;
+            g_vanilla_bloom_draw_scale = vbloom_scale;
+            replay_host_mark_dirty(kPipe);
+            static bool logged_once = false;
+            if (!logged_once) {
+                logged_once = true;
+                NXLOG_I(kTag, "pbr: vanilla Bloom source scaling active (scale=%.2f on first blur pass 7f43f36e5aa00367)",
+                        static_cast<double>(vbloom_scale));
             }
         }
     } else {
@@ -1189,7 +1388,93 @@ void replay_pbr_before_clear_target(Texture* ct, const char* trigger) {
     }
 }
 
+bool replay_pbr_sem_id_begin_pass(uint32_t ncolor, const Ref<Texture> color_tex[8], Texture* depth_tex,
+                                  VkExtent2D extent, VkImageView* out_view, bool* out_clear) {
+    if (!extras::pbr_semantic_id_wanted() || !out_view || !out_clear) return false;
+    if (ncolor < 4u || ncolor > 7u || !depth_tex || extent.width < 320u || extent.height < 180u) return false;
+    Texture* c0 = color_tex[0].get();
+    Texture* c1 = color_tex[1].get();
+    Texture* c2 = color_tex[2].get();
+    if (!c0 || !c1 || !c2 || !tex_gpu(c0) || !tex_gpu(c1) || !tex_gpu(c2)) return false;
+    const VkFormat f0 = tex_vk_format(c0);
+    const VkFormat f1 = tex_vk_format(c1);
+    const VkFormat f2 = tex_vk_format(c2);
+    const bool ok0 = (f0 == VK_FORMAT_R8G8B8A8_UNORM || f0 == VK_FORMAT_R8G8B8A8_SRGB);
+    const bool ok1 = (f1 == VK_FORMAT_R8G8B8A8_UNORM);
+    const bool ok2 = (f2 == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || f2 == VK_FORMAT_R8G8B8A8_UNORM ||
+                      f2 == VK_FORMAT_R16G16B16A16_SFLOAT);
+    if (!ok0 || !ok1 || !ok2) return false;
+
+    ensure_sem_table_loaded();
+    if (!g_pbr_sem_img || g_pbr_sem_w != extent.width || g_pbr_sem_h != extent.height) {
+        if (g_pbr_sem_img) {
+            device().destroy_image(g_pbr_sem_img);
+            g_pbr_sem_img = gfx::Image{};
+        }
+        gfx::ImageDesc d;
+        d.format = VK_FORMAT_R8_UINT;
+        d.width = extent.width;
+        d.height = extent.height;
+        d.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        d.name = "pbr_gbuf_sem_id";
+        if (device().create_image(d, &g_pbr_sem_img) != VK_SUCCESS) {
+            g_pbr_sem_w = g_pbr_sem_h = 0;
+            g_pbr_sem_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            return false;
+        }
+        g_pbr_sem_w = extent.width;
+        g_pbr_sem_h = extent.height;
+        g_pbr_sem_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        g_pbr_sem_used_this_frame = false;
+    }
+
+    Frame* F = replay_host_frame();
+    if (!F) return false;
+    sem_transition(F->cb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    *out_view = g_pbr_sem_img.view;
+    *out_clear = !g_pbr_sem_used_this_frame;
+    g_pbr_sem_used_this_frame = true;
+    return true;
+}
+
+uint32_t replay_pbr_sem_id_for_draw(const ProgLayout& pl) {
+    if (g_sem_table.empty()) return 0u;
+    uint32_t best_id = 0u;
+    uint32_t best_score = 0u;
+    TexResolved tmp;
+    for (uint32_t bi : pl.sampler_binding_idx) {
+        const BindingDesc& d = pl.bindings[bi];
+        if (d.nvn_stage != kFragment || !d.shader || d.index < 0) continue;
+        const DescriptorBinding& b = d.shader->refl.bindings[d.index];
+        if (replay_host_view_type_for(b) != VK_IMAGE_VIEW_TYPE_2D) continue;
+        const TexResolved& r = replay_host_resolve_texture_ref(d, tmp);
+        if (!r.tex || tex_is_depth(r.tex) || tex_gpu_rendered(r.tex)) continue;
+        const SemanticTexHit hit = lookup_sem_for_tex(r.tex);
+        if (hit.sem_id == 0u) continue;
+        // Prefer Albedo maps (non_albedo_map bit1 == 0) strongly over normal/roughness/AO maps; break ties by confidence.
+        const uint32_t is_albedo = ((hit.flags & 2u) == 0u) ? 1u : 0u;
+        const uint32_t score = (is_albedo << 9u) | static_cast<uint32_t>(hit.conf);
+        if (score > best_score) {
+            best_score = score;
+            best_id = hit.sem_id;
+            if (is_albedo && hit.conf >= 220u) break;   // high-confidence albedo fast-exit
+        }
+    }
+    return best_id;
+}
+
 void replay_pbr_hdr_shutdown() {
+    if (g_pbr_sem_img) {
+        device().destroy_image(g_pbr_sem_img);
+        g_pbr_sem_img = gfx::Image{};
+    }
+    g_pbr_sem_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    g_pbr_sem_w = g_pbr_sem_h = 0;
+    g_pbr_sem_used_this_frame = false;
+    g_sem_tex_cache.clear();
+    g_sem_table.clear();
+    g_sem_table_tried = false;
     replay_tsr_cache_clear();
     g_su_tex = nullptr;
     g_su_view = VK_NULL_HANDLE;

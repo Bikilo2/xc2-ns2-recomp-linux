@@ -63,6 +63,7 @@ SHADERS = [
     ("kPbrCompositeCs", "pbr_composite.comp"),
     ("kPbrDeferredTakeoverCs", "pbr_deferred_takeover.comp"),
     ("kPbrProbeCs", "pbr_probe.comp"),
+    ("kPbrStatsCs", "pbr_stats.comp"),
     ("kPbrBloomDownCs", "pbr_bloom_down.comp"),
     ("kPbrBloomUpCs", "pbr_bloom_up.comp"),
     ("kPbrBloomApplyCs", "pbr_bloom_apply.comp"),

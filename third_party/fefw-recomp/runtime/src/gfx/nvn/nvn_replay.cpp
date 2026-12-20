@@ -134,6 +134,7 @@ struct Pass {
     bool has_stencil = false;
     bool depth_ro = false;      // the depth attachment is in DEPTH_STENCIL_READ_ONLY_OPTIMAL (it is also sampled by the draws of this pass)
     bool depth_general = false; // ... and the pass also writes its stencil: GENERAL, the only layout that is both (see depth_pass_layout)
+    bool has_sem_id = false;    // §1122 Phase 1.5: slot-7 R8_UINT Semantic Material ID attachment active on this G-Buffer pass
     uint32_t color_general = 0; // bit i: colour attachment i is also a storage image of the draw, so it has to be GENERAL
     uint32_t color_feedback = 0; // bit i: colour attachment i is in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (sampled in-place, zero copy)
     uint32_t samples = 1;
@@ -1321,7 +1322,24 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
     uint32_t last = 0;
     for (uint32_t i = 0; i < S.ncolor; ++i)
         if (colors[i].imageView) last = i + 1;
-    ri.colorAttachmentCount = S.ncolor;
+    VkImageView sem_view = VK_NULL_HANDLE;
+    bool sem_clear = false;
+    if (!want_int_out && S.ncolor >= 4 && S.ncolor <= 7 && have_depth &&
+        replay_pbr_sem_id_begin_pass(S.ncolor, S.color_tex, dt, extent, &sem_view, &sem_clear) && sem_view) {
+        for (uint32_t i = S.ncolor; i < 7; ++i) {
+            colors[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            P.color_fmt[i] = VK_FORMAT_UNDEFINED;
+        }
+        colors[7] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        colors[7].imageView = sem_view;
+        colors[7].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        colors[7].loadOp = sem_clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        colors[7].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        colors[7].clearValue.color.uint32[0] = 0u;
+        P.color_fmt[7] = VK_FORMAT_R8_UINT;
+        P.has_sem_id = true;
+    }
+    ri.colorAttachmentCount = P.has_sem_id ? 8u : S.ncolor;
     ri.pColorAttachments = colors;
     if (have_depth) {
         ri.pDepthAttachment = &depth;
@@ -4018,6 +4036,17 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
                                     uses_src1(static_cast<VkBlendFactor>(key.blend_src_a[i])) || uses_src1(static_cast<VkBlendFactor>(key.blend_dst_a[i]))))
             key.dual_src = 1;
     }
+    if (P.has_sem_id && !key.no_out && !key.dual_src && !key.logic_op_enable && !xfb) {
+        key.color_count = 8;
+        for (uint32_t i = P.ncolor; i < 7; ++i) {
+            key.color_format[i] = VK_FORMAT_UNDEFINED;
+            key.blend_enable[i] = 0;
+            key.write_mask[i] = 0;
+        }
+        key.color_format[7] = VK_FORMAT_R8_UINT;
+        key.blend_enable[7] = 0;
+        key.write_mask[7] = VK_COLOR_COMPONENT_R_BIT;
+    }
     if (replay_vanilla_bloom_active_scale() >= 0.0f && key.color_count > 0 && P.ncolor > 0) {
         key.blend_enable[0]  = 1;
         key.blend_src_rgb[0] = VK_BLEND_FACTOR_CONSTANT_COLOR;
@@ -5386,6 +5415,10 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
             NXLOG_I(kTag, "tessellation draw: evaluation shader %s drawn with pass-through control shader %s, patch size %u, levels %g %g %g %g / %g %g",
                     S.stage[kTessEval]->hash.c_str(), g_gen_tcs->hash.c_str(), static_cast<unsigned>(std::clamp<uint32_t>(S.patch_size, 1, 32)),
                     S.tess_outer[0], S.tess_outer[1], S.tess_outer[2], S.tess_outer[3], S.tess_inner[0], S.tess_inner[1]);
+    }
+    if (P.has_sem_id && (pl->push_stages & VK_SHADER_STAGE_FRAGMENT_BIT) && pl->push_bytes >= 36u) {
+        const uint32_t sem_id = replay_pbr_sem_id_for_draw(*pl);
+        vkCmdPushConstants(F->cb, pl->layout, pl->push_stages, 32u, sizeof sem_id, &sem_id);
     }
     if (g_dirty & (kVb | kPipe)) {
         // each binding's buffer, then consecutive changed bindings in one call

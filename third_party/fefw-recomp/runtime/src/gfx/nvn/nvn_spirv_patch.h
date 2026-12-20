@@ -127,4 +127,13 @@ bool spirv_add_xfb(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, 
 bool spirv_can_scale_frag_image_atomic(const std::vector<uint32_t>& in);
 bool spirv_scale_frag_image_atomic(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
 
+// spirv_add_sem_id_output (§1122 Phase 1.5, in-memory only — never mutates disk shader_cache):
+// Injects a scalar uint fragment output at `location` (default 7, above 4/5/7-MRT G-Buffer outputs 0..6)
+// and a 4-byte uint PushConstant at byte offset `pc_offset` (default 32, clear of 24-byte TessPush),
+// storing the pushed Semantic Material ID to `location` right before every OpReturn in the Fragment entry point.
+// Returns false (out untouched) if the module is not a Fragment shader, already occupies `location`,
+// or already declares a PushConstant variable.
+bool spirv_add_sem_id_output(const std::vector<uint32_t>& in, std::vector<uint32_t>& out,
+                             uint32_t location = 7, uint32_t pc_offset = 32);
+
 }  // namespace nxrt::nvn::be::gpu

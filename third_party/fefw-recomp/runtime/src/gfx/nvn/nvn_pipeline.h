@@ -117,6 +117,20 @@ struct GraphicsKey {
     uint64_t hash() const;
 };
 
+// §1122 Phase 1.5: True when `key` carries our injected slot-7 R8_UINT Semantic Material ID attachment
+// alongside float G-Buffer MRTs (keeps sizeof(GraphicsKey) and pipeline_keys.bin record layout unchanged).
+inline bool key_has_sem_id_slot(const GraphicsKey& key) {
+    return key.color_count == 8 &&
+           key.color_format[7] == VK_FORMAT_R8_UINT &&
+           !key.logic_op_enable && !key.no_out && !key.dual_src && !key.xfb &&
+           key.color_format[0] != VK_FORMAT_UNDEFINED &&
+           key.color_format[0] != VK_FORMAT_R8_UINT &&
+           key.color_format[0] != VK_FORMAT_R16_UINT &&
+           key.color_format[0] != VK_FORMAT_R32_UINT &&
+           key.color_format[0] != VK_FORMAT_R8G8B8A8_UINT &&
+           key.color_format[0] != VK_FORMAT_R32G32B32A32_UINT;
+}
+
 // The pipeline for a key, created on first use (logged; counters). Null on failure (the draw is skipped).
 VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout);
 // The creation itself: no lookup, no bookkeeping; safe to call from any thread (the prewarm workers). Null on failure.

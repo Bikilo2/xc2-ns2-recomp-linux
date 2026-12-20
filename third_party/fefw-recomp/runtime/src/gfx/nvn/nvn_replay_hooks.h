@@ -108,6 +108,9 @@ void replay_vanilla_bloom_abort_draw();
 void replay_vanilla_bloom_finish_draw();
 
 void replay_pbr_before_clear_target(Texture* ct, const char* trigger);
+bool replay_pbr_sem_id_begin_pass(uint32_t ncolor, const Ref<Texture> color_tex[8], Texture* depth_tex,
+                                  VkExtent2D extent, VkImageView* out_view, bool* out_clear);
+uint32_t replay_pbr_sem_id_for_draw(const ProgLayout& pl);
 void replay_pbr_hdr_shutdown();
 
 // ---- Authoring / Diagnostic Workbench hooks (nvn_replay_workbench.cpp) ---------------------------------------------------------
@@ -117,6 +120,8 @@ bool replay_workbench_draw_begin(DeepPickSavedScissor* out);
 void replay_workbench_draw_end(const DeepPickSavedScissor& saved);
 bool replay_workbench_deep_pick_recording();
 VkImageView replay_workbench_tex_override_lookup(Texture* t);
+uint64_t replay_workbench_tex_content_hash(const Texture* t);
+std::string replay_workbench_scene_scan_file(const char* filename);
 void replay_workbench_shutdown();
 
 }  // namespace nxrt::nvn::be::gpu

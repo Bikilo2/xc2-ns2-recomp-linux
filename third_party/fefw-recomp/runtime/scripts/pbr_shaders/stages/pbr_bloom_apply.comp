@@ -7,7 +7,7 @@ layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D u_dst;
 
 layout(push_constant) uniform Push {
     vec4 dims;    // x: w, y: h, z: 1/w, w: 1/h
-    vec4 params;  // x: strength, y: split_x, zw: unused
+    vec4 params;  // x: strength, y: split_x, z: inv_exposure_scale, w: unused
 } pc;
 
 void main() {
@@ -21,9 +21,10 @@ void main() {
         return;
     }
     vec3 b = max(textureLod(u_bloom, uv, 0.0).rgb, vec3(0.0));
-    // Soft highlight shoulder prevents eye/face blowouts while preserving silky atmospheric halo
-    // Normalize progressive 7-mip sum so strength slider stays intuitive and visibly responsive
-    vec3 b_norm = b * (pc.params.x * 0.28);
+    // Soft highlight shoulder in exposed space prevents eye/face blowouts while preserving silky atmospheric halo,
+    // then converts back to linear HDR via inv_exposure_scale (1 / E) before ToneMap.
+    vec3 b_norm = b * (pc.params.x * 0.45);
     vec3 b_soft = b_norm / (vec3(1.0) + b_norm * 0.25);
-    imageStore(u_dst, p, vec4(max(sc.rgb + b_soft, vec3(0.0)), sc.a));
+    float inv_exp = max(pc.params.z, 0.01);
+    imageStore(u_dst, p, vec4(max(sc.rgb + b_soft * inv_exp, vec3(0.0)), sc.a));
 }

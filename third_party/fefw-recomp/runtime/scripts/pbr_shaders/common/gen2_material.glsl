@@ -8,9 +8,11 @@ struct Gen2MatResult {
     float m1;
     float spec_scale;
     int hit_rule;
+    bool sem_applied;
 };
 
-Gen2MatResult pbr_eval_material(vec4 getc) {
+// §1122 Phase 3: Semantic-ID-aware M1 physical material calibration (bit-identical fallback when sem_id == 0).
+Gen2MatResult pbr_eval_material_sem(vec4 getc, uint sem_id) {
     Gen2MatResult res;
     res.flags = uint(getc.a * 255.0 + 0.1);
     res.etc_b = unpack_etc_b(getc.b);
@@ -21,6 +23,7 @@ Gen2MatResult pbr_eval_material(vec4 getc) {
     res.m1 = res.m0;
     res.spec_scale = 1.0;
     res.hit_rule = -1;
+    res.sem_applied = false;
 
     bool want_eval = (ubo.gen2_mat_cfg.x > 0.5) || (ubo.gen2_mat_cfg.y > 0.5);
     if (!want_eval) return res;
@@ -30,6 +33,8 @@ Gen2MatResult pbr_eval_material(vec4 getc) {
     for (int i = 0; i < 8; ++i) {
         vec4 rm = ubo.gen2_rule_match[i];
         if (rm.x < 0.5) continue;
+        // Phase 3 guard: never let generic Rule 1 wood-band fire on confirmed StoneRock / Architecture / MetalArmor.
+        if (i == 1 && (sem_id == 1u || sem_id == 3u || sem_id == 15u)) continue;
         uint want_flags = uint(rm.y + 0.5);
         if (res.flags != want_flags) continue;
         if (rm.z > 0.5) {
@@ -51,7 +56,56 @@ Gen2MatResult pbr_eval_material(vec4 getc) {
         }
         break;
     }
+
+    // Phase 3: Semantic Material ID physical priors on world pixels not already remapped by an explicit M1 rule.
+    if (res.hit_rule < 0 && sem_id != 0u && ubo.gen2_mat_cfg.x > 0.5) {
+        if (sem_id == 1u || sem_id == 15u || sem_id == 17u) {
+            // StoneRock / Architecture / TitanBody: crisp mineral matte floor (prevents plastic stone)
+            res.r1 = max(res.r0, 0.52);
+            res.spec_scale = 0.92;
+            res.sem_applied = true;
+        } else if (sem_id == 2u) {
+            // WoodBark: warm organic matte (true wood only, zero Tantal stone false positives)
+            res.r1 = clamp(res.r0 * 1.05 + 0.04, 0.55, 0.96);
+            res.spec_scale = 0.85;
+            res.sem_applied = true;
+        } else if (sem_id == 3u) {
+            // MetalArmor (world metal props/airships/pipes): crisp metallic sheen
+            res.r1 = clamp(res.r0 * 0.82, 0.14, 0.68);
+            res.spec_scale = 1.15;
+            res.sem_applied = true;
+        } else if (sem_id == 4u) {
+            // SoilSand: matte earth
+            res.r1 = max(res.r0, 0.68);
+            res.spec_scale = 0.82;
+            res.sem_applied = true;
+        } else if (sem_id == 5u) {
+            // SnowIce: crisp dielectric snow/ice sparkle
+            res.r1 = clamp(res.r0 * 0.85, 0.22, 0.72);
+            res.spec_scale = 1.12;
+            res.sem_applied = true;
+        } else if (sem_id == 6u || sem_id == 7u) {
+            // GrassFoliage / GlowingFlora: soft organic dielectric (kills plastic grass specular without dulling meadows)
+            res.r1 = max(res.r0, 0.56);
+            res.spec_scale = 0.95;
+            res.sem_applied = true;
+        } else if (sem_id == 8u || sem_id == 13u) {
+            // WaterLiquid / CrystalGlass: clean smooth dielectric
+            res.r1 = min(res.r0, 0.22);
+            res.spec_scale = 1.15;
+            res.sem_applied = true;
+        } else if (sem_id == 11u) {
+            // ClothLeather (world banners/tents/rugs): soft matte fabric
+            res.r1 = max(res.r0, 0.62);
+            res.spec_scale = 0.88;
+            res.sem_applied = true;
+        }
+    }
     return res;
+}
+
+Gen2MatResult pbr_eval_material(vec4 getc) {
+    return pbr_eval_material_sem(getc, 0u);
 }
 
 struct Gen2CharSubmat {
@@ -62,25 +116,37 @@ struct Gen2CharSubmat {
     float cloth;
 };
 
-Gen2CharSubmat pbr_eval_char_submat(uint mat_id, uint flags, uint toon_row, float roughness, float metalness,
-                                    float center_z, float raw_albedo_luma, float char_metal, float char_skin) {
+// §1122 Phase 3: Semantic-ID-aware M3 Character Sub-Material classification (bit-identical fallback when sem_id == 0).
+Gen2CharSubmat pbr_eval_char_submat_sem(uint mat_id, uint flags, uint toon_row, float roughness, float metalness,
+                                        float center_z, float raw_albedo_luma, float char_metal, float char_skin,
+                                        uint sem_id) {
     Gen2CharSubmat s;
     bool is_acc_metal = (mat_id == 3u);
-    s.eye = (!is_acc_metal && toon_row == 1u && metalness < 0.15 && center_z < 8.0 && raw_albedo_luma > 0.015) ? 1.0 : 0.0;
-    // Hair: flags&0x40 (excluding 0x52 with 0x10 bit) OR known character hair toon rows (4=Pyra, 6=Rex/Nia, 7=Driver Nia, 122=Blade Nia hair [flags&0x10==0], 123=Mythra, 181=DLC Blade Nia).
-    // Real hair has m0 ~ 0.00; tightening metalness < 0.08 excludes Blade Nia DLC dress (m0=0.271), Mythra boots (0x52, m0=0.125), and NS2 Mythra dress (0x42, B=234, m0=0.157).
+    bool sem_eye = (sem_id == 12u && !is_acc_metal && center_z < 12.0 && raw_albedo_luma > 0.010);
+    s.eye = (sem_eye || (!is_acc_metal && toon_row == 1u && metalness < 0.15 && center_z < 8.0 && raw_albedo_luma > 0.015)) ? 1.0 : 0.0;
+    // Hair: authoritative CharHair (10) OR legacy flags&0x40 / known toon rows.
     bool hair_row = (toon_row == 4u || toon_row == 6u || toon_row == 7u || toon_row == 123u || toon_row == 181u ||
                      (toon_row == 122u && (flags & 0x10u) == 0u));
     bool hair_flag = ((flags & 0x40u) != 0u && (flags & 0x10u) == 0u && toon_row != 234u);
-    s.hair = (!is_acc_metal && (hair_flag || hair_row) && metalness < 0.08 && s.eye < 0.5) ? 1.0 : 0.0;
-    // High-roughness fabric (e.g. Nia dress r0=0.902, m0=0.443) is cloth, not shiny metal armor.
-    s.metal = is_acc_metal ? 1.0 : ((s.eye < 0.5 && s.hair < 0.5) ? char_metal * (1.0 - smoothstep(0.76, 0.86, roughness)) : 0.0);
+    bool sem_hair = (sem_id == 10u && !is_acc_metal && metalness < 0.18);
+    s.hair = (!is_acc_metal && (sem_hair || ((hair_flag || hair_row) && metalness < 0.08)) && s.eye < 0.5) ? 1.0 : 0.0;
+    // Metal armor: boost stylized armor trim when sem_id == MetalArmor (3) and roughness < 0.72.
+    float eff_cm = (sem_id == 3u && roughness < 0.72) ? max(char_metal, 0.78) : char_metal;
+    s.metal = is_acc_metal ? 1.0 : ((s.eye < 0.5 && s.hair < 0.5) ? eff_cm * (1.0 - smoothstep(0.76, 0.86, roughness)) : 0.0);
+    // Skin: authoritative CharSkin (9) on dedicated face/skin textures; on combined ClothLeather/Unknown atlases keep toon_row + RGB fallback.
     float skin_row = (!is_acc_metal && (toon_row == 2u || toon_row == 5u) && metalness < 0.05 && roughness > 0.85) ? 1.0 : 0.0;
-    // Exclude known warm-colored cloth/fur rows (B=15 Driver Nia jumpsuit, B=228 Nopon fur / Pyra plush cloak) from RGB skin heuristic.
-    float eff_char_skin = (toon_row == 15u || toon_row == 228u) ? 0.0 : char_skin;
-    s.skin = (!is_acc_metal && s.eye < 0.5 && s.hair < 0.5) ? max(eff_char_skin, skin_row) * (1.0 - s.metal) : 0.0;
+    float sem_skin = (!is_acc_metal && sem_id == 9u && metalness < 0.25) ? 1.0 : 0.0;
+    // Exclude CrystalGlass (13) / MetalArmor (3) / warm cloth/fur rows from RGB skin heuristic.
+    bool block_rgb_skin = (toon_row == 15u || toon_row == 228u || sem_id == 13u || sem_id == 3u);
+    float eff_char_skin = block_rgb_skin ? 0.0 : char_skin;
+    s.skin = (!is_acc_metal && s.eye < 0.5 && s.hair < 0.5) ? max(sem_skin, max(eff_char_skin, skin_row)) * (1.0 - s.metal) : 0.0;
     s.cloth = clamp(1.0 - s.eye - s.hair - s.metal - s.skin, 0.0, 1.0);
     return s;
+}
+
+Gen2CharSubmat pbr_eval_char_submat(uint mat_id, uint flags, uint toon_row, float roughness, float metalness,
+                                    float center_z, float raw_albedo_luma, float char_metal, float char_skin) {
+    return pbr_eval_char_submat_sem(mat_id, flags, toon_row, roughness, metalness, center_z, raw_albedo_luma, char_metal, char_skin, 0u);
 }
 
 struct Gen2M4WetResult {

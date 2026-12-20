@@ -399,7 +399,7 @@ WorldOverrideLive clamped_world(WorldOverrideLive s) {
 
 
 PbrDebugLive clamped_debug(PbrDebugLive s) {
-    s.debug_view = std::clamp(s.debug_view, 0, 21);
+    s.debug_view = std::clamp(s.debug_view, 0, 22);
     s.split_x = std::clamp(s.split_x, 0.0f, 1.0f);
     s.sim_sun_azim_offset = std::clamp(s.sim_sun_azim_offset, -180.0f, 180.0f);
     s.sun_azimuth = std::clamp(s.sun_azimuth, 0.0f, 6.2832f);
@@ -1915,7 +1915,8 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
         "18 体积光柱 (Volumetric Froxel)",
         "19 官方卡通渐变 (ToonGrad)",
         "20 材质 flags 三合一 (Etc.a / &7 / toon 行)",
-        "21 眼睛识别 (Eye mask)"
+        "21 眼睛识别 (Eye mask)",
+        "22 语义材质 ID (Semantic ID)"
     };
     static constexpr const char* kDbgItemsEn[] = {
         "0  Final image",
@@ -1939,7 +1940,8 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
         "18 Volumetric froxels",
         "19 Official toon gradient (ToonGrad)",
         "20 Material flags (Etc.a / &7 / toon row)",
-        "21 Eye mask"
+        "21 Eye mask",
+        "22 Semantic Material ID"
     };
 
     // ---- Top Hero Bar: Big Magnifier One-Click Scene Picker (G-Buffer + Deep Pick) ----
@@ -2347,8 +2349,9 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
             }
             ImGui::Text("%s (%u,%u) / GBuf (%u,%u) | %s %.2f",
                         tr("场景", "Scene"), pr.scene_x, pr.scene_y, pr.gbuf_x, pr.gbuf_y, tr("深度", "Depth"), pr.lin_depth);
-            ImGui::Text("flags 0x%02X (%u)  B %u  mat_id %u [%s]",
-                        pr.flags, pr.flags, pr.etc_b, pr.mat_id, mat_id_label(pr.mat_id, pr.flags));
+            ImGui::Text("flags 0x%02X (%u)  B %u  mat_id %u [%s]  SemID %u [%s]",
+                        pr.flags, pr.flags, pr.etc_b, pr.mat_id, mat_id_label(pr.mat_id, pr.flags),
+                        pr.sem_id, pbr_semantic_id_name(pr.sem_id));
             ImGui::Text("%s r0 %.3f -> r1 %.3f | %s m0 %.3f -> m1 %.3f",
                         tr("粗糙度", "Rough"), pr.r0, pr.r1, tr("金属度", "Metal"), pr.m0, pr.m1);
             ImGui::TextColored(ImVec4(0.65f, 0.92f, 1.0f, 1.0f),
@@ -2409,11 +2412,11 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
             if (ImGui::Button(tr("复制", "Copy"))) {
                 char buf[704];
                 std::snprintf(buf, sizeof buf,
-                              "map=%u(%s/%s) weather=%u(slot%u) time=%02d:%02d scene=(%u,%u)/%ux%u gbuf=(%u,%u)/%ux%u flags=0x%02X(%u) B=%u mat_id=%u r0=%.3f r1=%.3f m0=%.3f m1=%.3f depth=%.2f rule=%d Y_base=%.3f Y_ind=%+.3f Y_spec=%+.3f Y_atmo=%+.3f Y_final=%.3f ao=%.2f wet=%.2f",
+                              "map=%u(%s/%s) weather=%u(slot%u) time=%02d:%02d scene=(%u,%u)/%ux%u gbuf=(%u,%u)/%ux%u flags=0x%02X(%u) B=%u mat_id=%u sem_id=%u(%s) r0=%.3f r1=%.3f m0=%.3f m1=%.3f depth=%.2f rule=%d Y_base=%.3f Y_ind=%+.3f Y_spec=%+.3f Y_atmo=%+.3f Y_final=%.3f ao=%.2f wet=%.2f",
                               pr.map_id, pr.map_name, pr.map_res, pr.weather_id, pr.weather_slot, pr.time_hour, pr.time_minute,
                               pr.scene_x, pr.scene_y, pr.scene_w, pr.scene_h,
                               pr.gbuf_x, pr.gbuf_y, pr.gbuf_w, pr.gbuf_h,
-                              pr.flags, pr.flags, pr.etc_b, pr.mat_id,
+                              pr.flags, pr.flags, pr.etc_b, pr.mat_id, pr.sem_id, pbr_semantic_id_name(pr.sem_id),
                               pr.r0, pr.r1, pr.m0, pr.m1, pr.lin_depth, pr.matched_rule,
                               pr.energy_base, pr.energy_indirect, pr.energy_spec, pr.energy_atmo, pr.energy_final,
                               pr.probe_ao, pr.probe_wet);
@@ -2546,6 +2549,38 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
             }
         } else if (!dp.pending && dp.status[0]) {
             ImGui::TextColored(ImVec4(1.0f, 0.58f, 0.25f, 1.0f), "Deep Pick %s: %s", tr("状态", "status"), dp.status);
+        }
+
+        // §1122 Three-Rate Fullscreen Statistics Probe (on-demand, 0 cost when idle)
+        ImGui::Separator();
+        {
+            const PbrThreeRateResult trr = pbr_three_rate_result();
+            if (ImGui::Button(tr("三率全屏统计采样 (Coverage/Util/Visual)", "Sample Three-Rate Fullscreen Stats"))) {
+                pbr_three_rate_request("end_ui");
+            }
+            if (trr.pending) {
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.30f, 1.0f), "%s...", tr("采样中", "Sampling"));
+            } else if (trr.valid) {
+                ImGui::TextDisabled("%ux%u | %s: opq=%.1f%% sky=%.1f%% takeover=%.1f%% fg=%.1f%% fwdMod=%.1f%% fwdRT1=%.2f%% cl>8=%.1f%%",
+                                    trr.scene_w, trr.scene_h, tr("覆盖", "Cov"),
+                                    trr.opaque_pct, trr.sky_pct, trr.takeover_of_opaque_pct,
+                                    trr.late_depth_fg_pct, trr.fwd_changed_opaque_pct,
+                                    trr.fwd_emissive_added_pct, trr.cluster_gt8_pct);
+                ImGui::TextDisabled("%s: M1=%.1f%% (R1wood=%.1f%%) | M3=%.1f%% [skinRGB=%.0f%%] | M4 wet=%.1f%% rock=%.1f%% fol=%.1f%% | Sem=%.1f%% flags=%u trow=%u",
+                                    tr("利用", "Util"),
+                                    trr.m1_matched_pct, trr.m1_rule1_wood_band_pct,
+                                    trr.m3_char_pct, trr.m3_skin_by_rgb_pct,
+                                    trr.m4_wet_pct, trr.m4_rock_tri_pct, trr.m4_foliage_pct,
+                                    trr.sem_valid_pct, trr.unique_flags, trr.unique_toon_rows);
+                ImGui::TextDisabled("%s: dS1=%.1f%% (>15%%:%.1f%%) dS2=%.1f%% dBlm=%.1f%% | RT1[%.4f->%.4f] | SkyDef[%.2f->%.2f] | >2=%.2f%% NaN=%u",
+                                    tr("贡献", "Vis"),
+                                    trr.s1_rel_delta_pct, trr.s1_gt15_pct,
+                                    trr.s2_rel_delta_pct, trr.bloom_rel_delta_pct,
+                                    trr.y_s1_rt1_mean, trr.y_live_rt1_mean,
+                                    trr.sky_orig_y_mean, trr.sky_scene_y_mean,
+                                    trr.overexp_gt2_pct, trr.nan_inf_px);
+            }
         }
 
         // T3 Hash Texture Hot-Replace Control Bar (work/tex_override/[pack/]<16-hex-hash>*.{dds,png})

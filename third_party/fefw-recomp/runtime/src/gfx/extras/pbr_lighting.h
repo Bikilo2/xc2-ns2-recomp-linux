@@ -33,7 +33,8 @@ bool pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
                          VkImage nom, VkFormat nom_fmt,
                          VkImageView depth_view, VkImageLayout depth_layout,
                          VkExtent2D extent, int depth_mode,
-                         VkImage vel = VK_NULL_HANDLE, VkFormat vel_fmt = VK_FORMAT_UNDEFINED);
+                         VkImage vel = VK_NULL_HANDLE, VkFormat vel_fmt = VK_FORMAT_UNDEFINED,
+                         VkImage sem_id = VK_NULL_HANDLE);
 
 bool pbr_shadow_pcss_wanted();
 
@@ -83,7 +84,8 @@ struct PbrDeferredCapture {
         kToonDark = 8,
         kToonBright = 9,
         kToonClamp = 10,
-        kTexCount = 11,
+        kLiveRt1 = 11,
+        kTexCount = 12,
     };
     bool valid = false;
     bool has_sub = false;
@@ -131,7 +133,11 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                          VkExtent2D scene_extent, uint32_t frame_index,
                          uint64_t serial, uint64_t completed,
                          VkImage* out_image = nullptr,
-                         int late_depth_mode = 0);
+                         int late_depth_mode = 0,
+                         VkImageView emissive_rt1 = VK_NULL_HANDLE,
+                         VkImageLayout emissive_layout = VK_IMAGE_LAYOUT_UNDEFINED,
+                         float bloom_exposure = 0.0f,
+                         float bloom_rt1_mul = 0.0f);
 
 void pbr_shutdown();
 

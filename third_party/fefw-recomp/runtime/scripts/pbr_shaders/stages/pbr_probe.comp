@@ -11,10 +11,11 @@ layout(set = 0, binding = 6) uniform sampler2D u_cs;
 layout(set = 0, binding = 7) uniform sampler2D u_ssr;
 layout(set = 0, binding = 8) uniform sampler2D u_sky_probe;
 layout(set = 0, binding = 9) uniform sampler2D u_out_color;
-layout(set = 0, binding = 10, std140) uniform CompUbo {
+layout(set = 0, binding = 10) uniform usampler2D u_gbuf_sem;
+layout(set = 0, binding = 11, std140) uniform CompUbo {
 // @include "common/comp_ubo_body.glsl"
 } ubo;
-layout(set = 0, binding = 11, std430) buffer ProbeOut {
+layout(set = 0, binding = 12, std430) buffer ProbeOut {
     vec4 data[16];
 } probe_out;
 
@@ -37,7 +38,11 @@ void main() {
     vec4 gi_sample = textureLod(u_gi_ao, uv, 0.0);
     vec4 out_final = textureLod(u_out_color, uv, 0.0);
 
-    Gen2MatResult gm = pbr_eval_material(getc);
+    ivec2 sem_sz = textureSize(u_gbuf_sem, 0);
+    ivec2 sem_p = clamp(ivec2(uv * vec2(sem_sz)), ivec2(0), max(sem_sz - ivec2(1), ivec2(0)));
+    uint sem_id = texelFetch(u_gbuf_sem, sem_p, 0).r;
+
+    Gen2MatResult gm = pbr_eval_material_sem(getc, sem_id);
     vec3 N_vs = unpack_normal_rgba(gnom, gm.flags != 0u, pc.scene_info.z > 0.5);
 
     const vec3 luma_w = vec3(0.2126, 0.7152, 0.0722);
@@ -79,4 +84,5 @@ void main() {
     probe_out.data[5] = vec4(gpx.x, gpx.y, spx.x, spx.y);
     probe_out.data[6] = vec4(gm.spec_scale, ao, m4_wet_mask, y_final);
     probe_out.data[7] = vec4(y_base, e_ind, e_spec, e_atmo);
+    probe_out.data[11] = vec4(float(sem_id), 0.0, 0.0, 0.0);
 }

@@ -16,6 +16,7 @@ const uint kTexShadowMask = 1u << 7u;
 const uint kTexToonDark   = 1u << 8u;
 const uint kTexToonBright = 1u << 9u;
 const uint kTexToonClamp  = 1u << 10u;
+const uint kTexLiveRt1    = 1u << 11u;
 
 float safe_pow(float x, float p) {
     return (x > 1e-6) ? pow(x, p) : 0.0;

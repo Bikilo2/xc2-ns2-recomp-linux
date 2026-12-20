@@ -56,20 +56,26 @@
             float m4_aer_start = clamp(ubo.gen2_world_cfg1.z, 10.0, 200.0);
             float m4_aer_hf = clamp(ubo.gen2_world_cfg1.w, 0.0, 1.0);
             if (m4_aer > 0.005 && mat_id != 2u && center_z > m4_aer_start && center_z < 1800.0) {
-                float d_aer = max(center_z - m4_aer_start, 0.0);
-                float h_att = exp(-max(V_ray_ws.y, 0.0) * (1.0 + 4.0 * m4_aer_hf));
-                float aer_w = (1.0 - exp(-d_aer * 0.0014 * m4_aer)) * h_att;
-                aer_w = clamp(aer_w, 0.0, 0.24);
-                // Anchor haze brightness to engine ambient & compressed sky probe so bright cavern skylights (Uraya) never wash cliffs white
-                vec3 hor_soft = max(hor, vec3(0.0)) / (vec3(1.0) + max(hor, vec3(0.0)) * 2.5);
-                vec3 amb_base = have_engine_lights ? max(ubo.engine_amb_col.rgb, vec3(0.02)) : hor_soft;
-                vec3 aer_col = mix(hor_soft, amb_base, have_engine_lights ? 0.65 : 0.0) * mix(0.28, 0.72, sun_w);
-                float aer_l = dot(aer_col, luma_w);
-                if (aer_l > 0.22) aer_col *= (0.22 / aer_l);
-                // Slightly deeper mist during rain/fog
-                aer_col = mix(aer_col, vec3(dot(aer_col, luma_w) * 0.78), clamp(ubo.gen2_world_cfg0.y, 0.0, 1.0) * 0.35);
-                atmo_vis = aer_col * aer_w;
-                out_rgb = mix(out_rgb, aer_col, aer_w);
+                float sky_frac = texelFetch(u_sky_probe, ivec2(0, 0), 0).a;
+                vec3 raw_hor = max(texelFetch(u_sky_probe, ivec2(1, 0), 0).rgb, vec3(0.0));
+                vec3 raw_gnd = max(texelFetch(u_sky_probe, ivec2(2, 0), 0).rgb, vec3(0.0));
+                float raw_hor_luma = dot(raw_hor, luma_w);
+                float raw_gnd_luma = dot(raw_gnd, luma_w);
+                float outdoor_aer_gate = smoothstep(0.03, 0.14, sky_frac) * smoothstep(0.07, 0.24, raw_hor_luma);
+                if (outdoor_aer_gate > 0.001) {
+                    float d_aer = max(center_z - m4_aer_start, 0.0);
+                    float h_att = exp(-max(V_ray_ws.y, 0.0) * (1.0 + 4.0 * m4_aer_hf));
+                    float aer_w = clamp((1.0 - exp(-d_aer * 0.0014 * m4_aer)) * h_att, 0.0, 0.24) * outdoor_aer_gate;
+                    vec3 hor_soft = raw_hor / (vec3(1.0) + raw_hor * 2.5);
+                    vec3 amb_base = have_engine_lights ? max(ubo.engine_amb_col.rgb, vec3(0.0)) : hor_soft;
+                    vec3 aer_col = mix(hor_soft, amb_base, have_engine_lights ? 0.65 : 0.0) * mix(0.28, 0.72, sun_w);
+                    float aer_l = dot(aer_col, luma_w);
+                    float aer_cap = min(0.22, min(raw_hor_luma * 0.65, raw_gnd_luma * 1.8 + 0.01));
+                    if (aer_l > aer_cap && aer_l > 1e-5) aer_col *= (aer_cap / aer_l);
+                    aer_col = mix(aer_col, vec3(dot(aer_col, luma_w) * 0.78), clamp(ubo.gen2_world_cfg0.y, 0.0, 1.0) * 0.35);
+                    atmo_vis = aer_col * aer_w;
+                    out_rgb = mix(out_rgb, aer_col, aer_w);
+                }
             }
 
             // 4.7e) Zero-Noise 3D Volumetric Coastal Mist on cliffs/shorelines above live sea_level_y

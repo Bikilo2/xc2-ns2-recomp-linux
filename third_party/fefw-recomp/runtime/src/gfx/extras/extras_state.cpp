@@ -345,6 +345,7 @@ std::atomic<uint64_t> g_pbr_gen2_light_seq{0};
 PbrGen2LightingLive g_pbr_gen2_light_live;
 std::atomic<float> g_pbr_vanilla_bloom_env{-1.0f};      // >= 0 when NXRT_VANILLA_BLOOM_SCALE forces an override
 std::atomic<float> g_pbr_vanilla_bloom_m2{1.0f};        // effective M2 scale when M2 is enabled (1.0 when M2 is off)
+std::atomic<bool> g_pbr_semantic_id_fast{false};        // §1122 Phase 1.5: [pbr] semantic_id / NXRT_PBR_SEMANTIC_ID
 
 std::mutex g_pbr_gen2_char_mu;
 std::atomic<uint64_t> g_pbr_gen2_char_seq{0};
@@ -514,6 +515,15 @@ void init_pbr_live_once() {
     // Scripted capture overrides (tools\run\play.ps1 -Env @{...}) for headless observation without the End page.
     const char* hist_env = std::getenv("NXRT_PBR_FLAGS_HIST");
     const bool force_hist = hist_env && hist_env[0] && hist_env[0] != '0';
+    const char* three_rate_env = std::getenv("NXRT_PBR_THREE_RATE");
+    const int three_rate_mode = (three_rate_env && three_rate_env[0]) ? std::atoi(three_rate_env) : 0;
+    const char* sem_id_env = std::getenv("NXRT_PBR_SEMANTIC_ID");
+    bool want_sem_id = config_get_bool("pbr", "semantic_id", false);
+    if (sem_id_env && sem_id_env[0]) {
+        const std::string v = lower(sem_id_env);
+        want_sem_id = !(v == "0" || v == "false" || v == "off");
+    }
+    g_pbr_semantic_id_fast.store(want_sem_id, std::memory_order_relaxed);
     const char* view_env = std::getenv("NXRT_PBR_DEBUG_VIEW");
     const char* eye_env = std::getenv("NXRT_PBR_EYE");
     const char* eye_str_env = std::getenv("NXRT_PBR_EYE_STR");
@@ -570,8 +580,11 @@ void init_pbr_live_once() {
         std::lock_guard<std::mutex> lk(g_pbr_dbg_mu);
         if (force_hist) g_pbr_debug_live.flags_hist = true;
         if (view_env && view_env[0]) {
-            g_pbr_debug_live.debug_view = std::clamp(static_cast<int>(std::atoi(view_env)), 0, 21);
+            g_pbr_debug_live.debug_view = std::clamp(static_cast<int>(std::atoi(view_env)), 0, 22);
         }
+    }
+    if (three_rate_mode > 0) {
+        pbr_three_rate_set_env_interval(three_rate_mode);
     }
     if (want_gen2) {
         PbrGen2MaterialLive mat;
@@ -762,6 +775,11 @@ float pbr_vanilla_bloom_scale() {
     if (env_v >= 0.0f) return env_v;
     if (!g_pbr_lighting_fast.load(std::memory_order_relaxed)) return 1.0f;
     return g_pbr_vanilla_bloom_m2.load(std::memory_order_relaxed);
+}
+
+bool pbr_semantic_id_wanted() {
+    ensure_pbr_init();
+    return g_pbr_semantic_id_fast.load(std::memory_order_relaxed);
 }
 
 PbrGen2CharacterLive pbr_gen2_character_live() {

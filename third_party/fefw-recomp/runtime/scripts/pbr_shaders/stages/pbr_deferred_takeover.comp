@@ -26,17 +26,19 @@ layout(set = 0, binding = 16) uniform sampler2D u_def_shadow_mask;
 layout(set = 0, binding = 17) uniform sampler2D u_def_toon_dark;
 layout(set = 0, binding = 18) uniform sampler2D u_def_toon_bright;
 layout(set = 0, binding = 19) uniform sampler2D u_def_toon_clamp;
+layout(set = 0, binding = 20) uniform sampler2D u_def_live_rt1;
+layout(set = 0, binding = 21) uniform usampler2D u_gbuf_sem;
 
 // Dual RT0 (lit HDR -> oe->out_color -> t422/t518) + RT1 (emissive -> oe->out_emissive -> t423/t519)
-layout(set = 0, binding = 20, rgba16f) writeonly uniform image2D u_out_hdr;
-layout(set = 0, binding = 21, rgba16f) writeonly uniform image2D u_out_emissive;
+layout(set = 0, binding = 22, rgba16f) writeonly uniform image2D u_out_hdr;
+layout(set = 0, binding = 23, rgba16f) writeonly uniform image2D u_out_emissive;
 
-// Uniform buffers: CompUbo (binding 22) + native DeferredUbo (binding 23)
-layout(set = 0, binding = 22, std140) uniform CompUbo {
+// Uniform buffers: CompUbo (binding 24) + native DeferredUbo (binding 25)
+layout(set = 0, binding = 24, std140) uniform CompUbo {
 // @include "common/comp_ubo_body.glsl"
 } ubo;
 
-layout(set = 0, binding = 23, std140) uniform DeferredUbo {
+layout(set = 0, binding = 25, std140) uniform DeferredUbo {
     vec4 c3[29];     // Exact native fp_c3[0..28] (464 B)
     vec4 dims;       // x: w, y: h, z: 1/w, w: 1/h
     vec4 params;     // x: split_x, y: tssao_scale (attenuated when XeGTAO is active), z: unused, w: unused
@@ -56,8 +58,8 @@ struct SpotLight {
     vec4 dir_invrad;   // xyz: neg_dir_vs (toward light), w: inv_radius
 };
 
-// Storage buffers: ClusterBuf (24), SubClusterBuf (25), ToonGradBuf (26), ProbeOut (27)
-layout(set = 0, binding = 24, std430) readonly buffer ClusterBuf {
+// Storage buffers: ClusterBuf (26), SubClusterBuf (27), ToonGradBuf (28), ProbeOut (29)
+layout(set = 0, binding = 26, std430) readonly buffer ClusterBuf {
     uint s0[12];
     PointLight pt[256];
     SpotLight spt[256];
@@ -65,7 +67,7 @@ layout(set = 0, binding = 24, std430) readonly buffer ClusterBuf {
     uint s2[19200];
 } cl;
 
-layout(set = 0, binding = 25, std430) readonly buffer SubClusterBuf {
+layout(set = 0, binding = 27, std430) readonly buffer SubClusterBuf {
     uint s0[12];
     PointLight pt[256];
     SpotLight spt[256];
@@ -73,11 +75,11 @@ layout(set = 0, binding = 25, std430) readonly buffer SubClusterBuf {
     uint s2[19200];
 } subcl;
 
-layout(set = 0, binding = 26, std430) readonly buffer ToonGradBuf {
+layout(set = 0, binding = 28, std430) readonly buffer ToonGradBuf {
     uint toon_grad_words[];
 } tgrad;
 
-layout(set = 0, binding = 27, std430) buffer ProbeOut {
+layout(set = 0, binding = 29, std430) buffer ProbeOut {
     vec4 data[16];
 } probe_out;
 
@@ -191,7 +193,11 @@ void main() {
     bool has_speccol = ((flags & 0x10u) != 0u) && ((tex_mask & kTexSpecCol) != 0u);
     vec3 speccol_lin = has_speccol ? safe_pow3(abs(textureLod(u_def_speccol, uv, 0.0).rgb), gamma) : albedo_lin;
 
-    Gen2MatResult gm = pbr_eval_material(getc);
+    ivec2 sem_sz = textureSize(u_gbuf_sem, 0);
+    ivec2 sem_p = clamp(ivec2(uv * vec2(sem_sz)), ivec2(0), max(sem_sz - ivec2(1), ivec2(0)));
+    uint sem_id = texelFetch(u_gbuf_sem, sem_p, 0).r;
+
+    Gen2MatResult gm = pbr_eval_material_sem(getc, sem_id);
     float metal = getc.r;
     float rough0 = clamp(1.0 - getc.g, 0.04, 0.995);
 
@@ -268,6 +274,16 @@ void main() {
 
     vec3 final_rt0 = max(out_rt0, vec3(0.0));
     vec3 final_rt1 = max(out_rt1, vec3(0.0));
+
+    // Preserve pre-deferred 7-MRT RT5/RT6 self-emissive (e.g. Uraya glowing blue flora pods & crystals
+    // written to loc 5 -> RT0 and loc 6 -> RT1 under stencil 0xCB before DrShdLgtClustered's ONE/ONE ADD pass).
+    vec3 live_rt1 = ((tex_mask & kTexLiveRt1) != 0u) ? max(texelFetch(u_def_live_rt1, p, 0).rgb, vec3(0.0)) : vec3(0.0);
+    vec3 pre_rt6 = max(live_rt1 - final_rt1, vec3(0.0));
+    float pre_rt6_peak = max(pre_rt6.r, max(pre_rt6.g, pre_rt6.b));
+    if (pre_rt6_peak > 1e-5 || eff_emissive > 0.02 || mat_class == 3u) {
+        vec3 orig_c = max(texelFetch(u_orig_hdr, p, 0).rgb, vec3(0.0));
+        final_rt0 = max(final_rt0, orig_c);
+    }
 
     // Exact Stage 1 -> Stage 2 ProbeOut handoff (telescoping 4-term energy identity in pbr_probe.comp)
     float y_det = dot(max(direct_lit_rgb, vec3(0.0)), kLumaW);

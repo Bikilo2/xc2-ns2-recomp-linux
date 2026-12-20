@@ -485,6 +485,7 @@ struct PbrProbeResult {
     uint32_t flags = 0;
     uint32_t etc_b = 0;
     uint32_t mat_id = 0;
+    uint32_t sem_id = 0;          // §1122 Phase 1.5: per-pixel Semantic Material ID (0..17 from slot-7 u_gbuf_sem)
     float r0 = 0.0f, m0 = 0.0f;
     float r1 = 0.0f, m1 = 0.0f;
     int matched_rule = -1;        // -1 = no match, 0..7 = first matching enabled rule
@@ -656,6 +657,98 @@ struct PbrDiagSnapshot {
     uint32_t etc_bbox_x0[8] = {}, etc_bbox_y0[8] = {}, etc_bbox_x1[8] = {}, etc_bbox_y1[8] = {}, etc_bbox_n[8] = {};
 };
 PbrDiagSnapshot pbr_diag_snapshot();
+
+// ---- §1122 On-Demand Three-Rate Fullscreen Statistics Probe (0 cost when idle) ---------------------------------------------------
+struct PbrThreeRateResult {
+    bool valid = false;
+    bool pending = false;
+    uint32_t request_id = 0;
+    uint32_t scene_w = 0, scene_h = 0;
+    bool stage1_ran = false;
+    bool takeover_active = false;
+    bool has_live_rt1 = false;
+
+    // 1. Rendering Coverage Rate (%)
+    float opaque_pct = 0.0f;
+    float sky_pct = 0.0f;
+    float takeover_of_opaque_pct = 0.0f;
+    float mat_class_pct[5] = {};       // % of opaque per mat_class 0..4
+    float late_depth_fg_pct = 0.0f;    // % of total covered by CloudSea/water/fg depth
+    float fwd_changed_opaque_pct = 0.0f;
+    float fwd_emissive_added_pct = 0.0f; // % of total where live RT1 > Stage 1 RT1
+    float ssgi_miskip_z150_pct = 0.0f;
+    float cluster_lit_pct = 0.0f;
+    float cluster_gt8_pct = 0.0f;      // CS/Froxel Top-8 blindspot
+    float cluster_avg_lights = 0.0f;
+    float ssr_hit_of_elig_pct = 0.0f;
+    float xegtao_active_pct = 0.0f;
+    float ssgi_active_pct = 0.0f;
+    float cs_active_pct = 0.0f;
+    float froxel_active_pct = 0.0f;
+    float live_rt1_pct = 0.0f;
+
+    // 2. Asset / Material Information Utilization Rate (%)
+    float m1_matched_pct = 0.0f;       // % of world eligible hit by any M1 rule
+    float m1_unmatched_pct = 0.0f;
+    float m1_rule1_wood_band_pct = 0.0f; // Rule 1 wood-band false-positive monitor
+    float m1_rule_pct[8] = {};
+    float m3_char_pct = 0.0f;
+    float m3_submat_pct[5] = {};       // eye, hair, metal, skin, cloth (% of mat_class==2)
+    float m3_skin_by_rgb_pct = 0.0f;   // % of M3 skin still guessed by RGB heuristic
+    float m4_wet_pct = 0.0f;
+    float m4_rock_tri_pct = 0.0f;
+    float m4_foliage_pct = 0.0f;
+    float gbuf_ao_used_pct = 0.0f;
+    float gbuf_emissive_used_pct = 0.0f;
+    float gbuf_speccol_used_pct = 0.0f;
+    uint32_t unique_flags = 0;
+    uint32_t unique_toon_rows = 0;
+    float sem_valid_pct = 0.0f;        // §1122 Phase 1.5: % of opaque pixels with Semantic Material ID != 0
+    float sem_id_pct[18] = {};         // % of opaque pixels per Semantic Material ID (0..17)
+
+    // 3. Actual Visual Contribution Rate
+    float y_orig_mean = 0.0f;
+    float y_s1_mean = 0.0f;
+    float y_scene_mean = 0.0f;
+    float y_s2_mean = 0.0f;
+    float y_final_mean = 0.0f;
+    float y_s1_rt1_mean = 0.0f;
+    float y_live_rt1_mean = 0.0f;
+    float s1_rel_delta_pct = 0.0f;     // mean |Y_s1 - Y_orig| / mean Y_orig (%)
+    float s1_gt5_pct = 0.0f;
+    float s1_gt15_pct = 0.0f;
+    float s1_cls_delta_pct[5] = {};    // per mat_class relative luminance delta (%)
+    float s2_rel_delta_pct = 0.0f;
+    float s2_gt5_pct = 0.0f;
+    float bloom_rel_delta_pct = 0.0f;
+    float bloom_gt5_pct = 0.0f;
+    float sky_orig_y_mean = 0.0f;      // Stage 1 pre-sky radiance_half sky mean
+    float sky_scene_y_mean = 0.0f;     // Post-#394 true sky radiance mean
+    float xegtao_mean_dark_pct = 0.0f;
+    float ssgi_mean_y = 0.0f;
+    float ssr_mean_y = 0.0f;
+    float cs_mean_dark_pct = 0.0f;
+    float overexp_gt2_pct = 0.0f;
+    uint32_t nan_inf_px = 0;
+
+    char tag[64] = {};
+    char json_path[260] = {};
+    char status[48] = {};
+};
+uint32_t pbr_three_rate_request(const char* tag = nullptr);
+PbrThreeRateResult pbr_three_rate_result();
+void pbr_three_rate_set_env_interval(int mode_or_seconds);
+// §1122 Phase 1.5: per-pixel G-Buffer Semantic Material ID stamping ([pbr] semantic_id / NXRT_PBR_SEMANTIC_ID).
+bool pbr_semantic_id_wanted();
+inline const char* pbr_semantic_id_name(uint32_t id) {
+    static constexpr const char* kNames[18] = {
+        "Unknown", "StoneRock", "WoodBark", "MetalArmor", "SoilSand", "SnowIce",
+        "GrassFoliage", "GlowingFlora", "WaterLiquid", "CharSkin", "CharHair",
+        "ClothLeather", "CharEye", "CrystalGlass", "CloudSkyVfx", "Architecture",
+        "EmissiveLamp", "TitanBody",
+    };
+    return (id < 18u) ? kNames[id] : "Unknown";
+}
 
 // ---- XC2 official toon gradient LUTs ---------------------------------------------------------------------------------------------
 // Four 512x256 RGBA8 ramps (toon_grad / toon_grad_night / toon_dlc_grad / toon_dlc_grad_night) deswizzled to row-major.

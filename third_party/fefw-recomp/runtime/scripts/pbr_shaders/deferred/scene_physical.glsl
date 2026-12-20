@@ -13,7 +13,11 @@
         vec3 diff_albedo = albedo_lin * one_m_metal;
 
         // 1) Single-Source Wetness (M4 weather wetness owns rain; native C3[19..21] covers local waterfall/cave wet zones)
-        bool m4_is_foliage = (mat_class == 4u) || (mat_id == 0u && (flags & 0x04u) != 0u);
+        // §1122 Phase 3: authoritative Semantic Material ID disambiguation for foliage vs rock/metal/architecture (0 = legacy fallback).
+        bool sem_is_foliage = (sem_id == 6u || sem_id == 7u);
+        bool sem_not_foliage = (sem_id == 1u || sem_id == 2u || sem_id == 3u || sem_id == 4u ||
+                                sem_id == 5u || sem_id == 8u || sem_id == 13u || sem_id == 15u || sem_id == 17u);
+        bool m4_is_foliage = sem_is_foliage || (!sem_not_foliage && ((mat_class == 4u) || (mat_id == 0u && (flags & 0x04u) != 0u)));
         Gen2M4WetResult m4w = pbr_eval_m4_wetness(flags, mat_id, eff_rough, eff_metal, N_ws.y, linear_z);
         m4_wet_mask = m4w.wet_mask;
         eff_rough = m4w.eff_rough;
@@ -54,7 +58,10 @@
 
         float rock_tri_cov = 0.0;
         vec3 rock_glint_add = vec3(0.0);
-        if (have_world_pos && ubo.gen2_world_cfg0.x > 0.5 &&
+        // §1122 Phase 3: when Semantic Material ID is stamped, restrict M4 Rock Triplanar strictly to geological/masonry classes
+        // (eliminates the ~52% false-positive misfire on grass/foliage, wood, snow, metal, and water).
+        bool sem_allow_rock_tri = (sem_id == 0u) || (sem_id == 1u || sem_id == 4u || sem_id == 15u || sem_id == 17u);
+        if (have_world_pos && sem_allow_rock_tri && ubo.gen2_world_cfg0.x > 0.5 &&
             (ubo.gen2_world_cfg3.y > 0.005 || ubo.gen2_world_cfg3.z > 0.005) &&
             eff_metal < 0.30 && linear_z < 210.0) {
             float rough_gate = smoothstep(0.28, 0.52, gm.r1);
@@ -168,11 +175,12 @@
             }
         }
 
-        // M4 Grass & Foliage (mat_class == 4 / 0x04,0x84) tuft relief & root stratification BEFORE lighting
+        // M4 Grass & Foliage (mat_class == 4 / 0x04,0x84 / sem_id == GrassFoliage) tuft relief & root stratification BEFORE lighting
         float m4_veg_w = 0.0;
         float m4_veg_tip = 0.5;
-        if (ubo.gen2_world_cfg0.x > 0.5 && m4_is_foliage && eff_metal < 0.25 && linear_z < 150.0) {
+        if (ubo.gen2_world_cfg0.x > 0.5 && m4_is_foliage && sem_id != 7u && eff_metal < 0.25 && linear_z < 150.0) {
             float veg_chroma = smoothstep(0.018, 0.090, gcol.g - max(gcol.r * 0.92, gcol.b * 0.96));
+            if (sem_id == 6u) veg_chroma = max(veg_chroma, 0.85); // Phase 3: shaded/autumn grass still gets tuft relief
             float veg_rough_g = smoothstep(0.24, 0.48, gm.r1);
             float veg_emis_g  = 1.0 - smoothstep(0.10, 0.35, gcol.a);
             float veg_foam_g  = 1.0 - smoothstep(0.70, 0.90, dot(gcol.rgb, kLumaW));
@@ -225,10 +233,11 @@
                     rock_tri_cov = max(rock_tri_cov, clamp(eff_veg, 0.0, 1.0));
 
                     float micro_h = clamp(gt.x * 1.55 + veg_alb_cav * 2.4, -0.55, 0.55);
-                    m4_veg_tip = clamp(base_tip * 0.62 + (micro_h * 0.5 + 0.5) * 0.38, 0.0, 1.0);
-                    float root_w = pow(clamp(1.0 - m4_veg_tip, 0.0, 1.0), 1.35);
-                    vec3 root_mul = mix(vec3(1.0), vec3(0.62, 0.72, 0.66), clamp(root_w * eff_veg * 0.42, 0.0, 0.44));
-                    vec3 tip_tint = mix(vec3(1.0), vec3(1.04, 1.06, 0.93), smoothstep(0.55, 0.95, m4_veg_tip) * clamp(eff_veg * sun_w * 0.55, 0.0, 0.55));
+                    m4_veg_tip = clamp(base_tip * 0.45 + (micro_h * 0.5 + 0.5) * 0.55, 0.0, 1.0);
+                    // Drive root crevice shading from local tuft micro-height (not raw screen-space AO) to avoid double-darkening meadows.
+                    float root_w = smoothstep(0.10, -0.40, micro_h);
+                    vec3 root_mul = mix(vec3(1.0), vec3(0.80, 0.86, 0.82), clamp(root_w * eff_veg * 0.45, 0.0, 0.30));
+                    vec3 tip_tint = mix(vec3(1.0), vec3(1.06, 1.09, 0.94), smoothstep(0.50, 0.92, m4_veg_tip) * clamp(eff_veg * sun_w * 0.55, 0.0, 0.55));
                     diff_albedo *= root_mul * tip_tint;
                 }
             }
@@ -289,14 +298,18 @@
             float ao_w = ((flags & 0x20u) != 0u) ? dubo.c3[6].z : dubo.c3[6].x;
             tssao_f = 1.0 - (1.0 - raw_ao) * ao_w * dubo.c3[6].w * dubo.params.y;
         }
+        // §1122 Phase 3: attenuate screen-space XeGTAO & Contact Shadows on thin grass/foliage cards
+        // (adjacent blades look like deep walls in 2.5D depth, previously darkening meadows by ~44%).
+        float fol_ao_scale = m4_is_foliage ? 0.35 : 1.0;
+        float fol_cs_scale = m4_is_foliage ? 0.50 : 1.0;
         float eff_xegtao = (ubo.cfg1.y > 0.5 && ubo.cfg0.x > 0.001)
-            ? mix(1.0, ao, clamp(ubo.cfg0.x, 0.0, 1.0))
+            ? mix(1.0, ao, clamp(ubo.cfg0.x * fol_ao_scale, 0.0, 1.0))
             : 1.0;
         vec3 diff_ao_rgb = gbuf_ao * tssao_f * multi_bounce_ao(gcol.rgb, eff_xegtao);
         float scalar_ao = gbuf_ao * tssao_f * eff_xegtao;
         float spec_ao = clamp(scalar_ao + safe_pow(scalar_ao + NdotV, eff_rough) - 1.0, 0.0, 1.0);
         float eff_cs = (ubo.cfg1.z > 0.5 && ubo.cfg0.y > 0.001)
-            ? mix(1.0, cs, clamp(ubo.cfg0.y, 0.0, 1.0))
+            ? mix(1.0, cs, clamp(ubo.cfg0.y * fol_cs_scale, 0.0, 1.0))
             : 1.0;
 
         vec3 F0 = mix(vec3(0.04), speccol_lin, eff_metal);
@@ -462,6 +475,8 @@
         // 6) Energy-Conserving Split-Sum Indirect Lighting (Native GIBL + SSGI + Sky IBL + SSR; NO mix*0.65!)
         vec3 diff_gibl = ((tex_mask & kTexDiffGibl) != 0u) ? textureLod(u_def_diff_gibl, half_uv, 0.0).rgb : vec3(0.0);
         vec3 spec_gibl = ((tex_mask & kTexSpecGibl) != 0u) ? textureLod(u_def_spec_gibl, half_uv, 0.0).rgb : vec3(0.0);
+        float gibl_ref = max(dot(max(spec_gibl, vec3(0.0)), kLumaW),
+                             dot(max(diff_gibl, vec3(0.0)), kLumaW) * 0.65);
         vec2 brdf = ((tex_mask & kTexBrdfLut) != 0u) ? textureLod(u_def_brdf_lut, vec2(NdotV, eff_rough), 0.0).xy : vec2(1.0, 0.0);
         vec3 env_f = clamp((F0 * brdf.x + brdf.y) * spec_scale, vec3(0.0), vec3(0.98));
 
@@ -486,20 +501,25 @@
         indirect_diff_rgb = diff_ao_rgb * diff_albedo * (1.0 - env_f) * (diff_gibl_mod + ssgi_irrad);
 
         // Specular IBL: native SpecGIBL + optional live SkyProbe enrichment -> physically replaced by SSR where hit.
+        // Anchor SkyIBL strictly to local GIBL irradiance & real shadowed native sun (dubo.c3[13]) so enclosed
+        // dark caverns (e.g. Uraya) never fabricate unshadowed daytime sunlight on wet rock or pool water.
         float smooth_f = clamp(1.0 - eff_rough, 0.0, 1.0);
         float dist_nonmetal = 1.0 - smoothstep(30.0, 110.0, linear_z);
         float dist_metal = 1.0 - smoothstep(80.0, 260.0, linear_z);
         float refl_dist = mix(dist_nonmetal, dist_metal, smoothstep(0.25, 0.55, eff_metal));
+        vec3 real_sun_col = max(dubo.c3[13].rgb, vec3(0.0)) * sun_vis_eff;
 
         vec3 env_spec_col = spec_gibl;
         if (ubo.cfg3.x > 0.5 && ubo.cfg3.y > 0.001) {
             vec3 hemi_sky = (R_ws.y >= 0.0)
                 ? mix(hor, zen, pow(clamp(R_ws.y, 0.0, 1.0), 0.65))
                 : mix(hor, gnd, pow(clamp(-R_ws.y, 0.0, 1.0), 0.55));
+            float hs_l = dot(max(hemi_sky, vec3(0.0)), kLumaW);
+            float hs_cap = min(0.55, gibl_ref * 1.45 + 0.002);
+            if (hs_l > hs_cap) hemi_sky *= (hs_cap / hs_l);
             float sun_glint = pow(max(dot(R_ws, sun_dir_ws), 0.0), mix(128.0, 8.0, eff_rough)) * (smooth_f * smooth_f);
             if (have_engine_lights) sun_glint *= mix(0.20, 1.0, sun_w);
-            sun_glint *= mix(1.0, mix(0.15, 1.0, sun_vis_eff), sun_w);
-            vec3 sky_ibl_col = min(hemi_sky, vec3(0.55)) + min(max(hor, vec3(0.35)) * sun_tint, vec3(0.75)) * (sun_glint * 0.90);
+            vec3 sky_ibl_col = min(hemi_sky, vec3(0.55)) + min(real_sun_col, vec3(0.75)) * (sun_glint * 0.90);
             float night_ibl = have_engine_lights ? mix(mix(0.55, 1.0, smoothstep(0.25, 0.55, eff_metal)), 1.0, sun_w) : 1.0;
             float g2_ibl_atten = g2_light_en ? mix(1.0, 0.30, g2_indoor_w) : 1.0;
             float sky_blend = clamp(ubo.cfg3.y * 0.42 * refl_dist * night_ibl * g2_ibl_atten * smooth_f, 0.0, 0.62);
@@ -509,6 +529,10 @@
         vec3 env_spec_src = mix(env_spec_col, max(ssr_sample.rgb, vec3(0.0)), ssr_a);
         vec3 ibl_spec = env_f * spec_ao * env_spec_src;
 
+        float rk_l = dot(max(rock_glint_add, vec3(0.0)), kLumaW);
+        float rk_cap = gibl_ref * 0.50 + 0.001;
+        if (rk_l > rk_cap) rock_glint_add *= (rk_cap / rk_l);
+
         lit_rgb = direct_lit_rgb + indirect_diff_rgb + ibl_spec + rock_glint_add;
 
         // 7) M4 World Surface Response (4.7a Rain Puddle Glaze, 4.7b Foliage Backlit SSS, 4.7c Smooth Water/Crystal)
@@ -517,9 +541,8 @@
             if (m4_wet_mask > 0.01 && m4_puddle > 0.005 && mat_class == 1u) {
                 float fres_wet = pow(1.0 - NdotV, 4.0);
                 float puddle_patch = smoothstep(0.45, 0.88, N_ws.y);
-                vec3 wet_sky = mix(hor, zen, clamp(0.25 + 0.55 * N_ws.y, 0.0, 1.0)) * mix(0.22, 0.85, sun_w);
-                float wet_gain = m4_wet_mask * m4_puddle * (0.12 + 0.48 * fres_wet) * mix(0.45, 1.0, puddle_patch) * mix(0.35, 1.0, ao);
-                lit_rgb += min(wet_sky * wet_gain, vec3(0.80));
+                float wet_gain = m4_wet_mask * m4_puddle * (0.08 + 0.32 * fres_wet) * mix(0.45, 1.0, puddle_patch) * spec_ao;
+                lit_rgb += min(env_spec_src * wet_gain, vec3(0.60));
             }
 
             float m4_f_sss  = clamp(ubo.gen2_world_cfg2.x, 0.0, 1.5);
@@ -530,7 +553,8 @@
                 float f_sun_vis = mix(0.18, 1.0, sun_shadow);
                 float f_graz = pow(1.0 - NdotV, 2.2);
                 vec3 f_add = vec3(0.0);
-                if (m4_f_sss > 0.005 && sun_w > 0.01) {
+                float sun_real_gate = clamp(dot(max(dubo.c3[13].rgb, vec3(0.0)), kLumaW) / 0.15, 0.0, 1.0);
+                if (m4_f_sss > 0.005 && sun_w > 0.01 && sun_real_gate > 0.005) {
                     float v_dot_s   = clamp(dot(V_ray_ws, sun_dir_ws), 0.0, 1.0);
                     float back_core = pow(v_dot_s, 5.0);
                     float back_wide = pow(v_dot_s, 2.0) * (0.35 + 0.65 * f_graz);
@@ -538,11 +562,14 @@
                     float tip_sss   = mix(0.35, 1.32, m4_veg_tip);
                     vec3 leaf_tint  = albedo_lin * vec3(1.22, 1.38, 0.52);
                     f_add += leaf_tint * sun_tint * (back_core * 0.68 + back_wide * 0.36 + wrap_sun * 0.16)
-                           * sun_w * f_sun_vis * tip_sss * mix(0.28, 1.0, ao) * f_dist * f_veg_mask * m4_f_sss * 0.55;
+                           * sun_w * sun_real_gate * f_sun_vis * tip_sss * mix(0.28, 1.0, ao) * f_dist * f_veg_mask * m4_f_sss * 0.55;
                 }
                 if (m4_f_soft > 0.005 && m4_veg_w > 0.01) {
                     float f_velvet = f_graz * smoothstep(0.15, 0.85, N_ws.y) * m4_veg_tip * ao * f_dist * m4_veg_w;
                     vec3 canopy_sky = mix(hor, zen, 0.45) * mix(0.38, 0.95, sun_w);
+                    float cs_l = dot(max(canopy_sky, vec3(0.0)), kLumaW);
+                    float cs_cap = gibl_ref * 1.45 + 0.002;
+                    if (cs_l > cs_cap) canopy_sky *= (cs_cap / cs_l);
                     f_add += albedo_lin * vec3(1.05, 1.12, 0.92) * canopy_sky * f_velvet * m4_f_soft * 0.24;
                 }
                 lit_rgb += min(f_add, vec3(0.80)) / (vec3(1.0) + max(lit_rgb, vec3(0.0)) * 0.65);
@@ -552,10 +579,10 @@
             if (m4_wc > 0.005 && mat_class == 1u && gm.r1 < 0.35 && eff_metal < 0.35 && linear_z < 220.0) {
                 float wc_dist = 1.0 - smoothstep(120.0, 220.0, linear_z);
                 float wc_fres = pow(1.0 - NdotV, 3.5);
-                vec3 wc_sky = mix(hor, zen, clamp(N_ws.y * 0.5 + 0.5, 0.0, 1.0)) * mix(0.28, 1.0, sun_w);
                 vec3 H_wc = normalize(sun_dir_ws + (-V_ray_ws));
-                float wc_glint = pow(max(dot(N_ws, H_wc), 0.0), mix(128.0, 24.0, eff_rough)) * 0.42 * mix(0.25, 1.0, sun_w);
-                lit_rgb += min((wc_sky * wc_fres * 0.36 + sun_tint * wc_glint) * m4_wc * wc_dist, vec3(0.90));
+                float wc_glint = pow(max(dot(N_ws, H_wc), 0.0), mix(128.0, 24.0, eff_rough)) * 0.25 * mix(0.10, 1.0, sun_w);
+                vec3 wc_spec = env_spec_src * (wc_fres * 0.35) + real_sun_col * wc_glint;
+                lit_rgb += min(wc_spec * (m4_wc * wc_dist * spec_ao), vec3(0.65));
             }
         }
 

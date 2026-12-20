@@ -36,8 +36,8 @@ void main() {
     vec4 etc = textureLod(u_gbuf_etc, uv, 0.0);
     vec4 gnom = textureLod(u_gbuf_nom, uv, 0.0);
     uint flags = uint(etc.a * 255.0 + 0.1);
-    uint mat_id = flags & 3u;
-    if ((mat_id == 0u && center_z > 150.0) || (gnom.x + gnom.y) < 0.002) {
+    // Only skip sky (flags == 0) or invalid/zero normals; let screen_radius_px naturally cull far Class 0/4 terrain.
+    if (flags == 0u || (gnom.x + gnom.y) < 0.002) {
         imageStore(u_gi_raw, hp, vec4(0.0, 0.0, 0.0, 1.0));
         return;
     }

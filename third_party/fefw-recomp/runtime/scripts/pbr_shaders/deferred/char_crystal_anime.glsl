@@ -26,7 +26,7 @@
         }
         // §1116 invariant: raw_albedo_luma >= 0.04 floor
         float raw_albedo_luma = max(dot(albedo_lin, kLumaW), 0.04);
-        Gen2CharSubmat sm = pbr_eval_char_submat(2u, flags, toon_row, rough0, metal, linear_z, raw_albedo_luma, char_metal, char_skin);
+        Gen2CharSubmat sm = pbr_eval_char_submat_sem(2u, flags, toon_row, rough0, metal, linear_z, raw_albedo_luma, char_metal, char_skin, sem_id);
         float m3_eye = m3_on ? sm.eye : 0.0;
         float m3_hair = m3_on ? sm.hair : 0.0;
         float m3_metal = m3_on ? sm.metal : 0.0;

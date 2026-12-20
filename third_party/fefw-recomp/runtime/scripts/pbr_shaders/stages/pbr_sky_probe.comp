@@ -123,11 +123,13 @@ void main() {
         float sky_cnt = z_acc.w + h_acc.w;
         float sky_frac = clamp(sky_cnt / 256.0, 0.0, 1.0);
 
-        vec3 out_hor = (h_acc.w > 0.5) ? mix(b_hor, h_acc.rgb / h_acc.w, a)
-                                       : ((z_acc.w > 0.5 && rst) ? (z_acc.rgb / z_acc.w) : b_hor);
-        vec3 out_zen = (z_acc.w > 0.5) ? mix(b_zen, z_acc.rgb / z_acc.w, a)
-                                       : ((h_acc.w > 0.5 && rst) ? out_hor : b_zen);
         vec3 out_gnd = (g_acc.w > 0.5) ? mix(b_gnd, g_acc.rgb / g_acc.w, a) : b_gnd;
+        vec3 out_hor = (h_acc.w > 0.5) ? mix(b_hor, h_acc.rgb / h_acc.w, a)
+                                       : ((z_acc.w > 0.5 && rst) ? (z_acc.rgb / z_acc.w)
+                                                                 : mix(b_hor, out_gnd, a * 0.25));
+        vec3 out_zen = (z_acc.w > 0.5) ? mix(b_zen, z_acc.rgb / z_acc.w, a)
+                                       : ((h_acc.w > 0.5 && rst) ? out_hor
+                                                                 : mix(b_zen, out_gnd, a * 0.25));
 
         vec3 out_sun = b_sun;
         float out_lum = b_lum;

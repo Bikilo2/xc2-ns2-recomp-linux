@@ -11,15 +11,54 @@ layout(set = 0, binding = 5, std140) uniform CsLightsUbo {
 // @include "common/comp_ubo_body.glsl"
 } cs_ubo;
 
+struct CsPointLight {
+    vec4 col_inner;
+    vec4 pos_rad;
+    vec4 att_params;
+};
+
+struct CsSpotLight {
+    vec4 col_inner;
+    vec4 pos_rad;
+    vec4 cone_params;
+    vec4 dir_invrad;
+};
+
+layout(set = 0, binding = 6, std430) readonly buffer ClusterBuf {
+    uint s0[12];
+    CsPointLight pt[256];
+    CsSpotLight spt[256];
+    uvec2 s1[3840];
+    uint s2[19200];
+} cl;
+
 layout(push_constant) uniform Push {
     vec4 dims;          // x: half_w, y: half_h, z: 1/half_w, w: 1/half_h
     vec4 proj_xy;       // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
     vec4 light_dir_vs;  // xyz: normalized manual/engine view-space dir toward light, or point pos_vs when params.w > 2.5; w: ray_len
     vec4 v_row0;        // xyz: view rotation row 0, w: cam_valid
     vec4 v_row1;        // xyz: view rotation row 1, w: point_light_radius (when params.w > 2.5)
-    vec4 v_row2;        // xyz: view rotation row 2
+    vec4 v_row2;        // xyz: view rotation row 2, w: has_cluster_buf (1.0 when 256+256 ClusterBuf is live)
     vec4 params;        // x: thickness, y: frame_idx, z: flip_nom_y, w: mode (0=manual, 1=sky_probe, 2=engine_dir, 3=engine_pt)
 } pc;
+
+uint cs_unpack_s2(uint idx) {
+    if (idx >= 76800u) return 0u;
+    uint w = cl.s2[idx >> 2u];
+    return (w >> ((idx & 3u) << 3u)) & 0xFFu;
+}
+
+uint cs_cluster_idx(vec2 uv, float linear_z, uint tiles_x, uint tiles_y, uint slices_z,
+                    float logz_bias, float logz_scale, float max_slice) {
+    if (tiles_x == 0u || tiles_y == 0u || slices_z == 0u) return 0u;
+    uint tx = min(uint(max(uv.x * float(tiles_x), 0.0)), tiles_x - 1u);
+    uint ty_raw = min(uint(max(uv.y * float(tiles_y), 0.0)), tiles_y - 1u);
+    uint ty = (tiles_y - 1u) - ty_raw;
+    float zf = (log2(max(linear_z, 1e-4)) * 0.69314718 + logz_bias) * logz_scale + 1.0;
+    uint tz = uint(max(trunc(min(max_slice, max(0.0, zf))), 0.0));
+    tz = min(tz, slices_z - 1u);
+    return min(slices_z * (tx * tiles_y + ty) + tz, 3839u);
+}
 
 // @include "common/gbuffer_decode.glsl"
 
@@ -57,8 +96,7 @@ void main() {
     }
 
     uint flags = uint(textureLod(u_gbuf_etc, uv, 0.0).a * 255.0 + 0.1);
-    uint mat_id = flags & 3u;
-    if (mat_id == 0u && center_z > 150.0) {
+    if (flags == 0u) {
         imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
         return;
     }
@@ -76,8 +114,83 @@ void main() {
             imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
             return;
         }
+        bool use_cluster = (pc.v_row2.w > 0.5 && cl.s0[4] > 0u && cl.s0[5] > 0u && cl.s0[6] > 0u);
         int n_pts = (cs_ubo.inv_v_trans.w > 0.5) ? clamp(int(cs_ubo.engine_char_dir.w + 0.5), 0, 8) : 0;
-        if (n_pts > 0) {
+        if (use_cluster) {
+            uint cidx = cs_cluster_idx(uv, center_z, cl.s0[4], cl.s0[5], cl.s0[6],
+                                       uintBitsToFloat(cl.s0[8]),
+                                       uintBitsToFloat(cl.s0[9]),
+                                       uintBitsToFloat(cl.s0[10]));
+            uvec2 chdr = cl.s1[cidx];
+            uint list_off = chdr.x;
+            uint pt_cnt = min(chdr.y & 0xFFFFu, 256u);
+            uint spt_cnt = min(chdr.y >> 16u, 256u);
+            float best_score = 0.0;
+            vec3 best_to_l_vs = vec3(0.0, 1.0, 0.0);
+            float best_dist = 1.0;
+            float best_rad = 1.0;
+            for (uint i = 0u; i < pt_cnt; ++i) {
+                uint lid = cs_unpack_s2(list_off + i);
+                CsPointLight pl = cl.pt[lid];
+                vec3 to_l = pl.pos_rad.xyz - view_pos;
+                float dist2 = dot(to_l, to_l);
+                float rad = max(pl.pos_rad.w, 0.25);
+                if (dist2 >= rad * rad || dist2 <= 1e-5) continue;
+                vec3 L_vs = to_l * inversesqrt(dist2);
+                float nl = dot(normal_vs, L_vs);
+                if (nl <= 0.02) continue;
+                float d = sqrt(dist2);
+                float att_t = clamp(1.0 - d * pl.att_params.x, 0.0, 1.0);
+                float att = pow(att_t, max(pl.att_params.w, 0.25));
+                float luma = dot(max(pl.col_inner.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+                if (rad > 45.0 && luma < 0.15) continue;
+                float sc = luma * att * nl;
+                if (sc > best_score) {
+                    best_score = sc;
+                    best_to_l_vs = to_l;
+                    best_dist = d;
+                    best_rad = rad;
+                }
+            }
+            for (uint i = 0u; i < spt_cnt; ++i) {
+                uint lid = cs_unpack_s2(list_off + pt_cnt + i);
+                CsSpotLight sl = cl.spt[lid];
+                vec3 to_l = sl.pos_rad.xyz - view_pos;
+                float dist2 = dot(to_l, to_l);
+                float rad = max(sl.pos_rad.w, 0.25);
+                if (dist2 >= rad * rad || dist2 <= 1e-5) continue;
+                vec3 L_vs = to_l * inversesqrt(dist2);
+                float nl = dot(normal_vs, L_vs);
+                if (nl <= 0.02) continue;
+                float cone = clamp((dot(L_vs, sl.dir_invrad.xyz) - sl.cone_params.x) * sl.cone_params.y, 0.0, 1.0);
+                if (cone <= 0.01) continue;
+                float d = sqrt(dist2);
+                float att_t = clamp(1.0 - d * sl.dir_invrad.w, 0.0, 1.0);
+                float att = pow(att_t, max(sl.cone_params.w, 0.25)) * cone;
+                float luma = dot(max(sl.col_inner.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+                float sc = luma * att * nl;
+                if (sc > best_score) {
+                    best_score = sc;
+                    best_to_l_vs = to_l;
+                    best_dist = d;
+                    best_rad = rad;
+                }
+            }
+            if (best_score > 0.008) {
+                is_night_pt = true;
+                ldir = normalize(best_to_l_vs);
+                max_pt_dist = best_dist;
+                pt_fade = (1.0 - smoothstep(best_rad * 0.72, best_rad, best_dist)) * pt_night_w;
+            } else if (cs_ubo.cfg9.w > 0.001 && cs_ubo.engine_sun_dir.y > 0.08) {
+                is_night_moon = true;
+                ldir = normalize(ws_to_vs_vec_cs(cs_ubo.engine_sun_dir.xyz));
+                max_pt_dist = 1e6;
+                pt_fade = pt_night_w * clamp(cs_ubo.cfg9.w * 0.85, 0.0, 0.78) * smoothstep(0.08, 0.22, cs_ubo.engine_sun_dir.y);
+            } else {
+                imageStore(u_shadow_raw, hp, vec4(1.0, 0.0, 0.0, 0.0));
+                return;
+            }
+        } else if (n_pts > 0) {
             vec3 world_pos = cs_ubo.inv_v_trans.xyz + vs_to_ws_vec_cs(view_pos);
             vec3 N_ws = normalize(vs_to_ws_vec_cs(normal_vs));
             float best_score = 0.0;

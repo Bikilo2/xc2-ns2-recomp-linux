@@ -244,6 +244,33 @@
         imageStore(u_out, p, vec4(hdr_debug_map(eye_dbg), 1.0));
         return;
     }
+    if (dbg == 22) {
+        // §1122 Phase 1.5: Per-pixel Semantic Material ID palette (0..17 from slot-7 R8_UINT u_gbuf_sem).
+        ivec2 sem_sz = textureSize(u_gbuf_sem, 0);
+        ivec2 sem_p = clamp(ivec2(uv * vec2(sem_sz)), ivec2(0), max(sem_sz - ivec2(1), ivec2(0)));
+        uint sid = texelFetch(u_gbuf_sem, sem_p, 0).r;
+        vec3 scol = vec3(0.06, 0.06, 0.08);
+        if (sid == 1u)       scol = vec3(0.50, 0.54, 0.58); // StoneRock
+        else if (sid == 2u)  scol = vec3(0.55, 0.32, 0.12); // WoodBark
+        else if (sid == 3u)  scol = vec3(0.95, 0.78, 0.18); // MetalArmor
+        else if (sid == 4u)  scol = vec3(0.76, 0.60, 0.34); // SoilSand
+        else if (sid == 5u)  scol = vec3(0.84, 0.94, 1.00); // SnowIce
+        else if (sid == 6u)  scol = vec3(0.16, 0.76, 0.24); // GrassFoliage
+        else if (sid == 7u)  scol = vec3(0.10, 0.95, 1.00); // GlowingFlora
+        else if (sid == 8u)  scol = vec3(0.08, 0.48, 0.95); // WaterLiquid
+        else if (sid == 9u)  scol = vec3(0.98, 0.68, 0.54); // CharSkin
+        else if (sid == 10u) scol = vec3(0.32, 0.22, 0.85); // CharHair
+        else if (sid == 11u) scol = vec3(0.86, 0.18, 0.32); // ClothLeather
+        else if (sid == 12u) scol = vec3(1.00, 1.00, 1.00); // CharEye
+        else if (sid == 13u) scol = vec3(0.92, 0.22, 0.92); // CrystalGlass
+        else if (sid == 14u) scol = vec3(0.52, 0.82, 0.98); // CloudSkyVfx
+        else if (sid == 15u) scol = vec3(0.36, 0.46, 0.62); // Architecture
+        else if (sid == 16u) scol = vec3(1.00, 0.58, 0.08); // EmissiveLamp
+        else if (sid == 17u) scol = vec3(0.56, 0.28, 0.68); // TitanBody
+        float shade = mix(0.55, 1.05, clamp(center_N.y * 0.5 + 0.5, 0.0, 1.0));
+        imageStore(u_out, p, vec4(hdr_debug_map(scol * shade), 1.0));
+        return;
+    }
     float char_scale = (mat_id == 2u) ? clamp(1.0 - ubo.cfg0.z, 0.0, 1.0) : 1.0;
 
     vec3 view_pos = uv_to_view(uv, center_z);

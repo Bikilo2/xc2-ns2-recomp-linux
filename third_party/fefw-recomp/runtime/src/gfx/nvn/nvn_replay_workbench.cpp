@@ -1411,6 +1411,10 @@ void workbench_cmd_poll() {
     } else if (action == "scene_scan") {
         extras::pbr_scene_scan_request();
         NXLOG_I("nvn.tex", "workbench_cmd: scene_scan");
+    } else if (action == "three_rate_stats") {
+        const std::string tag = extract_str("tag");
+        extras::pbr_three_rate_request(tag.empty() ? "workbench" : tag.c_str());
+        NXLOG_I("nvn.tex", "workbench_cmd: three_rate_stats (tag='%s')", tag.empty() ? "workbench" : tag.c_str());
     } else if (action == "highlight") {
         uint64_t hs[extras::PbrDeepPickDraw::kMaxTex] = {};
         uint32_t hn = 0;
@@ -1673,6 +1677,15 @@ VkImageView replay_workbench_tex_override_lookup(Texture* t) {
         g_tex_ovr_pending.push_back(key);
     }
     return VK_NULL_HANDLE;
+}
+
+uint64_t replay_workbench_tex_content_hash(const Texture* t) {
+    return compute_tex_content_hash_raw(t);
+}
+
+std::string replay_workbench_scene_scan_file(const char* filename) {
+    if (!filename || !filename[0]) return {};
+    return (tex_work_subdir("scene_scan") / filename).string();
 }
 
 void replay_workbench_shutdown() {
