@@ -11,6 +11,7 @@ param(
     [string]$PythonDir = '',  # optional validated, isolated interpreter build
     [string]$ZipPath = '',  # optional final archive outside the package tree
     [string]$Launcher = '',   # default: <checkout>\launcher
+    [string]$DllDir = '',     # default: <checkout>\xc2\build\release\dll
     [string]$Zig = '',        # default: $env:XC2_ZIG, zig.exe on PATH, or sibling Tools\dev\zig
     [switch]$SkipHarness,
     [switch]$SkipPython,
@@ -120,13 +121,14 @@ Set-Content -LiteralPath (Join-Path $Out 'PAYLOAD-VERSION') -Value $payloadVersi
 Say ("version       {0} (PAYLOAD-VERSION)" -f $payloadVersion)
 
 # --- 2. the runtime, as a DLL and the import library to link against ---------------------------------------------
-$dll = Join-Path $root 'xc2\build\release\dll\xc2_rt.dll'
-$lib = Join-Path $root 'xc2\build\release\dll\xc2_rt.lib'
+$dllRoot = if ($DllDir) { $DllDir } else { Join-Path $root 'xc2\build\release\dll' }
+$dll = Join-Path $dllRoot 'xc2_rt.dll'
+$lib = Join-Path $dllRoot 'xc2_rt.lib'
 # The runtime's linker map. A crash report's host frames are inside xc2_rt.dll, and the exe is Zig-linked with no map of
 # its own, so this is the only table that can name them. It ships because a player's report is the main way a fault is
 # found; the setup copies it beside the exe with the DLL. It contains symbol names of our own binaries only - checked
 # before it was added: no lifted f_<VA> names, no paths, no game data (handover 134).
-$map = Join-Path $root 'xc2\build\release\dll\xc2_rt.map'
+$map = Join-Path $dllRoot 'xc2_rt.map'
 Need $dll 'xc2_rt.dll (pwsh tools\build\build-release.ps1)'
 Need $lib 'xc2_rt.lib'
 Need $map 'xc2_rt.map (the runtime linker map: names the DLL frames in a crash report)'
