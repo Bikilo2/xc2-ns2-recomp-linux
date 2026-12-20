@@ -78,6 +78,7 @@ export async function render(el, ctx) {
 
     el.innerHTML = `
       <div class="page">
+        ${upgradeBanner}
         <div class="hero">
           <h1>${esc(t('play.title'))}</h1>
           <p class="dim lead">${esc(t('play.intro'))}</p>
@@ -85,7 +86,6 @@ export async function render(el, ctx) {
         </div>
         ${problems.map((p) => `<div class="banner danger">${icon('circle-x')}<div>${esc(p)}</div></div>`).join('')}
         ${problems.length && ov.repo_ok ? `<div><button class="btn primary" id="to-setup">${icon(chosen ? 'hammer' : 'folder-open')}${esc(t(chosen ? 'play.openSetup' : 'play.chooseFiles'))}</button></div>` : ''}
-        ${upgradeBanner}
 
         <div class="row wrap">
           ${

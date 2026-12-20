@@ -86,7 +86,6 @@ function stepsHtml(s) {
       <h2>${icon('hammer')}${esc(t('setup.setUp'))}</h2>
       <div class="stack">
         <ul class="steps">${s.steps.map((x) => `<li class="${x.state}">${icon(stepIcon(x), x.state === 'running' ? 'spin' : '')}${esc(stepTitle(x))}</li>`).join('')}</ul>
-        ${!running && s.upgrade_needed && p.state !== 'error' ? `<div class="banner warn">${icon('circle-arrow-up')}<div>${esc(s.upgrade_reason ? t('play.upgradeBannerWithReason', { reason: s.upgrade_reason }) : t('play.upgradeBanner'))}</div></div>` : ''}
         ${running ? `<p class="dim">${esc(progressMsg(message))}</p><progress max="100" value="${pct}"></progress>
           <p class="faint">${esc(t('setup.progressDone', { done, total }) + t('setup.pauseHint'))}</p>` : ''}
         ${p.state === 'error' ? `<div class="banner danger">${icon('circle-x')}<div style="white-space: pre-wrap">${esc(progressMsg(p.message))}</div></div>` : ''}
@@ -150,8 +149,15 @@ export async function render(el, ctx) {
       refreshIcons();
       return;
     }
+    const upgradeTop =
+      status.upgrade_needed && status.progress.state !== 'running' && status.progress.state !== 'error'
+        ? `<div class="banner warn" id="upgrade-banner">${icon('circle-arrow-up')}<div>${esc(
+            status.upgrade_reason ? t('play.upgradeBannerWithReason', { reason: status.upgrade_reason }) : t('play.upgradeBanner'),
+          )}</div></div>`
+        : '';
     el.innerHTML = `
       <div class="page">
+        ${upgradeTop}
         <div class="hero">
           <h1>${esc(ctx.firstRun ? t('setup.titleFirstRun') : t('setup.title'))}</h1>
           <p class="dim">${esc(t('setup.intro'))}</p>
