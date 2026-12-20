@@ -14,11 +14,13 @@
 #include "test_framework.h"
 
 #include "nxrt/config.h"
+#include "nxrt/game.h"
 #include "nxrt/hooks.h"
 #include "nxrt/input.h"
 #include "nxrt/input_source.h"
 #include "nxrt/platform.h"
 #include "nxrt/play.h"
+#include "play/play_game.h"
 
 namespace nxrt::services {
 void vibration_dispatch(uint32_t npad_slot, int hand, const hid::VibrationValue& v);   // src/services/input_source.cpp: what hid calls for a game's vibration command
@@ -34,6 +36,13 @@ namespace play = nxrt::play;
 
 constexpr uint64_t kBase = 0x5B00000000ull;
 constexpr uint64_t kUpdate = 0x3c81c8;
+
+// The test executable's game (xc2ns2) names no per-frame update site: the real game feeds its pad through its own input source and play
+// mode is never pumped by a hook. These tests exercise play mode's own pad path (SDL gamepad -> frame-boundary hook -> PlaySource), so they
+// register a stand-in game whose GamePlay table has a frame update at kUpdate; sample() fires that hook.
+nxrt::play::GamePlay g_stand_in_play;
+nxrt::game::Info g_stand_in_info;
+const nxrt::game::Info* g_previous_game = nullptr;
 
 struct Rumble {
     uint16_t low = 0, high = 0;
@@ -63,6 +72,11 @@ bool setup() {
     nxrt::config_set("play", "controls", (dir / "controls.ini").string().c_str());
     nxrt::config_set("play", "game_base", "0x5B00000000");
     if (!platform::init()) return false;
+    g_stand_in_play.frame_update = kUpdate;
+    g_stand_in_info = nxrt::game::info();
+    g_stand_in_info.play = &g_stand_in_play;
+    g_previous_game = nxrt::game::current();
+    nxrt::game::set_current(&g_stand_in_info);
     play::load();
     play::StartOptions o;
     o.overlay = false;
@@ -168,23 +182,25 @@ NXTEST(virtual_pad_is_seen_and_player_one_is_connected) {
     CHECK(s.npad[0].style == hid::NpadStyle::FullKey);
 }
 
-NXTEST(face_buttons_follow_the_printed_label_on_an_xbox_layout_pad) {
+NXTEST(face_buttons_follow_the_position_on_an_xbox_layout_pad) {
+    // [pad] label_abxy defaults to 0: the bottom button is the bottom prompt on every pad (Switch B, where Switch A sits on the right),
+    // even though an Xbox pad prints A on it.
     CHECK(setup());
     release_all();
     set_button(SDL_GAMEPAD_BUTTON_SOUTH, true);          // the bottom button, printed A on an Xbox pad
     hid::InputSnapshot s = sample();
-    CHECK_MSG(s.npad[0].buttons == hid::btn(hid::kBtnA), std::to_string(s.npad[0].buttons).c_str());    // Switch A: "press A" on the title screen
+    CHECK_MSG(s.npad[0].buttons == hid::btn(hid::kBtnB), std::to_string(s.npad[0].buttons).c_str());
     set_button(SDL_GAMEPAD_BUTTON_SOUTH, false);
-    set_button(SDL_GAMEPAD_BUTTON_EAST, true);
+    set_button(SDL_GAMEPAD_BUTTON_EAST, true);           // the right button, printed B on an Xbox pad
     s = sample();
-    CHECK(s.npad[0].buttons == hid::btn(hid::kBtnB));
+    CHECK(s.npad[0].buttons == hid::btn(hid::kBtnA));
     release_all();
 }
 
 NXTEST(every_button_reaches_the_switch_pad) {
     CHECK(setup());
     struct { SDL_GamepadButton sdl; hid::NpadButtonBit hid; } map[] = {
-        {SDL_GAMEPAD_BUTTON_WEST, hid::kBtnX}, {SDL_GAMEPAD_BUTTON_NORTH, hid::kBtnY},
+        {SDL_GAMEPAD_BUTTON_WEST, hid::kBtnY}, {SDL_GAMEPAD_BUTTON_NORTH, hid::kBtnX},   // by position (label_abxy = 0)
         {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, hid::kBtnL}, {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, hid::kBtnR},
         {SDL_GAMEPAD_BUTTON_START, hid::kBtnPlus}, {SDL_GAMEPAD_BUTTON_BACK, hid::kBtnMinus},
         {SDL_GAMEPAD_BUTTON_LEFT_STICK, hid::kBtnStickL}, {SDL_GAMEPAD_BUTTON_RIGHT_STICK, hid::kBtnStickR},
@@ -261,13 +277,13 @@ NXTEST(unplugging_the_pad_clears_the_state) {
     release_all();
     set_button(SDL_GAMEPAD_BUTTON_SOUTH, true);
     hid::InputSnapshot s = sample();
-    CHECK((s.npad[0].buttons & hid::btn(hid::kBtnA)) != 0);
+    CHECK((s.npad[0].buttons & hid::btn(hid::kBtnB)) != 0);
     SDL_CloseJoystick(g_pad.joy);
     g_pad.joy = nullptr;
     SDL_DetachVirtualJoystick(g_pad.id);
     for (int i = 0; i < 5; ++i) s = sample();
     CHECK(nxrt::input::gamepad_count() == 0);
-    CHECK((s.npad[0].buttons & hid::btn(hid::kBtnA)) == 0);      // nothing stays latched
+    CHECK((s.npad[0].buttons & hid::btn(hid::kBtnB)) == 0);      // nothing stays latched
     CHECK(s.npad[0].connected);                                  // the keyboard still plays as player one
 }
 
@@ -283,4 +299,5 @@ NXTEST(an_xbox_one_pad_reports_the_xbox_kind) {
     nxrt::input::PadKind kind = nxrt::input::PadKind::Other;
     CHECK(probe_kind(0x045E, 0x02EA, &kind));                    // Xbox One S pad: SDL types it XBOXONE
     CHECK(kind == nxrt::input::PadKind::Xbox);
+    nxrt::game::set_current(g_previous_game);                    // the last test of the group: the stand-in game goes away
 }

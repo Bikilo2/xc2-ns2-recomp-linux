@@ -6,6 +6,7 @@
 // buffers. Scene tests build on it (tests/gfx/test_nvn_scene_*.cpp). Nothing here is game data: shaders and textures of the real
 // game are read at run time from work/ (shader_cache/corpus_code and survey/textures), never committed.
 #pragma once
+#include <cstdlib>
 #include <windows.h>
 
 #include <cstdint>
@@ -141,6 +142,14 @@ public:
 
     bool init() { return init(AppOpts()); }
     bool init(const AppOpts& o) {
+        // The tests read the frame back right after nvnQueuePresentTexture returns, so the present must run to the end on the calling
+        // thread ([nvn] present_ahead = 0). The game default leads by one frame, and the picture would not exist yet. Read once at the
+        // first present, so it is set before anything is presented; a value the caller chose stays.
+#ifdef _WIN32
+        if (!std::getenv("NXRT_NVN_PRESENT_AHEAD")) _putenv_s("NXRT_NVN_PRESENT_AHEAD", "0");
+#else
+        setenv("NXRT_NVN_PRESENT_AHEAD", "0", 0);
+#endif
         width = o.width;
         height = o.height;
         nxrt::gfx::DeviceDesc dd;

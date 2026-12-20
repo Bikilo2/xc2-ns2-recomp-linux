@@ -6,6 +6,7 @@
 #include "nxrt/config.h"
 #include "nxrt/services_api.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -53,7 +54,7 @@ NXTEST(amiibo_file_sizes) {
         CHECK(why.empty());
     }
     for (size_t n : {0u, 100u, 539u, 541u, 1000u}) {
-        const auto d = dump(n ? n : 1);
+        const auto d = dump((std::max<size_t>)(n, 16));   // the helper writes the UID bytes: it needs room even for a 0-byte case
         CHECK(!amiibo::parse_bin(n ? d.data() : nullptr, n).has_value());
     }
 }

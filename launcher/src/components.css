@@ -192,6 +192,7 @@ input[type="checkbox"]:disabled {
 .toast { padding: var(--space-3) var(--space-4); border-radius: var(--radius-md); background: var(--color-surface-raised); border: 1px solid var(--color-border-strong); box-shadow: var(--shadow-pop); }
 .toast.error { border-color: var(--color-danger); }
 .toast.ok { border-color: var(--color-ok); }
+.toast.warn { border-color: var(--color-warn, var(--color-danger)); }
 
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }

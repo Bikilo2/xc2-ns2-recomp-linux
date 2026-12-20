@@ -302,7 +302,9 @@ struct CmdBufPool {
     }
 };
 CmdBufPool& cmd_buf_pool() {
-    static CmdBufPool p;
+    // Never destroyed: a global that still holds CmdLists (the NVN object tables) releases them during exit, possibly after a
+    // function-local static would have been torn down, and release() would then push into a dead vector (double free).
+    static CmdBufPool& p = *new CmdBufPool;
     return p;
 }
 }  // namespace

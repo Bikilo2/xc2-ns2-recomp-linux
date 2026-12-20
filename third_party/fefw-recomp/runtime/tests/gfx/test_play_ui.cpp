@@ -87,43 +87,59 @@ void run_frames(play::UiHost& host, int n) {
     }
 }
 
-// The tab bar of the settings page inside the Controls window, or nullptr before the first frame.
-ImGuiTabBar* settings_tab_bar() {
-    ImGuiWindow* win = ImGui::FindWindowByName("Controls");
-    return win ? ImGui::TabBarFindByID(win->GetID("settings_tabs")) : nullptr;
-}
+// The settings page switches its six category tabs (Display, Graphics, Audio, Controls, Gameplay, Overlay) with its own buttons and with the
+// gamepad shoulders: R1 opens the next tab and wraps around. It is not an ImGui tab bar, so the tests walk the tabs with R1.
+constexpr int kTabCount = 6;
 
-// Asks the tab bar to open the named tab at the next frame. A tab's id is its label hashed with the tab bar's id as the seed (the tab
-// bar is on the ID stack while its tabs are drawn). TabBarQueueFocus by name needs a current window, which there is not between frames.
-void open_tab(const char* name) {
-    ImGuiWindow* win = ImGui::FindWindowByName("Controls");
-    ImGuiTabBar* bar = settings_tab_bar();
-    if (win && bar) bar->NextSelectedTabId = ImHashStr(name, 0, win->GetID("settings_tabs"));
-}
-
-// Returns true when the open tab has this name. Checked through the tab bar's selected id.
-bool tab_open(const char* name) {
-    ImGuiTabBar* bar = settings_tab_bar();
-    if (!bar) return false;
-    for (int i = 0; i < bar->Tabs.Size; ++i) {
-        if (bar->Tabs[i].ID == bar->SelectedTabId) return std::strcmp(ImGui::TabBarGetTabName(bar, &bar->Tabs[i]), name) == 0;
+// What the Controls window and its child panes drew at the last frame: the number of vertices (each tab has different content, so it tells the tabs apart).
+int drawn_vertices() {
+    ImGuiContext* ctx = ImGui::GetCurrentContext();
+    int n = 0;
+    bool found = false;
+    for (ImGuiWindow* w : ctx->Windows) {   // the page's rows are child windows of "Controls"
+        if (!w->Active || std::strncmp(w->Name, "Controls", 8) != 0) continue;   // a pane of another tab keeps its window, but is not drawn
+        found = true;
+        n += w->DrawList->VtxBuffer.Size;
     }
-    return false;
+    return found ? n : -1;
 }
 
-// Draws every tab: one frame so the tabs exist, then each tab is opened in turn with two frames, and checked to be the open one.
-// Returns false when a tab did not open.
-bool draw_all_tabs(play::UiHost& host) {
-    static const char* const kTabs[] = {"Mouse", "Controller", "Display", "Bindings", "Switch layout", "Status"};
-    bool ok = true;
+// One R1 press: the key goes down for a frame and up for another, the page opens the next tab when it sees the press.
+void press_r1(play::UiHost& host) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddKeyEvent(ImGuiKey_GamepadR1, true);
     run_frames(host, 1);
-    for (const char* t : kTabs) {
-        open_tab(t);
-        run_frames(host, 2);
-        if (!tab_open(t)) {
-            std::printf("    tab did not open: %s\n", t);
+    io.AddKeyEvent(ImGuiKey_GamepadR1, false);
+    run_frames(host, 2);
+}
+
+// Draws every tab: one frame so the page exists, then R1 opens each following tab in turn with two frames, and a tab must have drawn something
+// different from the one before it. One more press wraps to the first tab again. Returns false when a tab did not open.
+bool draw_all_tabs(play::UiHost& host) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+    bool ok = true;
+    run_frames(host, 3);
+    const int first = drawn_vertices();
+    int prev = first;
+    if (first <= 0) {
+        std::printf("    the page drew nothing\n");
+        ok = false;
+    }
+    for (int tab = 1; tab < kTabCount; ++tab) {
+        press_r1(host);
+        const int now = drawn_vertices();
+        if (now <= 0 || now == prev) {
+            std::printf("    tab %d did not open (vertices %d, the tab before %d)\n", tab, now, prev);
             ok = false;
         }
+        prev = now;
+    }
+    press_r1(host);   // wraps around to the first tab
+    if (drawn_vertices() != first) {
+        std::printf("    R1 on the last tab did not wrap to the first (vertices %d, first %d)\n", drawn_vertices(), first);
+        ok = false;
     }
     return ok;
 }
@@ -177,7 +193,11 @@ NXTEST(bindings_empty_and_300_each_in_fresh_process) {
     const char* kids[] = {"play_ui_empty_bindings", "play_ui_300_bindings"};
     for (const char* k : kids) {
         // cmd /c strips the outer pair of quotes, so the whole command is wrapped in one more pair.
+#ifdef NXRT_LINUX
+        const std::string cmd = std::string("\"") + exe + "\" --child " + k;   // sh takes the command as written
+#else
         const std::string cmd = std::string("\"\"") + exe + "\" --child " + k + "\"";
+#endif
         const int rc = std::system(cmd.c_str());
         CHECK_MSG(rc == 0, std::string("child ") + k + " returned " + std::to_string(rc));
     }

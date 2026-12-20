@@ -30,6 +30,7 @@ let statusHandler = null;
 let setupHandler = null;
 let logHandler = null;
 let modsNeedsRebuild = false;
+let updateNeedsSetup = false; // an update finished that changes the game build: Set up has to run again
 
 const ctx = {
   go,
@@ -54,7 +55,12 @@ function drawNav() {
     `<div class="brand"><span class="name">${esc(t('brand.name'))}</span></div>` +
     Object.entries(PAGES)
       .map(([id, p]) => {
-        const dot = id === 'mods' && modsNeedsRebuild ? `<span class="nav-dot" title="${esc(t('mods.rebuildPendingNav'))}"></span>` : '';
+        const dot =
+          id === 'mods' && modsNeedsRebuild
+            ? `<span class="nav-dot" title="${esc(t('mods.rebuildPendingNav'))}"></span>`
+            : id === 'setup' && updateNeedsSetup
+              ? `<span class="nav-dot" title="${esc(t('update.setupAfterUpdateNav'))}"></span>`
+              : '';
         return `<button class="nav-item ${id === current ? 'active' : ''}" data-page="${id}">${icon(p.icon)}<span class="label">${esc(t(p.key))}</span>${dot}</button>`;
       })
       .join('') +
@@ -149,13 +155,23 @@ async function boot() {
   await listen('game-status', (ev) => statusHandler && statusHandler(ev.payload));
   await listen('setup-status', (ev) => {
     setupHandler && setupHandler(ev.payload);
+    if (ev.payload?.state === 'done' && updateNeedsSetup) {
+      updateNeedsSetup = false;
+      drawNav();
+    }
     if (ev.payload?.state === 'done' || ev.payload?.state === 'idle') {
       api('list_mods').then((s) => ctx.setModsRebuild(s.needs_rebuild)).catch(() => {});
     }
   });
   await listen('setup-log', (ev) => logHandler && logHandler(ev.payload));
   await listen('update-status', (ev) => {
+    const wasDone = upd.status.state === 'done';
     upd.status = ev.payload;
+    if (!wasDone && ev.payload?.state === 'done' && ev.payload.rebuild === true) {
+      // said once, on whatever page is open: the About banner alone is easy to miss
+      updateNeedsSetup = true;
+      toast(t('update.setupAfterUpdate', { version: ev.payload.version || '' }), 'warn', 20000);
+    }
     notify();
   });
   upd.listeners.add(drawNav);

@@ -15,6 +15,8 @@ export const en = {
     'nav.setup': 'Setup',
     'nav.settings': 'Settings',
     'nav.about': 'About',
+    'update.setupAfterUpdate': 'Version {version} is installed, but this update changes the game build. Restart the launcher, then run Set up again. Your saves and settings are kept.',
+    'update.setupAfterUpdateNav': 'Run Set up after the update',
     'nav.restartUpdate': 'Restart to update',
     'nav.updateTo': 'Update to {version}',
     'window.title': 'XC2 NS2 recomp launcher',

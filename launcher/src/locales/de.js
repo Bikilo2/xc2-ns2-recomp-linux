@@ -15,6 +15,8 @@ export const de = {
     'nav.setup': 'Einrichtung',
     'nav.settings': 'Einstellungen',
     'nav.about': 'Info',
+    'update.setupAfterUpdate': 'Version {version} ist installiert, aber dieses Update ändert den Spiel-Build. Starte den Launcher neu und führe danach die Einrichtung erneut aus. Deine Spielstände und Einstellungen bleiben erhalten.',
+    'update.setupAfterUpdateNav': 'Nach dem Update die Einrichtung ausführen',
     'nav.restartUpdate': 'Zum Aktualisieren neu starten',
     'nav.updateTo': 'Auf {version} aktualisieren',
     'window.title': 'XC2 NS2 recomp Launcher',

@@ -133,18 +133,19 @@ NXTEST(mouse_is_wanted_only_over_the_menu) {
     REQUIRE(rig.make(false));
     Overlay& o = *rig.overlay;
     o.set_visible(true);
-    for (int i = 0; i < 3; ++i) rig.frame();    // ImGui learns where its window is (16,16, 420 wide)
-    o.handle_event(motion(100, 60));
+    for (int i = 0; i < 3; ++i) rig.frame();    // ImGui learns where its window is: with no panels the only one is Diagnostics,
+                                                // first use: top right (800 - 420 - 16 = 364 .. 784), folded up to its 16 px title bar
+    o.handle_event(motion(500, 24));
     rig.frame();
     std::printf("    pointer over the menu: wants_mouse %d\n", o.wants_mouse());
     CHECK(o.wants_mouse());
     input::Event click;
     click.type = input::EventType::MouseButtonDown;
-    click.u.button = {1, 1, 100.f, 60.f};
+    click.u.button = {1, 1, 500.f, 24.f};
     CHECK(o.handle_event(click));               // a click on the menu is the menu's
     click.type = input::EventType::MouseButtonUp;
     CHECK(o.handle_event(click));
-    o.handle_event(motion(780, 430));           // bottom right corner: nothing there
+    o.handle_event(motion(100, 300));           // left of and below the folded window: nothing there
     for (int i = 0; i < 4; ++i) rig.frame();    // ImGui trickles queued mouse events in, one change per frame
     std::printf("    pointer outside the menu: wants_mouse %d\n", o.wants_mouse());
     CHECK(!o.wants_mouse());

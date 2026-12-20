@@ -14,6 +14,8 @@ export const zh = {
     'nav.setup': '构建',
     'nav.settings': '设置',
     'nav.about': '关于',
+    'update.setupAfterUpdate': '版本 {version} 已安装,但此更新会改变游戏构建。请重启启动器,然后重新运行「构建」。存档和设置会保留。',
+    'update.setupAfterUpdateNav': '更新后需要重新构建',
     'nav.restartUpdate': '重启以更新',
     'nav.updateTo': '更新到 {version}',
     'window.title': '异度之刃 2 NS2 启动器',

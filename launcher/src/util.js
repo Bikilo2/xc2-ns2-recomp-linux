@@ -43,13 +43,13 @@ export function refreshIcons() {
   createIcons({ icons: ICONS });
 }
 
-export function toast(message, kind = '') {
+export function toast(message, kind = '', ms = 0) {
   const host = document.getElementById('toast');
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
   el.textContent = message;
   host.appendChild(el);
-  setTimeout(() => el.remove(), kind === 'error' ? 7000 : 3500);
+  setTimeout(() => el.remove(), ms || (kind === 'error' ? 7000 : 3500));
 }
 
 export const errText = (e) => (typeof e === 'string' ? e : e?.message ?? String(e));

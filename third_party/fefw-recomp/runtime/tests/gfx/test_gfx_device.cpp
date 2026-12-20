@@ -109,7 +109,9 @@ NXTEST(override_picks_the_integrated_gpu_and_the_scene_style_device_works_on_it)
     CHECK(ran);
     CHECK_EQ(dev->validation_stats().errors, 0ull);
 
-    auto by_name = make_device("Intel");
+    // select it by its own vendor word (the first word of its name), whichever vendor the integrated GPU is from
+    const std::string vendor_word = dev->gpu().name.substr(0, dev->gpu().name.find(' '));
+    auto by_name = make_device(vendor_word.c_str());
     REQUIRE(by_name != nullptr);
     CHECK_EQ(by_name->gpu().type, 1);
     auto by_index = make_device(std::to_string(dev->gpu().index).c_str());

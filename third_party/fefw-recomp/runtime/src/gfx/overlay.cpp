@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <cstring>
 #include <filesystem>
 #include <string>
@@ -789,8 +790,28 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
             "C:\\Windows\\Fonts\\simhei.ttf",
 #endif
         };
+        // ImGui's stb_truetype reads glyf outlines only. AddFontFromFileTTF accepts a CFF2 (variable OpenType) file anyway and the
+        // atlas asserts later, when it first rasterises, so such a face is recognised here by its table directory and skipped.
+        const auto has_cff2 = [](const char* file) {
+            std::ifstream in(file, std::ios::binary);
+            unsigned char h[16] = {};
+            if (!in.read(reinterpret_cast<char*>(h), 16)) return false;
+            uint32_t off = 0;
+            if (std::memcmp(h, "ttcf", 4) == 0) off = (uint32_t(h[12]) << 24) | (uint32_t(h[13]) << 16) | (uint32_t(h[14]) << 8) | h[15];
+            in.seekg(off + 4);
+            unsigned char nt[2] = {};
+            if (!in.read(reinterpret_cast<char*>(nt), 2)) return false;
+            const unsigned n = (unsigned(nt[0]) << 8) | nt[1];
+            in.seekg(off + 12);
+            for (unsigned i = 0; i < n && i < 64; ++i) {
+                unsigned char rec[16] = {};
+                if (!in.read(reinterpret_cast<char*>(rec), 16)) return false;
+                if (std::memcmp(rec, "CFF2", 4) == 0) return true;
+            }
+            return false;
+        };
         for (const char* path : kCjkFonts) {
-            if (std::filesystem::exists(path, ec) && !ec) {
+            if (std::filesystem::exists(path, ec) && !ec && !has_cff2(path)) {
                 ImFontConfig fc;
                 fc.FontNo = 0;
                 if (io.Fonts->AddFontFromFileTTF(path, 0.0f, &fc) != nullptr) {
