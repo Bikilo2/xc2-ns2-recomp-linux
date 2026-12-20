@@ -49,7 +49,12 @@ add_subdirectory("${FEFW}/runtime" runtime)
 if(XC2_SPLIT_RT)
     set(X "${XC2_ROOT}/xc2/src")
     add_library(xc2_rt SHARED
-        "${X}/xc2_boot.cpp" "${X}/x2_opus301.cpp" "${X}/x2_audio301.cpp" "${X}/xc2_nav_overlay.cpp" "${X}/xc2_nav_mesh.cpp"
+        "${X}/xc2_boot.cpp" "${X}/aegis/xc2_dual_aegis.cpp" "${X}/boot/xc2_shader_prepare.cpp" "${X}/diag/xc2_probes.cpp"
+        "${X}/display/xc2_native_res.cpp" "${X}/env/xc2_world_env_debug.cpp" "${X}/fps/xc2_frame_rate.cpp"
+        "${X}/gfx/xc2_manual_exposure.cpp" "${X}/gfx/xc2_qte_ring.cpp" "${X}/grass/xc2_seam_grass.cpp"
+        "${X}/input/xc2_live_input.cpp" "${X}/pbr/xc2_pbr_lighting.cpp" "${X}/physics/xc2_bone_probe.cpp"
+        "${X}/play/xc2_play_defaults.cpp"
+        "${X}/x2_opus301.cpp" "${X}/x2_audio301.cpp" "${X}/xc2_nav_overlay.cpp" "${X}/xc2_nav_mesh.cpp"
         "${X}/xc2_party_overlay.cpp" "${X}/xc2_game_state.cpp" "${X}/xc2_party_switch.cpp" "${X}/xc2_wardrobe.cpp"
         "${X}/xc2_weapon_transmog.cpp" "${X}/xc2_gfx_enhance.cpp" "${X}/xc2_prompts.cpp" "${X}/xc2_toon_grad.cpp"
         "${X}/voice/xc2_voice_db.cpp" "${X}/voice/xc2_voice_director.cpp" "${X}/voice/xc2_voice_renderer.cpp"
@@ -101,7 +106,12 @@ endforeach()
 # ---- the boot code -----------------------------------------------------------------------------------------------------------
 set(X "${XC2_ROOT}/xc2/src")
 add_executable(xc2_boot
-    "${X}/xc2_boot.cpp" "${X}/x2_opus301.cpp" "${X}/x2_audio301.cpp" "${X}/xc2_nav_overlay.cpp" "${X}/xc2_nav_mesh.cpp"
+    "${X}/xc2_boot.cpp" "${X}/aegis/xc2_dual_aegis.cpp" "${X}/boot/xc2_shader_prepare.cpp" "${X}/diag/xc2_probes.cpp"
+        "${X}/display/xc2_native_res.cpp" "${X}/env/xc2_world_env_debug.cpp" "${X}/fps/xc2_frame_rate.cpp"
+        "${X}/gfx/xc2_manual_exposure.cpp" "${X}/gfx/xc2_qte_ring.cpp" "${X}/grass/xc2_seam_grass.cpp"
+        "${X}/input/xc2_live_input.cpp" "${X}/pbr/xc2_pbr_lighting.cpp" "${X}/physics/xc2_bone_probe.cpp"
+        "${X}/play/xc2_play_defaults.cpp"
+        "${X}/x2_opus301.cpp" "${X}/x2_audio301.cpp" "${X}/xc2_nav_overlay.cpp" "${X}/xc2_nav_mesh.cpp"
     "${X}/xc2_party_overlay.cpp" "${X}/xc2_game_state.cpp" "${X}/xc2_party_switch.cpp" "${X}/xc2_wardrobe.cpp"
     "${X}/xc2_weapon_transmog.cpp" "${X}/xc2_gfx_enhance.cpp" "${X}/xc2_prompts.cpp" "${X}/xc2_toon_grad.cpp"
     "${X}/voice/xc2_voice_db.cpp" "${X}/voice/xc2_voice_director.cpp" "${X}/voice/xc2_voice_renderer.cpp"
