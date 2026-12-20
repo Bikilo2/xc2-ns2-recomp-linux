@@ -58,10 +58,25 @@ function voiceLangOptions() {
   return all.map(({ code, label }) => [code, label]);
 }
 
+let gpuNames = [];
+
+function gpuOptions() {
+  return [['', 'settings.gpu.auto'], ...gpuNames.map(name => [name, name])];
+}
+
+function gpuValue(value) {
+  const query = value.trim().toLowerCase();
+  if (!query) return '';
+  const matches = gpuNames.filter(name => name.toLowerCase().includes(query));
+  return matches.length === 1 ? matches[0] : value;
+}
+
 const SECTIONS = [
   {
     title: 'settings.sec.picture', icon: 'monitor', file: 'game',
     fields: [
+      { id: 'gpu', type: 'select', label: 'settings.gpu.label', sec: 'gfx', key: 'gpu', def: '',
+        options: gpuOptions, normalize: gpuValue, hint: 'settings.gpu.hint' },
       // [am] resolution is "WxH"; empty lets the runtime match the active display/window size and aspect (16:9, 16:10, 21:9, 32:9).
       // Baseline installs default to explicit 1920x1080 docked.
       { id: 'resolution', type: 'select', label: 'settings.resolution.label', sec: 'am', key: 'resolution', def: '1920x1080',
@@ -231,11 +246,13 @@ const fwd = (s) => String(s).trim().replace(/\\/g, '/');
 const optName = (label) => (String(label).includes('.') ? t(label) : label);
 
 export async function render(el, ctx) {
-  const [cfg, status, voiceStatus] = await Promise.all([
+  const [cfg, status, voiceStatus, adapters] = await Promise.all([
     api('get_config'),
     api('game_status'),
     api('voice_subtitles_status').catch(() => null),
+    api('list_gpus').catch(() => []),
   ]);
+  gpuNames = adapters;
   installedVoiceLangs = voiceStatus && Array.isArray(voiceStatus.packs) ? voiceStatus.packs : [];
   const data = await api('read_settings').catch(() => ({ game_dir: '', game: {}, controls: {}, controls_exists: false }));
   const files = { game: data.game, controls: data.controls, config: { repo_dir: cfg.repo_dir, game_dir: cfg.game_dir, jobs: String(cfg.jobs || 0), minimize_on_play: cfg.minimize_on_play ? '1' : '0', runner: cfg.runner || '' } };
@@ -294,7 +311,7 @@ export async function render(el, ctx) {
     select: (f, x) => {
       const base = typeof f.options === 'function' ? f.options() : f.options;
       const opts = base.some(([v]) => String(v) === String(x)) ? base : [...base, [x, x]];
-      return `<select data-f="${f.id}" ${dis(f)}>${opts.map(([v, l]) => `<option value="${esc(v)}" ${String(v) === String(x) ? 'selected' : ''}>${esc(optName(l))}</option>`).join('')}</select>`;
+      return `<select data-f="${f.id}" ${dis(f)}>${opts.map(([v, l]) => `<option value="${esc(v)}" ${String(v) === String(x) ? 'selected' : ''}>${esc(f.id === 'gpu' && v ? l : optName(l))}</option>`).join('')}</select>`;
     },
     toggle: (f, x) => `<label class="switch"><input type="checkbox" data-f="${f.id}" ${x ? 'checked' : ''} ${dis(f)}>${esc(t(x ? f.onLabel || 'common.on' : f.offLabel || 'common.off'))}</label>`,
     size: (f, x) => `<input type="number" data-f="${f.id}" data-part="w" min="320" max="16384" value="${esc(x.w)}" ${dis(f)}><span class="unit">x</span><input type="number" data-f="${f.id}" data-part="h" min="320" max="16384" value="${esc(x.h)}" ${dis(f)}>`,

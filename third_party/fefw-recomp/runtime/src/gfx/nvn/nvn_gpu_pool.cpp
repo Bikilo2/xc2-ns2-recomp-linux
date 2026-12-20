@@ -261,16 +261,21 @@ PoolGpu* import_pool(MemoryPool* p) {
     VkDeviceSize size = end - start;
     static const bool use_view = config_get_bool("nvn", "pool_view", true);      // [nvn] pool_view = 0: import the pool's own address (slow)
     const bool viewed = use_view && mem::heap_has_section() && start >= mem::kHeapBase && start + size <= mem::kHeapBase + mem::heap_reserved();
-    const uint64_t stride = import_stride();
-    const uint64_t ov = (!viewed && mirror_capture_on()) ? 0 : import_overlap();
-    // Chunks overlap on viewed pools (private views); unviewed pools under mirror_capture stay disjoint (0 overlap) so two
-    // chunks never import the same host virtual pages concurrently with in-flight GPU work.
-    const bool chunked = (viewed || chunk_unviewed()) && stride && size > stride + ov;
-    if (!chunked && size > dev.limits_ext().max_buffer_size && dev.limits_ext().max_buffer_size) {
-        NXLOG_W(kTag, "pool of 0x%llx bytes is larger than maxBufferSize 0x%llx: the tail is not reachable by the GPU",
-                static_cast<unsigned long long>(size), static_cast<unsigned long long>(dev.limits_ext().max_buffer_size));
-        size = dev.limits_ext().max_buffer_size & ~(align - 1);
+    // Whole imports cannot represent the tail beyond maxBufferSize, even with chunking disabled.
+    // Use disjoint host pages for forced splits so AMD never imports the same host address twice.
+    const uint64_t limit = dev.limits_ext().max_buffer_size;
+    const bool oversized = limit && size > limit;
+    uint64_t stride = import_stride();
+    if (oversized && (!stride || stride > limit)) stride = limit & ~(align - 1);
+    if (oversized && !stride) {
+        NXLOG_E(kTag, "maxBufferSize is below the required host import alignment");
+        g->failed = true;
+        return g;
     }
+    // Preserve overlap on private views and NVIDIA where it already supports cross-boundary binds.
+    const bool disjoint = !viewed && (mirror_capture_on() || (oversized && dev.properties().vendorID != kVendorNvidia));
+    const uint64_t ov = disjoint || (oversized && import_overlap() > limit - stride) ? 0 : import_overlap();
+    const bool chunked = oversized || ((viewed || chunk_unviewed()) && stride && size > stride + ov);
     g->base = reinterpret_cast<uint8_t*>(start);
     g->size = size;
     g->viewed = viewed;
@@ -414,6 +419,8 @@ void prefetch_pool(MemoryPool* p) {
         const uint64_t b = reinterpret_cast<uint64_t>(p->base);
         const bool viewed = use_view && mem::heap_has_section() && b >= mem::kHeapBase && b + p->size <= mem::kHeapBase + mem::heap_reserved();
         const uint64_t ov = (!viewed && mirror_capture_on()) ? 0 : import_overlap();
+        const uint64_t limit = device().limits_ext().max_buffer_size;
+        if (limit && p->size > limit) return;
         if ((viewed || chunk_unviewed()) && import_stride() && p->size > import_stride() + ov) return;
     }
     std::lock_guard<std::mutex> lk(g_pf_mu);
@@ -433,6 +440,24 @@ VkBuffer dummy_buffer() {
 namespace {
 BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_out, PoolGpu** gpu_out, uint64_t* pool_off_out = nullptr, bool need_import = true);
 bool g_pool_shutting_down = false;
+}
+
+std::vector<PoolCopyRegion> plan_pool_copy(uint64_t addr, uint64_t bytes, BufRef first, bool to_pool,
+                                     const std::function<BufRef(uint64_t, uint64_t)>& resolve) {
+    const PoolHit hit = pool_lookup(addr);
+    if (!hit.pool || hit.offset >= hit.pool->size || bytes > hit.pool->size - hit.offset) return {};
+    std::vector<PoolCopyRegion> copies;
+    for (uint64_t done = 0; done < bytes;) {
+        const uint64_t remaining = bytes - done;
+        const BufRef part = done ? resolve(addr + done, remaining) : first;
+        if (!part.buffer || part.buffer == dummy_buffer() || !part.avail) return {};
+        const uint64_t take = std::min<uint64_t>(remaining, part.avail);
+        VkBufferCopy region{part.offset, done, take};
+        if (to_pool) std::swap(region.srcOffset, region.dstOffset);
+        copies.push_back({part.buffer, region});
+        done += take;
+    }
+    return copies;
 }
 
 BufRef resolve_buffer(uint64_t gpu_address, uint64_t size) { return resolve_in_pool(gpu_address, size, nullptr, nullptr); }

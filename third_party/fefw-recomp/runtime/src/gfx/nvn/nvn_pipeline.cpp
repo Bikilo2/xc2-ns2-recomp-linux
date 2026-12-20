@@ -500,9 +500,11 @@ VkShaderModule fs_int_output_module(const ShaderInfo* fs) {
 
 bool fs_int_outputs_available(const ShaderInfo* fs) { return fs_int_output_module(fs) != VK_NULL_HANDLE; }
 
-// Any colour attachment of the key with an integer format?
+// Any colour attachment of the key with an integer format (excluding injected §1122 Phase 1.5 slot-7 R8_UINT sem_id)?
 static bool key_int_colour(const GraphicsKey& key) {
+    const bool has_sem7 = key_has_sem_id_slot(key);
     for (uint32_t i = 0; i < key.color_count && i < 8; ++i) {
+        if (has_sem7 && i == 7) continue;
         switch (static_cast<VkFormat>(key.color_format[i])) {
             case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8A8_UINT:
             case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16B16A16_UINT:
@@ -784,6 +786,19 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
             pcr.stageFlags |= stage_bit(stages[st]->stage);
             pcr.size = std::max(pcr.size, stages[st]->push_bytes);
         }
+    // §1122 Phase 1.5: when semantic_id stamping is active, reserve 4 bytes at offset 32 (size 36, clear of 24-byte TessPush)
+    // on every fragment shader whose location 7 is free (including 1-3 output decals drawn inside a G-Buffer pass).
+    if (extras::pbr_semantic_id_wanted() && stages[1]) {
+        bool loc7_used = false;
+        for (const ShaderIo& o : stages[1]->refl.outputs) {
+            const uint32_t cnt = o.array ? o.array : 1u;
+            if (7u >= o.location && 7u < o.location + cnt) { loc7_used = true; break; }
+        }
+        if (!loc7_used) {
+            pcr.stageFlags |= VK_SHADER_STAGE_FRAGMENT_BIT;
+            pcr.size = std::max(pcr.size, 36u);
+        }
+    }
     if (pcr.size) {
         const uint32_t w[2] = {pcr.stageFlags, pcr.size};
         sig.append("P", 1);
@@ -933,6 +948,7 @@ static bool fs_has_unattached_outputs(const ShaderInfo* fs, uint32_t keep_mask) 
 static VkShaderModule fragment_module(const GraphicsKey& key) {
     const ShaderInfo* fs = key.stage[1];
     if (!fs) return VK_NULL_HANDLE;
+    const bool want_sem_id = extras::pbr_semantic_id_wanted() && key_has_sem_id_slot(key);
     const bool want_int_out = !key.no_out && key.logic_op_enable && key_int_colour(key);
     const uint32_t keep_mask = key.no_out ? 0u : active_color_mask(key);
     // Prewarm/prebuild keys leave color_count == 0 (real no-color draws set no_out = 1),
@@ -941,7 +957,7 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
                             fs_has_unattached_outputs(fs, keep_mask);
     const bool want_uint_smp = key.uint_samplers != 0;
 
-    if (!want_prune && !want_uint_smp) {
+    if (!want_prune && !want_uint_smp && !want_sem_id) {
         if (key.no_out) return no_output_module(fs);
         if (key.sdr_tone_map) return shader_module(fs);
         if (want_int_out) return fs_int_output_module(fs);
@@ -952,7 +968,8 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     std::vector<SpvSamplerSlot> slots;
     std::vector<uint32_t> id;
     const uint32_t flags = (key.no_out ? 1u : 0u) | (want_int_out ? 2u : 0u) | (key.dual_src ? 4u : 0u) |
-                           (extras::hdr_scene_active() && !key.sdr_tone_map && fs->spirv.size() <= 65536 ? 8u : 0u);
+                           (extras::hdr_scene_active() && !key.sdr_tone_map && fs->spirv.size() <= 65536 ? 8u : 0u) |
+                           (want_sem_id ? 16u : 0u);
     if (flags) id.push_back(0x30000000u | flags);
     if (want_prune) id.push_back(0x50000000u | keep_mask);
     if (want_uint_smp) {
@@ -985,6 +1002,9 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     }
     if (!slots.empty()) {
         if (spirv_uint_samplers(cur, slots, tmp)) { cur = std::move(tmp); changed = true; }
+    }
+    if (want_sem_id) {
+        if (spirv_add_sem_id_output(cur, tmp, 7u, 32u)) { cur = std::move(tmp); changed = true; }
     }
 
     VkShaderModule m = changed ? create_module(cur, fs->hash.c_str()) : shader_module(fs);

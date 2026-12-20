@@ -1,68 +1,67 @@
-XC2 NS2 Recomp v0.4.1 — Weapons, Worlds & Texture Packs
-武器幻化 · PBR 二代与材质包生态 · 体验升级速览
+XC2 NS2 Recomp v0.5.0 — May Light and Flame Always Stay by Your Side
+愿光与焰始终围绕你身边 · v0.5.0 更新速览
 ============================================================
 
-1. 实时武器幻化（F1 -> 玩法，PR #232）
-   游戏内按 F1 -> 玩法 开启「武器幻化」（默认关闭），支持正篇与黄金国
-   共 106 位异刃 / 305 种官方武器外观（自动从本地 bf2.arh 解码中英双语
-   名称），切刃或换装后实时生效。
+1. 光焰同屏 —— 焰与光，终于并肩同行（F1 -> 玩法，PR #255/#256）
+   游戏内随时打开 F1 -> 玩法 勾选「光焰同屏（焰与光同行）」（默认关闭），
+   无需重启即可让焰与光一左一右同时陪伴莱克斯漫步幽界，自然错峰跟随、
+   不挤镜头，并平滑兼容切刃、传送与 party_switch 领队切换。
 
-2. PBR Gen-2 渲染升级与「材质包 / 实时工作台」完整生态
-   - 启动器新增 MO2 风格「材质包」页面：支持 .zip/.7z/文件夹拖拽导入、
-     拖拽排序、包间冲突检测与四态红绿灯加载健康度。
-   - PBR 实时工作台（三步打开）：
-     ① 游戏内按 End 键 -> ② 切到「诊断与实验」页签 -> ③ 点击顶部
-     「打开工作台」按钮，无黑框直拉本地浏览器工作台（像素拾取、全图影响
-     查询、6 个 CC0 素材站直达、拖入 .zip 一键转 DDS 热重载）。
-     进阶规范与创作者套件请见仓库 docs/PBR_AUTHORING_GUIDE.md。
-   - PBR Gen-2 升级：二次元角色 5 子材质分层 + 眼部/发丝增强、7-mip 柔光
-     Bloom、PCSS 接触硬化软阴影、岩壁三平面微法线、草地微浮雕与云海体积
-     海岸雾（均默认关闭，按需在 F1 -> 画面 与 End 面板开启）。
+2. 实时发丝与布料物理（F1 -> 玩法，PR #256）
+   开启「XPBD 发丝与布料物理」（默认关闭），长发、丝带与披风随风与惯性
+   自然摆动，且真实参与阴影、PBR 高光与超分运动矢量，带防穿肩碰撞与过场
+   平滑淡出。
 
-3. 世界视距 / 密草收口与 3D 导航零延迟（PR #231、#233）
-   - F1 -> 画面 统一为「世界视距与阴影增强」单总开关，恢复多环密草与近景草
-     表现并修复野外 NPC 实体池保护（#223）。
-   - F4 3D 导航路标与地面引导线锁定渲染线程同帧去抖动相机，60/90/120 fps
-     下丝滑零拖影。
+3. 延迟 PBR 走向成熟 & 语义材质 ID 默认开启
+   - 统一单通延迟着色（真实世界物理光照 + 原版双 LUT 二次元角色），恢复
+     英维迪亚发光蓝草与曝光空间柔光，并明显改善金属边缘颗粒闪烁。
+   - 逐像素语义材质 ID（[pbr] semantic_id）现已默认开启，安装与升级阶段
+     自动在本地生成 semantic_mat.bin（无需手工脚本，0 游戏字节随包）。
 
-4. 性能与稳定性修复（#121 / #220 / #223 / #228 / #234）
-   - 热路径无锁优化（PR #221）：关闭 PBR/视距开关时跳过热路径锁与钩子。
-   - 修复显存预算警告（eWarnOutOfVRAM）导致 DLSS 黑屏/丢输出（#121/#228/#234）、
-     暗场与远景 PBR 合成及衣橱过场模型优先匹配问题（#220）。
+4. 架构解耦：为未来的 Conduit（门 / 导引器）基座铺路
+   拆分核心启动代码、解耦渲染钩子与模块化 PBR 着色器，让新特性以自包含
+   模块独立落位，为未来的 Conduit 扩展基座打下结构基础。
 
-* 完整说明、致谢与已知问题请查看同目录下的 RELEASE-NOTES.md
+5. 更快的启动与 ThinLTO + PGO，以及社区 PR（@ItsPoofy）
+   - 常态保留着色器预热包（预热 7.8s -> 0.6s），集成 8 项社区性能与编译
+     优化（感谢 @metrist38、@oakos、@Puddz、@KazimeirzOdnowiciel、
+     @eyeshield117、@leitoga、@Cybermoon14 等开源重编译社区开发者）。
+   - 社区 PR：AMD 超大显存池修复（#251）、启动器 Vulkan 显卡选择（#252）、
+     夜间点光源角色阴影（#253）、Deep Pick 解除 16 层上限（#254）。
+   - 新增可选原生 5.1 环绕声（[audio] channels = 6）与高密草地防拉伸修复（#184）。
+
+* 完整说明、性能引用详情、致谢与已知问题请查看同目录下的 RELEASE-NOTES.md
 
 ------------------------------------------------------------
-What's New in v0.4.1 (Quick Overview)
+What's New in v0.5.0 (Quick Overview)
 ------------------------------------------------------------
 
-1. Live Weapon Transmog (F1 -> Gameplay, PR #232)
-   Enable "Weapon transmog" in F1 -> Gameplay (off by default) to swap weapon
-   appearances live across 106 Blades (main game + Torna) and 305 weapon models,
-   with bilingual names decoded read-only from your own bf2.arh.
+1. Dual Aegis — Flame and Light, Together at Last (F1 -> Gameplay, PR #255/#256)
+   Toggle "Dual Aegis (Pyra & Mythra)" live in F1 -> Gameplay (off by default)
+   so both Pyra and Mythra walk beside Rex across Alrest—with natural lagged
+   following and seamless Blade-switch, fast-travel, and party_switch support.
 
-2. PBR Gen-2 Upgrade, Texture Packs Manager & Live Workbench
-   - New MO2-style "Texture Packs" tab in the launcher: drag-and-drop .zip/.7z/
-     folder import, load-order sorting, hash conflict detection, and health status.
-   - PBR Live Workbench (3 steps to open):
-     (1) Press End in-game -> (2) Open "Diagnostics & Experiments" tab ->
-     (3) Click "Open Workbench" in the top bar for the local browser workbench
-     (pixel deep-pick, cross-map impact, 6 CC0 sites, drag-and-drop .zip ->
-     pre-mipped DDS live hot-reload).
-     See docs/PBR_AUTHORING_GUIDE.md for the Creator Kit & authoring guide.
-   - PBR Gen-2 upgrades: 5-submaterial anime character shading, 7-mip Soft Bloom,
-     PCSS contact-hardening shadows, cliff triplanar detail, foliage relief, and
-     volumetric Cloud Sea coastal mist (opt-in, off by default).
+2. Real-Time Hair & Cloth Physics (F1 -> Gameplay, PR #256)
+   Toggle "XPBD Hair & Cloth Physics" (off by default) for live wind-reactive
+   hair, ribbons, and capes that carry natively into shadows, PBR highlights,
+   and TAAU/FSR/DLSS motion vectors, with shoulder colliders and cutscene fade.
 
-3. Unified World LOD / Grass & Zero-Lag 3D Navigation (PR #231, #233)
-   - Unified F1 -> Graphics "World LOD, grass & shadows" toggle restoring multi-
-     ring grass and near-grass shading, with field entity pool guards (#223).
-   - 3D navigation beacons & ribbon now lock to the render-thread unjittered
-     G-Buffer camera for zero-lag tracking at 60/90/120 fps.
+3. Deferred PBR Reaches Maturity & Semantic Material ID (Default-On)
+   - Single-pass deferred shading (physical world + authentic dual-LUT anime
+     characters), Uraya glowing flora + exposure-adapted Soft Bloom, and SpecAA.
+   - [pbr] semantic_id is now enabled by default, with automatic local
+     semantic_mat.bin generation during setup & upgrade (0 game bytes shipped).
 
-4. Performance & Stability Fixes (#121 / #220 / #223 / #228 / #234)
-   - Lock-free hot-path switch checks & zero-size bind guards (PR #221).
-   - Preserves DLSS output during VRAM budget warnings (#121/#228/#234), fixes
-     night/dark-scene PBR shading & wardrobe playable-model selection (#220).
+4. Architectural Decoupling for the Future Conduit Foundation
+   Split core boot code, decoupled replay hooks, and modularized PBR shaders
+   to pave the way for an extensible Conduit module gateway in future releases.
 
-* Full release notes, credits & known issues: see RELEASE-NOTES.md
+5. Faster Loads, ThinLTO + PGO & Community PRs (@ItsPoofy)
+   - Persistent shader preload pack (7.8 s -> 0.6 s) plus 8 optimizations from
+     the wider Switch recompilation community (thanks to @metrist38, @oakos,
+     @Puddz, @KazimeirzOdnowiciel, @eyeshield117, @leitoga, @Cybermoon14, etc.).
+   - Community PRs: AMD oversized pool fix (#251), Vulkan GPU selector (#252),
+     night point-light character shadows (#253), unlimited Deep Pick (#254).
+   - Opt-in native 5.1 surround ([audio] channels = 6) & dense grass fix (#184).
+
+* Full release notes, perf citations, credits & known issues: see RELEASE-NOTES.md

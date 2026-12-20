@@ -1,0 +1,312 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_csm0;
+layout(set = 0, binding = 1) uniform sampler2D u_csm1;
+layout(set = 0, binding = 2) uniform sampler2D u_csm2;
+layout(set = 0, binding = 3) uniform sampler2D u_sky_probe;
+layout(set = 0, binding = 4) uniform sampler3D u_froxel_prev;
+layout(set = 0, binding = 5, rgba16f) writeonly uniform image3D u_froxel_curr;
+
+layout(set = 0, binding = 6, std140) uniform CompUbo {
+// @include "common/comp_ubo_body.glsl"
+} ubo;
+
+struct FrPointLight {
+    vec4 col_inner;
+    vec4 pos_rad;
+    vec4 att_params;
+};
+
+struct FrSpotLight {
+    vec4 col_inner;
+    vec4 pos_rad;
+    vec4 cone_params;
+    vec4 dir_invrad;
+};
+
+layout(set = 0, binding = 7, std430) readonly buffer ClusterBuf {
+    uint s0[12];
+    FrPointLight pt[256];
+    FrSpotLight spt[256];
+    uvec2 s1[3840];
+    uint s2[19200];
+} cl;
+
+uint fr_unpack_s2(uint idx) {
+    if (idx >= 76800u) return 0u;
+    uint w = cl.s2[idx >> 2u];
+    return (w >> ((idx & 3u) << 3u)) & 0xFFu;
+}
+
+uint fr_cluster_idx(vec2 uv, float linear_z, uint tiles_x, uint tiles_y, uint slices_z,
+                    float logz_bias, float logz_scale, float max_slice) {
+    if (tiles_x == 0u || tiles_y == 0u || slices_z == 0u) return 0u;
+    uint tx = min(uint(max(uv.x * float(tiles_x), 0.0)), tiles_x - 1u);
+    uint ty_raw = min(uint(max(uv.y * float(tiles_y), 0.0)), tiles_y - 1u);
+    uint ty = (tiles_y - 1u) - ty_raw;
+    float zf = (log2(max(linear_z, 1e-4)) * 0.69314718 + logz_bias) * logz_scale + 1.0;
+    uint tz = uint(max(trunc(min(max_slice, max(0.0, zf))), 0.0));
+    tz = min(tz, slices_z - 1u);
+    return min(slices_z * (tx * tiles_y + ty) + tz, 3839u);
+}
+
+layout(push_constant) uniform Push {
+    vec4 c2p_row0;
+    vec4 c2p_row1;
+    vec4 c2p_row2;
+    vec4 prev_proj_xy;   // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
+    vec4 vol_params;     // x: density, y: anisotropy, z: pt_boost, w: height_falloff
+    vec4 vol_misc;       // x: z_near, y: z_far, z: frame_jitter, w: reset_history
+    vec4 grid_dims;      // x: 160, y: 90, z: 64, w: 1/64
+} pc;
+
+float ign3(ivec3 p) {
+    vec3 f = vec3(p);
+    return fract(52.9829189 * fract(dot(f, vec3(0.06711056, 0.00583715, 0.13274122))));
+}
+
+vec3 vs_to_ws_vec_f(vec3 v) {
+    if (ubo.inv_v_row0.w < 0.5) return v;
+    return vec3(dot(ubo.inv_v_row0.xyz, v),
+                dot(ubo.inv_v_row1.xyz, v),
+                dot(ubo.inv_v_row2.xyz, v));
+}
+
+vec3 csm_proj_vs_f(vec4 m[4], vec3 view_pos) {
+    return (m[0] * view_pos.x + m[1] * view_pos.y + m[2] * view_pos.z + m[3]).xyz;
+}
+
+float sample_csm_vol(vec3 view_pos) {
+    if (ubo.csm_dist.w < 0.5) return 0.0;
+
+    vec3 p0 = csm_proj_vs_f(ubo.csm_m0, view_pos);
+    if (all(greaterThanEqual(p0.xy, vec2(0.002))) && all(lessThanEqual(p0.xy, vec2(0.998))) &&
+        p0.z >= 0.0 && p0.z <= 1.0) {
+        float sd = textureLod(u_csm0, p0.xy, 0.0).r;
+        float b = max(ubo.csm_bias.x * 2.5, 0.00045);
+        return (sd >= 0.9999 || (p0.z - b) <= sd) ? 1.0 : 0.0;
+    }
+
+    vec3 p1 = csm_proj_vs_f(ubo.csm_m1, view_pos);
+    if (all(greaterThanEqual(p1.xy, vec2(0.002))) && all(lessThanEqual(p1.xy, vec2(0.998))) &&
+        p1.z >= 0.0 && p1.z <= 1.0) {
+        float sd = textureLod(u_csm1, p1.xy, 0.0).r;
+        float b = max(ubo.csm_bias.y * 2.0, 0.00075);
+        return (sd >= 0.9999 || (p1.z - b) <= sd) ? 1.0 : 0.0;
+    }
+
+    vec3 p2 = csm_proj_vs_f(ubo.csm_m2, view_pos);
+    if (all(greaterThanEqual(p2.xy, vec2(0.002))) && all(lessThanEqual(p2.xy, vec2(0.998))) &&
+        p2.z >= 0.0 && p2.z <= 1.0) {
+        float sd = textureLod(u_csm2, p2.xy, 0.0).r;
+        float b = max(ubo.csm_bias.z * 1.5, 0.00150);
+        return (sd >= 0.9999 || (p2.z - b) <= sd) ? 1.0 : 0.0;
+    }
+
+    return 1.0;
+}
+
+float hg_phase(float cos_t, float g) {
+    float g2 = g * g;
+    float denom = max(1.0 + g2 - 2.0 * g * cos_t, 0.03);
+    return (1.0 - g2) / (12.5663706 * pow(denom, 1.5));
+}
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID.xyz);
+    ivec3 gsz = ivec3(pc.grid_dims.xyz + 0.5);
+    if (gid.x >= gsz.x || gid.y >= gsz.y || gid.z >= gsz.z) return;
+
+    vec2 uv = (vec2(gid.xy) + 0.5) / pc.grid_dims.xy;
+    float z_near = pc.vol_misc.x;
+    float z_far = pc.vol_misc.y;
+    float log_ratio = log(z_far / z_near);
+    float t_c = (float(gid.z) + 0.5) * pc.grid_dims.w;
+    float dist_c = z_near * exp(log_ratio * t_c);
+    float jit = fract(ign3(gid) + pc.vol_misc.z);
+    float t_jit = (float(gid.z) + jit) * pc.grid_dims.w;
+    float dist_jit = z_near * exp(log_ratio * t_jit);
+
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    vec3 view_dir_u = vec3(ndc.x * ubo.proj_xy.x, ndc.y * ubo.proj_xy.y, -1.0);
+    vec3 view_pos_c = view_dir_u * dist_c;
+    vec3 view_pos_jit = view_dir_u * dist_jit;
+    vec3 cam_ws = (ubo.inv_v_trans.w > 0.5) ? ubo.inv_v_trans.xyz : vec3(0.0);
+    vec3 ray_vs_dir = vs_to_ws_vec_f(view_dir_u);
+    vec3 world_pos_c = (ubo.inv_v_trans.w > 0.5) ? (cam_ws + ray_vs_dir * dist_c) : view_pos_c;
+
+    float dy = (ubo.inv_v_trans.w > 0.5) ? max(world_pos_c.y - ubo.inv_v_trans.y + 12.0, 0.0) : 0.0;
+    float height_w = exp(-dy * pc.vol_params.w);
+    float sigma_t = 0.0026 * pc.vol_params.x * height_w;
+
+    bool have_eng = (ubo.engine_amb_col.a > 0.5);
+    vec3 sun_dir_ws = (ubo.manual_sun_ws.w > 0.5 && have_eng)
+        ? normalize(ubo.engine_sun_dir.xyz)
+        : normalize(ubo.manual_sun_ws.xyz);
+    float sun_w = have_eng ? clamp(ubo.engine_sun_dir.w, 0.0, 1.0) : 1.0;
+
+    vec3 ray_ws = normalize(ray_vs_dir);
+    float cos_t = dot(ray_ws, sun_dir_ws);
+    float g_fwd = clamp(pc.vol_params.y, 0.10, 0.92);
+    float phase_fwd = min(hg_phase(cos_t, g_fwd), 2.8);
+    float fwd_gate = smoothstep(-0.15, 0.55, cos_t);
+    float phase = phase_fwd * (0.18 + 1.05 * fwd_gate) + 0.018 * (0.35 + 0.65 * fwd_gate);
+
+    float sun_elev = clamp(sun_dir_ws.y, 0.0, 1.0);
+    float golden_w = 1.0 - smoothstep(0.18, 0.62, sun_elev);
+    float elev_gain = mix(1.0, 1.75, golden_w);
+
+    vec3 sun_raw = have_eng
+        ? max(ubo.engine_sun_col.rgb * ubo.engine_sun_col.a, vec3(0.0))
+        : vec3(3.5, 3.2, 2.8);
+    vec3 sun_col = (sun_raw / (vec3(1.0) + sun_raw * 0.55)) * 0.60;
+    float sun_luma = max(dot(sun_col, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+    vec3 warm_tint = mix(vec3(1.04, 1.01, 0.94), vec3(1.22, 0.96, 0.68), golden_w);
+    sun_col = max(mix(vec3(sun_luma), sun_col * warm_tint, 1.20), vec3(0.0));
+    float sun_vis = sample_csm_vol(view_pos_jit);
+
+    float shaft_dist_fade = exp(-dist_c * 0.022);
+    float sun_sigma = 0.0048 * pc.vol_params.x * height_w * shaft_dist_fade * elev_gain;
+    vec3 scat_per_m = sun_col * (sun_vis * phase * sun_w * sun_sigma);
+
+    if (ubo.cfg9.w > 0.001 && sun_w < 0.25 && have_eng && ubo.engine_sun_dir.y > 0.08) {
+        float night_w = (1.0 - smoothstep(0.0, 0.25, sun_w)) * smoothstep(0.08, 0.22, ubo.engine_sun_dir.y);
+        float moon_vis = (ubo.csm_dist.w > 0.5) ? mix(0.45, 1.0, sun_vis) : 0.65;
+        vec3 moon_col = vec3(0.12, 0.20, 0.35) * clamp(ubo.cfg9.w, 0.0, 2.0);
+        scat_per_m += moon_col * (moon_vis * phase * night_w * (0.0018 * pc.vol_params.x * height_w * shaft_dist_fade));
+    }
+
+    bool has_cluster = (pc.vol_misc.w > 1.5 && cl.s0[4] > 0u && cl.s0[5] > 0u && cl.s0[6] > 0u);
+    bool reset_hist = (mod(pc.vol_misc.w, 2.0) > 0.5);
+    int n_pts = clamp(int(ubo.engine_char_dir.w + 0.5), 0, 8);
+    if (pc.vol_params.z > 0.001 && has_cluster) {
+        float dist_a = z_near * exp(log_ratio * ((float(gid.z) + 0.25) * pc.grid_dims.w));
+        float dist_b = z_near * exp(log_ratio * ((float(gid.z) + 0.75) * pc.grid_dims.w));
+        vec3 vp_a = view_dir_u * dist_a;
+        vec3 vp_b = view_dir_u * dist_b;
+        vec3 ray_vs = normalize(view_dir_u);
+        uint cidx = fr_cluster_idx(uv, dist_c, cl.s0[4], cl.s0[5], cl.s0[6],
+                                   uintBitsToFloat(cl.s0[8]),
+                                   uintBitsToFloat(cl.s0[9]),
+                                   uintBitsToFloat(cl.s0[10]));
+        uvec2 chdr = cl.s1[cidx];
+        uint list_off = chdr.x;
+        uint pt_cnt = min(chdr.y & 0xFFFFu, 256u);
+        uint spt_cnt = min(chdr.y >> 16u, 256u);
+        vec3 pt_in = vec3(0.0);
+        for (uint i = 0u; i < pt_cnt; ++i) {
+            uint lid = fr_unpack_s2(list_off + i);
+            FrPointLight pl = cl.pt[lid];
+            float pt_rad = max(pl.pos_rad.w, 0.5);
+            vec3 raw_lcol = max(pl.col_inner.rgb, vec3(0.0));
+            float lmax = max(raw_lcol.r, max(raw_lcol.g, raw_lcol.b));
+            if (lmax < 1e-4 || (pt_rad > 45.0 && lmax < 0.15)) continue;
+            float halo_rad = clamp(pt_rad * 0.38, 1.2, 5.5);
+            vec3 pt_col = raw_lcol / (1.0 + lmax * 0.25);
+            float e_sum = 0.0;
+            for (int s = 0; s < 2; ++s) {
+                vec3 vp_s = (s == 0) ? vp_a : vp_b;
+                vec3 dvec = pl.pos_rad.xyz - vp_s;
+                float d = length(dvec);
+                if (d < halo_rad) {
+                    float u = d / halo_rad;
+                    float win = clamp(1.0 - u * u, 0.0, 1.0);
+                    float att = (win * win * win) / (1.0 + 1.25 * d * d);
+                    float pt_cos = dot(ray_vs, dvec / max(d, 1e-4));
+                    float pt_phase = mix(0.45, 0.95, clamp(pt_cos * 0.5 + 0.5, 0.0, 1.0));
+                    e_sum += att * pt_phase;
+                }
+            }
+            if (e_sum > 0.0) pt_in += pt_col * (0.5 * e_sum);
+        }
+        for (uint i = 0u; i < spt_cnt; ++i) {
+            uint lid = fr_unpack_s2(list_off + pt_cnt + i);
+            FrSpotLight sl = cl.spt[lid];
+            float pt_rad = max(sl.pos_rad.w, 0.5);
+            vec3 raw_lcol = max(sl.col_inner.rgb, vec3(0.0));
+            float lmax = max(raw_lcol.r, max(raw_lcol.g, raw_lcol.b));
+            if (lmax < 1e-4) continue;
+            float halo_rad = clamp(pt_rad * 0.55, 1.5, 8.0);
+            vec3 pt_col = raw_lcol / (1.0 + lmax * 0.25);
+            float e_sum = 0.0;
+            for (int s = 0; s < 2; ++s) {
+                vec3 vp_s = (s == 0) ? vp_a : vp_b;
+                vec3 dvec = sl.pos_rad.xyz - vp_s;
+                float d = length(dvec);
+                if (d < halo_rad && d > 1e-4) {
+                    vec3 L_vs = dvec / d;
+                    float cone = clamp((dot(L_vs, sl.dir_invrad.xyz) - sl.cone_params.x) * sl.cone_params.y, 0.0, 1.0);
+                    if (cone > 0.01) {
+                        float u = d / halo_rad;
+                        float win = clamp(1.0 - u * u, 0.0, 1.0);
+                        float att = (win * win * win) / (1.0 + 1.15 * d * d) * cone;
+                        float pt_cos = dot(ray_vs, L_vs);
+                        float pt_phase = mix(0.45, 0.95, clamp(pt_cos * 0.5 + 0.5, 0.0, 1.0));
+                        e_sum += att * pt_phase;
+                    }
+                }
+            }
+            if (e_sum > 0.0) pt_in += pt_col * (0.5 * e_sum);
+        }
+        float dens_scale = mix(0.45, 1.45, clamp(pc.vol_params.x * 0.5, 0.0, 1.0));
+        vec3 pt_scat = pt_in * (0.12 * pc.vol_params.z * dens_scale);
+        scat_per_m += pt_scat / (vec3(1.0) + pt_scat * 6.0);
+    } else if (pc.vol_params.z > 0.001 && ubo.inv_v_trans.w > 0.5 && n_pts > 0) {
+        float dist_a = z_near * exp(log_ratio * ((float(gid.z) + 0.25) * pc.grid_dims.w));
+        float dist_b = z_near * exp(log_ratio * ((float(gid.z) + 0.75) * pc.grid_dims.w));
+        vec3 wp_a = cam_ws + ray_vs_dir * dist_a;
+        vec3 wp_b = cam_ws + ray_vs_dir * dist_b;
+        vec3 pt_in = vec3(0.0);
+        for (int i = 0; i < n_pts; ++i) {
+            vec3 pt_pos = ubo.pt_pos_rad[i].xyz;
+            float pt_rad = max(ubo.pt_pos_rad[i].w, 0.5);
+            if (pt_rad > 45.0 && ubo.pt_col_int[i].w < 0.15) continue;
+            float halo_rad = clamp(pt_rad * 0.38, 1.2, 5.5);
+            vec3 raw_lcol = max(ubo.pt_col_int[i].rgb, vec3(0.0));
+            float lmax = max(raw_lcol.r, max(raw_lcol.g, raw_lcol.b));
+            if (lmax < 1e-4) continue;
+            vec3 pt_col = raw_lcol / (1.0 + lmax * 0.25);
+            float e_sum = 0.0;
+            for (int s = 0; s < 2; ++s) {
+                vec3 wp_s = (s == 0) ? wp_a : wp_b;
+                vec3 dvec = pt_pos - wp_s;
+                float d = length(dvec);
+                if (d < halo_rad) {
+                    float u = d / halo_rad;
+                    float win = clamp(1.0 - u * u, 0.0, 1.0);
+                    float att = (win * win * win) / (1.0 + 1.25 * d * d);
+                    float pt_cos = dot(ray_ws, dvec / max(d, 1e-4));
+                    float pt_phase = mix(0.45, 0.95, clamp(pt_cos * 0.5 + 0.5, 0.0, 1.0));
+                    e_sum += att * pt_phase;
+                }
+            }
+            if (e_sum > 0.0) {
+                pt_in += pt_col * (0.5 * e_sum);
+            }
+        }
+        float dens_scale = mix(0.45, 1.45, clamp(pc.vol_params.x * 0.5, 0.0, 1.0));
+        vec3 pt_scat = pt_in * (0.12 * pc.vol_params.z * dens_scale);
+        scat_per_m += pt_scat / (vec3(1.0) + pt_scat * 6.0);
+    }
+
+    vec4 cur_val = vec4(scat_per_m, sigma_t);
+
+    if (!reset_hist) {
+        vec4 vp4 = vec4(view_pos_c, 1.0);
+        vec3 prev_vs = vec3(dot(pc.c2p_row0, vp4), dot(pc.c2p_row1, vp4), dot(pc.c2p_row2, vp4));
+        float prev_dist = -prev_vs.z;
+        if (prev_dist > z_near * 0.85 && prev_dist < z_far * 1.05) {
+            vec2 pndc = vec2(prev_vs.x / max(prev_dist * pc.prev_proj_xy.x, 1e-5),
+                             prev_vs.y / max(prev_dist * pc.prev_proj_xy.y, 1e-5));
+            vec2 puv = vec2(pndc.x * 0.5 + 0.5, 0.5 - pndc.y * 0.5);
+            float pt = log(clamp(prev_dist, z_near, z_far) / z_near) / log_ratio;
+            if (all(greaterThanEqual(puv, vec2(0.0))) && all(lessThanEqual(puv, vec2(1.0))) && pt >= 0.0 && pt <= 1.0) {
+                vec4 prev_val = textureLod(u_froxel_prev, vec3(puv, pt), 0.0);
+                cur_val = mix(prev_val, cur_val, 0.14);
+            }
+        }
+    }
+
+    imageStore(u_froxel_curr, gid, max(cur_val, vec4(0.0)));
+}

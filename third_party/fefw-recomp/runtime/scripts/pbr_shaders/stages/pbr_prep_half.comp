@@ -1,0 +1,51 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_scene;
+layout(set = 0, binding = 1) uniform sampler2D u_lin_depth;
+layout(set = 0, binding = 2) uniform sampler2D u_sky_probe;
+layout(set = 0, binding = 3, rgba16f) writeonly uniform image2D u_radiance_half;
+layout(set = 0, binding = 4, r32f) writeonly uniform image2D u_lin_depth_half;
+
+layout(push_constant) uniform Push {
+    vec4 dims;       // x: half_w, y: half_h, z: 1/half_w, w: 1/half_h
+    vec4 params;     // x: firefly_clamp, y: fill_sky_from_probe (1 in Stage 1 pre-sky, 0 in Stage 2 post-sky), zw: unused
+    vec4 proj_xy;    // x: |p32|/p00, y: |p32|/|p11|, z: jit_x, w: jit_y
+    vec4 inv_v_row1; // xyz: world-up projection of view-space ray, w: cam_valid
+} pc;
+
+void main() {
+    ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
+    if (hp.x >= int(pc.dims.x) || hp.y >= int(pc.dims.y)) return;
+
+    vec2 uv = (vec2(hp) + 0.5) * pc.dims.zw;
+    float z = textureLod(u_lin_depth, uv, 0.0).r;
+    vec3 c = textureLod(u_scene, uv, 0.0).rgb;
+    if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);
+    c = max(c, vec3(0.0));
+
+    // §1122 Phase 2: In Stage 1 (#2409 post-deferred, BEFORE #394 Sky), sky pixels in orig_hdr are 0.0.
+    // Supply temporally-smoothed sky dome radiance from sky_probe[prev_idx] so Stage 1 SSGI & SSR receive sky light.
+    if (pc.params.y > 0.5 && (z <= 1e-4 || z > 15000.0)) {
+        float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        if (lum < 1e-4) {
+            vec3 zen = max(texelFetch(u_sky_probe, ivec2(0, 0), 0).rgb, vec3(0.0));
+            vec3 hor = max(texelFetch(u_sky_probe, ivec2(1, 0), 0).rgb, vec3(0.0));
+            vec3 gnd = max(texelFetch(u_sky_probe, ivec2(2, 0), 0).rgb, vec3(0.0));
+            vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+            vec3 v_vs = normalize(vec3((ndc.x - pc.proj_xy.z) * pc.proj_xy.x,
+                                       (ndc.y - pc.proj_xy.w) * pc.proj_xy.y, -1.0));
+            float vy = (pc.inv_v_row1.w > 0.5) ? clamp(dot(pc.inv_v_row1.xyz, v_vs), -1.0, 1.0) : clamp(v_vs.y, -1.0, 1.0);
+            vec3 sky_c = (vy >= 0.0)
+                ? mix(hor, zen, pow(vy, 0.65))
+                : mix(hor, gnd, pow(-vy, 0.75));
+            c = max(sky_c, vec3(0.0));
+        }
+    }
+
+    float max_lum = max(pc.params.x, 1.0);
+    float max_c = max(max(c.r, c.g), c.b);
+    if (max_c > max_lum) c *= (max_lum / max_c);
+    imageStore(u_radiance_half, hp, vec4(c, 1.0));
+    imageStore(u_lin_depth_half, hp, vec4(z, 0.0, 0.0, 0.0));
+}

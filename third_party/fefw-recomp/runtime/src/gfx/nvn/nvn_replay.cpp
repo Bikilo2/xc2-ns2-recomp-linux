@@ -134,6 +134,7 @@ struct Pass {
     bool has_stencil = false;
     bool depth_ro = false;      // the depth attachment is in DEPTH_STENCIL_READ_ONLY_OPTIMAL (it is also sampled by the draws of this pass)
     bool depth_general = false; // ... and the pass also writes its stencil: GENERAL, the only layout that is both (see depth_pass_layout)
+    bool has_sem_id = false;    // §1122 Phase 1.5: slot-7 R8_UINT Semantic Material ID attachment active on this G-Buffer pass
     uint32_t color_general = 0; // bit i: colour attachment i is also a storage image of the draw, so it has to be GENERAL
     uint32_t color_feedback = 0; // bit i: colour attachment i is in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT (sampled in-place, zero copy)
     uint32_t samples = 1;
@@ -1321,7 +1322,24 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
     uint32_t last = 0;
     for (uint32_t i = 0; i < S.ncolor; ++i)
         if (colors[i].imageView) last = i + 1;
-    ri.colorAttachmentCount = S.ncolor;
+    VkImageView sem_view = VK_NULL_HANDLE;
+    bool sem_clear = false;
+    if (!want_int_out && S.ncolor >= 4 && S.ncolor <= 7 && have_depth &&
+        replay_pbr_sem_id_begin_pass(S.ncolor, S.color_tex, dt, extent, &sem_view, &sem_clear) && sem_view) {
+        for (uint32_t i = S.ncolor; i < 7; ++i) {
+            colors[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            P.color_fmt[i] = VK_FORMAT_UNDEFINED;
+        }
+        colors[7] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        colors[7].imageView = sem_view;
+        colors[7].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        colors[7].loadOp = sem_clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        colors[7].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        colors[7].clearValue.color.uint32[0] = 0u;
+        P.color_fmt[7] = VK_FORMAT_R8_UINT;
+        P.has_sem_id = true;
+    }
+    ri.colorAttachmentCount = P.has_sem_id ? 8u : S.ncolor;
     ri.pColorAttachments = colors;
     if (have_depth) {
         ri.pDepthAttachment = &depth;
@@ -3266,30 +3284,17 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                         if (!br.ok && read_only_gfx && bind.size > 0 && br.buffer && br.buffer != dummy_buffer()) {
                             // Cross-chunk read-only graphics SSBO fallback: assemble into a temporary GPU buffer in the prologue
                             // so disjoint chunks never silently truncate a read-only SSBO binding.
+                            bi = {dummy_buffer(), 0, 65536};
+                            const auto copies = plan_pool_copy(bind.addr, bind.size, br, false, resolve_buffer);
+                            VkCommandBuffer pc = copies.empty() ? VK_NULL_HANDLE : F->prologue();
                             gfx::Buffer tmp;
-                            if (device().create_buffer(bind.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            if (pc && device().create_buffer(bind.size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                                        gfx::MemoryUse::GpuOnly, &tmp, "nvn cross-chunk ro ssbo") == VK_SUCCESS) {
-                                VkCommandBuffer pc = F->prologue();
-                                const VkBuffer dummy = dummy_buffer();
-                                uint64_t done = 0;
-                                if (pc) {
-                                    while (done < bind.size) {
-                                        const uint64_t rem = bind.size - done;
-                                        const BufRef ss = (done == 0) ? br : resolve_buffer(bind.addr + done, rem);
-                                        const uint64_t take = std::min<uint64_t>(rem, ss.avail);
-                                        if (!ss.buffer || ss.buffer == dummy || !take) break;
-                                        const VkBufferCopy cp{ss.offset, done, take};
-                                        vkCmdCopyBuffer(pc, ss.buffer, tmp.buffer, 1, &cp);
-                                        done += take;
-                                    }
-                                }
-                                if (done == bind.size) {
-                                    memory_barrier(pc);
-                                    bi = {tmp.buffer, 0, bind.size};
-                                    F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
-                                } else {
-                                    device().destroy_buffer(tmp);
-                                }
+                                for (const auto& copy : copies)
+                                    vkCmdCopyBuffer(pc, copy.buffer, tmp.buffer, 1, &copy.region);
+                                memory_barrier(pc);
+                                bi = {tmp.buffer, 0, bind.size};
+                                F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
                             }
                         }
                         if (br.ok && !read_only_gfx) gpu_wrote(bind.addr, bi.range, kWriteStorage);      // a storage buffer may be written by the shader
@@ -4017,6 +4022,17 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         if (key.blend_enable[i] && (uses_src1(static_cast<VkBlendFactor>(key.blend_src_rgb[i])) || uses_src1(static_cast<VkBlendFactor>(key.blend_dst_rgb[i])) ||
                                     uses_src1(static_cast<VkBlendFactor>(key.blend_src_a[i])) || uses_src1(static_cast<VkBlendFactor>(key.blend_dst_a[i]))))
             key.dual_src = 1;
+    }
+    if (P.has_sem_id && !key.no_out && !key.dual_src && !key.logic_op_enable && !xfb) {
+        key.color_count = 8;
+        for (uint32_t i = P.ncolor; i < 7; ++i) {
+            key.color_format[i] = VK_FORMAT_UNDEFINED;
+            key.blend_enable[i] = 0;
+            key.write_mask[i] = 0;
+        }
+        key.color_format[7] = VK_FORMAT_R8_UINT;
+        key.blend_enable[7] = 0;
+        key.write_mask[7] = VK_COLOR_COMPONENT_R_BIT;
     }
     if (replay_vanilla_bloom_active_scale() >= 0.0f && key.color_count > 0 && P.ncolor > 0) {
         key.blend_enable[0]  = 1;
@@ -5386,6 +5402,10 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
             NXLOG_I(kTag, "tessellation draw: evaluation shader %s drawn with pass-through control shader %s, patch size %u, levels %g %g %g %g / %g %g",
                     S.stage[kTessEval]->hash.c_str(), g_gen_tcs->hash.c_str(), static_cast<unsigned>(std::clamp<uint32_t>(S.patch_size, 1, 32)),
                     S.tess_outer[0], S.tess_outer[1], S.tess_outer[2], S.tess_outer[3], S.tess_inner[0], S.tess_inner[1]);
+    }
+    if (P.has_sem_id && (pl->push_stages & VK_SHADER_STAGE_FRAGMENT_BIT) && pl->push_bytes >= 36u) {
+        const uint32_t sem_id = replay_pbr_sem_id_for_draw(*pl);
+        vkCmdPushConstants(F->cb, pl->layout, pl->push_stages, 32u, sizeof sem_id, &sem_id);
     }
     if (g_dirty & (kVb | kPipe)) {
         // each binding's buffer, then consecutive changed bindings in one call
@@ -7137,10 +7157,13 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     BufRef br = to_texture ? held_or_pool(p.address, buf_bytes, kOutBufferRead, true) : resolve_buffer(p.address, buf_bytes);
     c.bufferOffset = br.offset;
     gfx::Buffer tmp;
+    std::vector<PoolCopyRegion> copies;
     if (!br.ok) {
-        const VkBuffer dummy = dummy_buffer();
-        if (!br.buffer || br.buffer == dummy || !buf_bytes) {
-            log_once("copy-buf-tex-unmapped", "CopyBufferToTexture/CopyTextureToBuffer skipped: buffer is not in an importable pool");
+        copies = plan_pool_copy(p.address, buf_bytes, br, !to_texture, [to_texture](uint64_t addr, uint64_t size) {
+            return to_texture ? held_or_pool(addr, size, kOutBufferRead, true) : resolve_buffer(addr, size);
+        });
+        if (copies.empty()) {
+            log_once("copy-buf-tex-unmapped", "Buffer/texture transfer skipped: incomplete pool range");
             return;
         }
         if (device().create_buffer(buf_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -7149,22 +7172,8 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
             return;
         }
         if (to_texture) {
-            uint64_t done = 0;
-            while (done < buf_bytes) {
-                const uint64_t rem = buf_bytes - done;
-                const BufRef ss = (done == 0) ? br : held_or_pool(p.address + done, rem, kOutBufferRead, true);
-                const uint64_t take = std::min<uint64_t>(rem, ss.avail);
-                if (!ss.buffer || ss.buffer == dummy || !take) break;
-                const VkBufferCopy cp{ss.offset, done, take};
-                vkCmdCopyBuffer(F->cb, ss.buffer, tmp.buffer, 1, &cp);
-                done += take;
-            }
-            if (done < buf_bytes) {
-                device().destroy_buffer(tmp);
-                NXLOG_W(kTag, "cross-chunk CopyBufferToTexture aborted: resolved %llu of %llu bytes",
-                        static_cast<unsigned long long>(done), static_cast<unsigned long long>(buf_bytes));
-                return;
-            }
+            for (const auto& copy : copies)
+                vkCmdCopyBuffer(F->cb, copy.buffer, tmp.buffer, 1, &copy.region);
             memory_barrier(F->cb);
         }
         br.buffer = tmp.buffer;
@@ -7183,21 +7192,10 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         vkCmdCopyImageToBuffer(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, br.buffer, 1, &c);
         if (tmp.buffer) {
             memory_barrier(F->cb);
-            const VkBuffer dummy = dummy_buffer();
-            uint64_t done = 0;
-            while (done < buf_bytes) {
-                const uint64_t rem = buf_bytes - done;
-                const BufRef dd = resolve_buffer(p.address + done, rem);
-                const uint64_t take = std::min<uint64_t>(rem, dd.avail);
-                if (!dd.buffer || dd.buffer == dummy || !take) break;
-                const VkBufferCopy cp{done, dd.offset, take};
-                vkCmdCopyBuffer(F->cb, tmp.buffer, dd.buffer, 1, &cp);
-                done += take;
-            }
-            if (done) gpu_wrote(p.address, done, kWriteImageCopy);
-        } else {
-            gpu_wrote(p.address, buf_bytes, kWriteImageCopy);
+            for (const auto& copy : copies)
+                vkCmdCopyBuffer(F->cb, tmp.buffer, copy.buffer, 1, &copy.region);
         }
+        gpu_wrote(p.address, buf_bytes, kWriteImageCopy);
     }
     if (tmp.buffer) F->defer([tmp]() mutable { device().destroy_buffer(tmp); });
     memory_barrier(F->cb);
@@ -8750,7 +8748,12 @@ ReplayUboBind replay_host_ubo(int stage, uint32_t slot) {
     if (stage < 0 || stage >= 6 || slot >= 16) return {};
     return {S.ubo[stage][slot].addr, S.ubo[stage][slot].size};
 }
+ReplayUboBind replay_host_ssbo(int stage, uint32_t slot) {
+    if (stage < 0 || stage >= 6 || slot >= 16) return {};
+    return {S.ssbo[stage][slot].addr, S.ssbo[stage][slot].size};
+}
 const DepthStencilInfo& replay_host_ds() { return S.ds; }
+const GraphicsKey* replay_host_graphics_key() { return g_pipe_key_valid ? &g_pipe_key : nullptr; }
 const ColorInfo& replay_host_color_info() { return S.color; }
 const BlendInfo& replay_host_blend(uint32_t i) { return S.blend[i < 8 ? i : 0]; }
 int replay_host_depth_mode() { return S.depth_mode; }

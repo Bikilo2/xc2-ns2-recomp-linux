@@ -17,6 +17,8 @@
 
 namespace nxrt::nvn::be::gpu {
 
+const GraphicsKey* replay_host_graphics_key();
+
 enum Stage { kVertex = 0, kFragment = 1, kGeometry = 2, kTessCtl = 3, kTessEval = 4, kCompute = 5 };
 
 enum : uint32_t {
@@ -73,6 +75,7 @@ Texture* replay_host_depth_tex();
 Ref<Texture> replay_host_depth_tex_ref();
 const ShaderInfo* replay_host_stage(int stage);
 ReplayUboBind replay_host_ubo(int stage, uint32_t slot);
+ReplayUboBind replay_host_ssbo(int stage, uint32_t slot);
 const DepthStencilInfo& replay_host_ds();
 const ColorInfo& replay_host_color_info();
 const BlendInfo& replay_host_blend(uint32_t i);
@@ -107,6 +110,9 @@ void replay_vanilla_bloom_abort_draw();
 void replay_vanilla_bloom_finish_draw();
 
 void replay_pbr_before_clear_target(Texture* ct, const char* trigger);
+bool replay_pbr_sem_id_begin_pass(uint32_t ncolor, const Ref<Texture> color_tex[8], Texture* depth_tex,
+                                  VkExtent2D extent, VkImageView* out_view, bool* out_clear);
+uint32_t replay_pbr_sem_id_for_draw(const ProgLayout& pl);
 void replay_pbr_hdr_shutdown();
 
 // ---- Authoring / Diagnostic Workbench hooks (nvn_replay_workbench.cpp) ---------------------------------------------------------
@@ -116,6 +122,8 @@ bool replay_workbench_draw_begin(DeepPickSavedScissor* out);
 void replay_workbench_draw_end(const DeepPickSavedScissor& saved);
 bool replay_workbench_deep_pick_recording();
 VkImageView replay_workbench_tex_override_lookup(Texture* t);
+uint64_t replay_workbench_tex_content_hash(const Texture* t);
+std::string replay_workbench_scene_scan_file(const char* filename);
 void replay_workbench_shutdown();
 
 }  // namespace nxrt::nvn::be::gpu

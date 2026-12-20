@@ -1773,4 +1773,154 @@ bool spirv_scale_frag_image_atomic(const std::vector<uint32_t>& in, std::vector<
     return true;
 }
 
+bool spirv_add_sem_id_output(const std::vector<uint32_t>& in, std::vector<uint32_t>& out,
+                             uint32_t location, uint32_t pc_offset) {
+    if (in.size() < 5 || location >= 8) return false;
+    enum : uint32_t {
+        OpEntryPointOp = 15, OpTypeIntOp = 21, OpTypeArrayOp = 28, OpTypeStructOp = 30, OpTypePointerOp = 32,
+        OpConstantOp = 43, OpFunctionOp = 54, OpFunctionEndOp = 56, OpVariableOp = 59,
+        OpLoadOp = 61, OpStoreOp = 62, OpAccessChainOp = 65, OpDecorateOp = 71, OpMemberDecorateOp = 72,
+        OpReturnOp = 253,
+        ModelFragment = 4, StorageOutputOp = 3, StoragePushConstant = 9,
+        DecBlock = 2, DecLocation = 30, DecOffset = 35,
+    };
+
+    std::vector<Inst> insts;
+    insts.reserve(in.size() / 4);
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16;
+        if (!len || i + len > in.size()) return false;
+        insts.push_back({i, in[i] & 0xffffu, len});
+        i += len;
+    }
+
+    uint32_t entries = 0, main_id = 0;
+    size_t entry_at = 0, first_type = 0, first_function = 0;
+    uint32_t u32_ty = 0, i32_ty = 0, const_zero = 0, ptr_out_u32 = 0;
+    std::map<uint32_t, uint32_t> const_u32_val;       // id -> constant value (for array lengths)
+    std::map<uint32_t, uint32_t> array_len;           // array type id -> element count
+    std::map<uint32_t, uint32_t> ptr_pointee;         // pointer type id -> pointee type id
+    std::map<uint32_t, uint32_t> loc_deco;            // var id -> Location
+    std::vector<std::pair<uint32_t, uint32_t>> out_vars; // (var id, ptr type id)
+
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (!first_type && is_type_or_constant(n.op)) first_type = n.at;
+        if (!first_function && n.op == OpFunctionOp) first_function = n.at;
+        if (n.op == OpEntryPointOp && n.len >= 4) {
+            ++entries;
+            if (w[1] == ModelFragment) { entry_at = n.at; main_id = w[2]; }
+        } else if (n.op == OpTypeIntOp && n.len == 4 && w[2] == 32u) {
+            if (w[3] == 0u && !u32_ty) u32_ty = w[1];
+            else if (w[3] == 1u && !i32_ty) i32_ty = w[1];
+        } else if (n.op == OpConstantOp && n.len == 4) {
+            if (w[1] == u32_ty || w[1] == i32_ty) {
+                const_u32_val[w[2]] = w[3];
+                if (w[3] == 0u && !const_zero) const_zero = w[2];
+            }
+        } else if (n.op == OpTypeArrayOp && n.len == 4) {
+            auto cit = const_u32_val.find(w[3]);
+            if (cit != const_u32_val.end()) array_len[w[1]] = cit->second;
+        } else if (n.op == OpTypePointerOp && n.len == 4) {
+            ptr_pointee[w[1]] = w[3];
+            if (w[2] == StorageOutputOp && u32_ty && w[3] == u32_ty && !ptr_out_u32) ptr_out_u32 = w[1];
+        } else if (n.op == OpDecorateOp && n.len >= 4 && w[2] == DecLocation) {
+            loc_deco[w[1]] = w[3];
+        } else if (n.op == OpVariableOp && n.len >= 4) {
+            if (w[3] == StoragePushConstant) return false;   // already has a PushConstant block
+            if (w[3] == StorageOutputOp) out_vars.push_back({w[2], w[1]});
+        }
+    }
+    if (entries != 1 || !entry_at || !main_id || !first_type || !first_function) return false;
+
+    // Ensure `location` is free across all declared Output variables (including array outputs).
+    for (const auto& [vid, pty] : out_vars) {
+        auto lit = loc_deco.find(vid);
+        if (lit == loc_deco.end()) continue;
+        uint32_t span = 1;
+        auto pit = ptr_pointee.find(pty);
+        if (pit != ptr_pointee.end()) {
+            auto ait = array_len.find(pit->second);
+            if (ait != array_len.end() && ait->second > 0) span = ait->second;
+        }
+        if (location >= lit->second && location < lit->second + span) return false;
+    }
+
+    // Verify main_id has at least one OpReturn to stamp before.
+    uint32_t main_returns = 0;
+    bool scan_main = false;
+    for (const Inst& n : insts) {
+        if (n.op == OpFunctionOp && n.len >= 5) scan_main = (in[n.at + 2] == main_id);
+        else if (n.op == OpFunctionEndOp) scan_main = false;
+        else if (scan_main && n.op == OpReturnOp) ++main_returns;
+    }
+    if (main_returns == 0) return false;
+
+    uint32_t bound = in[3];
+    std::vector<uint32_t> decos, decls;
+    if (!u32_ty) {
+        u32_ty = bound++;
+        decls.insert(decls.end(), {(4u << 16) | OpTypeIntOp, u32_ty, 32u, 0u});
+    }
+    if (!const_zero) {
+        const_zero = bound++;
+        decls.insert(decls.end(), {(4u << 16) | OpConstantOp, u32_ty, const_zero, 0u});
+    }
+    const uint32_t pc_struct_ty = bound++;
+    decls.insert(decls.end(), {(3u << 16) | OpTypeStructOp, pc_struct_ty, u32_ty});
+    decos.insert(decos.end(), {(3u << 16) | OpDecorateOp, pc_struct_ty, DecBlock});
+    decos.insert(decos.end(), {(5u << 16) | OpMemberDecorateOp, pc_struct_ty, 0u, DecOffset, pc_offset});
+
+    const uint32_t ptr_pc_struct = bound++;
+    const uint32_t ptr_pc_u32 = bound++;
+    const uint32_t var_pc = bound++;
+    decls.insert(decls.end(), {(4u << 16) | OpTypePointerOp, ptr_pc_struct, StoragePushConstant, pc_struct_ty});
+    decls.insert(decls.end(), {(4u << 16) | OpTypePointerOp, ptr_pc_u32, StoragePushConstant, u32_ty});
+    decls.insert(decls.end(), {(4u << 16) | OpVariableOp, ptr_pc_struct, var_pc, StoragePushConstant});
+
+    if (!ptr_out_u32) {
+        ptr_out_u32 = bound++;
+        decls.insert(decls.end(), {(4u << 16) | OpTypePointerOp, ptr_out_u32, StorageOutputOp, u32_ty});
+    }
+    const uint32_t var_sem_out = bound++;
+    decls.insert(decls.end(), {(4u << 16) | OpVariableOp, ptr_out_u32, var_sem_out, StorageOutputOp});
+    decos.insert(decos.end(), {(4u << 16) | OpDecorateOp, var_sem_out, DecLocation, location});
+
+    const bool is_14_or_newer = (in[1] >= 0x10400u);
+
+    out.clear();
+    out.reserve(in.size() + decos.size() + decls.size() + main_returns * 12 + 4);
+    out.insert(out.end(), in.begin(), in.begin() + 5);
+
+    bool in_main = false;
+    for (const Inst& n : insts) {
+        if (n.at == first_type) out.insert(out.end(), decos.begin(), decos.end());
+        if (n.at == first_function) out.insert(out.end(), decls.begin(), decls.end());
+        if (n.at == entry_at) {
+            const uint32_t extra = is_14_or_newer ? 2u : 1u;
+            out.push_back(((n.len + extra) << 16) | OpEntryPointOp);
+            out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(n.at + 1),
+                       in.begin() + static_cast<std::ptrdiff_t>(n.at + n.len));
+            out.push_back(var_sem_out);
+            if (is_14_or_newer) out.push_back(var_pc);
+            continue;
+        }
+        if (n.op == OpFunctionOp && n.len >= 5) {
+            in_main = (in[n.at + 2] == main_id);
+        } else if (n.op == OpFunctionEndOp) {
+            in_main = false;
+        } else if (in_main && n.op == OpReturnOp) {
+            const uint32_t ac_id = bound++;
+            const uint32_t val_id = bound++;
+            out.insert(out.end(), {(5u << 16) | OpAccessChainOp, ptr_pc_u32, ac_id, var_pc, const_zero});
+            out.insert(out.end(), {(4u << 16) | OpLoadOp, u32_ty, val_id, ac_id});
+            out.insert(out.end(), {(3u << 16) | OpStoreOp, var_sem_out, val_id});
+        }
+        out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(n.at),
+                   in.begin() + static_cast<std::ptrdiff_t>(n.at + n.len));
+    }
+    out[3] = bound;
+    return true;
+}
+
 }  // namespace nxrt::nvn::be::gpu

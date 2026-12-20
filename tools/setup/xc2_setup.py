@@ -1275,6 +1275,193 @@ def prefill_inputs_hash(shader_hash):
     return _sha256_bytes(json.dumps(payload, sort_keys=True).encode("utf-8"))
 
 
+SEMANTIC_MAT_SCHEMA_VERSION = 1
+
+
+def _find_romfs_for_semantic(repo, install):
+    for cand in (
+        Path(install) / "romfs",
+        Path(install) / "game" / "romfs-301",
+        Path(repo) / "xc2" / "game" / "romfs-301",
+    ):
+        if (cand / "bf2.arh").is_file() and (cand / "bf2.ard").is_file():
+            return cand
+    return None
+
+
+def semantic_mat_inputs_hash(repo, install):
+    """Content hash covering bf2.arh + the offline PBR semantic material table builders."""
+    repo = Path(repo)
+    build_hd = repo / "tools" / "pbr" / "build_hash_dict.py"
+    build_sem = repo / "tools" / "pbr" / "build_semantic_table.py"
+    arh_mod = repo / "tools" / "mods" / "arh_index.py"
+    romfs = _find_romfs_for_semantic(repo, install)
+    if not (build_hd.is_file() and build_sem.is_file() and arh_mod.is_file() and romfs is not None):
+        return None
+    pairs = [
+        ("pbr/build_hash_dict.py", build_hd),
+        ("pbr/build_semantic_table.py", build_sem),
+        ("mods/arh_index.py", arh_mod),
+    ]
+    payload = {
+        "schema": SEMANTIC_MAT_SCHEMA_VERSION,
+        "arh": file_fingerprint_fast(romfs / "bf2.arh"),
+        "tools": _hash_named_files(pairs),
+    }
+    return _sha256_bytes(json.dumps(payload, sort_keys=True).encode("utf-8"))
+
+
+def is_valid_semantic_mat_bin(path):
+    """Match runtime extras_state.cpp header check: XCSM magic, version 1, count > 0, exact byte size."""
+    p = Path(path)
+    try:
+        st = p.stat()
+        if st.st_size < 16:
+            return False
+        with open(p, "rb") as f:
+            hdr = f.read(16)
+        if len(hdr) < 16:
+            return False
+        magic, version, count, _reserved = struct.unpack("<4sIII", hdr)
+        return magic == b"XCSM" and version == 1 and count > 0 and st.st_size == 16 + count * 12
+    except OSError:
+        return False
+
+
+def find_semantic_mat_bin_in_install(install):
+    inst = Path(install)
+    for cand in (
+        inst / "scene_scan" / "semantic_mat.bin",
+        inst / "semantic_mat.bin",
+        inst / "data" / "semantic_mat.bin",
+        inst / "work" / "scene_scan" / "semantic_mat.bin",
+    ):
+        if is_valid_semantic_mat_bin(cand):
+            return cand
+    return None
+
+
+def ensure_semantic_mat_table(r, repo, install, py=None):
+    """Build <install>/scene_scan/semantic_mat.bin from the player's own bf2.arh/bf2.ard so PBR semantic_id works
+    out of the box with zero manual steps (and zero shipped game bytes). Never fails setup: on any error the runtime
+    cleanly falls back to sem_id=0 with zero 8-RT overhead.
+    """
+    repo = Path(repo)
+    install = Path(install)
+    build_hd = repo / "tools" / "pbr" / "build_hash_dict.py"
+    build_sem = repo / "tools" / "pbr" / "build_semantic_table.py"
+    arh_mod = repo / "tools" / "mods" / "arh_index.py"
+    if not (build_hd.is_file() and build_sem.is_file() and arh_mod.is_file()):
+        r.log("  semantic_mat: builder scripts not present; skipping (PBR falls back cleanly to sem_id=0)")
+        return True
+    romfs = _find_romfs_for_semantic(repo, install)
+    if romfs is None:
+        r.log("  semantic_mat: bf2.arh/bf2.ard not found yet; skipping (PBR falls back cleanly to sem_id=0)")
+        return True
+
+    want_hash = semantic_mat_inputs_hash(repo, install)
+    scan_dir = install / "scene_scan"
+    out_bin = scan_dir / "semantic_mat.bin"
+    hash_dict = scan_dir / "hash_dict.json"
+    out_report = scan_dir / "semantic_mat_report.json"
+
+    manifest = load_install_manifest(install)
+    existing = find_semantic_mat_bin_in_install(install)
+    if existing is not None and (want_hash is None or manifest.get("semantic_mat") == want_hash):
+        r.log("  semantic_mat: up to date (%s)" % existing)
+        return True
+
+    if r.dry:
+        r.log("  semantic_mat: [dry] would generate %s from %s" % (out_bin, romfs))
+        return True
+
+    py_exe = str(py or PYTHON_EXE)
+    scan_dir.mkdir(parents=True, exist_ok=True)
+    hd_tmp = hash_dict.with_suffix(".json.tmp")
+    bin_tmp = out_bin.with_suffix(".bin.tmp")
+    for stale in (hd_tmp, bin_tmp):
+        try:
+            if stale.is_file():
+                stale.unlink()
+        except OSError:
+            pass
+
+    def _record_failure(reason):
+        r.log("  semantic_mat: skipped (%s); PBR will fall back cleanly to sem_id=0" % reason)
+        for stale in (hd_tmp, bin_tmp):
+            try:
+                if stale.is_file():
+                    stale.unlink()
+            except OSError:
+                pass
+        if want_hash is not None:
+            try:
+                manifest["semantic_mat_failed"] = want_hash
+                save_install_manifest(install, manifest, dry=r.dry)
+            except OSError:
+                pass
+        return True
+
+    r.log("  semantic_mat: building offline PBR semantic material table from %s" % romfs)
+    r.note_progress("semantic material table: indexing maps...", 0.0)
+    prog = {"total": 47, "seen": 0}
+    map_disc_re = re.compile(r"\[all-maps\]\s+discovered\s+(\d+)\s+maps")
+
+    def on_hd_line(line):
+        s = line.strip()
+        m = map_disc_re.search(s)
+        if m:
+            prog["total"] = max(1, int(m.group(1)))
+            r.note_progress("semantic material table: 0/%d maps" % prog["total"], 0.02)
+        elif s.startswith("[map] "):
+            prog["seen"] += 1
+            pct = min(0.90, 0.02 + 0.88 * (prog["seen"] / max(1, prog["total"])))
+            r.note_progress("semantic material table: %d/%d maps" % (prog["seen"], prog["total"]), pct)
+        elif s.startswith("[wismt] "):
+            r.note_progress("semantic material table: indexing characters...", 0.94)
+
+    rc1 = r.run(
+        [py_exe, "-u", str(build_hd), "--all-maps", "--include-chars", "--romfs", str(romfs), "--out", str(hd_tmp)],
+        cwd=repo,
+        on_line=on_hd_line,
+    )
+    if rc1 != 0 or not hd_tmp.is_file():
+        return _record_failure("build_hash_dict.py exited %d" % rc1)
+    try:
+        os.replace(hd_tmp, hash_dict)
+    except OSError as exc:
+        return _record_failure("could not place hash_dict.json: %s" % exc)
+
+    r.note_progress("semantic material table: compiling semantic_mat.bin...", 0.96)
+    rc2 = r.run(
+        [
+            py_exe, "-u", str(build_sem),
+            "--hash-dict", str(hash_dict),
+            "--out-bin", str(bin_tmp),
+            "--out-report", str(out_report),
+            "--scene-scans",
+        ],
+        cwd=repo,
+    )
+    if rc2 != 0 or not is_valid_semantic_mat_bin(bin_tmp):
+        return _record_failure("build_semantic_table.py exited %d" % rc2)
+    try:
+        os.replace(bin_tmp, out_bin)
+    except OSError as exc:
+        return _record_failure("could not place semantic_mat.bin: %s" % exc)
+
+    r.note_progress("semantic material table: ready", 1.0)
+    r.log("  semantic_mat: wrote %s (%d bytes)" % (out_bin, out_bin.stat().st_size))
+    if want_hash is not None:
+        manifest["semantic_mat"] = want_hash
+        manifest.pop("semantic_mat_failed", None)
+        try:
+            save_install_manifest(install, manifest, dry=r.dry)
+        except OSError as exc:
+            r.log("  semantic_mat: could not update install-manifest.json (%s)" % exc)
+    return True
+
+
 def drop_preload_pack(r, spirv):
     """Explicitly remove stale spirv.preload.pack after shader refresh (the pack wins over loose .spv files).
 
@@ -1460,6 +1647,16 @@ def check_package_manifest(repo, install, cpu_var=None, seed_legacy=False, packa
     if shaders_stale:
         stale_steps.append("shaders")
 
+    # 4. PBR semantic material table (generated offline from player's bf2.arh/bf2.ard in step_done_package)
+    want_sem = semantic_mat_inputs_hash(repo, install)
+    prev_sem = manifest.get("semantic_mat")
+    existing_sem = find_semantic_mat_bin_in_install(install)
+    sem_failed_same = (want_sem is not None and manifest.get("semantic_mat_failed") == want_sem)
+    if want_sem is not None and not sem_failed_same:
+        if existing_sem is None or (prev_sem is not None and prev_sem != want_sem):
+            stale_steps.append("done")
+            reasons.append("PBR semantic material table is missing or out of date")
+
     seeded = False
     if not stale_steps and seed_legacy:
         changed = False
@@ -1477,6 +1674,9 @@ def check_package_manifest(repo, install, cpu_var=None, seed_legacy=False, packa
             changed = True
         if prev_prefill is None and prefilled.is_file():
             manifest["prefill"] = want_prefill
+            changed = True
+        if prev_sem is None and want_sem is not None and existing_sem is not None:
+            manifest["semantic_mat"] = want_sem
             changed = True
         if changed:
             try:
@@ -2809,7 +3009,7 @@ def shader_progress(r):
             r.note_progress("%s %d/%d" % (label, done, total), pct)
     return on_line
 
-def step_done_package(r, repo, install):
+def step_done_package(r, repo, install, py=None):
     """The package runs the exe from <install>, which looks for game/romfs-301 there (not under a build folder)."""
     started = r.step("done")
     # Also here, not only in the shaders step: a package whose cache was already complete skips that step entirely,
@@ -2831,6 +3031,7 @@ def step_done_package(r, repo, install):
     junction(game / "romfs-301", install / "romfs", r)
     if (install / "nup_dump" / "dlc").is_dir():
         link_dlc(install, r, dump_hint=install / "nup_dump")
+    ensure_semantic_mat_table(r, repo, install, py=py)
     if not r.dry:
         (install / "setup_state.tsv").write_text("mprs_setup_state\t1\nmeta\tfinished\t1\n", encoding="utf-8")
     r.write_status(state="done", note="ready to play")
@@ -2953,6 +3154,7 @@ def sweep_leftovers(install):
 def step_done(r, repo, install):
     started = r.step("done")
     link_boot_romfs(r, repo, install)
+    ensure_semantic_mat_table(r, repo, install)
     if not r.dry:
         gone = sweep_leftovers(install)
         if gone:
@@ -3124,7 +3326,7 @@ def main():
             ("lift", lambda: step_lift_package(r, repo, install, tools[0], a.jobs)),
             ("link", lambda: step_link_package(r, repo, install, tools[1], tools[2], a.jobs)),
             ("shaders", lambda: step_shaders_package(r, repo, install, tools[0], a.jobs)),
-            ("done", lambda: step_done_package(r, repo, install)),
+            ("done", lambda: step_done_package(r, repo, install, tools[0])),
         ]
     else:
         # A release install whose payload is incomplete must not slide into the checkout path: a player machine has

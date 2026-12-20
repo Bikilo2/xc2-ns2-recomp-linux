@@ -1,6 +1,6 @@
 [package]
 name = "xc2-launcher"
-version = "0.4.1"
+version = "0.5.0"
 description = "Launcher for the Xenoblade Chronicles 2 NS2 static recompilation: set up from your own dump, build, configure and play"
 edition = "2021"
 authors = ["Goldoire"]
@@ -10,6 +10,7 @@ license = "GPL-3.0-or-later"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+ash = { version = '0.38', default-features = false, features = ['loaded'] }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }

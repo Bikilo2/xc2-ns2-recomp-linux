@@ -1,0 +1,130 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_src;
+layout(set = 0, binding = 1) uniform sampler2D u_emissive;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D u_dst;
+
+layout(push_constant) uniform Push {
+    vec4 dims;    // x: dst_w, y: dst_h, z: 1/src_w, w: 1/src_h
+    vec4 params;  // x: is_first_mip (1/0), y: threshold, z: knee, w: clamp_max
+    vec4 extra;   // x: rt1_emissive_gain (0 on mip>0 or when RT1 unavailable), y: split_x, z: exposure_scale, w: unused
+} pc;
+
+float karis_w(vec3 c) {
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    return 1.0 / (1.0 + max(l, 0.0));
+}
+
+vec3 prefilter(vec3 c, float thresh, float knee, float cmax) {
+    if (any(isnan(c)) || any(isinf(c))) return vec3(0.0);
+    c = max(c, vec3(0.0));
+    float peak = max(c.r, max(c.g, c.b));
+    if (peak > cmax) c *= (cmax / peak);
+    peak = min(peak, cmax);
+    float rq = clamp(peak - thresh + knee, 0.0, 2.0 * knee);
+    rq = (rq * rq) / max(4.0 * knee, 1e-4);
+    float contrib = max(rq, peak - thresh) / max(peak, 1e-4);
+    return c * contrib;
+}
+
+vec3 sample_src_mip0(vec2 suv, float th, float kn, float cm, float exp_s) {
+    return prefilter(textureLod(u_src, suv, 0.0).rgb * exp_s, th, kn, cm);
+}
+
+vec3 sample_em_mip0(vec2 suv, float cm, float split_x, float exp_s) {
+    if (split_x < 0.999 && suv.x > split_x) return vec3(0.0);
+    vec3 em = textureLod(u_emissive, suv, 0.0).rgb;
+    if (any(isnan(em)) || any(isinf(em))) return vec3(0.0);
+    em = max(em, vec3(0.0)) * exp_s;
+    float ep = max(em.r, max(em.g, em.b));
+    if (ep > cm) em *= (cm / ep);
+    return em;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.dims.x) || p.y >= int(pc.dims.y)) return;
+
+    vec2 uv = (vec2(p) + 0.5) / pc.dims.xy;
+    vec2 ts = pc.dims.zw;
+
+    vec3 out_c;
+    if (pc.params.x > 0.5) {
+        float th = max(pc.params.y, 0.05);
+        float kn = max(pc.params.z, 0.05);
+        float cm = max(pc.params.w, 1.0);
+        float eg = max(pc.extra.x, 0.0);
+        float sx = pc.extra.y;
+        float exp_s = max(pc.extra.z, 0.1);
+        // 13-tap Jimenez 2014 (CoD:AW) Karis-averaged prefilter in exposed space (suppresses specular fireflies
+        // while keeping bright emissive cores in dark caverns like Uraya invariant to Auto-Exposure).
+        vec3 a = sample_src_mip0(uv + vec2(-2.0,  2.0) * ts, th, kn, cm, exp_s);
+        vec3 b = sample_src_mip0(uv + vec2( 0.0,  2.0) * ts, th, kn, cm, exp_s);
+        vec3 c = sample_src_mip0(uv + vec2( 2.0,  2.0) * ts, th, kn, cm, exp_s);
+        vec3 d = sample_src_mip0(uv + vec2(-2.0,  0.0) * ts, th, kn, cm, exp_s);
+        vec3 e = sample_src_mip0(uv,                         th, kn, cm, exp_s);
+        vec3 f = sample_src_mip0(uv + vec2( 2.0,  0.0) * ts, th, kn, cm, exp_s);
+        vec3 g = sample_src_mip0(uv + vec2(-2.0, -2.0) * ts, th, kn, cm, exp_s);
+        vec3 h = sample_src_mip0(uv + vec2( 0.0, -2.0) * ts, th, kn, cm, exp_s);
+        vec3 i = sample_src_mip0(uv + vec2( 2.0, -2.0) * ts, th, kn, cm, exp_s);
+        vec3 j = sample_src_mip0(uv + vec2(-1.0,  1.0) * ts, th, kn, cm, exp_s);
+        vec3 k = sample_src_mip0(uv + vec2( 1.0,  1.0) * ts, th, kn, cm, exp_s);
+        vec3 l = sample_src_mip0(uv + vec2(-1.0, -1.0) * ts, th, kn, cm, exp_s);
+        vec3 m = sample_src_mip0(uv + vec2( 1.0, -1.0) * ts, th, kn, cm, exp_s);
+        vec3 g0 = (a + b + d + e) * 0.25;
+        vec3 g1 = (b + c + e + f) * 0.25;
+        vec3 g2 = (d + e + g + h) * 0.25;
+        vec3 g3 = (e + f + h + i) * 0.25;
+        vec3 g4 = (j + k + l + m) * 0.25;
+        float w0 = karis_w(g0) * 0.125;
+        float w1 = karis_w(g1) * 0.125;
+        float w2 = karis_w(g2) * 0.125;
+        float w3 = karis_w(g3) * 0.125;
+        float w4 = karis_w(g4) * 0.500;
+        out_c = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-5);
+
+        // Live post-forward RT1 self-emissive (7-MRT RT6 + deferred + forward flora + VFX) uses energy-preserving
+        // 13-tap Jimenez weights WITHOUT Karis attenuation so thin glowing flora/grass blades keep full halo energy.
+        if (eg > 0.001) {
+            vec3 ea = sample_em_mip0(uv + vec2(-2.0,  2.0) * ts, cm, sx, exp_s);
+            vec3 eb = sample_em_mip0(uv + vec2( 0.0,  2.0) * ts, cm, sx, exp_s);
+            vec3 ec = sample_em_mip0(uv + vec2( 2.0,  2.0) * ts, cm, sx, exp_s);
+            vec3 ed = sample_em_mip0(uv + vec2(-2.0,  0.0) * ts, cm, sx, exp_s);
+            vec3 ee = sample_em_mip0(uv,                         cm, sx, exp_s);
+            vec3 ef = sample_em_mip0(uv + vec2( 2.0,  0.0) * ts, cm, sx, exp_s);
+            vec3 eg_s = sample_em_mip0(uv + vec2(-2.0, -2.0) * ts, cm, sx, exp_s);
+            vec3 eh = sample_em_mip0(uv + vec2( 0.0, -2.0) * ts, cm, sx, exp_s);
+            vec3 ei = sample_em_mip0(uv + vec2( 2.0, -2.0) * ts, cm, sx, exp_s);
+            vec3 ej = sample_em_mip0(uv + vec2(-1.0,  1.0) * ts, cm, sx, exp_s);
+            vec3 ek = sample_em_mip0(uv + vec2( 1.0,  1.0) * ts, cm, sx, exp_s);
+            vec3 el = sample_em_mip0(uv + vec2(-1.0, -1.0) * ts, cm, sx, exp_s);
+            vec3 em_s = sample_em_mip0(uv + vec2( 1.0, -1.0) * ts, cm, sx, exp_s);
+            vec3 em_avg = ee * 0.125
+                        + (ea + ec + eg_s + ei) * 0.03125
+                        + (eb + ed + ef + eh) * 0.0625
+                        + (ej + ek + el + em_s) * 0.125;
+            out_c += min(em_avg * eg, vec3(64.0));
+        }
+    } else {
+        // 13-tap Jimenez 2014 energy-preserving downsample
+        vec3 a = textureLod(u_src, uv + vec2(-2.0,  2.0) * ts, 0.0).rgb;
+        vec3 b = textureLod(u_src, uv + vec2( 0.0,  2.0) * ts, 0.0).rgb;
+        vec3 c = textureLod(u_src, uv + vec2( 2.0,  2.0) * ts, 0.0).rgb;
+        vec3 d = textureLod(u_src, uv + vec2(-2.0,  0.0) * ts, 0.0).rgb;
+        vec3 e = textureLod(u_src, uv,                         0.0).rgb;
+        vec3 f = textureLod(u_src, uv + vec2( 2.0,  0.0) * ts, 0.0).rgb;
+        vec3 g = textureLod(u_src, uv + vec2(-2.0, -2.0) * ts, 0.0).rgb;
+        vec3 h = textureLod(u_src, uv + vec2( 0.0, -2.0) * ts, 0.0).rgb;
+        vec3 i = textureLod(u_src, uv + vec2( 2.0, -2.0) * ts, 0.0).rgb;
+        vec3 j = textureLod(u_src, uv + vec2(-1.0,  1.0) * ts, 0.0).rgb;
+        vec3 k = textureLod(u_src, uv + vec2( 1.0,  1.0) * ts, 0.0).rgb;
+        vec3 l = textureLod(u_src, uv + vec2(-1.0, -1.0) * ts, 0.0).rgb;
+        vec3 m = textureLod(u_src, uv + vec2( 1.0, -1.0) * ts, 0.0).rgb;
+        out_c = e * 0.125
+              + (a + c + g + i) * 0.03125
+              + (b + d + f + h) * 0.0625
+              + (j + k + l + m) * 0.125;
+    }
+    imageStore(u_dst, p, vec4(max(out_c, vec3(0.0)), 1.0));
+}

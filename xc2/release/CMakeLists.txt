@@ -68,6 +68,19 @@ message(STATUS "nxrt: libvorbis ${NXRT_VORBIS_LIB} (movie audio)")
 
 add_library(xc2_rt SHARED
     "${XC2_ROOT}/xc2/src/xc2_boot.cpp"
+    "${XC2_ROOT}/xc2/src/aegis/xc2_dual_aegis.cpp"
+    "${XC2_ROOT}/xc2/src/boot/xc2_shader_prepare.cpp"
+    "${XC2_ROOT}/xc2/src/diag/xc2_probes.cpp"
+    "${XC2_ROOT}/xc2/src/display/xc2_native_res.cpp"
+    "${XC2_ROOT}/xc2/src/env/xc2_world_env_debug.cpp"
+    "${XC2_ROOT}/xc2/src/fps/xc2_frame_rate.cpp"
+    "${XC2_ROOT}/xc2/src/gfx/xc2_manual_exposure.cpp"
+    "${XC2_ROOT}/xc2/src/gfx/xc2_qte_ring.cpp"
+    "${XC2_ROOT}/xc2/src/grass/xc2_seam_grass.cpp"
+    "${XC2_ROOT}/xc2/src/input/xc2_live_input.cpp"
+    "${XC2_ROOT}/xc2/src/pbr/xc2_pbr_lighting.cpp"
+    "${XC2_ROOT}/xc2/src/physics/xc2_bone_probe.cpp"
+    "${XC2_ROOT}/xc2/src/play/xc2_play_defaults.cpp"
     "${XC2_ROOT}/xc2/src/x2_opus301.cpp"
     "${XC2_ROOT}/xc2/src/x2_audio301.cpp"
     "${XC2_ROOT}/xc2/src/xc2_nav_overlay.cpp"
@@ -87,11 +100,12 @@ add_library(xc2_rt SHARED
     "${XC2_ROOT}/xc2/src/voice/xc2_voice_overlay.cpp"
     src/xc2_rt.def)
 target_include_directories(xc2_rt PRIVATE
+    "${XC2_ROOT}/xc2/src"
     "${NXRT_RECOMP_INCLUDE}"
     "${FEFW}/runtime/include"
     "${FEFW}/runtime/games"
-    # play_types.h (the binding engine's vocabulary) lives beside the play sources, not in include/: xc2_boot.cpp
-    # registers the game's factory bindings, so it needs this one directory.
+    # play_types.h (the binding engine's vocabulary) lives beside the play sources, not in include/:
+    # play/xc2_play_defaults.cpp and input/xc2_live_input.cpp need it for factory bindings and Act slots.
     "${FEFW}/runtime/src/gfx/play"
     "${GFX}/_deps/volk-src"
     "${GFX}/_deps/vulkan_headers-src/include"
@@ -128,4 +142,53 @@ if(XC2_RUNTIME_THINLTO)
     endforeach()
     target_link_options(xc2_rt PRIVATE /OPT:REF /OPT:ICF "/lldltocache:${CMAKE_CURRENT_BINARY_DIR}/thinlto-cache")
     message(STATUS "xc2_rt: Clang ThinLTO enabled (nxrt, nxrt_gfx, nxrt_game_xc2ns2_core, xc2_rt)")
+endif()
+
+# BLD-03: opt-in Clang PGO across the 4 core runtime targets (off | generate | use; default off).
+# Reference (earliest visible): metrist38/fefw-recomp@e7f9911 (2026-11-27); Aionios 45e3d26 (2026-12-09).
+set(XC2_PGO "off" CACHE STRING "Runtime PGO mode: off, generate, or use")
+set(XC2_PGO_PROFILE "" CACHE PATH "PGO profile dir (generate) or merged .profdata file (use)")
+string(TOLOWER "${XC2_PGO}" _xc2_pgo_mode)
+if(NOT _xc2_pgo_mode STREQUAL "off")
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "XC2_PGO=${XC2_PGO} requires Clang (clang-cl + lld-link)")
+    endif()
+    if(_xc2_pgo_mode STREQUAL "generate")
+        set(_pgo_dir "${XC2_PGO_PROFILE}")
+        if(NOT _pgo_dir)
+            set(_pgo_dir "${CMAKE_CURRENT_BINARY_DIR}/pgo-raw")
+        endif()
+        file(MAKE_DIRECTORY "${_pgo_dir}")
+        foreach(_pgo_tgt IN ITEMS nxrt nxrt_gfx nxrt_game_xc2ns2_core xc2_rt)
+            if(TARGET ${_pgo_tgt})
+                target_compile_options(${_pgo_tgt} PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-generate=${_pgo_dir}>)
+            endif()
+        endforeach()
+        # On Windows clang-cl + lld-link, link the Clang profile runtime library explicitly for shared DLLs.
+        get_filename_component(_clang_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        get_filename_component(_clang_root "${_clang_bin}" DIRECTORY)
+        file(GLOB _prof_rt_cands "${_clang_root}/lib/clang/*/lib/windows/clang_rt.profile-x86_64.lib")
+        if(NOT _prof_rt_cands)
+            message(FATAL_ERROR "XC2_PGO=generate: clang_rt.profile-x86_64.lib not found under ${_clang_root}/lib/clang")
+        endif()
+        list(GET _prof_rt_cands 0 _prof_rt_lib)
+        target_link_libraries(xc2_rt PRIVATE "${_prof_rt_lib}")
+        target_compile_definitions(xc2_rt PRIVATE XC2_PGO_GENERATE=1)
+        message(STATUS "xc2_rt: Clang PGO GENERATE enabled -> ${_pgo_dir} (rt: ${_prof_rt_lib})")
+    elseif(_xc2_pgo_mode STREQUAL "use")
+        if(NOT XC2_PGO_PROFILE OR NOT EXISTS "${XC2_PGO_PROFILE}")
+            message(FATAL_ERROR "XC2_PGO=use requires an existing .profdata file via -DXC2_PGO_PROFILE=...")
+        endif()
+        foreach(_pgo_tgt IN ITEMS nxrt nxrt_gfx nxrt_game_xc2ns2_core xc2_rt)
+            if(TARGET ${_pgo_tgt})
+                target_compile_options(${_pgo_tgt} PRIVATE
+                    $<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-use=${XC2_PGO_PROFILE}>
+                    $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-profile-instr-unprofiled>
+                    $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-profile-instr-out-of-date>)
+            endif()
+        endforeach()
+        message(STATUS "xc2_rt: Clang PGO USE enabled <- ${XC2_PGO_PROFILE}")
+    else()
+        message(FATAL_ERROR "Unknown XC2_PGO mode '${XC2_PGO}' (expected off, generate, or use)")
+    endif()
 endif()

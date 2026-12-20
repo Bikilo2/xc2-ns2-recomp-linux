@@ -14,6 +14,7 @@ mod mod_import;
 mod mods;
 mod nup;
 mod play;
+mod gpu;
 mod settings;
 mod setup;
 mod steam;
@@ -1723,6 +1724,7 @@ fn main() {
             import_nup,
             validate_dump,
             save_dump,
+            gpu::list_gpus,
             read_settings,
             write_settings,
             upscaler_files,

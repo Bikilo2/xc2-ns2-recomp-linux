@@ -241,3 +241,81 @@ NXTEST(same_host_va_pool_reimport_succeeds_without_dummy_fallback) {
     teardown(r);
     free_page_aligned(mem);
 }
+
+#ifdef _WIN32
+NXTEST(oversized_pool_copies_split_nv12_frame_to_tail) {
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    constexpr size_t bytes = 0xa031c000ull;
+    constexpr size_t frame = 0xbdd800;
+    constexpr size_t start = 0x1f68100;
+    constexpr size_t tail = 0x80000000ull;
+    const auto limit = r.dev->limits_ext().max_buffer_size;
+    std::printf("    GPU %s, maxBufferSize %llu\n", r.dev->properties().deviceName, static_cast<unsigned long long>(limit));
+    if (!r.dev->features().external_memory_host || !limit || limit >= bytes) {
+        teardown(r);
+        nxtest::skip("requires host imports and a buffer limit below the reported pool size");
+        return;
+    }
+    auto* mem = static_cast<uint8_t*>(alloc_page_aligned(bytes));
+    CHECK(mem != nullptr);
+    if (!mem) {
+        teardown(r);
+        return;
+    }
+    Ref<MemoryPool> p(new MemoryPool());
+    p->base = mem;
+    p->size = bytes;
+    p->gpu_base = reinterpret_cast<uint64_t>(mem);
+    p->flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
+    pool_register(p.get());
+    for (size_t i = 0; i < frame; ++i) mem[start + i] = static_cast<uint8_t>(i % 251);
+    bool submitted = false;
+    gpu::run_on_render_thread([&] {
+        const auto addr = p->gpu_base + start;
+        const auto first = gpu::resolve_buffer(addr, 4);
+        const auto dst = gpu::resolve_buffer(p->gpu_base + tail, frame);
+        const auto last = gpu::resolve_buffer(p->gpu_base + bytes - 4, 4);
+        CHECK(first.ok && dst.ok && last.ok);
+        if (!first.ok || !dst.ok || !last.ok) return;
+        const auto copies = gpu::plan_pool_copy(addr, frame, first, false, gpu::resolve_buffer);
+        CHECK(!copies.empty());
+        if (copies.empty()) return;
+        std::printf("    NV12 copy regions: %zu\n", copies.size());
+        const auto reverse = gpu::plan_pool_copy(addr, frame, first, true, gpu::resolve_buffer);
+        CHECK_EQ(reverse.size(), copies.size());
+        for (size_t i = 0; i < copies.size() && i < reverse.size(); ++i) {
+            CHECK_EQ(reverse[i].region.srcOffset, copies[i].region.dstOffset);
+            CHECK_EQ(reverse[i].region.dstOffset, copies[i].region.srcOffset);
+        }
+        if (first.avail < frame) {
+            CHECK(copies.size() >= 2);
+            CHECK(gpu::plan_pool_copy(addr, frame, first, false,
+                                      [](uint64_t, uint64_t) { return gpu::BufRef{}; }).empty());
+        }
+        CHECK(gpu::plan_pool_copy(p->gpu_base + bytes - 4, 8, last, true, gpu::resolve_buffer).empty());
+        submitted = r.dev->submit_once([&](VkCommandBuffer cb) {
+            for (const auto& copy : copies) {
+                auto region = copy.region;
+                region.dstOffset += dst.offset;
+                vkCmdCopyBuffer(cb, copy.buffer, dst.buffer, 1, &region);
+            }
+            VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                 0, 1, &barrier, 0, nullptr, 0, nullptr);
+        });
+    });
+    CHECK(submitted);
+    CHECK(std::memcmp(mem + start, mem + tail, frame) == 0);
+    pool_unregister(p.get());
+    p->dead.store(true);
+    p = Ref<MemoryPool>();
+    teardown(r);
+    free_page_aligned(mem);
+}
+#endif

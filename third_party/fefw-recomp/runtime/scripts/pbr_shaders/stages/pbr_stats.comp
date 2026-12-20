@@ -1,0 +1,458 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+// §1122 Three-Rate Fullscreen Statistics Probe (on-demand 2-phase compute pass; 0 cost when idle).
+// Phase A (flags.x == 0, runs before Stage 2 p_comp):
+//   u_img0 = oe->orig_hdr (#2409 native RT0)
+//   u_img1 = oe->out_color (#2409 Stage 1 PBR RT0)
+//   u_img2 = scene_color (#3275 post-sky + post-forward HDR RT0)
+//   u_s1_rt1   = oe->out_emissive (Stage 1 deferred RT1)
+//   u_live_rt1 = live post-forward RT1 (7-MRT RT6 + deferred + forward + VFX)
+// Phase B (flags.x == 1, runs after Stage 2 Soft Bloom):
+//   u_img0 = scene_color (#3275 post-forward HDR RT0)
+//   u_img1 = oe->out_color (#3275 Stage 2 pre-bloom HDR)
+//   u_img2 = final_out (#3275 Stage 2 post-Soft-Bloom HDR)
+//   u_s1_rt1   = oe->out_emissive
+//   u_live_rt1 = live post-forward RT1
+
+layout(set = 0, binding = 0)  uniform sampler2D u_img0;
+layout(set = 0, binding = 1)  uniform sampler2D u_img1;
+layout(set = 0, binding = 2)  uniform sampler2D u_img2;
+layout(set = 0, binding = 3)  uniform sampler2D u_s1_rt1;
+layout(set = 0, binding = 4)  uniform sampler2D u_live_rt1;
+layout(set = 0, binding = 5)  uniform sampler2D u_gbuf_col;
+layout(set = 0, binding = 6)  uniform sampler2D u_gbuf_etc;
+layout(set = 0, binding = 7)  uniform sampler2D u_gbuf_nom;
+layout(set = 0, binding = 8)  uniform sampler2D u_lin_depth;
+layout(set = 0, binding = 9)  uniform sampler2D u_late_depth;
+layout(set = 0, binding = 10) uniform sampler2D u_gi_hist;
+layout(set = 0, binding = 11) uniform sampler2D u_cs;
+layout(set = 0, binding = 12) uniform sampler2D u_ssr_hist;
+layout(set = 0, binding = 13) uniform sampler2D u_froxel;
+layout(set = 0, binding = 14) uniform usampler2D u_gbuf_sem;
+
+layout(set = 0, binding = 15, std140) uniform CompUbo {
+// @include "common/comp_ubo_body.glsl"
+} ubo;
+
+layout(set = 0, binding = 16, std140) uniform DeferredUbo {
+    vec4 c3[29];
+    vec4 dims;
+    vec4 params;
+    uvec4 flags;
+} dubo;
+
+struct PointLight {
+    vec4 col_inner;
+    vec4 pos_rad;
+    vec4 att_params;
+};
+
+struct SpotLight {
+    vec4 col_inner;
+    vec4 pos_rad;
+    vec4 cone_params;
+    vec4 dir_invrad;
+};
+
+layout(set = 0, binding = 17, std430) readonly buffer ClusterBuf {
+    uint s0[12];
+    PointLight pt[256];
+    SpotLight spt[256];
+    uvec2 s1[3840];
+    uint s2[19200];
+} cl;
+
+// Flat uint layout (4,096 B total):
+//   u[0..83]       : uint32 pixel counters (84 slots)
+//   u[104..179]    : 38 x uvec2 software 64-bit fixed-point sums (scale = 256.0)
+//   u[180..197]    : 18 x uint32 Semantic Material ID histogram on opaque pixels (§1122 Phase 1.5)
+//   flags_hist[256]: Etc.a histogram
+//   trow_hist[256] : Etc.b (toon_row) histogram on mat_class == 2
+layout(set = 0, binding = 18, std430) buffer StatsBuf {
+    uint u[512];
+    uint flags_hist[256];
+    uint trow_hist[256];
+} stats;
+
+layout(push_constant) uniform Push {
+    vec4 dims;    // x: w, y: h, z: 1/w, w: 1/h
+    uvec4 flags;  // x: phase (0=A, 1=B), y: has_stage1, z: has_live_rt1, w: bit0=late_depth, bit1=cluster_valid, bit2=has_s1_rt1
+} pc;
+
+// @include "common/gbuffer_decode.glsl"
+// @include "common/gen2_material.glsl"
+
+const uint kNumCnt = 84u;
+const uint kNumSum = 38u;
+const uint kSumBase = 104u;
+const uint kSemBase = 180u;
+const uint kNumSem = 18u;
+const vec3 kLumaW = vec3(0.2126, 0.7152, 0.0722);
+
+shared uint s_cnt[84];
+shared uint s_sum[38];
+shared uint s_sem[18];
+shared uint s_flags[256];
+shared uint s_trow[256];
+
+float safe_luma(vec3 c) {
+    if (any(isnan(c)) || any(isinf(c))) return 0.0;
+    return dot(max(c, vec3(0.0)), kLumaW);
+}
+
+uint fp_quant(float v) {
+    if (isnan(v) || isinf(v) || v <= 0.0) return 0u;
+    return uint(min(v, 64.0) * 256.0 + 0.5);
+}
+
+void atomic_add_u64(uint sum_idx, uint delta) {
+    if (delta == 0u) return;
+    uint lo_slot = kSumBase + sum_idx * 2u;
+    uint prev = atomicAdd(stats.u[lo_slot], delta);
+    if (prev + delta < prev) {
+        atomicAdd(stats.u[lo_slot + 1u], 1u);
+    }
+}
+
+uint stats_cluster_idx(vec2 uv, float linear_z, uint tiles_x, uint tiles_y, uint slices_z,
+                       float logz_bias, float logz_scale, float max_slice) {
+    if (tiles_x == 0u || tiles_y == 0u || slices_z == 0u) return 0u;
+    uint tx = min(uint(max(uv.x * float(tiles_x), 0.0)), tiles_x - 1u);
+    uint ty_raw = min(uint(max(uv.y * float(tiles_y), 0.0)), tiles_y - 1u);
+    uint ty = (tiles_y - 1u) - ty_raw;
+    float zf = (log2(max(linear_z, 1e-4)) * 0.69314718 + logz_bias) * logz_scale + 1.0;
+    uint tz = uint(max(trunc(min(max_slice, max(0.0, zf))), 0.0));
+    tz = min(tz, slices_z - 1u);
+    return min(slices_z * (tx * tiles_y + ty) + tz, 3839u);
+}
+
+vec3 stats_vs_to_ws(vec3 v) {
+    return vec3(dot(ubo.inv_v_row0.xyz, v), dot(ubo.inv_v_row1.xyz, v), dot(ubo.inv_v_row2.xyz, v));
+}
+
+float stats_late_depth_lin(vec2 uv) {
+    if (ubo.late_depth.x == 0.0 || ubo.late_depth.w <= 0.5) return -1.0;
+    float d = textureLod(u_late_depth, uv, 0.0).r;
+    float denom = d * ubo.late_depth.y + ubo.late_depth.z;
+    if (abs(denom) <= 1e-7) return -1.0;
+    return ubo.late_depth.x / denom;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    if (lid < kNumCnt) s_cnt[lid] = 0u;
+    if (lid < kNumSum) s_sum[lid] = 0u;
+    if (lid < kNumSem) s_sem[lid] = 0u;
+    s_flags[lid] = 0u;
+    s_trow[lid] = 0u;
+    barrier();
+
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    int w = int(pc.dims.x);
+    int h = int(pc.dims.y);
+    uint phase = pc.flags.x;
+    bool has_s1 = (pc.flags.y != 0u);
+    bool has_live_rt1 = (pc.flags.z != 0u);
+    bool has_late = ((pc.flags.w & 1u) != 0u);
+    bool has_cluster = ((pc.flags.w & 2u) != 0u);
+    bool has_s1_rt1 = ((pc.flags.w & 4u) != 0u);
+
+    if (p.x < w && p.y < h) {
+        vec2 uv = (vec2(p) + 0.5) * pc.dims.zw;
+
+        if (phase == 0u) {
+            // ---------------- PHASE A: Coverage + Utilization + Stage 1 / Forward / Subsystem Contribution ----------------
+            atomicAdd(s_cnt[0], 1u); // total_px
+
+            vec4 getc = textureLod(u_gbuf_etc, uv, 0.0);
+            uint flags = uint(max(trunc(getc.a * 255.0 + 0.00039215686), 0.0)) & 0xFFu;
+            uint mat_class = flags & 7u;
+            uint mat_id = flags & 3u;
+            uint etc_b = unpack_etc_b(getc.b) & 0xFFu;
+            float lin_z = textureLod(u_lin_depth, uv, 0.0).r;
+            bool is_sky = (flags == 0u || lin_z <= 1e-4);
+
+            atomicAdd(s_flags[flags], 1u);
+
+            vec3 orig_c = texelFetch(u_img0, p, 0).rgb;
+            vec3 s1_c = has_s1 ? texelFetch(u_img1, p, 0).rgb : orig_c;
+            vec3 scene_c = textureLod(u_img2, uv, 0.0).rgb;
+            float y_orig = safe_luma(orig_c);
+            float y_s1 = safe_luma(s1_c);
+            float y_scene = safe_luma(scene_c);
+
+            vec3 s1_em = has_s1_rt1 ? textureLod(u_s1_rt1, uv, 0.0).rgb : vec3(0.0);
+            vec3 live_em = has_live_rt1 ? textureLod(u_live_rt1, uv, 0.0).rgb : s1_em;
+            float y_s1_rt1 = safe_luma(s1_em);
+            float y_live_rt1 = safe_luma(live_em);
+
+            atomicAdd(s_sum[2], fp_quant(y_scene));
+            atomicAdd(s_sum[6], fp_quant(y_s1_rt1));
+            atomicAdd(s_sum[7], fp_quant(y_live_rt1));
+            if (y_live_rt1 > 0.003) atomicAdd(s_cnt[27], 1u);
+            if (y_s1_rt1 > 0.003) atomicAdd(s_cnt[28], 1u);
+            if (y_live_rt1 - y_s1_rt1 > 0.005) atomicAdd(s_cnt[15], 1u);
+
+            vec4 frox = textureLod(u_froxel, uv, 0.0);
+            float f_trans = clamp(frox.a, 0.0, 1.0);
+            float f_in_y = safe_luma(frox.rgb);
+            if (f_trans < 0.98 || f_in_y > 0.002) atomicAdd(s_cnt[29], 1u);
+            atomicAdd(s_sum[27], fp_quant(1.0 - f_trans));
+            atomicAdd(s_sum[28], fp_quant(f_in_y));
+
+            if (is_sky) {
+                atomicAdd(s_cnt[1], 1u);
+                atomicAdd(s_sum[29], fp_quant(y_orig));
+                atomicAdd(s_sum[30], fp_quant(y_scene));
+                if (has_late) {
+                    float lz = stats_late_depth_lin(uv);
+                    if (lz > 0.05 && lz < 50000.0) atomicAdd(s_cnt[13], 1u);
+                }
+            } else {
+                atomicAdd(s_cnt[2], 1u); // opaque_px
+                uint cls_slot = min(mat_class, 5u);
+                atomicAdd(s_cnt[3u + cls_slot], 1u);
+                atomicAdd(s_cnt[9u + mat_id], 1u);
+
+                ivec2 sem_sz = textureSize(u_gbuf_sem, 0);
+                ivec2 sem_p = clamp(ivec2(uv * vec2(sem_sz)), ivec2(0), max(sem_sz - ivec2(1), ivec2(0)));
+                uint sem_id = texelFetch(u_gbuf_sem, sem_p, 0).r;
+                atomicAdd(s_sem[sem_id < kNumSem ? sem_id : 0u], 1u);
+
+                uint class_flags = dubo.flags.x;
+                if (has_s1 && mat_class <= 4u && ((class_flags & (1u << mat_class)) != 0u)) {
+                    atomicAdd(s_cnt[30], 1u); // takeover_active_px
+                }
+
+                vec4 gcol = textureLod(u_gbuf_col, uv, 0.0);
+                vec4 gnom = textureLod(u_gbuf_nom, uv, 0.0);
+
+                // G-Buffer channel utilization
+                if (gcol.a > 0.004) atomicAdd(s_cnt[61], 1u);
+                if (gnom.z < 0.99) atomicAdd(s_cnt[62], 1u);
+                if ((flags & 0x10u) != 0u) atomicAdd(s_cnt[63], 1u);
+                if (etc_b != 0u) atomicAdd(s_cnt[64], 1u);
+
+                // Late-depth foreground coverage (Cloud Sea / water / foreground props)
+                if (has_late) {
+                    float lz = stats_late_depth_lin(uv);
+                    if (lz > 0.05 && lz < lin_z * 0.96) atomicAdd(s_cnt[13], 1u);
+                }
+
+                // Forward pass modification over opaque G-Buffer
+                vec3 diff_fwd = abs(scene_c - s1_c);
+                float l1_fwd = (diff_fwd.r + diff_fwd.g + diff_fwd.b);
+                if (l1_fwd > 0.02) atomicAdd(s_cnt[14], 1u);
+                atomicAdd(s_sum[17], fp_quant(abs(y_scene - y_s1)));
+
+                // Known SSGI / CS mis-skip audit
+                if (mat_id == 0u && lin_z > 150.0) {
+                    atomicAdd(s_cnt[16], 1u);
+                    atomicAdd(s_cnt[18], 1u);
+                }
+                if ((gnom.x + gnom.y) < 0.002) atomicAdd(s_cnt[17], 1u);
+
+                // 256-Cluster light density & Top-8 blindspot audit
+                if (has_cluster) {
+                    uint cidx = stats_cluster_idx(uv, lin_z, cl.s0[4], cl.s0[5], cl.s0[6],
+                                                  uintBitsToFloat(cl.s0[8]),
+                                                  uintBitsToFloat(cl.s0[9]),
+                                                  uintBitsToFloat(cl.s0[10]));
+                    uvec2 chdr = cl.s1[cidx];
+                    uint pt_cnt = min(chdr.y & 0xFFFFu, 256u);
+                    uint spt_cnt = min(chdr.y >> 16u, 256u);
+                    uint tot_l = pt_cnt + spt_cnt;
+                    if (tot_l > 0u) atomicAdd(s_cnt[19], 1u);
+                    if (tot_l > 8u) atomicAdd(s_cnt[20], 1u);
+                    atomicAdd(s_cnt[21], tot_l);
+                }
+
+                // Screen-space subsystems: XeGTAO, SSGI, Contact Shadows, SSR
+                vec4 gi_s = textureLod(u_gi_hist, uv, 0.0);
+                float ao = clamp(gi_s.a, 0.0, 1.0);
+                float ssgi_y = safe_luma(gi_s.rgb);
+                float cs_v = clamp(textureLod(u_cs, uv, 0.0).r, 0.0, 1.0);
+                vec4 ssr_s = textureLod(u_ssr_hist, uv, 0.0);
+                float ssr_a = clamp(ssr_s.a, 0.0, 1.0);
+                float ssr_y = safe_luma(ssr_s.rgb) * ssr_a;
+
+                if (ao < 0.98) atomicAdd(s_cnt[24], 1u);
+                if (1.0 - ao > 0.05) atomicAdd(s_cnt[71], 1u);
+                if (1.0 - ao > 0.15) atomicAdd(s_cnt[72], 1u);
+                if (ssgi_y > 0.005) atomicAdd(s_cnt[25], 1u);
+                if (cs_v < 0.98) atomicAdd(s_cnt[26], 1u);
+                if (1.0 - cs_v > 0.10) atomicAdd(s_cnt[73], 1u);
+                if (ssr_a > 0.01) atomicAdd(s_cnt[23], 1u);
+
+                atomicAdd(s_sum[22], fp_quant(1.0 - ao));
+                atomicAdd(s_sum[23], fp_quant(ssgi_y));
+                atomicAdd(s_sum[24], fp_quant(ssr_a));
+                atomicAdd(s_sum[25], fp_quant(ssr_y));
+                atomicAdd(s_sum[26], fp_quant(1.0 - cs_v));
+
+                // M1 World Material Utilization (§1122 Phase 3: includes Semantic Material ID calibration)
+                Gen2MatResult gm = pbr_eval_material_sem(getc, sem_id);
+                float max_ssr_r = clamp(ubo.cfg4.x, 0.05, 1.0);
+                if (gm.r1 <= max_ssr_r && !(mat_id == 2u && gm.m1 < 0.45)) {
+                    atomicAdd(s_cnt[22], 1u); // ssr_eligible_px
+                }
+
+                bool is_world_m1 = (mat_id != 2u && mat_id != 3u);
+                if (is_world_m1) {
+                    atomicAdd(s_cnt[32], 1u);
+                    if (gm.hit_rule >= 0 && gm.hit_rule < 8) {
+                        atomicAdd(s_cnt[33u + uint(gm.hit_rule)], 1u);
+                    } else if (!gm.sem_applied) {
+                        atomicAdd(s_cnt[41], 1u);
+                    }
+                    if (flags == 1u && etc_b == 0u) {
+                        atomicAdd(s_cnt[42], 1u);
+                        if (gm.r0 >= 0.58 && gm.r0 <= 0.78 && gm.m0 <= 0.04 &&
+                            sem_id != 1u && sem_id != 3u && sem_id != 15u) {
+                            atomicAdd(s_cnt[43], 1u); // Rule 1 wood-band false-positive monitor
+                        }
+                    }
+                    atomicAdd(s_sum[31], fp_quant(abs(gm.r1 - gm.r0)));
+                    atomicAdd(s_sum[32], fp_quant(abs(gm.m1 - gm.m0)));
+                }
+
+                // M3 Character & Crystal Utilization (§1122 Phase 3: semantic-ID-aware)
+                if (mat_class == 2u) {
+                    atomicAdd(s_cnt[44], 1u);
+                    atomicAdd(s_trow[etc_b], 1u);
+                    float raw_alb_luma = dot(gcol.rgb, kLumaW);
+                    float char_metal = smoothstep(0.10, 0.32, getc.r);
+                    float nonmetal = 1.0 - smoothstep(0.08, 0.25, getc.r);
+                    float warm_rg = smoothstep(0.02, 0.08, gcol.r - gcol.g);
+                    float warm_gb = smoothstep(-0.01, 0.05, gcol.g - gcol.b);
+                    float bright_r = smoothstep(0.38, 0.58, gcol.r);
+                    float sat_ok = 1.0 - smoothstep(0.45, 0.65, gcol.r - gcol.b);
+                    float char_skin = nonmetal * warm_rg * warm_gb * bright_r * sat_ok;
+
+                    Gen2CharSubmat sm = pbr_eval_char_submat_sem(mat_id, flags, etc_b, gm.r0, gm.m0,
+                                                                 lin_z, raw_alb_luma, char_metal, char_skin, sem_id);
+                    if (sm.eye > 0.5) atomicAdd(s_cnt[46], 1u);
+                    else if (sm.hair > 0.5) {
+                        atomicAdd(s_cnt[47], 1u);
+                        bool hair_flag = ((flags & 0x40u) != 0u && (flags & 0x10u) == 0u && etc_b != 234u);
+                        if (hair_flag || sem_id == 10u) atomicAdd(s_cnt[51], 1u);
+                        else atomicAdd(s_cnt[52], 1u);
+                    } else if (sm.metal > 0.5) atomicAdd(s_cnt[48], 1u);
+                    else if (sm.skin > 0.5) {
+                        atomicAdd(s_cnt[49], 1u);
+                        bool skin_auth = (sem_id == 9u) || ((etc_b == 2u || etc_b == 5u) && gm.m0 < 0.05 && gm.r0 > 0.85);
+                        if (skin_auth) atomicAdd(s_cnt[53], 1u);
+                        else atomicAdd(s_cnt[54], 1u);
+                    } else {
+                        atomicAdd(s_cnt[50], 1u);
+                    }
+                    bool is_char_crys = (char_skin < 0.15 && etc_b != 1u && etc_b != 122u && etc_b != 123u && etc_b != 4u &&
+                                         gm.r0 < 0.35 && (gcol.g > gcol.r * 1.15 || gcol.b > gcol.r * 1.15));
+                    if (is_char_crys) atomicAdd(s_cnt[55], 1u);
+                } else if (mat_class == 3u) {
+                    atomicAdd(s_cnt[45], 1u);
+                }
+
+                // M4 World Detail & Wetness Utilization
+                vec3 N_vs = unpack_normal_rgba(gnom, true, false);
+                vec3 N_ws = stats_vs_to_ws(N_vs);
+                Gen2M4WetResult m4w = pbr_eval_m4_wetness(flags, mat_id, gm.r1, gm.m1, N_ws.y, lin_z);
+                if (m4w.wet_mask > 0.01) atomicAdd(s_cnt[56], 1u);
+                bool has_wet_cls = (mat_class == 1u) && ((class_flags & (1u << 17u)) != 0u);
+                if (has_wet_cls && etc_b > 0u) atomicAdd(s_cnt[57], 1u);
+                bool is_phys_cls = (mat_class == 0u || mat_class == 1u || mat_class == 4u);
+                bool sem_allow_rock_tri = (sem_id == 0u) || (sem_id == 1u || sem_id == 4u || sem_id == 15u || sem_id == 17u);
+                bool sem_is_foliage = (sem_id == 6u || sem_id == 7u);
+                bool sem_not_foliage = (sem_id == 1u || sem_id == 2u || sem_id == 3u || sem_id == 4u ||
+                                        sem_id == 5u || sem_id == 8u || sem_id == 13u || sem_id == 15u || sem_id == 17u);
+                bool eff_foliage = sem_is_foliage || (!sem_not_foliage && (m4w.is_foliage || mat_class == 4u));
+                if (is_phys_cls) {
+                    if (lin_z < 22.0) atomicAdd(s_cnt[60], 1u);
+                    if (sem_allow_rock_tri) {
+                        float cliff_w = 1.0 - smoothstep(0.32, 0.80, abs(N_ws.y));
+                        float green_ex = gcol.g - max(gcol.r, gcol.b);
+                        float grass_skip = smoothstep(0.012, 0.08, green_ex) * smoothstep(0.18, 0.55, N_ws.y);
+                        float surf_w = mix(0.78 * (1.0 - grass_skip), 0.96, cliff_w) * (1.0 - grass_skip * 0.92);
+                        float dist_fade = 1.0 - smoothstep(28.0, 140.0, lin_z);
+                        float rough_gate = smoothstep(0.42, 0.62, gm.r1);
+                        if (dist_fade * rough_gate * surf_w > 0.05) atomicAdd(s_cnt[58], 1u);
+                    }
+                }
+                if (eff_foliage) atomicAdd(s_cnt[59], 1u);
+
+                // Stage 1 Visual Contribution
+                float dy_s1 = abs(y_s1 - y_orig);
+                vec3 dc_s1 = abs(s1_c - orig_c);
+                float l1_s1 = (dc_s1.r + dc_s1.g + dc_s1.b) * (1.0 / 3.0);
+                float ref_y = max(y_orig, 0.02);
+                if (dy_s1 > 0.05 * ref_y) atomicAdd(s_cnt[65], 1u);
+                if (dy_s1 > 0.15 * ref_y) {
+                    atomicAdd(s_cnt[66], 1u);
+                    if (mat_class <= 4u) atomicAdd(s_cnt[77u + mat_class], 1u);
+                }
+
+                atomicAdd(s_sum[0], fp_quant(y_orig));
+                atomicAdd(s_sum[1], fp_quant(y_s1));
+                atomicAdd(s_sum[3], fp_quant(y_scene));
+                atomicAdd(s_sum[8], fp_quant(dy_s1));
+                atomicAdd(s_sum[9], fp_quant(l1_s1));
+                if (mat_class <= 4u) {
+                    atomicAdd(s_sum[10u + mat_class], fp_quant(dy_s1));
+                    atomicAdd(s_sum[33u + mat_class], fp_quant(y_orig));
+                }
+                if (is_world_m1) {
+                    if (gm.hit_rule >= 0) atomicAdd(s_sum[15], fp_quant(dy_s1));
+                    else atomicAdd(s_sum[16], fp_quant(dy_s1));
+                }
+            }
+        } else {
+            // ---------------- PHASE B: Stage 2 Atmo/Froxel + Soft Bloom + Final Exposure/Safety ----------------
+            atomicAdd(s_cnt[31], 1u);
+
+            vec3 scene_c = textureLod(u_img0, uv, 0.0).rgb;
+            vec3 s2_c = texelFetch(u_img1, p, 0).rgb;
+            vec3 fin_c = texelFetch(u_img2, p, 0).rgb;
+            if (any(isnan(fin_c)) || any(isinf(fin_c))) {
+                atomicAdd(s_cnt[76], 1u);
+            }
+            float y_scene = safe_luma(scene_c);
+            float y_s2 = safe_luma(s2_c);
+            float y_fin = safe_luma(fin_c);
+
+            float dy_s2 = abs(y_s2 - y_scene);
+            float dy_blm = max(y_fin - y_s2, 0.0);
+            if (dy_s2 > 0.05 * max(y_scene, 0.02)) atomicAdd(s_cnt[67], 1u);
+            if (dy_s2 > 0.15 * max(y_scene, 0.02)) atomicAdd(s_cnt[68], 1u);
+            if (dy_blm > 0.05 * max(y_s2, 0.02)) atomicAdd(s_cnt[69], 1u);
+            if (dy_blm > 0.15 * max(y_s2, 0.02)) atomicAdd(s_cnt[70], 1u);
+            if (y_fin > 2.0) atomicAdd(s_cnt[74], 1u);
+            if (y_fin > 4.0) atomicAdd(s_cnt[75], 1u);
+
+            vec3 live_em = has_live_rt1 ? textureLod(u_live_rt1, uv, 0.0).rgb
+                         : (has_s1_rt1 ? textureLod(u_s1_rt1, uv, 0.0).rgb : vec3(0.0));
+            float y_em = safe_luma(live_em);
+
+            atomicAdd(s_sum[4], fp_quant(y_s2));
+            atomicAdd(s_sum[5], fp_quant(y_fin));
+            atomicAdd(s_sum[18], fp_quant(dy_s2));
+            atomicAdd(s_sum[19], fp_quant(dy_blm));
+            if (y_em > 0.003) atomicAdd(s_sum[20], fp_quant(dy_blm));
+            else atomicAdd(s_sum[21], fp_quant(dy_blm));
+        }
+    }
+
+    barrier();
+
+    if (lid < kNumCnt && s_cnt[lid] != 0u) {
+        atomicAdd(stats.u[lid], s_cnt[lid]);
+    }
+    if (lid < kNumSum && s_sum[lid] != 0u) {
+        atomic_add_u64(lid, s_sum[lid]);
+    }
+    if (phase == 0u) {
+        if (lid < kNumSem && s_sem[lid] != 0u) atomicAdd(stats.u[kSemBase + lid], s_sem[lid]);
+        if (s_flags[lid] != 0u) atomicAdd(stats.flags_hist[lid], s_flags[lid]);
+        if (s_trow[lid] != 0u) atomicAdd(stats.trow_hist[lid], s_trow[lid]);
+    }
+}

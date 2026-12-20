@@ -1,0 +1,239 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_scene;
+layout(set = 0, binding = 1) uniform sampler2D u_gbuf_col;
+layout(set = 0, binding = 2) uniform sampler2D u_gbuf_etc;
+layout(set = 0, binding = 3) uniform sampler2D u_gbuf_nom;
+layout(set = 0, binding = 4) uniform sampler2D u_lin_depth;
+layout(set = 0, binding = 5) uniform sampler2D u_gi_hist;
+layout(set = 0, binding = 6) uniform sampler2D u_shadow_raw;
+layout(set = 0, binding = 7) uniform sampler2D u_ssr_hist;
+layout(set = 0, binding = 8) uniform sampler2D u_sky_probe;
+layout(set = 0, binding = 9) uniform sampler2D u_shadow_mask;
+layout(set = 0, binding = 10) uniform sampler2D u_csm0;
+layout(set = 0, binding = 11) uniform sampler2D u_csm1;
+layout(set = 0, binding = 12) uniform sampler2D u_csm2;
+layout(set = 0, binding = 13) uniform sampler3D u_froxel_acc;
+layout(set = 0, binding = 14) uniform sampler2D u_late_depth;
+layout(set = 0, binding = 15) uniform sampler3D u_cloud_vol_3d;
+layout(set = 0, binding = 16) uniform usampler2D u_gbuf_sem;
+layout(set = 0, binding = 17, rgba16f) writeonly uniform image2D u_out;
+
+layout(set = 0, binding = 18, std140) uniform CompUbo {
+// @include "common/comp_ubo_body.glsl"
+} ubo;
+
+// @include "common/gbuffer_decode.glsl"
+// @include "common/gen2_material.glsl"
+
+// The official XC2 toon gradient LUTs, uploaded once by the runtime: 4 tables (day / night / DLC day / DLC night) of
+// 512 columns (lighting u) x 256 rows (toon id) RGBA8, each texel one uint with R in the low byte.
+layout(set = 0, binding = 19, std430) readonly buffer ToonGradBuf {
+    uint toon_grad_words[];
+} tgrad;
+
+layout(set = 0, binding = 20, std430) buffer ProbeOut {
+    vec4 data[16];
+} probe_out;
+
+void probe_write_stages(ivec2 p, float y_base, float y_detail, float y_occ_gi,
+                        float y_spec_pt, float y_stylized, float y_vol,
+                        float ao_val, float wet_val, vec3 n_vs, float valid_flag) {
+    if (ubo.cfg3.z >= 0.0 && p.x == int(ubo.cfg3.z + 0.5) && p.y == int(ubo.cfg3.w + 0.5)) {
+        probe_out.data[8]  = vec4(y_base, y_detail, y_occ_gi, y_spec_pt);
+        probe_out.data[9]  = vec4(y_stylized, y_vol, ao_val, wet_val);
+        probe_out.data[10] = vec4(n_vs, valid_flag);
+    }
+}
+
+void probe_update_stage2(ivec2 p, float y_stylized, float y_vol) {
+    if (ubo.cfg3.z >= 0.0 && p.x == int(ubo.cfg3.z + 0.5) && p.y == int(ubo.cfg3.w + 0.5)) {
+        probe_out.data[9].xy = vec2(y_stylized, y_vol);
+        probe_out.data[10].w = 1.0;
+    }
+}
+
+// @include "composite/toon_grad.glsl"
+// @include "common/noise_world.glsl"
+
+// @include "common/shading_math.glsl"
+
+// @include "composite/sampling_csm.glsl"
+
+// @include "composite/cloud_sea_mist.glsl"
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(ubo.dims.x) || p.y >= int(ubo.dims.y)) return;
+
+    vec2 uv = (vec2(p) + 0.5) * ubo.dims.zw;
+    vec4 scene = texelFetch(u_scene, p, 0);
+    int dbg = int(ubo.cfg1.x + 0.5);
+    int stage_mode = int(ubo.gen2_light_cfg1.w + 0.5);  // 0=unified, 1=Stage1 surface (#2409), 2=Stage2 post (#3275)
+    float probe_y_base = dot(max(scene.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+    if (stage_mode != 2 || dbg != 0) {
+        probe_write_stages(p, probe_y_base, probe_y_base, probe_y_base, probe_y_base,
+                           probe_y_base, probe_y_base, 1.0, 0.0, vec3(0.0, 0.0, 1.0), 0.0);
+    }
+
+    if (uv.x > ubo.cfg0.w) {
+        probe_write_stages(p, probe_y_base, probe_y_base, probe_y_base, probe_y_base,
+                           probe_y_base, probe_y_base, 1.0, 0.0, vec3(0.0, 0.0, 1.0), 1.0);
+        if (stage_mode != 1 && abs(uv.x - ubo.cfg0.w) < ubo.dims.z * 1.5) {
+            imageStore(u_out, p, vec4(0.95, 0.25, 0.35, 1.0));
+        } else {
+            imageStore(u_out, p, scene);
+        }
+        return;
+    }
+
+    if (stage_mode == 1 && dbg != 0) {
+        imageStore(u_out, p, scene);
+        return;
+    }
+
+    vec4 gcol = textureLod(u_gbuf_col, uv, 0.0);
+    vec4 getc = textureLod(u_gbuf_etc, uv, 0.0);
+    vec4 gnom = textureLod(u_gbuf_nom, uv, 0.0);
+    float center_z = textureLod(u_lin_depth, uv, 0.0).r;
+    uint flags = uint(getc.a * 255.0 + 0.1);
+    uint mat_id = flags & 3u;
+
+    vec4 gi_sample = vec4(0.0, 0.0, 0.0, 1.0);
+    vec4 ssr_sample = vec4(0.0);
+    bilateral_sample(uv, center_z, gi_sample, ssr_sample);
+    vec3 center_N = unpack_normal_rgba(gnom, flags != 0u, false);
+    float cs = sample_contact_shadow(uv, center_z, center_N, ubo.cfg9.z > 0.5);
+    float ao = clamp(gi_sample.a, 0.0, 1.0);
+    vec4 sm = textureLod(u_shadow_mask, uv, 0.0);
+    bool have_sm = (ubo.cfg8.z > 0.5);
+    float sun_vis = have_sm ? clamp(min(sm.r, min(sm.g, sm.b)), 0.0, 1.0) : 1.0;
+
+    vec3 zen = max(texelFetch(u_sky_probe, ivec2(0, 0), 0).rgb, vec3(0.02));
+    vec3 hor = max(texelFetch(u_sky_probe, ivec2(1, 0), 0).rgb, vec3(0.05));
+    vec3 gnd = max(texelFetch(u_sky_probe, ivec2(2, 0), 0).rgb, vec3(0.02));
+    vec4 sun_p = texelFetch(u_sky_probe, ivec2(3, 0), 0);
+    bool have_engine_lights = (ubo.engine_amb_col.w > 0.5);
+    float sun_w = have_engine_lights ? clamp(ubo.engine_sun_dir.w, 0.0, 1.0) : 0.0;
+    vec3 eng_sun_d = normalize(ubo.engine_sun_dir.xyz);
+    vec3 eng_chr_d = normalize(ubo.engine_char_dir.xyz);
+    vec3 blended_d = mix(eng_chr_d, eng_sun_d, smoothstep(0.02, 0.25, sun_w));
+    vec3 eng_dir_ws = (length(blended_d) > 1e-4) ? normalize(blended_d) : eng_sun_d;
+    vec3 sun_dir_ws = (ubo.manual_sun_ws.w > 0.5)
+        ? (have_engine_lights
+            ? eng_dir_ws
+            : ((sun_p.w > 0.15 && length(sun_p.xyz) > 0.5) ? normalize(sun_p.xyz) : normalize(ubo.manual_sun_ws.xyz)))
+        : normalize(ubo.manual_sun_ws.xyz);
+
+    // Late-depth foreground protection (Stage 2 / unified only; never in Stage 1 before forward passes).
+    // ubo.late_depth.w: 1.0 = generic depth-writing foreground (water/glass/props), 2.0 = includes Cloud Sea (f55686deaf0d98a0).
+    if (stage_mode != 1 && dbg == 0 && ubo.late_depth.x != 0.0 && ubo.late_depth.w > 0.5) {
+        float visible_z = late_depth_to_z(textureLod(u_late_depth, uv, 0.0).r);
+        bool fg_in_front = (visible_z > 0.05 && visible_z < 50000.0) &&
+                           (center_z <= 0.01 || visible_z + max(0.01, center_z * 0.001) < center_z);
+        if (fg_in_front) {
+            vec3 fg_col = (ubo.late_depth.w > 1.5)
+                ? enhance_cloud_sea(scene.rgb, uv, visible_z, center_z, sun_dir_ws, zen, sun_w)
+                : scene.rgb;
+            vec3 fg_vol = composite_volume(fg_col, uv, visible_z);
+            float y_fg_sty = dot(max(fg_col, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+            float y_fg_vol = dot(max(fg_vol, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+            probe_write_stages(p, probe_y_base, probe_y_base, probe_y_base, probe_y_base,
+                               y_fg_sty, y_fg_vol, ao, 0.0, center_N, 1.0);
+            imageStore(u_out, p, vec4(max(fg_vol, vec3(0.0)), scene.a));
+            return;
+        }
+    }
+// @include "composite/debug_views.glsl"
+
+    // Stage 2 (#3275 pre-ToneMap) fast path for opaque pixels already PBR-lit in Stage 1 (#2409):
+    // applies post-translucency aerial perspective, volumetric shore mist, Froxel 3D volume, and diagnostic masks,
+    // with bright non-depth-writing VFX protection, while preserving Stage 1's exact probe stage luminances.
+    if (stage_mode == 2 && dbg == 0) {
+        const vec3 luma_w = vec3(0.2126, 0.7152, 0.0722);
+        vec3 out_rgb = scene.rgb;
+        float vfx_protect = smoothstep(2.2, 4.5, probe_y_base);
+        if (ubo.gen2_world_cfg0.x > 0.5 && vfx_protect < 0.999) {
+            float m4_aer = clamp(ubo.gen2_world_cfg1.y, 0.0, 1.5);
+            float m4_aer_start = clamp(ubo.gen2_world_cfg1.z, 10.0, 200.0);
+            float m4_aer_hf = clamp(ubo.gen2_world_cfg1.w, 0.0, 1.0);
+            if (m4_aer > 0.005 && mat_id != 2u && center_z > m4_aer_start && center_z < 1800.0) {
+                float sky_frac = texelFetch(u_sky_probe, ivec2(0, 0), 0).a;
+                vec3 raw_hor = max(texelFetch(u_sky_probe, ivec2(1, 0), 0).rgb, vec3(0.0));
+                vec3 raw_gnd = max(texelFetch(u_sky_probe, ivec2(2, 0), 0).rgb, vec3(0.0));
+                float raw_hor_luma = dot(raw_hor, luma_w);
+                float raw_gnd_luma = dot(raw_gnd, luma_w);
+                float outdoor_aer_gate = smoothstep(0.03, 0.14, sky_frac) * smoothstep(0.07, 0.24, raw_hor_luma);
+                if (outdoor_aer_gate > 0.001) {
+                    float d_aer = max(center_z - m4_aer_start, 0.0);
+                    float h_att = exp(-max(V_ray_ws.y, 0.0) * (1.0 + 4.0 * m4_aer_hf));
+                    float aer_w = clamp((1.0 - exp(-d_aer * 0.0014 * m4_aer)) * h_att, 0.0, 0.24)
+                                * (1.0 - vfx_protect) * outdoor_aer_gate;
+                    vec3 hor_soft = raw_hor / (vec3(1.0) + raw_hor * 2.5);
+                    vec3 amb_base = have_engine_lights ? max(ubo.engine_amb_col.rgb, vec3(0.0)) : hor_soft;
+                    vec3 aer_col = mix(hor_soft, amb_base, have_engine_lights ? 0.65 : 0.0) * mix(0.28, 0.72, sun_w);
+                    float aer_l = dot(aer_col, luma_w);
+                    float aer_cap = min(0.22, min(raw_hor_luma * 0.65, raw_gnd_luma * 1.8 + 0.01));
+                    if (aer_l > aer_cap && aer_l > 1e-5) aer_col *= (aer_cap / aer_l);
+                    aer_col = mix(aer_col, vec3(dot(aer_col, luma_w) * 0.78), clamp(ubo.gen2_world_cfg0.y, 0.0, 1.0) * 0.35);
+                    out_rgb = mix(out_rgb, aer_col, aer_w);
+                }
+            }
+            if (have_world_pos && mat_id != 2u && mat_id != 3u) {
+                vec3 mist_rgb = apply_volumetric_shore_mist(out_rgb, p, uv, center_z, world_pos, sun_dir_ws, sun_w);
+                out_rgb = mix(mist_rgb, out_rgb, vfx_protect);
+            }
+        }
+        float probe_y_stylized = dot(max(out_rgb, vec3(0.0)), luma_w);
+        out_rgb = composite_volume(out_rgb, uv, center_z);
+        float probe_y_vol = dot(max(out_rgb, vec3(0.0)), luma_w);
+
+        if (ubo.gen2_mat_cfg.y > 0.5 || ubo.gen2_char_cfg0.y > 0.5) {
+            Gen2MatResult gm = pbr_eval_material(getc);
+            if (ubo.gen2_mat_cfg.y > 0.5 && gm.hit_rule >= 0) {
+                int want_rule = int(floor(ubo.gen2_mat_cfg.z + 0.5));
+                if (want_rule < 0 || gm.hit_rule == want_rule) {
+                    vec3 mask_col = (gm.hit_rule == 0) ? vec3(0.45, 0.05, 0.36) :
+                                    (gm.hit_rule == 1) ? vec3(0.04, 0.38, 0.44) :
+                                    (gm.hit_rule == 2) ? vec3(0.45, 0.34, 0.04) :
+                                                         vec3(0.08, 0.42, 0.14);
+                    out_rgb = mix(max(out_rgb, vec3(0.0)), mask_col, 0.62);
+                }
+            }
+            if (ubo.gen2_char_cfg0.y > 0.5 && (mat_id == 2u || (mat_id == 3u && gm.m1 > 0.45 && center_z < 20.0))) {
+                float cm = (mat_id == 2u) ? smoothstep(0.20, 0.55, gm.m1) : 0.0;
+                float cs_s = 0.0;
+                if (mat_id == 2u) {
+                    float nm = 1.0 - smoothstep(0.02, 0.15, gm.m1);
+                    cs_s = nm * smoothstep(0.02, 0.08, gcol.r - gcol.g) * smoothstep(-0.01, 0.05, gcol.g - gcol.b)
+                         * smoothstep(0.38, 0.58, gcol.r) * (1.0 - smoothstep(0.42, 0.65, gcol.r - gcol.b));
+                }
+                float ral = max(dot(pow(max(gcol.rgb, vec3(0.0)), vec3(2.2)), luma_w), 0.04);
+                Gen2CharSubmat sm_m = pbr_eval_char_submat(mat_id, flags, gm.etc_b, gm.r1, gm.m1, center_z, ral, cm, cs_s);
+                vec3 cmask = vec3(0.95, 0.95, 0.95) * sm_m.eye
+                           + vec3(0.05, 0.30, 0.95) * sm_m.hair
+                           + vec3(0.95, 0.65, 0.03) * sm_m.metal
+                           + vec3(0.95, 0.28, 0.22) * sm_m.skin
+                           + vec3(0.05, 0.78, 0.22) * sm_m.cloth;
+                float shade = mix(0.06, 0.16, clamp(dot(N_ws, normalize(vec3(0.25, 0.85, 0.45))) * 0.5 + 0.5, 0.0, 1.0));
+                out_rgb = cmask * shade;
+            }
+        }
+        probe_update_stage2(p, probe_y_stylized, probe_y_vol);
+        imageStore(u_out, p, vec4(max(out_rgb, vec3(0.0)), scene.a));
+        return;
+    }
+
+// @include "composite/world_detail.glsl"
+
+// @include "composite/lighting_pbr.glsl"
+
+// @include "composite/character_m3.glsl"
+
+// @include "composite/world_atmo_m4.glsl"
+    probe_write_stages(p, raw_scene_luma, probe_y_detail, probe_y_occ_gi,
+                       probe_y_spec_pt, probe_y_stylized, probe_y_vol,
+                       ao, m4_wet_mask, N_vs, 1.0);
+    imageStore(u_out, p, vec4(max(out_rgb, vec3(0.0)), scene.a));
+}

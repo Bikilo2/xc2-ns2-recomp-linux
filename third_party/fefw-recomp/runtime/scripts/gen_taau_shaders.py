@@ -123,12 +123,28 @@ void main() {
     vec2 kscale = pc.out_size / pc.in_size;
     bool inv = (pc.flags & kDepthInverted) != 0u;
     vec3 lin[9];
-    float k = 0.0;
+    float lums[9];
+    float k_max1 = -1.0, k_max2 = -1.0;
+    int idx1 = -1, idx2 = -1;
     for (int i = 0; i < 9; ++i) {
         lin[i] = color_at(ic + ivec2(i % 3 - 1, i / 3 - 1));
-        k += dot(lin[i], vec3(0.25, 0.5, 0.25));
+        float lum = dot(lin[i], vec3(0.25, 0.5, 0.25));
+        lums[i] = lum;
+        if (lum > k_max1) {
+            k_max2 = k_max1; idx2 = idx1;
+            k_max1 = lum;    idx1 = i;
+        } else if (lum > k_max2) {
+            k_max2 = lum;    idx2 = i;
+        }
     }
-    k = max(k / 9.0, 1e-8);
+    // Cancellation-free 2-trimmed mean: drop the two brightest texels in the 3x3 so a 1-2 px metallic
+    // specular firefly cannot inflate k and defeat reversible Karis compression, while 1-px glowing lines
+    // (>=3 bright taps) and 2x2+ bright cores keep their true local exposure scale.
+    float k_sum = 0.0;
+    for (int i = 0; i < 9; ++i) {
+        if (i != idx1 && i != idx2) k_sum += lums[i];
+    }
+    float k = max(k_sum / 7.0, 1e-8);
     vec3 sum = vec3(0.0), m1 = vec3(0.0), m2 = vec3(0.0), bmin = vec3(1e9), bmax = vec3(-1e9);
     ivec2 best = region(ic);   // the nearest-depth texel, the centre one on ties
     float best_z = texelFetch(u_depth, aux(pc.depth_base, pc.depth_ratio, best), 0).r;
