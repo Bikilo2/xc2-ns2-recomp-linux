@@ -464,6 +464,71 @@ pub fn check_package_manifest_readonly(install: &Path, game_dir: &Path) -> Optio
 /// (ABI + stub + synced runtime DLLs), and shader/prefill inputs. Checkout builds and not-yet-built installs pass
 /// through unchanged. Cached across repeated `setup_status` polls and invalidated after setup or update runs.
 pub fn manifest_gate(p: &Paths) -> ManifestGate {
+    let base = manifest_gate_package(p);
+    if base.ok {
+        if let Some(stale) = linux_runtime_gate(p) {
+            return stale;
+        }
+    }
+    base
+}
+
+/// Linux: the game links against the `libxc2_rt.so` Set up copied into the game folder. A launcher that carries a different one (an
+/// AppImage update) needs Set up to run again, and this is how the launcher still knows after it was restarted. Nothing to say when
+/// there is no bundled runtime (a checkout builds it itself), no finished setup or no copy yet.
+fn linux_runtime_gate(p: &Paths) -> Option<ManifestGate> {
+    if !cfg!(target_os = "linux") || engine_status(p).1 != "done" {
+        return None;
+    }
+    let bundled = p.repo.join("runtime").join("libxc2_rt.so");
+    let built = p.game_dir.join("libxc2_rt.so");
+    if !bundled.is_file() || !built.is_file() || !runtime_differs(&bundled, &built) {
+        return None;
+    }
+    Some(ManifestGate {
+        ok: false,
+        upgrade_needed: true,
+        stale_steps: vec!["link".into()],
+        reason: "this launcher version carries a new game runtime".into(),
+    })
+}
+
+/// Whether the two files differ in content. The answer is remembered for the same sizes and modification times: setup_status polls this.
+fn runtime_differs(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    use std::time::SystemTime;
+    type Key = (u64, Option<SystemTime>, u64, Option<SystemTime>);
+    static CACHE: Mutex<Option<(Key, bool)>> = Mutex::new(None);
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
+    if ma.len() != mb.len() {
+        return true;
+    }
+    let key: Key = (ma.len(), ma.modified().ok(), mb.len(), mb.modified().ok());
+    if let Some((k, v)) = CACHE.lock().unwrap().as_ref() {
+        if *k == key {
+            return *v;
+        }
+    }
+    let differs = (|| -> std::io::Result<bool> {
+        let (mut fa, mut fb) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+        let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+        loop {
+            let na = fa.read(&mut ba)?;
+            if na == 0 {
+                return Ok(fb.read(&mut bb)? != 0);
+            }
+            fb.read_exact(&mut bb[..na])?;
+            if ba[..na] != bb[..na] {
+                return Ok(true);
+            }
+        }
+    })()
+    .unwrap_or(false);
+    *CACHE.lock().unwrap() = Some((key, differs));
+    differs
+}
+
+fn manifest_gate_package(p: &Paths) -> ManifestGate {
     let Some(_) = &p.package else {
         return ManifestGate::default();
     };
@@ -1266,6 +1331,24 @@ pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, emit: &(dyn Fn(Progress
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_different_bundled_runtime_is_detected_and_the_same_one_is_not() {
+        let root = std::env::temp_dir().join(format!("xc2-rt-differs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (a, b) = (root.join("a.so"), root.join("b.so"));
+        std::fs::write(&a, vec![1u8; 3 << 20]).unwrap();
+        std::fs::write(&b, vec![1u8; 3 << 20]).unwrap();
+        assert!(!runtime_differs(&a, &b), "same bytes");
+        let mut other = vec![1u8; 3 << 20];
+        other[(2 << 20) + 5] = 9;
+        std::fs::write(&b, &other).unwrap();
+        assert!(runtime_differs(&a, &b), "same size, one byte different");
+        std::fs::write(&b, vec![1u8; 10]).unwrap();
+        assert!(runtime_differs(&a, &b), "another size");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     use super::*;
 
     #[test]
