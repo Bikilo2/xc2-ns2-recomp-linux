@@ -43,6 +43,27 @@
 #include "nxrt/play.h"
 #include "nxrt/runtime.h"
 
+#ifdef XC2_PGO_GENERATE
+// BLD-03: periodic PGO flush every 10s so headless/time-boxed runs stopped via TerminateProcess
+// still produce a complete, non-truncated .profraw (reference: Aionios 45e3d26 / fefw_play.cpp).
+extern "C" int __llvm_profile_write_file(void);
+namespace {
+DWORD WINAPI xc2_pgo_flush_thread(LPVOID) {
+    for (;;) {
+        Sleep(10000);
+        __llvm_profile_write_file();
+    }
+    return 0;
+}
+struct Xc2PgoFlushArm {
+    Xc2PgoFlushArm() {
+        HANDLE h = CreateThread(nullptr, 0, xc2_pgo_flush_thread, nullptr, 0, nullptr);
+        if (h) CloseHandle(h);
+    }
+} g_xc2_pgo_flush_arm;
+}  // namespace
+#endif
+
 #include "xc2_modules.h"
 #include "xc2_gfx_enhance.h"
 #include "xc2_nav_overlay.h"
