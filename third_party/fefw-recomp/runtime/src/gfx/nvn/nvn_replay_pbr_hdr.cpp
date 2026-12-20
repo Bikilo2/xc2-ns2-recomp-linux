@@ -136,9 +136,14 @@ void sem_transition(VkCommandBuffer cb, VkImageLayout new_layout) {
 void ensure_sem_table_loaded() {
     if (g_sem_table_tried) return;
     g_sem_table_tried = true;
+    const std::string resolved = extras::pbr_semantic_mat_path();
     const std::string primary = replay_workbench_scene_scan_file("semantic_mat.bin");
     const std::filesystem::path candidates[] = {
+        std::filesystem::path(resolved),
         std::filesystem::path(primary),
+        std::filesystem::path("semantic_mat.bin"),
+        std::filesystem::path("data/semantic_mat.bin"),
+        std::filesystem::path("scene_scan/semantic_mat.bin"),
         std::filesystem::path("work/scene_scan/semantic_mat.bin"),
         std::filesystem::path("../work/scene_scan/semantic_mat.bin"),
         std::filesystem::path("../../work/scene_scan/semantic_mat.bin"),

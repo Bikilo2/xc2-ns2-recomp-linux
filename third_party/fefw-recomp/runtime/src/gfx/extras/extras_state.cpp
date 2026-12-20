@@ -7,9 +7,18 @@
 #include <atomic>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <utility>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include "nxrt/config.h"
 #include "nxrt/log.h"
@@ -346,6 +355,57 @@ PbrGen2LightingLive g_pbr_gen2_light_live;
 std::atomic<float> g_pbr_vanilla_bloom_env{-1.0f};      // >= 0 when NXRT_VANILLA_BLOOM_SCALE forces an override
 std::atomic<float> g_pbr_vanilla_bloom_m2{1.0f};        // effective M2 scale when M2 is enabled (1.0 when M2 is off)
 std::atomic<bool> g_pbr_semantic_id_fast{false};        // §1122 Phase 1.5: [pbr] semantic_id / NXRT_PBR_SEMANTIC_ID
+std::string g_pbr_semantic_mat_path;
+
+bool is_valid_semantic_mat_file(const std::filesystem::path& p) {
+    std::error_code ec;
+    if (p.empty() || !std::filesystem::is_regular_file(p, ec)) return false;
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return false;
+    char magic[4] = {};
+    uint32_t ver = 0, cnt = 0, rsv = 0;
+    if (!f.read(magic, 4)) return false;
+    if (!f.read(reinterpret_cast<char*>(&ver), 4)) return false;
+    if (!f.read(reinterpret_cast<char*>(&cnt), 4)) return false;
+    if (!f.read(reinterpret_cast<char*>(&rsv), 4)) return false;
+    return std::memcmp(magic, "XCSM", 4) == 0 && ver == 1u && cnt > 0u && cnt <= 1000000u;
+}
+
+std::string find_semantic_mat_bin() {
+    std::vector<std::filesystem::path> cands;
+#ifdef _WIN32
+    wchar_t exe_buf[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        const std::filesystem::path exe_dir = std::filesystem::path(exe_buf).parent_path();
+        cands.push_back(exe_dir / "semantic_mat.bin");
+        cands.push_back(exe_dir / "data" / "semantic_mat.bin");
+        cands.push_back(exe_dir / "scene_scan" / "semantic_mat.bin");
+        cands.push_back(exe_dir / "work" / "scene_scan" / "semantic_mat.bin");
+        const std::filesystem::path p1 = exe_dir.parent_path();
+        const std::filesystem::path p2 = p1.parent_path();
+        const std::filesystem::path p3 = p2.parent_path();
+        cands.push_back(p1 / "work" / "scene_scan" / "semantic_mat.bin");
+        cands.push_back(p2 / "work" / "scene_scan" / "semantic_mat.bin");
+        cands.push_back(p3 / "work" / "scene_scan" / "semantic_mat.bin");
+    }
+#endif
+    cands.push_back(std::filesystem::path("semantic_mat.bin"));
+    cands.push_back(std::filesystem::path("data/semantic_mat.bin"));
+    cands.push_back(std::filesystem::path("scene_scan/semantic_mat.bin"));
+    cands.push_back(std::filesystem::path("work/scene_scan/semantic_mat.bin"));
+    cands.push_back(std::filesystem::path("../work/scene_scan/semantic_mat.bin"));
+    cands.push_back(std::filesystem::path("../../work/scene_scan/semantic_mat.bin"));
+    cands.push_back(std::filesystem::path("../../../work/scene_scan/semantic_mat.bin"));
+    for (const auto& p : cands) {
+        if (is_valid_semantic_mat_file(p)) {
+            std::error_code ec;
+            auto abs = std::filesystem::weakly_canonical(p, ec);
+            return ec ? p.string() : abs.string();
+        }
+    }
+    return {};
+}
 
 std::mutex g_pbr_gen2_char_mu;
 std::atomic<uint64_t> g_pbr_gen2_char_seq{0};
@@ -518,10 +578,17 @@ void init_pbr_live_once() {
     const char* three_rate_env = std::getenv("NXRT_PBR_THREE_RATE");
     const int three_rate_mode = (three_rate_env && three_rate_env[0]) ? std::atoi(three_rate_env) : 0;
     const char* sem_id_env = std::getenv("NXRT_PBR_SEMANTIC_ID");
-    bool want_sem_id = config_get_bool("pbr", "semantic_id", false);
+    bool want_sem_id = config_get_bool("pbr", "semantic_id", true);
     if (sem_id_env && sem_id_env[0]) {
         const std::string v = lower(sem_id_env);
         want_sem_id = !(v == "0" || v == "false" || v == "off");
+    }
+    if (want_sem_id) {
+        g_pbr_semantic_mat_path = find_semantic_mat_bin();
+        if (g_pbr_semantic_mat_path.empty()) {
+            want_sem_id = false;
+            NXLOG_I("pbr", "semantic_id enabled by config, but semantic_mat.bin not found — falling back to sem_id=0 (zero 8-RT overhead)");
+        }
     }
     g_pbr_semantic_id_fast.store(want_sem_id, std::memory_order_relaxed);
     const char* view_env = std::getenv("NXRT_PBR_DEBUG_VIEW");
@@ -780,6 +847,11 @@ float pbr_vanilla_bloom_scale() {
 bool pbr_semantic_id_wanted() {
     ensure_pbr_init();
     return g_pbr_semantic_id_fast.load(std::memory_order_relaxed);
+}
+
+std::string pbr_semantic_mat_path() {
+    ensure_pbr_init();
+    return g_pbr_semantic_mat_path;
 }
 
 PbrGen2CharacterLive pbr_gen2_character_live() {

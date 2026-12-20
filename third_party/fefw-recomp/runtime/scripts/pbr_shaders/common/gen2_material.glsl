@@ -33,8 +33,9 @@ Gen2MatResult pbr_eval_material_sem(vec4 getc, uint sem_id) {
     for (int i = 0; i < 8; ++i) {
         vec4 rm = ubo.gen2_rule_match[i];
         if (rm.x < 0.5) continue;
-        // Phase 3 guard: never let generic Rule 1 wood-band fire on confirmed StoneRock / Architecture / MetalArmor.
-        if (i == 1 && (sem_id == 1u || sem_id == 3u || sem_id == 15u)) continue;
+        // Phase 3 guard: when Semantic Material ID is stamped, generic Rule 1 wood-band fires strictly on WoodBark (2)
+        // (protects StoneRock, Architecture, MetalArmor, TitanBody/Uraya cavern walls, SnowIce, and flora).
+        if (i == 1 && sem_id != 0u && sem_id != 2u) continue;
         uint want_flags = uint(rm.y + 0.5);
         if (res.flags != want_flags) continue;
         if (rm.z > 0.5) {

@@ -740,6 +740,7 @@ PbrThreeRateResult pbr_three_rate_result();
 void pbr_three_rate_set_env_interval(int mode_or_seconds);
 // §1122 Phase 1.5: per-pixel G-Buffer Semantic Material ID stamping ([pbr] semantic_id / NXRT_PBR_SEMANTIC_ID).
 bool pbr_semantic_id_wanted();
+std::string pbr_semantic_mat_path();
 inline const char* pbr_semantic_id_name(uint32_t id) {
     static constexpr const char* kNames[18] = {
         "Unknown", "StoneRock", "WoodBark", "MetalArmor", "SoilSand", "SnowIce",

@@ -2558,6 +2558,12 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
             if (ImGui::Button(tr("三率全屏统计采样 (Coverage/Util/Visual)", "Sample Three-Rate Fullscreen Stats"))) {
                 pbr_three_rate_request("end_ui");
             }
+            ImGui::SameLine();
+            if (pbr_semantic_id_wanted()) {
+                ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.55f, 1.0f), "%s", tr("语义材质 ID: 已启用", "Semantic ID: Active"));
+            } else {
+                ImGui::TextDisabled("%s", tr("语义材质 ID: 回退模式 ([pbr] semantic_id / 缺 semantic_mat.bin)", "Semantic ID: Fallback ([pbr] semantic_id / no semantic_mat.bin)"));
+            }
             if (trr.pending) {
                 ImGui::SameLine();
                 ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.30f, 1.0f), "%s...", tr("采样中", "Sampling"));
