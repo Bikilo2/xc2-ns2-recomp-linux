@@ -77,6 +77,10 @@ float g_pbr_bloom_exp = 0.0f;
 float g_pbr_bloom_thresh = 0.0f;
 float g_pbr_bloom_rt1_mul = 0.0f;
 float g_pbr_dof_step_uv = 0.0f;
+bool g_pbr_waterfall_active = false;
+uint32_t g_pbr_waterfall_batch_draws = 0;
+uint32_t g_pbr_waterfall_total_draws = 0;
+uint32_t g_pbr_waterfall_batches = 0;
 bool g_pbr_shadow_mask_captured = false;
 uint32_t g_pbr_frame = 0;
 uint32_t g_pbr_gbuf_draws = 0;
@@ -239,6 +243,13 @@ void reset_pbr_per_frame_state(bool clear_gbuf_refs) {
     g_pbr_gbuf_draws_after = 0;
     g_vanilla_bloom_pending = false;
     g_pbr_sem_used_this_frame = false;
+    if (g_pbr_waterfall_total_draws == 0) {
+        extras::pbr_note_waterfall_live_status(extras::PbrWaterfallLiveStatus{});
+    }
+    g_pbr_waterfall_active = false;
+    g_pbr_waterfall_batch_draws = 0;
+    g_pbr_waterfall_total_draws = 0;
+    g_pbr_waterfall_batches = 0;
 }
 
 // Parse XC2's G-buffer scene camera UBO (vp_c3: 3x4 row-major V + 4x4 row-major P + 4x4 row-major VP) into an
@@ -1108,6 +1119,70 @@ void replay_pbr_before_draw(const ProgLayout& pl) {
             }
         } else if (g_pbr_deferred_seen) {
             pbr_run_surface_now("post_deferred");
+        }
+    }
+
+    // R3-B: Forward waterfall & translucent water-curtain optical enhancement.
+    // Wraps every contiguous batch of forward water draws (auto-detected via ShaderReflection::is_forward_water)
+    // after Stage 1: captures pre-waterfall t502 before each batch and enhances & writes back right after the batch
+    // (0.00 ms when no waterfall is drawn; supports multiple batches per frame so late waterfalls are never locked out).
+    if (g_pbr_surface_done && g_pbr_hdr_rt0 && extras::pbr_lighting_enabled()) {
+        const extras::PbrGen2WorldLive wd = extras::pbr_gen2_world_live();
+        if (wd.enabled && wd.waterfall_pbr_enable) {
+            const bool bl0_en = (replay_host_color_info().blend_enable_mask & 1u) != 0u;
+            const bool is_fwd_water =
+                (fs && fs->refl.is_forward_water && ncolor == 1 && c0 &&
+                 replay_host_shares_image(c0, g_pbr_hdr_rt0.get()) &&
+                 bl0_en && ds.depth_test && !ds.depth_write);
+            if (is_fwd_water) {
+                if (!g_pbr_waterfall_active) {
+                    Texture* rt0 = g_pbr_hdr_rt0.get();
+                    if (rt0 && tex_gpu(rt0) && tex_copy_source_ok(rt0) && tex_copy_dest_ok(rt0)) {
+                        const VkExtent3D se = tex_image_extent(rt0, 0);
+                        if (se.width >= 64 && se.height >= 64) {
+                            Frame* F = replay_host_frame();
+                            replay_host_end_pass();
+                            tex_ensure_current(rt0, *F);
+                            tex_transition(rt0, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                            if (extras::pbr_waterfall_capture_pre(&device(), F->cb, tex_image(rt0), VkExtent2D{se.width, se.height})) {
+                                g_pbr_waterfall_active = true;
+                                g_pbr_waterfall_batch_draws = 1;
+                            }
+                            replay_host_mark_dirty(kAllDirty);
+                        }
+                    }
+                } else {
+                    ++g_pbr_waterfall_batch_draws;
+                }
+            } else if (g_pbr_waterfall_active) {
+                g_pbr_waterfall_active = false;
+                g_pbr_waterfall_total_draws += g_pbr_waterfall_batch_draws;
+                ++g_pbr_waterfall_batches;
+                Texture* rt0 = g_pbr_hdr_rt0.get();
+                if (rt0 && tex_gpu(rt0) && tex_copy_source_ok(rt0) && tex_copy_dest_ok(rt0)) {
+                    const VkExtent3D se = tex_image_extent(rt0, 0);
+                    if (se.width >= 64 && se.height >= 64) {
+                        Frame* F = replay_host_frame();
+                        replay_host_end_pass();
+                        tex_ensure_current(rt0, *F);
+                        tex_transition(rt0, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                        const float wf_exp = (g_pbr_bloom_exp > 0.05f && std::isfinite(g_pbr_bloom_exp)) ? g_pbr_bloom_exp : 1.0f;
+                        if (extras::pbr_waterfall_run(&device(), F->cb, tex_image(rt0), VkExtent2D{se.width, se.height},
+                                                      g_pbr_waterfall_total_draws, wf_exp, F->serial, completed_serial())) {
+                            tex_transition(rt0, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                            extras::pbr_waterfall_copy_back(&device(), F->cb, tex_image(rt0), VkExtent2D{se.width, se.height});
+                            static uint32_t s_logged_wf_batches = 0;
+                            if (g_pbr_waterfall_batches > s_logged_wf_batches) {
+                                s_logged_wf_batches = g_pbr_waterfall_batches;
+                                NXLOG_I(kTag, "pbr: R3-B forward waterfall enhancement active (%ux%u, batches=%u, total_draws=%u)",
+                                        se.width, se.height, g_pbr_waterfall_batches, g_pbr_waterfall_total_draws);
+                            }
+                        }
+                        replay_host_mark_dirty(kAllDirty);
+                    }
+                }
+                g_pbr_waterfall_batch_draws = 0;
+            }
         }
     }
 }

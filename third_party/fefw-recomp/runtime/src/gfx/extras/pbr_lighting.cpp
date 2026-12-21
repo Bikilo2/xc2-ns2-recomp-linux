@@ -255,6 +255,14 @@ struct DofPush {
 };
 static_assert(sizeof(DofPush) == 48);
 
+struct WaterfallPush {
+    float dims[4];
+    float params0[4];
+    float sun_col_w[4];
+    float sky_col_in[4];
+};
+static_assert(sizeof(WaterfallPush) == 64);
+
 struct BloomDownPush {
     float dims[4];
     float params[4];
@@ -468,6 +476,9 @@ struct OutEntry {
     TrackedTex bloom_up[kBloomMips - 1];
     TrackedTex bloom_out;
     TrackedTex dof_out;        // R2-B: lazily allocated full-res foreground-safe DoF output (RGBA16F)
+    TrackedTex water_pre;      // R3-B: lazily allocated pre-waterfall HDR snapshot (RGBA16F)
+    TrackedTex water_post;     // R3-B: lazily allocated post-waterfall HDR snapshot (RGBA16F)
+    TrackedTex water_out;      // R3-B: lazily allocated enhanced waterfall output (RGBA16F)
     uint32_t bloom_w[kBloomMips] = {};
     uint32_t bloom_h[kBloomMips] = {};
     bool bloom_ready = false;
@@ -482,6 +493,9 @@ struct OutEntry {
         for (auto& t : bloom_up) t.destroy(dev);
         bloom_out.destroy(dev);
         dof_out.destroy(dev);
+        water_pre.destroy(dev);
+        water_post.destroy(dev);
+        water_out.destroy(dev);
         bloom_ready = false;
     }
 };
@@ -533,6 +547,7 @@ struct State {
     PipeObj p_bloom_up[OutEntry::kBloomMips - 1];
     PipeObj p_bloom_apply;
     PipeObj p_dof_gather;
+    PipeObj p_waterfall_enhance;
     gfx::Buffer comp_ubos[PipeObj::kRing] = {};
     gfx::Buffer shadow_ubos[PipeObj::kRing] = {};
     gfx::Buffer deferred_ubos[PipeObj::kRing] = {};
@@ -1014,7 +1029,8 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 11, 0, 1, sizeof(ProbePush), kPbrProbeCs, sizeof(kPbrProbeCs), s.p_probe, 1) ||
         !make_pipe_obj(*dev, s.pool, 15, 0, 2, sizeof(StatsPush), kPbrStatsCs, sizeof(kPbrStatsCs), s.p_stats, 2) ||
         !make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(BloomApplyPush), kPbrBloomApplyCs, sizeof(kPbrBloomApplyCs), s.p_bloom_apply) ||
-        !make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(DofPush), kPbrDofGatherCs, sizeof(kPbrDofGatherCs), s.p_dof_gather)) {
+        !make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(DofPush), kPbrDofGatherCs, sizeof(kPbrDofGatherCs), s.p_dof_gather) ||
+        !make_pipe_obj(*dev, s.pool, 3, 1, 0, sizeof(WaterfallPush), kPbrWaterfallEnhanceCs, sizeof(kPbrWaterfallEnhanceCs), s.p_waterfall_enhance)) {
         NXLOG_E(kTag, "pipeline creation failed");
         pbr_shutdown();
         return false;
@@ -4736,6 +4752,187 @@ void pbr_copy_dof_back(void* gfx_device, VkCommandBuffer cb,
                    1, &blit, VK_FILTER_NEAREST);
 }
 
+static bool ensure_waterfall_tex(gfx::Device& dev, TrackedTex& t, uint32_t w, uint32_t h, const char* name) {
+    if (t.img) return true;
+    gfx::ImageDesc d{};
+    d.width = w;
+    d.height = h;
+    d.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    d.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    d.name = name;
+    if (dev.create_image(d, &t.img) != VK_SUCCESS) return false;
+    t.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return true;
+}
+
+bool pbr_waterfall_capture_pre(void* gfx_device, VkCommandBuffer cb,
+                               VkImage src_hdr_image, VkExtent2D scene_extent) {
+    auto* dev = static_cast<gfx::Device*>(gfx_device);
+    if (!ensure_init(dev) || !cb || !src_hdr_image ||
+        scene_extent.width < 64 || scene_extent.height < 64 || !st().p_waterfall_enhance.pipe) {
+        return false;
+    }
+    OutEntry* oe = get_or_create_out_entry(*dev, scene_extent.width, scene_extent.height);
+    if (!oe || !ensure_waterfall_tex(*dev, oe->water_pre, oe->w, oe->h, "pbr_water_pre")) return false;
+
+    transition_tex(cb, oe->water_pre, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+    VkImageBlit blit = {};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = {static_cast<int32_t>(scene_extent.width), static_cast<int32_t>(scene_extent.height), 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstOffsets[1] = {static_cast<int32_t>(oe->w), static_cast<int32_t>(oe->h), 1};
+    vkCmdBlitImage(cb, src_hdr_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   oe->water_pre.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &blit, VK_FILTER_NEAREST);
+    return true;
+}
+
+bool pbr_waterfall_run(void* gfx_device, VkCommandBuffer cb,
+                       VkImage src_hdr_image, VkExtent2D scene_extent,
+                       uint32_t waterfall_draws, float live_exposure,
+                       uint64_t serial, uint64_t completed) {
+    (void)serial;
+    (void)completed;
+    auto* dev = static_cast<gfx::Device*>(gfx_device);
+    State& s = st();
+    if (!ensure_init(dev) || !cb || !src_hdr_image ||
+        scene_extent.width < 64 || scene_extent.height < 64 || !s.p_waterfall_enhance.pipe) {
+        return false;
+    }
+    const PbrGen2WorldLive wd = pbr_gen2_world_live();
+    if (!wd.enabled || !wd.waterfall_pbr_enable) return false;
+    OutEntry* oe = get_or_create_out_entry(*dev, scene_extent.width, scene_extent.height);
+    if (!oe || !oe->water_pre.img) return false;
+    if (!ensure_waterfall_tex(*dev, oe->water_post, oe->w, oe->h, "pbr_water_post") ||
+        !ensure_waterfall_tex(*dev, oe->water_out, oe->w, oe->h, "pbr_water_out")) {
+        return false;
+    }
+
+    transition_tex(cb, oe->water_post, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkImageBlit blit = {};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = {static_cast<int32_t>(scene_extent.width), static_cast<int32_t>(scene_extent.height), 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstOffsets[1] = {static_cast<int32_t>(oe->w), static_cast<int32_t>(oe->h), 1};
+    vkCmdBlitImage(cb, src_hdr_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   oe->water_post.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &blit, VK_FILTER_NEAREST);
+
+    transition_tex(cb, oe->water_pre, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    transition_tex(cb, oe->water_post, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    transition_tex(cb, oe->water_out, VK_IMAGE_LAYOUT_GENERAL,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+    VkImageView depth_view = s.dummy_white_2d.img.view;
+    VkImageLayout depth_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (s.last_captured && s.last_captured->lin_depth.img) {
+        transition_tex(cb, s.last_captured->lin_depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        depth_view = s.last_captured->lin_depth.img.view;
+        depth_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+
+    const uint32_t dslot = s.p_waterfall_enhance.next;
+    s.p_waterfall_enhance.next = (s.p_waterfall_enhance.next + 1u) % PipeObj::kRing;
+    VkDescriptorSet dset = s.p_waterfall_enhance.sets[dslot];
+    write_desc_compute(dev->device(), dset,
+                       {{s.linear, {oe->water_pre.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+                        {s.linear, {oe->water_post.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+                        {s.nearest, {depth_view, depth_layout}}},
+                       {oe->water_out.img.view});
+
+    const PbrDebugLive dbg = pbr_debug_live();
+    const PbrLightSnapshot el = pbr_light_snapshot();
+    const float split_x = std::clamp(dbg.split_x, 0.0f, 1.0f);
+    static const auto s_t0 = std::chrono::steady_clock::now();
+    const float time_s = std::chrono::duration<float>(std::chrono::steady_clock::now() - s_t0).count();
+
+    float sun_r = 1.0f, sun_g = 1.0f, sun_b = 1.0f, sun_w = 0.5f;
+    float sky_r = 0.85f, sky_g = 0.95f, sky_b = 1.05f, indoor_w = 0.0f;
+    if (el.valid) {
+        sun_w = std::clamp(el.sun_weight, 0.0f, 1.0f);
+        const float sl = std::max(0.2126f * std::max(el.sun_color[0], 0.0f) +
+                                  0.7152f * std::max(el.sun_color[1], 0.0f) +
+                                  0.0722f * std::max(el.sun_color[2], 0.0f), 1e-4f);
+        sun_r = std::clamp(el.sun_color[0] / sl, 0.70f, 1.35f);
+        sun_g = std::clamp(el.sun_color[1] / sl, 0.70f, 1.35f);
+        sun_b = std::clamp(el.sun_color[2] / sl, 0.70f, 1.35f);
+        const float al = std::max(0.2126f * std::max(el.ambient_color[0], 0.0f) +
+                                  0.7152f * std::max(el.ambient_color[1], 0.0f) +
+                                  0.0722f * std::max(el.ambient_color[2], 0.0f), 1e-4f);
+        sky_r = std::clamp(el.ambient_color[0] / al, 0.65f, 1.30f);
+        sky_g = std::clamp(el.ambient_color[1] / al, 0.65f, 1.30f);
+        sky_b = std::clamp(el.ambient_color[2] / al, 0.65f, 1.30f);
+        if (sun_w < 0.25f) indoor_w = 0.65f;
+    }
+
+    WaterfallPush wp{};
+    wp.dims[0] = static_cast<float>(oe->w);
+    wp.dims[1] = static_cast<float>(oe->h);
+    wp.dims[2] = 1.0f / static_cast<float>(oe->w);
+    wp.dims[3] = 1.0f / static_cast<float>(oe->h);
+    wp.params0[0] = std::clamp(wd.waterfall_refract_strength, 0.0f, 1.5f);
+    wp.params0[1] = std::clamp(wd.waterfall_foam_glow, 0.0f, 1.5f);
+    wp.params0[2] = time_s;
+    wp.params0[3] = split_x;
+    wp.sun_col_w[0] = sun_r;
+    wp.sun_col_w[1] = sun_g;
+    wp.sun_col_w[2] = sun_b;
+    wp.sun_col_w[3] = sun_w;
+    const float eff_exp = (std::isfinite(live_exposure) && live_exposure > 0.05f)
+        ? std::clamp(live_exposure, 0.25f, 16.0f) : 1.0f;
+    wp.sky_col_in[0] = sky_r;
+    wp.sky_col_in[1] = sky_g;
+    wp.sky_col_in[2] = sky_b;
+    wp.sky_col_in[3] = eff_exp;
+
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_waterfall_enhance.pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_waterfall_enhance.pl, 0, 1, &dset, 0, nullptr);
+    vkCmdPushConstants(cb, s.p_waterfall_enhance.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof wp, &wp);
+    vkCmdDispatch(cb, (oe->w + 7u) / 8u, (oe->h + 7u) / 8u, 1u);
+
+    PbrWaterfallLiveStatus st_live{};
+    st_live.active = true;
+    st_live.draws = waterfall_draws;
+    st_live.width = oe->w;
+    st_live.height = oe->h;
+    pbr_note_waterfall_live_status(st_live);
+    return true;
+}
+
+void pbr_waterfall_copy_back(void* gfx_device, VkCommandBuffer cb,
+                             VkImage dst_hdr_image, VkExtent2D scene_extent) {
+    auto* dev = static_cast<gfx::Device*>(gfx_device);
+    if (!ensure_init(dev) || !cb || !dst_hdr_image || scene_extent.width < 64 || scene_extent.height < 64) return;
+    OutEntry* oe = get_or_create_out_entry(*dev, scene_extent.width, scene_extent.height);
+    if (!oe || !oe->water_out.img) return;
+
+    transition_tex(cb, oe->water_out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+
+    VkImageBlit blit = {};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = {static_cast<int32_t>(oe->w), static_cast<int32_t>(oe->h), 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstOffsets[1] = {static_cast<int32_t>(scene_extent.width), static_cast<int32_t>(scene_extent.height), 1};
+    vkCmdBlitImage(cb, oe->water_out.img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   dst_hdr_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &blit, VK_FILTER_NEAREST);
+}
+
 void pbr_shutdown() {
     State& s = st();
     if (!s.dev) return;
@@ -4765,6 +4962,7 @@ void pbr_shutdown() {
     for (auto& p : s.p_bloom_up) destroy_pipe_obj(d, p);
     destroy_pipe_obj(d, s.p_bloom_apply);
     destroy_pipe_obj(d, s.p_dof_gather);
+    destroy_pipe_obj(d, s.p_waterfall_enhance);
     for (auto& b : s.comp_ubos) {
         if (b) { s.dev->destroy_buffer(b); b = gfx::Buffer{}; }
     }

@@ -153,6 +153,22 @@ bool pbr_run_dof(void* gfx_device, VkCommandBuffer cb,
 void pbr_copy_dof_back(void* gfx_device, VkCommandBuffer cb,
                        VkImage dst_hdr_image, VkExtent2D scene_extent);
 
+// R3-B: Captures pre-waterfall main HDR target (`t502`, in TRANSFER_SRC_OPTIMAL) into OutEntry::water_pre.
+bool pbr_waterfall_capture_pre(void* gfx_device, VkCommandBuffer cb,
+                               VkImage src_hdr_image, VkExtent2D scene_extent);
+
+// R3-B: Captures post-waterfall `t502` (in TRANSFER_SRC_OPTIMAL), runs `pbr_waterfall_enhance.comp`,
+// and blits enhanced RGBA16F result back to `dst_hdr_image` (caller transitions dst to TRANSFER_DST_OPTIMAL after? No:
+// this function reads src in TRANSFER_SRC_OPTIMAL, writes OutEntry::water_out, and leaves caller to blit or handles
+// copy-back via pbr_waterfall_copy_back()).
+bool pbr_waterfall_run(void* gfx_device, VkCommandBuffer cb,
+                       VkImage src_hdr_image, VkExtent2D scene_extent,
+                       uint32_t waterfall_draws, float live_exposure,
+                       uint64_t serial, uint64_t completed);
+
+void pbr_waterfall_copy_back(void* gfx_device, VkCommandBuffer cb,
+                             VkImage dst_hdr_image, VkExtent2D scene_extent);
+
 void pbr_shutdown();
 
 }  // namespace nxrt::extras

@@ -400,6 +400,9 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
     std::vector<uint32_t> written_images;                 // image values OpImageWrite writes to
     uint32_t entry_id = 0;
     bool have_entry = false;
+    bool has_depth24_31875 = false;
+    bool has_depth24_8128 = false;
+    bool has_cube_image = false;
 
     for (size_t i = 5; i < count;) {
         uint32_t wc = words[i] >> 16, op = words[i] & 0xffff;
@@ -487,10 +490,17 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
         case OpTypeBool: case OpTypeInt: case OpTypeFloat: case OpTypeVector: case OpTypeMatrix: case OpTypeImage:
         case OpTypeSampler: case OpTypeSampledImage: case OpTypeArray: case OpTypeRuntimeArray: case OpTypeStruct:
         case OpTypePointer:
-            if (n >= 1) types[w[0]] = Type{op, std::vector<uint32_t>(w + 1, w + n)};
+            if (n >= 1) {
+                if (op == OpTypeImage && n >= 3 && w[2] == 3u) has_cube_image = true;  // Dim == Cube
+                types[w[0]] = Type{op, std::vector<uint32_t>(w + 1, w + n)};
+            }
             break;
         case OpConstant:
-            if (n >= 3) constants[w[1]] = w[2];  // low word is enough for array lengths
+            if (n >= 3) {
+                constants[w[1]] = w[2];  // low word is enough for array lengths
+                if (w[2] == 0x41ff0000u) has_depth24_31875 = true;  // 31.875f
+                if (w[2] == 0x45fe0100u) has_depth24_8128 = true;   // 8128.125f
+            }
             break;
         case OpVariable:
             if (n >= 3) vars.push_back({w[1], w[0], w[2]});
@@ -657,6 +667,14 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
     };
     std::sort(out.inputs.begin(), out.inputs.end(), by_location);
     std::sort(out.outputs.begin(), out.outputs.end(), by_location);
+    if (out.stage == ShaderStage::Fragment && has_depth24_31875 && has_depth24_8128 && has_cube_image) {
+        for (const DescriptorBinding& b : out.bindings) {
+            if (b.type == DescriptorType::StorageBuffer) {
+                out.is_forward_water = true;
+                break;
+            }
+        }
+    }
     return true;
 }
 

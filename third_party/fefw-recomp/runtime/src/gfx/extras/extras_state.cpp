@@ -597,6 +597,11 @@ void apply_gen2_recommended_defaults(PbrGen2MaterialLive& mat, PbrGen2LightingLi
         const std::string v = lower(wtr_env);
         wd.water_pbr_enable = !(v == "0" || v == "false" || v == "off");
     }
+    wd.waterfall_pbr_enable = config_get_bool("pbr", "waterfall_pbr", true);
+    if (const char* wf_env = std::getenv("NXRT_PBR_WATERFALL"); wf_env && wf_env[0]) {
+        const std::string v = lower(wf_env);
+        wd.waterfall_pbr_enable = !(v == "0" || v == "false" || v == "off");
+    }
 }
 
 void init_pbr_live_once() {
@@ -1254,6 +1259,21 @@ TexHighlightState pbr_tex_highlight_state() {
 
 uint64_t pbr_tex_highlight_hash() {
     return g_tex_hl_hash.load(std::memory_order_acquire);
+}
+
+namespace {
+std::mutex g_wf_status_mu;
+PbrWaterfallLiveStatus g_wf_status{};
+}  // namespace
+
+PbrWaterfallLiveStatus pbr_waterfall_live_status() {
+    std::lock_guard lock(g_wf_status_mu);
+    return g_wf_status;
+}
+
+void pbr_note_waterfall_live_status(const PbrWaterfallLiveStatus& s) {
+    std::lock_guard lock(g_wf_status_mu);
+    g_wf_status = s;
 }
 
 }  // namespace nxrt::extras

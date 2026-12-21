@@ -510,9 +510,22 @@ struct PbrGen2WorldLive {
     float water_refl_strength = 1.00f;    // 0..1.5: Schlick Fresnel (F0=0.02) + dedicated SSR + SkyProbe reflection
     float water_glint_strength = 1.00f;   // 0..1.5: dual-lobe GGX sun/moon wave glints
     float water_clarity_sss = 0.55f;      // 0..1.5: underwater clarity protection & backlit water SSS
+    // R3-B: Forward waterfall & translucent water-curtain optical enhancement (auto-detected via SPIR-V reflection)
+    bool waterfall_pbr_enable = true;
+    float waterfall_refract_strength = 0.85f;  // 0..1.5: depth-safe vertical screen-space refraction & micro-relief
+    float waterfall_foam_glow = 0.65f;         // 0..1.5: sunlit/cavern-anchored foam sparkle feeding Soft Bloom
 };
 PbrGen2WorldLive pbr_gen2_world_live();
 void set_pbr_gen2_world_live(const PbrGen2WorldLive& s);
+
+struct PbrWaterfallLiveStatus {
+    bool active = false;
+    uint32_t draws = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+PbrWaterfallLiveStatus pbr_waterfall_live_status();
+void pbr_note_waterfall_live_status(const PbrWaterfallLiveStatus& s);
 
 struct PbrWorldProfileSnapshot {
     bool enabled = true;

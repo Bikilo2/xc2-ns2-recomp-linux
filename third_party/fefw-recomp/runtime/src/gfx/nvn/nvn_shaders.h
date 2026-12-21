@@ -164,6 +164,7 @@ struct ShaderReflection {
     std::vector<uint32_t> builtins_in, builtins_out;  // SPIR-V BuiltIn values (on variables or block members)
     std::vector<uint32_t> builtins_used_in, builtins_used_out;  // built-in block members an access chain reaches (used, not only declared)
     bool uses_support_buffer = false;
+    bool is_forward_water = false;  // R3-B: forward waterfall/water shader (depth24 + clustered SSBO + samplerCube)
 
     const DescriptorBinding* find(uint32_t set, uint32_t binding) const;
     // Vertex: the attribute locations the shader reads. Fragment: the render targets it writes.

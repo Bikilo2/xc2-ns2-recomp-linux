@@ -569,7 +569,10 @@ bool write_gen2_preset_file(const std::filesystem::path& p,
     wb("m4_water_pbr_en", m4.water_pbr_enable);
     wf("m4_water_refl", m4.water_refl_strength);
     wf("m4_water_glint", m4.water_glint_strength);
-    wf("m4_water_clarity", m4.water_clarity_sss, true);
+    wf("m4_water_clarity", m4.water_clarity_sss);
+    wb("m4_waterfall_pbr_en", m4.waterfall_pbr_enable);
+    wf("m4_waterfall_refract", m4.waterfall_refract_strength);
+    wf("m4_waterfall_foam", m4.waterfall_foam_glow, true);
     ofs << "}\n";
     return ofs.good();
 }
@@ -685,6 +688,9 @@ bool read_gen2_preset_file(const std::filesystem::path& p,
     rf("m4_water_refl", m4.water_refl_strength, 0.0f, 1.5f);
     rf("m4_water_glint", m4.water_glint_strength, 0.0f, 1.5f);
     rf("m4_water_clarity", m4.water_clarity_sss, 0.0f, 1.5f);
+    rb("m4_waterfall_pbr_en", m4.waterfall_pbr_enable);
+    rf("m4_waterfall_refract", m4.waterfall_refract_strength, 0.0f, 1.5f);
+    rf("m4_waterfall_foam", m4.waterfall_foam_glow, 0.0f, 1.5f);
     return true;
 }
 
@@ -1669,6 +1675,18 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
             if (ue_slider("g2wd_w_refl", tr("水面反射强度 (Fresnel + 专属 SSR/SkyProbe)", "Water Reflection (Fresnel + SSR/SkyProbe)"), &g2wd.water_refl_strength, 0.0f, 1.50f, 1.00f, "%.2f")) g2wd_chg = true;
             if (ue_slider("g2wd_w_glint", tr("水面太阳/月光碎金波光 (双瓣 GGX)", "Water Sun/Moon Wave Glint (Dual-Lobe GGX)"), &g2wd.water_glint_strength, 0.0f, 1.50f, 1.00f, "%.2f")) g2wd_chg = true;
             if (ue_slider("g2wd_w_clar", tr("水体清澈度与逆光青蓝透射 (SSS)", "Water Clarity & Backlit SSS"), &g2wd.water_clarity_sss, 0.0f, 1.50f, 0.55f, "%.2f")) g2wd_chg = true;
+        }
+        if (ue_toggle("g2wd_wf_pbr", tr("次时代前向瀑布增强 (R3-B, 自动识别 61 变体)", "Next-Gen Forward Waterfall (R3-B, auto 61 variants)"), &g2wd.waterfall_pbr_enable)) g2wd_chg = true;
+        if (g2wd.waterfall_pbr_enable) {
+            if (ue_slider("g2wd_wf_refr", tr("瀑布垂直水流折射与丝缕立体感", "Waterfall Flow Refraction & Relief"), &g2wd.waterfall_refract_strength, 0.0f, 1.50f, 0.85f, "%.2f")) g2wd_chg = true;
+            if (ue_slider("g2wd_wf_foam", tr("瀑布水花阳光/洞窟透射微光", "Waterfall Foam Sparkle & Mist Glow"), &g2wd.waterfall_foam_glow, 0.0f, 1.50f, 0.65f, "%.2f")) g2wd_chg = true;
+            const PbrWaterfallLiveStatus wfs = pbr_waterfall_live_status();
+            if (wfs.active) {
+                ImGui::TextDisabled(tr("  R3-B 状态: 生效中 (%ux%u, %u draws)", "  R3-B live: active (%ux%u, %u draws)"),
+                                    wfs.width, wfs.height, wfs.draws);
+            } else {
+                ImGui::TextDisabled("%s", tr("  R3-B 状态: 当前画面无前向瀑布 (0 开销)", "  R3-B live: no forward waterfall in view (0 cost)"));
+            }
         }
         ImGui::Separator();
         if (ue_slider("g2wd_cs_rel", tr("云海层次立体感", "Cloud Sea Volume Relief"), &g2wd.cloud_sea_relief, 0.0f, 1.5f, 0.55f, "%.2f")) g2wd_chg = true;
