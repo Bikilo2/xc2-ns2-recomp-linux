@@ -50,3 +50,5 @@
     vec4 gen2_world_cfg1;      // x: rain_puddle_strength, y: aerial_strength, z: aerial_start_dist, w: aerial_height_falloff
     vec4 gen2_world_cfg2;      // x: foliage_translucency, y: foliage_softness, z: water_crystal_boost, w: cloud_sea_relief
     vec4 gen2_world_cfg3;      // x: cloud_sea_transmittance, y: rock_triplanar_strength, z: rock_slope_detail, w: foliage_depth_detail
+    // ---- R3-A Next-Gen Deferred Water (authoritative G-Buffer (flags & 0x0Fu) == 9u) ----
+    vec4 gen2_water_cfg0;      // x: enabled, y: refl_strength, z: glint_strength, w: clarity_sss

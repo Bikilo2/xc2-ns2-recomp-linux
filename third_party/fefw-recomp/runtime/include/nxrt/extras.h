@@ -505,6 +505,11 @@ struct PbrGen2WorldLive {
     float foliage_depth_detail = 0.65f;   // 0..1.5: anti-aliased grass tuft relief, root AO & tip stratification
     // R1: Map x Weather x Time orthogonal art-direction profile engine (default on; off = global static baseline)
     bool world_profiles_enable = true;
+    // R3-A: Next-gen physical deferred water ((flags & 0x0Fu) == 9u; off = bit-exact pre-R3 water)
+    bool water_pbr_enable = true;
+    float water_refl_strength = 1.00f;    // 0..1.5: Schlick Fresnel (F0=0.02) + dedicated SSR + SkyProbe reflection
+    float water_glint_strength = 1.00f;   // 0..1.5: dual-lobe GGX sun/moon wave glints
+    float water_clarity_sss = 0.55f;      // 0..1.5: underwater clarity protection & backlit water SSS
 };
 PbrGen2WorldLive pbr_gen2_world_live();
 void set_pbr_gen2_world_live(const PbrGen2WorldLive& s);

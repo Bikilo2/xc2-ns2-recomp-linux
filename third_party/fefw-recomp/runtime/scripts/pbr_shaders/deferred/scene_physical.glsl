@@ -12,6 +12,16 @@
         float one_m_metal = 1.0 - eff_metal;
         vec3 diff_albedo = albedo_lin * one_m_metal;
 
+        // R3-A: authoritative native Deferred Water marker written by fb989ad91197db5f / e375276fd912a7ab into RT1.w low nibble.
+        bool is_def_water = ((flags & 0x0Fu) == 9u);
+        bool r3_water_on = is_def_water && (ubo.gen2_world_cfg0.x > 0.5) && (ubo.gen2_water_cfg0.x > 0.5);
+        float w_refl_str = clamp(ubo.gen2_water_cfg0.y, 0.0, 1.5);
+        float w_glint_str = clamp(ubo.gen2_water_cfg0.z, 0.0, 1.5);
+        float w_clarity_sss = clamp(ubo.gen2_water_cfg0.w, 0.0, 1.5);
+        if (r3_water_on) {
+            eff_rough = clamp(eff_rough, 0.035, 0.22);
+        }
+
         // 1) Single-Source Wetness (M4 weather wetness owns rain; native C3[19..21] covers local waterfall/cave wet zones)
         // §1122 Phase 3: authoritative Semantic Material ID disambiguation for foliage vs rock/metal/architecture (0 = legacy fallback).
         bool sem_is_foliage = (sem_id == 6u || sem_id == 7u);
@@ -40,7 +50,7 @@
         }
 
         // 2) Pre-Lighting World Detail (modifies albedo, roughness, and actual shading normal N BEFORE lighting!)
-        if (have_world_pos && eff_metal < 0.25 && linear_z < 380.0 && ubo.cfg10.y > 0.001) {
+        if (!r3_water_on && have_world_pos && eff_metal < 0.25 && linear_z < 380.0 && ubo.cfg10.y > 0.001) {
             float mac_fade = smoothstep(0.8, 3.5, linear_z) * (1.0 - smoothstep(220.0, 380.0, linear_z))
                            * smoothstep(0.18, 0.45, gm.r1)
                            * mix(0.45, 1.0, smoothstep(0.10, 0.75, abs(N_ws.y)));
@@ -61,7 +71,7 @@
         // §1122 Phase 3: when Semantic Material ID is stamped, restrict M4 Rock Triplanar strictly to geological/masonry classes
         // (eliminates the ~52% false-positive misfire on grass/foliage, wood, snow, metal, and water).
         bool sem_allow_rock_tri = (sem_id == 0u) || (sem_id == 1u || sem_id == 4u || sem_id == 15u || sem_id == 17u);
-        if (have_world_pos && sem_allow_rock_tri && ubo.gen2_world_cfg0.x > 0.5 &&
+        if (!r3_water_on && have_world_pos && sem_allow_rock_tri && ubo.gen2_world_cfg0.x > 0.5 &&
             (ubo.gen2_world_cfg3.y > 0.005 || ubo.gen2_world_cfg3.z > 0.005) &&
             eff_metal < 0.30 && linear_z < 210.0) {
             float rough_gate = smoothstep(0.28, 0.52, gm.r1);
@@ -244,7 +254,7 @@
         }
 
         // <22 m Micro-Normals (smoothly yields where M4 Rock/Grass triplanar is active)
-        if (have_world_pos && eff_metal < 0.45 && linear_z < 22.0 && ubo.cfg10.z > 0.001 && rock_tri_cov < 0.95) {
+        if (!r3_water_on && have_world_pos && eff_metal < 0.45 && linear_z < 22.0 && ubo.cfg10.z > 0.001 && rock_tri_cov < 0.95) {
             float micro_fade = (1.0 - smoothstep(10.0, 22.0, linear_z)) * smoothstep(0.25, 0.90, linear_z)
                              * smoothstep(0.15, 0.42, gm.r1) * (1.0 - rock_tri_cov * 0.90);
             if (micro_fade > 0.005) {
@@ -312,7 +322,7 @@
             ? mix(1.0, cs, clamp(ubo.cfg0.y * fol_cs_scale, 0.0, 1.0))
             : 1.0;
 
-        vec3 F0 = mix(vec3(0.04), speccol_lin, eff_metal);
+        vec3 F0 = r3_water_on ? vec3(0.02) : mix(vec3(0.04), speccol_lin, eff_metal);
         vec3 one_m_F0 = 1.0 - F0;
 
         bool g2_light_en = (ubo.gen2_light_cfg0.x > 0.5);
@@ -507,11 +517,26 @@
         float smooth_f = clamp(1.0 - eff_rough, 0.0, 1.0);
         float dist_nonmetal = 1.0 - smoothstep(30.0, 110.0, linear_z);
         float dist_metal = 1.0 - smoothstep(80.0, 260.0, linear_z);
-        float refl_dist = mix(dist_nonmetal, dist_metal, smoothstep(0.25, 0.55, eff_metal));
+        float refl_dist = r3_water_on
+            ? (1.0 - smoothstep(180.0, 460.0, linear_z))
+            : mix(dist_nonmetal, dist_metal, smoothstep(0.25, 0.55, eff_metal));
         vec3 real_sun_col = max(dubo.c3[13].rgb, vec3(0.0)) * sun_vis_eff;
+        // R3-A: smoothly calm high-frequency wave ripples over distance so mid/far lake reflections stay crisp & noise-free.
+        vec3 N_w_ws = N_ws;
+        vec3 N_w = N;
+        float w_fres = 0.0;
+        if (r3_water_on) {
+            float w_calm = smoothstep(14.0, 88.0, linear_z) * 0.76 * smoothstep(0.35, 0.75, N_ws.y);
+            N_w_ws = normalize(mix(N_ws, vec3(0.0, 1.0, 0.0), w_calm));
+            N_w = ws_to_vs(N_w_ws);
+            float NdotV_w = clamp(dot(N_w, V_cam), 0.0, 1.0);
+            // Smooth shoreline-aware Schlick Fresnel (F0=0.02..0.06): crystal-clear looking down, crisp mirror at grazing angles.
+            float shore_w = smoothstep(0.02, 0.18, eff_metal + smooth_f * 0.25);
+            w_fres = clamp((0.02 + 0.96 * pow(1.0 - NdotV_w, 4.5)) * shore_w, 0.015, 0.95);
+        }
 
         vec3 env_spec_col = spec_gibl;
-        if (ubo.cfg3.x > 0.5 && ubo.cfg3.y > 0.001) {
+        if (!r3_water_on && ubo.cfg3.x > 0.5 && ubo.cfg3.y > 0.001) {
             vec3 hemi_sky = (R_ws.y >= 0.0)
                 ? mix(hor, zen, pow(clamp(R_ws.y, 0.0, 1.0), 0.65))
                 : mix(hor, gnd, pow(clamp(-R_ws.y, 0.0, 1.0), 0.55));
@@ -526,9 +551,22 @@
             float sky_blend = clamp(ubo.cfg3.y * 0.42 * refl_dist * night_ibl * g2_ibl_atten * smooth_f, 0.0, 0.62);
             env_spec_col = mix(spec_gibl, max(spec_gibl, sky_ibl_col), sky_blend);
         }
-        float ssr_a = (ubo.cfg2.z > 0.5) ? clamp(ssr_sample.a * ubo.cfg2.w * refl_dist * smooth_f, 0.0, 1.0) : 0.0;
+        // For R3-A deferred water, NEVER wash out native dark tree/cliff reflections in spec_gibl with max(..., sky_ibl_col);
+        // keep spec_gibl intact and upgrade it seamlessly with crisp screen-space reflections where SSR hits.
+        float ssr_a = (ubo.cfg2.z > 0.5)
+            ? (r3_water_on
+                ? clamp(ssr_sample.a * max(ubo.cfg2.w, 0.85) * refl_dist * clamp(w_refl_str, 0.0, 1.25), 0.0, 0.92)
+                : clamp(ssr_sample.a * ubo.cfg2.w * refl_dist * smooth_f, 0.0, 1.0))
+            : 0.0;
         vec3 env_spec_src = mix(env_spec_col, max(ssr_sample.rgb, vec3(0.0)), ssr_a);
-        vec3 ibl_spec = env_f * spec_ao * env_spec_src;
+        vec3 ibl_spec = r3_water_on
+            ? (max(env_f, vec3(w_fres)) * clamp(w_refl_str, 0.0, 1.5) * mix(0.75, 1.0, spec_ao) * env_spec_src)
+            : (env_f * spec_ao * env_spec_src);
+        if (r3_water_on) {
+            // Keep shallow-water underwater refraction crisp; gently conserve diffuse energy at grazing mirror angles.
+            vec3 water_tint = mix(vec3(1.0), vec3(0.95, 1.02, 1.04), (1.0 - w_fres) * clamp(w_clarity_sss, 0.0, 1.0) * 0.22);
+            indirect_diff_rgb = indirect_diff_rgb * water_tint * (1.0 - w_fres * 0.45);
+        }
 
         float rk_l = dot(max(rock_glint_add, vec3(0.0)), kLumaW);
         float rk_cap = gibl_ref * 0.50 + 0.001;
@@ -577,13 +615,59 @@
             }
 
             float m4_wc = clamp(ubo.gen2_world_cfg2.z, 0.0, 1.5);
-            if (m4_wc > 0.005 && mat_class == 1u && gm.r1 < 0.35 && eff_metal < 0.35 && linear_z < 220.0) {
+            if (!r3_water_on && m4_wc > 0.005 && mat_class == 1u && gm.r1 < 0.35 && eff_metal < 0.35 && linear_z < 220.0) {
                 float wc_dist = 1.0 - smoothstep(120.0, 220.0, linear_z);
                 float wc_fres = pow(1.0 - NdotV, 3.5);
                 vec3 H_wc = normalize(sun_dir_ws + (-V_ray_ws));
                 float wc_glint = pow(max(dot(N_ws, H_wc), 0.0), mix(128.0, 24.0, eff_rough)) * 0.25 * mix(0.10, 1.0, sun_w);
                 vec3 wc_spec = env_spec_src * (wc_fres * 0.35) + real_sun_col * wc_glint;
                 lit_rgb += min(wc_spec * (m4_wc * wc_dist * spec_ao), vec3(0.65));
+            }
+
+            // R3-A: Next-Gen Deferred Water SpecAA dual-lobe sun/moon wave glints & subtle backlit turquoise SSS
+            if (r3_water_on && linear_z < 420.0) {
+                if (w_glint_str > 0.005) {
+                    float w_spec_aa = def_spec_aa_rough(eff_rough, N_w, linear_z, uv);
+                    float a_tight = max(0.055, w_spec_aa * 0.65);
+                    float a_wide = max(0.16, w_spec_aa * 1.10);
+                    vec3 Lw = dubo.c3[15].xyz;
+                    vec3 Hw_raw = Lw + V_cam;
+                    float hw_len2 = dot(Hw_raw, Hw_raw);
+                    if (hw_len2 > 1e-8) {
+                        vec3 Hw = Hw_raw * inversesqrt(hw_len2);
+                        float w_ndh = clamp(dot(N_w, Hw), 0.0, 1.0);
+                        float w_ldh = clamp(dot(Lw, Hw), 0.0, 1.0);
+                        float w_ndl = clamp(dot(N_w, Lw), 0.0, 1.0);
+                        float w_f_spec = 0.02 + 0.98 * schlick5(w_ldh);
+                        float tight_sc = native_ggx_core(w_ndh, w_ldh, a_tight * a_tight) * 0.28;
+                        float wide_sc = native_ggx_core(w_ndh, w_ldh, a_wide * a_wide) * 0.12;
+                        vec3 glint_rgb = real_sun_col * (w_ndl * w_f_spec * (tight_sc + wide_sc) * w_glint_str * refl_dist * mix(0.55, 1.0, spec_ao));
+                        lit_rgb += min(glint_rgb, vec3(3.2));
+                    }
+                    // Night moonlight silver sparkle on ripples
+                    if (ubo.cfg9.w > 0.001 && sun_w < 0.25 && have_engine_lights && ubo.engine_sun_dir.y > 0.08) {
+                        float w_night = (1.0 - smoothstep(0.0, 0.25, sun_w)) * smoothstep(0.08, 0.22, ubo.engine_sun_dir.y) * mix(1.0, 0.15, g2_indoor_w);
+                        vec3 mL = ws_to_vs(normalize(ubo.engine_sun_dir.xyz));
+                        vec3 mH_raw = mL + V_cam;
+                        float mh_len2 = dot(mH_raw, mH_raw);
+                        if (mh_len2 > 1e-8) {
+                            vec3 mH = mH_raw * inversesqrt(mh_len2);
+                            float m_ndh = clamp(dot(N_w, mH), 0.0, 1.0);
+                            float m_ldh = clamp(dot(mL, mH), 0.0, 1.0);
+                            float m_ndl = clamp(dot(N_w, mL), 0.0, 1.0);
+                            float m_gl = native_ggx_core(m_ndh, m_ldh, a_tight * a_tight) * (0.02 + 0.98 * schlick5(m_ldh)) * m_ndl;
+                            vec3 m_col = max(ubo.engine_sun_col.rgb, vec3(0.16, 0.26, 0.46));
+                            lit_rgb += min(m_col * (m_gl * 0.16 * w_night * ubo.cfg9.w * w_glint_str * refl_dist * eff_cs), vec3(0.9));
+                        }
+                    }
+                }
+                if (w_clarity_sss > 0.005) {
+                    float wave_slope = clamp(1.0 - max(N_w_ws.y, 0.0), 0.0, 1.0);
+                    float back_v = pow(clamp(dot(V_ray_ws, sun_dir_ws), 0.0, 1.0), 3.5);
+                    vec3 sss_tint = mix(vec3(0.06, 0.36, 0.40), max(albedo_lin, vec3(0.04, 0.16, 0.18)) * vec3(0.75, 1.20, 1.24), 0.55);
+                    vec3 sss_add = sss_tint * real_sun_col * ((back_v * 0.45 + 0.12) * (0.20 + 1.2 * wave_slope) * (1.0 - w_fres) * w_clarity_sss * 0.24 * refl_dist);
+                    lit_rgb += min(sss_add, vec3(0.32));
+                }
             }
         }
 

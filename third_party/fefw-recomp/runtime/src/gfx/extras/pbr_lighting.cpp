@@ -328,8 +328,10 @@ struct CompUbo {
     float gen2_world_cfg1[4];  // x: rain_puddle_strength, y: aerial_strength, z: aerial_start_dist, w: aerial_height_falloff
     float gen2_world_cfg2[4];  // x: foliage_translucency, y: foliage_softness, z: water_crystal_boost, w: cloud_sea_relief
     float gen2_world_cfg3[4];  // x: cloud_sea_transmittance, y: rock_triplanar_strength, z: rock_slope_detail, w: foliage_depth_detail
+    // ---- R3-A Next-Gen Deferred Water (authoritative G-Buffer (flags & 0x0Fu) == 9u) ----
+    float gen2_water_cfg0[4];  // x: enabled, y: refl_strength, z: glint_strength, w: clarity_sss
 };
-static_assert(sizeof(CompUbo) == 1600);
+static_assert(sizeof(CompUbo) == 1616);
 
 struct DeferredUbo {
     float c3[29 * 4];
@@ -3409,6 +3411,10 @@ void build_comp_ubo(State& s, TargetEntry* e, const CameraInfo& cam,
     ubo.gen2_world_cfg3[1] = std::clamp(world_live.rock_triplanar_strength, 0.0f, 1.5f);
     ubo.gen2_world_cfg3[2] = std::clamp(world_live.rock_slope_detail, 0.0f, 1.5f);
     ubo.gen2_world_cfg3[3] = std::clamp(world_live.foliage_depth_detail, 0.0f, 1.5f);
+    ubo.gen2_water_cfg0[0] = (world_live.enabled && world_live.water_pbr_enable) ? 1.0f : 0.0f;
+    ubo.gen2_water_cfg0[1] = std::clamp(world_live.water_refl_strength, 0.0f, 1.5f);
+    ubo.gen2_water_cfg0[2] = std::clamp(world_live.water_glint_strength, 0.0f, 1.5f);
+    ubo.gen2_water_cfg0[3] = std::clamp(world_live.water_clarity_sss, 0.0f, 1.5f);
 }
 
 void dispatch_prep_half(gfx::Device& dev, VkCommandBuffer cb, State& s, TargetEntry* e,

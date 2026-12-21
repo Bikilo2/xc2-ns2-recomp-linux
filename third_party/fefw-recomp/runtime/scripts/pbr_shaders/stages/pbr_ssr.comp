@@ -55,10 +55,21 @@ void main() {
     vec3 V = normalize(-view_pos);
     vec3 N = unpack_normal_rgba(textureLod(u_gbuf_nom, uv, 0.0), flags != 0u, pc.params1.z > 0.5);
     float n_ws_y = (ubo.inv_v_row0.w > 0.5) ? dot(ubo.inv_v_row1.xyz, N) : N.y;
-    roughness = pbr_eval_m4_wetness(flags, mat_id, roughness, metalness, n_ws_y, center_z).eff_rough;
-    if (roughness > pc.params0.x) {
-        imageStore(u_ssr_raw, hp, vec4(0.0));
-        return;
+    bool is_def_water = ((flags & 0x0Fu) == 9u) && (ubo.gen2_world_cfg0.x > 0.5) && (ubo.gen2_water_cfg0.x > 0.5);
+    if (is_def_water) {
+        roughness = min(roughness, 0.06);
+        if (ubo.inv_v_row0.w > 0.5) {
+            vec3 up_vs = normalize(ubo.inv_v_row1.xyz);
+            float up_align = smoothstep(0.35, 0.75, dot(N, up_vs));
+            float calm = smoothstep(14.0, 88.0, center_z) * 0.76 * up_align;
+            N = normalize(mix(N, up_vs, calm));
+        }
+    } else {
+        roughness = pbr_eval_m4_wetness(flags, mat_id, roughness, metalness, n_ws_y, center_z).eff_rough;
+        if (roughness > pc.params0.x) {
+            imageStore(u_ssr_raw, hp, vec4(0.0));
+            return;
+        }
     }
     vec3 R = reflect(-V, N);
     if (R.z > 0.85) {
@@ -73,7 +84,7 @@ void main() {
     float j1 = ign(vec2(hp), rot_f) - 0.5;
     float j2 = ign(vec2(hp) + vec2(19.0, 37.0), rot_f) - 0.5;
     float j_ray = ign(vec2(hp) + vec2(41.0, 13.0), rot_f);
-    float cone = roughness * roughness * 0.30;
+    float cone = roughness * roughness * (is_def_water ? 0.08 : 0.30);
     R = normalize(R + (T * j1 + B * j2) * cone);
     if (R.z > 0.85) {
         imageStore(u_ssr_raw, hp, vec4(0.0));
@@ -81,7 +92,9 @@ void main() {
     }
 
     const int kSteps = 24;
-    float max_ray_len = min(center_z * 2.5 + 4.0, pc.params1.y);
+    float max_ray_len = is_def_water
+        ? min(center_z * 4.5 + 14.0, pc.params1.y * 2.2)
+        : min(center_z * 2.5 + 4.0, pc.params1.y);
     vec3 ray_start = view_pos + N * (0.03 * clamp(center_z * 0.08, 0.2, 3.0));
     vec3 prev_pos = ray_start;
     bool hit = false;
@@ -99,7 +112,7 @@ void main() {
 
         float scene_dist = textureLod(u_lin_depth, suv, 0.0).r;
         float depth_diff = ray_dist - scene_dist;
-        float thick = max(pc.params1.x, 0.05) * (0.5 + 0.08 * ray_dist);
+        float thick = max(pc.params1.x, 0.05) * (is_def_water ? (0.65 + 0.11 * ray_dist) : (0.5 + 0.08 * ray_dist));
         if (depth_diff > 0.015 && depth_diff < thick) {
             vec3 lo = prev_pos;
             vec3 hi = sample_pos;
@@ -139,9 +152,9 @@ void main() {
     vec2 edge_d = min(hit_uv, 1.0 - hit_uv);
     float edge_fade = smoothstep(0.0, 0.08, min(edge_d.x, edge_d.y));
     float ray_fade = 1.0 - smoothstep(0.75, 1.0, hit_t);
-    float rough_fade = 1.0 - smoothstep(pc.params0.x * 0.65, pc.params0.x, roughness);
+    float rough_fade = is_def_water ? 1.0 : (1.0 - smoothstep(pc.params0.x * 0.65, pc.params0.x, roughness));
     float cam_fade = 1.0 - smoothstep(0.55, 0.85, R.z);
-    float dist_fade = 1.0 - smoothstep(250.0, 750.0, center_z);
+    float dist_fade = is_def_water ? (1.0 - smoothstep(320.0, 780.0, center_z)) : (1.0 - smoothstep(250.0, 750.0, center_z));
     float alpha = clamp(edge_fade * ray_fade * rough_fade * cam_fade * dist_fade, 0.0, 1.0);
     vec3 refl = textureLod(u_radiance_half, hit_uv, 0.0).rgb;
     imageStore(u_ssr_raw, hp, vec4(refl, alpha));

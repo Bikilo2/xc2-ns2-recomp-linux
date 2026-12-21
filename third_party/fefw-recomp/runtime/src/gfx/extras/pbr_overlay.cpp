@@ -565,7 +565,11 @@ bool write_gen2_preset_file(const std::filesystem::path& p,
     wf("m4_cloud_sea_shore_fog", m4.cloud_sea_shore_fog);
     wf("m4_rock_triplanar", m4.rock_triplanar_strength);
     wf("m4_rock_slope", m4.rock_slope_detail);
-    wf("m4_foliage_depth", m4.foliage_depth_detail, true);
+    wf("m4_foliage_depth", m4.foliage_depth_detail);
+    wb("m4_water_pbr_en", m4.water_pbr_enable);
+    wf("m4_water_refl", m4.water_refl_strength);
+    wf("m4_water_glint", m4.water_glint_strength);
+    wf("m4_water_clarity", m4.water_clarity_sss, true);
     ofs << "}\n";
     return ofs.good();
 }
@@ -677,6 +681,10 @@ bool read_gen2_preset_file(const std::filesystem::path& p,
     rf("m4_rock_triplanar", m4.rock_triplanar_strength, 0.0f, 1.5f);
     rf("m4_rock_slope", m4.rock_slope_detail, 0.0f, 1.5f);
     rf("m4_foliage_depth", m4.foliage_depth_detail, 0.0f, 1.5f);
+    rb("m4_water_pbr_en", m4.water_pbr_enable);
+    rf("m4_water_refl", m4.water_refl_strength, 0.0f, 1.5f);
+    rf("m4_water_glint", m4.water_glint_strength, 0.0f, 1.5f);
+    rf("m4_water_clarity", m4.water_clarity_sss, 0.0f, 1.5f);
     return true;
 }
 
@@ -1654,7 +1662,14 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
         if (ue_slider("g2wd_fsss", tr("草地/植被背光透光 (0x04/0x84)", "Foliage Backlit SSS (0x04/0x84)"), &g2wd.foliage_translucency, 0.0f, 1.5f, 0.45f, "%.2f")) g2wd_chg = true;
         if (ue_slider("g2wd_fsoft", tr("草地/植被高光柔化", "Foliage Specular Softening"), &g2wd.foliage_softness, 0.0f, 1.0f, 0.35f, "%.2f")) g2wd_chg = true;
         if (ue_slider("g2wd_fdep", tr("草地/植被微层次与根部暗化", "Grass / Foliage Relief & Root AO"), &g2wd.foliage_depth_detail, 0.0f, 1.5f, 0.65f, "%.2f")) g2wd_chg = true;
-        if (ue_slider("g2wd_wc", tr("水面/水晶菲涅尔增强", "Water / Crystal Fresnel Boost"), &g2wd.water_crystal_boost, 0.0f, 1.5f, 0.40f, "%.2f")) g2wd_chg = true;
+        if (ue_slider("g2wd_wc", tr("水晶/光滑非水体菲涅尔增强", "Crystal / Smooth Dielectric Fresnel"), &g2wd.water_crystal_boost, 0.0f, 1.5f, 0.40f, "%.2f")) g2wd_chg = true;
+        ImGui::Separator();
+        if (ue_toggle("g2wd_water_pbr", tr("次时代物理延迟水体 (R3-A, flags&0xF==9)", "Next-Gen Physical Deferred Water (R3-A)"), &g2wd.water_pbr_enable)) g2wd_chg = true;
+        if (g2wd.water_pbr_enable) {
+            if (ue_slider("g2wd_w_refl", tr("水面反射强度 (Fresnel + 专属 SSR/SkyProbe)", "Water Reflection (Fresnel + SSR/SkyProbe)"), &g2wd.water_refl_strength, 0.0f, 1.50f, 1.00f, "%.2f")) g2wd_chg = true;
+            if (ue_slider("g2wd_w_glint", tr("水面太阳/月光碎金波光 (双瓣 GGX)", "Water Sun/Moon Wave Glint (Dual-Lobe GGX)"), &g2wd.water_glint_strength, 0.0f, 1.50f, 1.00f, "%.2f")) g2wd_chg = true;
+            if (ue_slider("g2wd_w_clar", tr("水体清澈度与逆光青蓝透射 (SSS)", "Water Clarity & Backlit SSS"), &g2wd.water_clarity_sss, 0.0f, 1.50f, 0.55f, "%.2f")) g2wd_chg = true;
+        }
         ImGui::Separator();
         if (ue_slider("g2wd_cs_rel", tr("云海层次立体感", "Cloud Sea Volume Relief"), &g2wd.cloud_sea_relief, 0.0f, 1.5f, 0.55f, "%.2f")) g2wd_chg = true;
         if (ue_slider("g2wd_cs_trn", tr("云海阳光透射 / 银边", "Cloud Sea Sun Transmittance"), &g2wd.cloud_sea_transmittance, 0.0f, 1.5f, 0.65f, "%.2f")) g2wd_chg = true;

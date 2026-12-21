@@ -592,6 +592,11 @@ void apply_gen2_recommended_defaults(PbrGen2MaterialLive& mat, PbrGen2LightingLi
         const std::string v = lower(wp_env);
         wd.world_profiles_enable = !(v == "0" || v == "false" || v == "off");
     }
+    wd.water_pbr_enable = config_get_bool("pbr", "water_pbr", true);
+    if (const char* wtr_env = std::getenv("NXRT_PBR_WATER"); wtr_env && wtr_env[0]) {
+        const std::string v = lower(wtr_env);
+        wd.water_pbr_enable = !(v == "0" || v == "false" || v == "off");
+    }
 }
 
 void init_pbr_live_once() {
