@@ -413,6 +413,11 @@ PbrGen2CharacterLive g_pbr_gen2_char_live;
 std::mutex g_pbr_gen2_world_mu;
 std::atomic<uint64_t> g_pbr_gen2_world_seq{0};
 PbrGen2WorldLive g_pbr_gen2_world_live;
+std::mutex g_pbr_world_prof_mu;
+PbrWorldProfileSnapshot g_pbr_world_prof_snap;
+std::atomic<bool> g_pbr_world_prof_reload{false};
+std::mutex g_pbr_dof_status_mu;
+PbrDofStatusSnapshot g_pbr_dof_status_snap;
 
 // Three-layer graphics enhancement toggles (Layer 1 Master -> Layer 2 Categories: lighting / lod / shadows).
 // Shared by F1 > Graphics and the Graphics Tuner (End), persisted under [pbr] master / lighting / lod / shadows.
@@ -471,10 +476,27 @@ void apply_enhancement_toggles_live(const EnhancementToggles& t) {
     }
 }
 
+int parse_shadow_filter_str(const std::string& raw, int fallback) {
+    const std::string v = lower(raw);
+    if (v == "off" || v == "0" || v == "false" || v == "none") return kShadowFilterOff;
+    if (v == "soft" || v == "1" || v == "bilateral") return kShadowFilterSoft;
+    if (v == "pcss" || v == "2" || v == "true" || v == "on") return kShadowFilterPcss;
+    return clamp_shadow_filter(fallback);
+}
+
+const char* shadow_filter_to_str(int m) {
+    switch (clamp_shadow_filter(m)) {
+        case kShadowFilterOff: return "off";
+        case kShadowFilterSoft: return "soft";
+        default: return "pcss";
+    }
+}
+
 WorldTuning clamped_tuning(WorldTuning t) {
     t.grass = clamp_grass_scale(t.grass);
     t.shadow = clamp_shadow_dist(t.shadow);
     t.shadow_res = clamp_shadow_res(t.shadow_res);
+    t.shadow_filter = clamp_shadow_filter(t.shadow_filter);
     return t;
 }
 
@@ -484,6 +506,9 @@ void apply_tuning(WorldOverrideLive& w, const WorldTuning& t) {
     w.csm_dist_scale = t.shadow;
     w.shadow_dist_scale = t.shadow;
     w.csm_res_scale = t.shadow_res;
+    const int sf = clamp_shadow_filter(t.shadow_filter);
+    w.shadow_pcss_enable = (sf == kShadowFilterPcss);
+    w.shadow_soft_filter = (sf == kShadowFilterSoft);
 }
 
 void apply_gen2_recommended_defaults(PbrGen2MaterialLive& mat, PbrGen2LightingLive& lt,
@@ -543,12 +568,45 @@ void apply_gen2_recommended_defaults(PbrGen2MaterialLive& mat, PbrGen2LightingLi
     lt.soft_bloom_threshold = 0.75f;
     lt.soft_bloom_radius = 0.65f;
     lt.vanilla_bloom_scale = 0.15f;
+    lt.tonemap_shoulder_enable = config_get_bool("pbr", "tonemap_shoulder", true);
+    if (const char* tm_env = std::getenv("NXRT_PBR_TONEMAP_SHOULDER"); tm_env && tm_env[0]) {
+        const std::string v = lower(tm_env);
+        lt.tonemap_shoulder_enable = !(v == "0" || v == "false" || v == "off");
+    }
+    lt.tonemap_shoulder_strength = 1.0f;
+    lt.tonemap_shoulder_knee = 0.75f;
+    lt.dof_enable = config_get_bool("pbr", "dof", true);
+    if (const char* dof_env = std::getenv("NXRT_PBR_DOF"); dof_env && dof_env[0]) {
+        const std::string v = lower(dof_env);
+        lt.dof_enable = !(v == "0" || v == "false" || v == "off");
+    }
+    lt.dof_radius_scale = 1.0f;
 
     ch = PbrGen2CharacterLive{};
     ch.enabled = true;
 
     wd = PbrGen2WorldLive{};
     wd.enabled = true;
+    wd.world_profiles_enable = config_get_bool("pbr", "world_profiles", true);
+    if (const char* wp_env = std::getenv("NXRT_PBR_WORLD_PROFILES"); wp_env && wp_env[0]) {
+        const std::string v = lower(wp_env);
+        wd.world_profiles_enable = !(v == "0" || v == "false" || v == "off");
+    }
+    wd.water_pbr_enable = config_get_bool("pbr", "water_pbr", true);
+    if (const char* wtr_env = std::getenv("NXRT_PBR_WATER"); wtr_env && wtr_env[0]) {
+        const std::string v = lower(wtr_env);
+        wd.water_pbr_enable = !(v == "0" || v == "false" || v == "off");
+    }
+    wd.waterfall_pbr_enable = config_get_bool("pbr", "waterfall_pbr", true);
+    if (const char* wf_env = std::getenv("NXRT_PBR_WATERFALL"); wf_env && wf_env[0]) {
+        const std::string v = lower(wf_env);
+        wd.waterfall_pbr_enable = !(v == "0" || v == "false" || v == "off");
+    }
+    wd.r5_ssgi_enable = config_get_bool("pbr", "r5_ssgi", false);
+    if (const char* r5s_env = std::getenv("NXRT_PBR_R5_SSGI"); r5s_env && r5s_env[0]) {
+        const std::string v = lower(r5s_env);
+        wd.r5_ssgi_enable = !(v == "0" || v == "false" || v == "off");
+    }
 }
 
 void init_pbr_live_once() {
@@ -602,6 +660,10 @@ void init_pbr_live_once() {
         t.grass = static_cast<float>(config_get_double("pbr", "grass_distance", t.grass));
         t.shadow = static_cast<float>(config_get_double("pbr", "shadow_distance", t.shadow));
         t.shadow_res = static_cast<float>(config_get_double("pbr", "shadow_quality", t.shadow_res));
+        t.shadow_filter = parse_shadow_filter_str(config_get_str("pbr", "shadow_filter", "pcss"), t.shadow_filter);
+        if (const char* sf_env = std::getenv("NXRT_PBR_SHADOW_FILTER"); sf_env && sf_env[0]) {
+            t.shadow_filter = parse_shadow_filter_str(sf_env, t.shadow_filter);
+        }
         apply_tuning(g_world_override_live, clamped_tuning(t));
         g_world_override_live.lod_enable = (g_toggles_live.master && g_toggles_live.lod);
         g_world_override_live.csm_enable = (g_toggles_live.master && g_toggles_live.shadows);
@@ -630,7 +692,7 @@ void init_pbr_live_once() {
             g_toggles_live.master = true;
             g_toggles_live.lighting = true;
         }
-        if (force_relink) g_pbr_lookdev_live.relink_mode = true;
+        if (force_relink) g_pbr_lookdev_live.legacy.relink_mode = true;
         if (eye_env && eye_env[0]) {
             const std::string v = lower(eye_env);
             g_pbr_lookdev_live.eye_enable = !(v == "0" || v == "false" || v == "off");
@@ -733,6 +795,8 @@ WorldTuning world_tuning() {
     t.grass = w.grass_dist_scale;
     t.shadow = w.csm_dist_scale;
     t.shadow_res = w.csm_res_scale;
+    t.shadow_filter = w.shadow_pcss_enable ? kShadowFilterPcss
+                    : (w.shadow_soft_filter ? kShadowFilterSoft : kShadowFilterOff);
     return t;
 }
 
@@ -752,7 +816,8 @@ bool set_world_tuning(const WorldTuning& in, std::string* err) {
     };
     return config_write_keys("pbr", {{"grass_distance", fmt(t.grass)},
                                      {"shadow_distance", fmt(t.shadow)},
-                                     {"shadow_quality", fmt(t.shadow_res)}}, err);
+                                     {"shadow_quality", fmt(t.shadow_res)},
+                                     {"shadow_filter", shadow_filter_to_str(t.shadow_filter)}}, err);
 }
 
 namespace {
@@ -876,6 +941,34 @@ void set_pbr_gen2_world_live(const PbrGen2WorldLive& s) {
     std::lock_guard lock(g_pbr_gen2_world_mu);
     g_pbr_gen2_world_live = s;
     g_pbr_gen2_world_seq.fetch_add(1, std::memory_order_release);
+}
+
+PbrWorldProfileSnapshot pbr_world_profile_snapshot() {
+    std::lock_guard lock(g_pbr_world_prof_mu);
+    return g_pbr_world_prof_snap;
+}
+
+void set_pbr_world_profile_snapshot(const PbrWorldProfileSnapshot& s) {
+    std::lock_guard lock(g_pbr_world_prof_mu);
+    g_pbr_world_prof_snap = s;
+}
+
+PbrDofStatusSnapshot pbr_dof_status_snapshot() {
+    std::lock_guard lock(g_pbr_dof_status_mu);
+    return g_pbr_dof_status_snap;
+}
+
+void set_pbr_dof_status_snapshot(const PbrDofStatusSnapshot& s) {
+    std::lock_guard lock(g_pbr_dof_status_mu);
+    g_pbr_dof_status_snap = s;
+}
+
+void pbr_world_profile_request_reload() {
+    g_pbr_world_prof_reload.store(true, std::memory_order_release);
+}
+
+bool pbr_world_profile_consume_reload() {
+    return g_pbr_world_prof_reload.exchange(false, std::memory_order_acq_rel);
 }
 
 EnhancementToggles enhancement_toggles() {
@@ -1171,6 +1264,21 @@ TexHighlightState pbr_tex_highlight_state() {
 
 uint64_t pbr_tex_highlight_hash() {
     return g_tex_hl_hash.load(std::memory_order_acquire);
+}
+
+namespace {
+std::mutex g_wf_status_mu;
+PbrWaterfallLiveStatus g_wf_status{};
+}  // namespace
+
+PbrWaterfallLiveStatus pbr_waterfall_live_status() {
+    std::lock_guard lock(g_wf_status_mu);
+    return g_wf_status;
+}
+
+void pbr_note_waterfall_live_status(const PbrWaterfallLiveStatus& s) {
+    std::lock_guard lock(g_wf_status_mu);
+    g_wf_status = s;
 }
 
 }  // namespace nxrt::extras

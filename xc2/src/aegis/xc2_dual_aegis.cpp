@@ -40,6 +40,9 @@ constexpr uint64_t kInvalidHandle = ~0ull;
 
 // Retail 3.0.1 RVAs
 constexpr uint64_t kRvaGameAppletUpdate        = 0x149250ull;
+constexpr uint64_t kRvaGetBladeDriverId        = 0x27e330ull;  // GfData::getBladeDriverId(blade_id) -> driver_id (1 = Rex)
+constexpr uint64_t kRvaIsBladeInActiveParty    = 0x285290ull;  // GfData::isBladeInActiveParty(blade_id) (state == 1 && driver slot < 3)
+constexpr uint64_t kRvaGetDriverBladeSlot      = 0x285840ull;  // GfData::getDriverBladeSlot(driver_id, blade_id) -> slot or -1
 constexpr uint64_t kRvaGetHandleDriver         = 0x316440ull;  // GfGameParty::getPartySlotHandle(slot, kind)
 constexpr uint64_t kRvaGetHandleBlade          = 0x3165c0ull;  // GfGameParty::getHandleBlade(slot, blade_idx, check_override)
 constexpr uint64_t kRvaEnterStayObject         = 0x312fc0ull;  // GfGameObj::enterStayObject(handle)
@@ -74,8 +77,9 @@ constexpr uint64_t kOffBlackBoardTargetPos     = 0x20ull;  // mm::Vec3
 constexpr uint64_t kOffBlackBoardFollowPos     = 0x40ull;  // mm::Vec3
 
 constexpr uint32_t kDriverIdRex                = 1u;
-constexpr int32_t  kBladeSlotPyra              = 0;
-constexpr int32_t  kBladeSlotMythra            = 3;
+constexpr uint32_t kBladeIdPyra                = 1001u;
+constexpr uint32_t kBladeIdMythra              = 1002u;
+constexpr int32_t  kMaxPartyBladeSlots         = 5;  // GfGameParty stores 5 blade handles per party slot (+0x28..+0x48)
 
 constexpr float    kLateralOffsetIdle          = 1.35f;  // opposite side when idle/slow
 constexpr float    kLateralOffsetRun           = 0.45f;  // tuck in toward Rex's safe trail while running (anti-wall-clip)
@@ -190,6 +194,39 @@ uint64_t call_get_handle_blade(::Ctx* c, uint32_t slot, int32_t blade_idx) {
     const uint64_t h = c->x[0];
     *c = saved;
     return h;
+}
+
+uint16_t call_get_blade_driver_id(::Ctx* c, uint32_t blade_id) {
+    const ::Ctx saved = *c;
+    c->x[0] = blade_id;
+    nxrt::dispatch_call(c, g_main_base + kRvaGetBladeDriverId);
+    const uint16_t driver_id = static_cast<uint16_t>(c->x[0] & 0xffffu);
+    *c = saved;
+    return driver_id;
+}
+
+bool call_is_blade_in_active_party(::Ctx* c, uint32_t blade_id) {
+    const ::Ctx saved = *c;
+    c->x[0] = blade_id;
+    nxrt::dispatch_call(c, g_main_base + kRvaIsBladeInActiveParty);
+    const bool present = (c->x[0] & 1ull) != 0;
+    *c = saved;
+    return present;
+}
+
+int32_t call_get_driver_blade_slot(::Ctx* c, uint32_t driver_id, uint32_t blade_id) {
+    const ::Ctx saved = *c;
+    c->x[0] = driver_id;
+    c->x[1] = blade_id;
+    nxrt::dispatch_call(c, g_main_base + kRvaGetDriverBladeSlot);
+    const int32_t slot = static_cast<int32_t>(static_cast<uint32_t>(c->x[0]));
+    *c = saved;
+    return slot;
+}
+
+void reset_pending_wake() {
+    g_state.waking_handle = kInvalidHandle;
+    g_state.waking_ticks = 0;
 }
 
 bool ui_window_alive(::Ctx* c, uint64_t scratch, uint32_t kind) {
@@ -441,6 +478,7 @@ void tick_dual_aegis(::Ctx* c) {
     const game::FieldState fs = game::field_state();
     if (fs.block != game::FieldBlock::None) {
         if (g_state.active) deactivate_companion(c, "field_blocked", false);
+        reset_pending_wake();
         log_skip_once(1u + static_cast<uint32_t>(fs.block), "field_state blocked (paused/event/loading)");
         return;
     }
@@ -448,6 +486,7 @@ void tick_dual_aegis(::Ctx* c) {
     // 2. Check battle mode bits early (fast memory read).
     if (game::game_mode_bit(0) || game::game_mode_bit(1)) {
         if (g_state.active) deactivate_companion(c, "battle_mode_bit", false);
+        reset_pending_wake();
         log_skip_once(20u, "battle mode bit active");
         return;
     }
@@ -463,16 +502,19 @@ void tick_dual_aegis(::Ctx* c) {
 
     if (gm.ira) {
         if (g_state.active) deactivate_companion(c, "ira_mode", false);
+        reset_pending_wake();
         log_skip_once(21u, "Torna/Ira mode active");
         return;
     }
     if (gm.in_battle) {
         if (g_state.active) deactivate_companion(c, "in_battle", false);
+        reset_pending_wake();
         log_skip_once(22u, "in battle");
         return;
     }
     if (is_main_menu_open(c, scratch)) {
         if (g_state.active) deactivate_companion(c, "main_menu", false);
+        reset_pending_wake();
         log_skip_once(23u, "main menu open");
         return;
     }
@@ -481,24 +523,46 @@ void tick_dual_aegis(::Ctx* c) {
     const int rex_slot = find_rex_party_slot(c, scratch);
     if (rex_slot < 0) {
         if (g_state.active) deactivate_companion(c, "rex_not_in_party", false);
+        reset_pending_wake();
         log_skip_once(24u, "Rex not in active party");
         return;
     }
 
-    // 5. Query Rex, live active Blade (-1), Pyra (slot 0), and Mythra (slot 3).
+    // 5. Verify BOTH Pyra (1001) and Mythra (1002) are actually present (blade.state == 1, not absent/left-party
+    // in story), bonded to Rex, and currently equipped in valid GfGameParty blade slots (also handles NG+ slot
+    // reordering instead of hardcoding slot 0 / slot 3).
+    const bool pyra_present = call_is_blade_in_active_party(c, kBladeIdPyra) &&
+                              call_get_blade_driver_id(c, kBladeIdPyra) == kDriverIdRex;
+    const bool mythra_present = call_is_blade_in_active_party(c, kBladeIdMythra) &&
+                                call_get_blade_driver_id(c, kBladeIdMythra) == kDriverIdRex;
+    const int32_t pyra_slot = pyra_present ? call_get_driver_blade_slot(c, kDriverIdRex, kBladeIdPyra) : -1;
+    const int32_t mythra_slot = mythra_present ? call_get_driver_blade_slot(c, kDriverIdRex, kBladeIdMythra) : -1;
+
+    if (!pyra_present || !mythra_present ||
+        pyra_slot < 0 || pyra_slot >= kMaxPartyBladeSlots ||
+        mythra_slot < 0 || mythra_slot >= kMaxPartyBladeSlots ||
+        pyra_slot == mythra_slot) {
+        if (g_state.active) deactivate_companion(c, "aegis_unavailable", false);
+        reset_pending_wake();
+        log_skip_once(31u, "Pyra and Mythra not both present & equipped on Rex (story absence / not unlocked / unequipped)");
+        return;
+    }
+
+    // 6. Query Rex, live active Blade (-1), Pyra (pyra_slot), and Mythra (mythra_slot).
     // Only activate Dual Aegis when Rex's CURRENTLY active Blade is actually Pyra or Mythra so
     // switching to other Blades (e.g. via [xc2] party_switch) never gets hijacked back to Pyra/Mythra!
     const uint64_t rex_h = call_get_party_handle(c, static_cast<uint32_t>(rex_slot), 0u);
     const uint64_t cur_active_h = call_get_handle_blade(c, static_cast<uint32_t>(rex_slot), -1);
-    const uint64_t pyra_h = call_get_handle_blade(c, static_cast<uint32_t>(rex_slot), kBladeSlotPyra);
-    const uint64_t mythra_h = call_get_handle_blade(c, static_cast<uint32_t>(rex_slot), kBladeSlotMythra);
+    const uint64_t pyra_h = call_get_handle_blade(c, static_cast<uint32_t>(rex_slot), pyra_slot);
+    const uint64_t mythra_h = call_get_handle_blade(c, static_cast<uint32_t>(rex_slot), mythra_slot);
 
     if (rex_h == 0 || rex_h == kInvalidHandle ||
         pyra_h == 0 || pyra_h == kInvalidHandle ||
         mythra_h == 0 || mythra_h == kInvalidHandle ||
         pyra_h == mythra_h) {
         if (g_state.active) deactivate_companion(c, "handles_missing", false);
-        log_skip_once(25u, "Rex/Pyra/Mythra handles unavailable (Mythra not unlocked or loading)");
+        reset_pending_wake();
+        log_skip_once(25u, "Rex/Pyra/Mythra handles unavailable (loading)");
         return;
     }
 
@@ -506,6 +570,7 @@ void tick_dual_aegis(::Ctx* c) {
     const bool active_is_mythra = (cur_active_h == mythra_h);
     if (!active_is_pyra && !active_is_mythra) {
         if (g_state.active) deactivate_companion(c, "other_blade_active", false);
+        reset_pending_wake();
         log_skip_once(29u, "Rex currently has a non-Aegis Blade active");
         return;
     }
@@ -523,6 +588,7 @@ void tick_dual_aegis(::Ctx* c) {
     if (formation && read_guest(formation + kOffFormationMembers + 0x08ull, leader_h) &&
         (leader_h == pyra_h || leader_h == mythra_h)) {
         if (g_state.active) deactivate_companion(c, "aegis_is_leader", false);
+        reset_pending_wake();
         log_skip_once(30u, "Pyra/Mythra is currently player-controlled leader (party_switch)");
         return;
     }
@@ -531,8 +597,12 @@ void tick_dual_aegis(::Ctx* c) {
     const uint64_t other_obj = call_get_obj(c, other_h);
     if (!rex_obj) {
         if (g_state.active) deactivate_companion(c, "rex_obj_unloaded", false);
-        g_state.waking_handle = kInvalidHandle;
+        reset_pending_wake();
         log_skip_once(26u, "Rex GfObj not yet resident");
+        return;
+    }
+    if (g_state.active && !other_obj) {
+        deactivate_companion(c, "other_obj_unloaded", false);
         return;
     }
 
@@ -878,7 +948,8 @@ void arm_301(uint64_t main_base) {
 
     // Verify every guest helper RVA we might call is present in the lifted dispatch table.
     constexpr uint64_t kRequiredRvas[] = {
-        kRvaGameAppletUpdate, kRvaGetHandleDriver, kRvaGetHandleBlade,
+        kRvaGameAppletUpdate, kRvaGetBladeDriverId, kRvaIsBladeInActiveParty, kRvaGetDriverBladeSlot,
+        kRvaGetHandleDriver, kRvaGetHandleBlade,
         kRvaEnterStayObject, kRvaSetupEnterGameObj, kRvaSetupLeaveGameObj,
         kRvaGetObj, kRvaCopyTransformToSetup, kRvaSetActorIsPlayer, kRvaTaskFieldSensorExecute,
         kRvaAiCtrlUpdate, kRvaUiGetWindowId, kRvaUiOpenRootHandle,
@@ -905,7 +976,7 @@ void arm_301(uint64_t main_base) {
 
     g_hooks_armed.store(true, std::memory_order_relaxed);
     NXLOG_I("aegis",
-            "dual_aegis=%s ([xc2] dual_aegis; F1 > Gameplay toggles live; 13/13 RVAs verified, hooks 0x%llx/0x%llx/0x%llx)",
+            "dual_aegis=%s ([xc2] dual_aegis; F1 > Gameplay toggles live; 17/17 RVAs verified, hooks 0x%llx/0x%llx/0x%llx)",
             on ? "on" : "off",
             static_cast<unsigned long long>(main_base + kRvaGameAppletUpdate),
             static_cast<unsigned long long>(main_base + kRvaTaskFieldSensorExecute),

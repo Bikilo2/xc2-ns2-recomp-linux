@@ -2,6 +2,7 @@
 // Phase 1 PBR & screen-space lighting pass: G-Buffer capture, depth linearization,
 // half-res XeGTAO, half-res screen-space contact shadows, and bilateral composite.
 #include "extras/pbr_lighting.h"
+#include "extras/pbr_world_profile.h"
 #include "live_snapshot.h"
 
 #include <algorithm>
@@ -151,6 +152,12 @@ struct SkyProbePush {
 };
 static_assert(sizeof(SkyProbePush) == 128);
 
+struct SsgiPrefilterPush {
+    float dims[4];
+    float params[4];
+};
+static_assert(sizeof(SsgiPrefilterPush) == 32);
+
 struct SsgiPush {
     float dims[4];
     float proj_xy[4];
@@ -240,6 +247,28 @@ struct BloomPush {
 };
 static_assert(sizeof(BloomPush) == 32);
 
+struct BloomApplyPush {
+    float dims[4];
+    float params[4];
+    float tm[4];
+};
+static_assert(sizeof(BloomApplyPush) == 48);
+
+struct DofPush {
+    float dims[4];
+    float coc[4];
+    float params[4];
+};
+static_assert(sizeof(DofPush) == 48);
+
+struct WaterfallPush {
+    float dims[4];
+    float params0[4];
+    float sun_col_w[4];
+    float sky_col_in[4];
+};
+static_assert(sizeof(WaterfallPush) == 64);
+
 struct BloomDownPush {
     float dims[4];
     float params[4];
@@ -313,8 +342,10 @@ struct CompUbo {
     float gen2_world_cfg1[4];  // x: rain_puddle_strength, y: aerial_strength, z: aerial_start_dist, w: aerial_height_falloff
     float gen2_world_cfg2[4];  // x: foliage_translucency, y: foliage_softness, z: water_crystal_boost, w: cloud_sea_relief
     float gen2_world_cfg3[4];  // x: cloud_sea_transmittance, y: rock_triplanar_strength, z: rock_slope_detail, w: foliage_depth_detail
+    // ---- R3-A Next-Gen Deferred Water (authoritative G-Buffer (flags & 0x0Fu) == 9u) ----
+    float gen2_water_cfg0[4];  // x: enabled, y: refl_strength, z: glint_strength, w: clarity_sss
 };
-static_assert(sizeof(CompUbo) == 1600);
+static_assert(sizeof(CompUbo) == 1616);
 
 struct DeferredUbo {
     float c3[29 * 4];
@@ -362,7 +393,10 @@ struct TargetEntry {
     TrackedTex csm_depth[3];
     bool csm_valid = false;
     uint32_t csm_res = 0;
+    static constexpr uint32_t kSsgiMips = 3;
     TrackedTex radiance_half, lin_depth_half[2];
+    TrackedTex ssgi_depth_mip[kSsgiMips], ssgi_rad_mip[kSsgiMips];
+    uint32_t ssgi_mip_w[kSsgiMips] = {}, ssgi_mip_h[kSsgiMips] = {};
     TrackedTex sky_probe[2];
     TrackedTex gi_raw, ssr_raw;
     TrackedTex gi_hist[2], ssr_hist[2];
@@ -410,6 +444,11 @@ struct TargetEntry {
         radiance_half.destroy(dev);
         lin_depth_half[0].destroy(dev);
         lin_depth_half[1].destroy(dev);
+        for (uint32_t m = 0; m < kSsgiMips; ++m) {
+            ssgi_depth_mip[m].destroy(dev);
+            ssgi_rad_mip[m].destroy(dev);
+            ssgi_mip_w[m] = ssgi_mip_h[m] = 0;
+        }
         sky_probe[0].destroy(dev);
         sky_probe[1].destroy(dev);
         gi_raw.destroy(dev);
@@ -450,6 +489,10 @@ struct OutEntry {
     TrackedTex bloom_down[kBloomMips];
     TrackedTex bloom_up[kBloomMips - 1];
     TrackedTex bloom_out;
+    TrackedTex dof_out;        // R2-B: lazily allocated full-res foreground-safe DoF output (RGBA16F)
+    TrackedTex water_pre;      // R3-B: lazily allocated pre-waterfall HDR snapshot (RGBA16F)
+    TrackedTex water_post;     // R3-B: lazily allocated post-waterfall HDR snapshot (RGBA16F)
+    TrackedTex water_out;      // R3-B: lazily allocated enhanced waterfall output (RGBA16F)
     uint32_t bloom_w[kBloomMips] = {};
     uint32_t bloom_h[kBloomMips] = {};
     bool bloom_ready = false;
@@ -463,6 +506,10 @@ struct OutEntry {
         for (auto& t : bloom_down) t.destroy(dev);
         for (auto& t : bloom_up) t.destroy(dev);
         bloom_out.destroy(dev);
+        dof_out.destroy(dev);
+        water_pre.destroy(dev);
+        water_post.destroy(dev);
+        water_out.destroy(dev);
         bloom_ready = false;
     }
 };
@@ -509,10 +556,13 @@ struct State {
     bool cloud_vol_3d_uploaded = false;
     TrackedTex dummy_white_2d;
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    PipeObj p_lin, p_prep, p_sky, p_ssgi, p_cs, p_ssr, p_temp, p_shadow_filter, p_csm_copy, p_froxel_inject, p_froxel_integrate, p_comp, p_deferred, p_probe, p_stats;
+    PipeObj p_lin, p_prep, p_sky, p_ssgi, p_ssgi_r5, p_cs, p_ssr, p_temp, p_shadow_filter, p_csm_copy, p_froxel_inject, p_froxel_integrate, p_comp, p_deferred, p_probe, p_stats;
+    PipeObj p_ssgi_prefilter[TargetEntry::kSsgiMips];
     PipeObj p_bloom_down[OutEntry::kBloomMips];
     PipeObj p_bloom_up[OutEntry::kBloomMips - 1];
     PipeObj p_bloom_apply;
+    PipeObj p_dof_gather;
+    PipeObj p_waterfall_enhance;
     gfx::Buffer comp_ubos[PipeObj::kRing] = {};
     gfx::Buffer shadow_ubos[PipeObj::kRing] = {};
     gfx::Buffer deferred_ubos[PipeObj::kRing] = {};
@@ -773,10 +823,10 @@ void maybe_write_diag_json(bool force = false) {
         cfg.temporal_denoise ? "true" : "false",
         cfg.ssr_enable ? "true" : "false", cfg.ssr_strength, cfg.ssr_max_roughness,
         cfg.auto_sun ? "true" : "false",
-        cfg.ibl_enable ? "true" : "false", cfg.ibl_strength, cfg.wetness,
+        cfg.ibl_enable ? "true" : "false", cfg.ibl_strength, cfg.legacy.wetness,
         cfg.skylight_enable ? "true" : "false", cfg.skylight_strength, cfg.shadow_contrast,
-        cfg.atmo_enable ? "true" : "false", cfg.atmo_strength, cfg.atmo_density, cfg.atmo_sun_halo,
-        cfg.relink_mode ? "true" : "false",
+        cfg.legacy.atmo_enable ? "true" : "false", cfg.legacy.atmo_strength, cfg.legacy.atmo_density, cfg.legacy.atmo_sun_halo,
+        cfg.legacy.relink_mode ? "true" : "false",
         cfg.toon_grad_enable ? "true" : "false", cfg.toon_grad_strength,
         cfg.toon_grad_dlc ? "true" : "false", dbg.toon_grad_albedo ? "true" : "false",
         dbg.toon_grad_day_override, dbg.flags_hist ? "true" : "false",
@@ -982,6 +1032,7 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 3, 2, 0, sizeof(PrepHalfPush), kPbrPrepHalfCs, sizeof(kPbrPrepHalfCs), s.p_prep) ||
         !make_pipe_obj(*dev, s.pool, 4, 1, 0, sizeof(SkyProbePush), kPbrSkyProbeCs, sizeof(kPbrSkyProbeCs), s.p_sky) ||
         !make_pipe_obj(*dev, s.pool, 4, 1, 0, sizeof(SsgiPush), kPbrSsgiCs, sizeof(kPbrSsgiCs), s.p_ssgi) ||
+        !make_pipe_obj(*dev, s.pool, 8, 1, 0, sizeof(SsgiPush), kPbrSsgiR5Cs, sizeof(kPbrSsgiR5Cs), s.p_ssgi_r5) ||
         !make_pipe_obj(*dev, s.pool, 4, 1, 1, sizeof(ContactShadowsPush), kPbrContactShadowsCs, sizeof(kPbrContactShadowsCs), s.p_cs, 1) ||
         !make_pipe_obj(*dev, s.pool, 4, 1, 1, sizeof(SsrPush), kPbrSsrCs, sizeof(kPbrSsrCs), s.p_ssr) ||
         !make_pipe_obj(*dev, s.pool, 7, 2, 0, sizeof(TemporalPush), kPbrTemporalDenoiseCs, sizeof(kPbrTemporalDenoiseCs), s.p_temp) ||
@@ -993,10 +1044,19 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 22, 2, 2, 0, kPbrDeferredTakeoverCs, sizeof(kPbrDeferredTakeoverCs), s.p_deferred, 4) ||
         !make_pipe_obj(*dev, s.pool, 11, 0, 1, sizeof(ProbePush), kPbrProbeCs, sizeof(kPbrProbeCs), s.p_probe, 1) ||
         !make_pipe_obj(*dev, s.pool, 15, 0, 2, sizeof(StatsPush), kPbrStatsCs, sizeof(kPbrStatsCs), s.p_stats, 2) ||
-        !make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(BloomPush), kPbrBloomApplyCs, sizeof(kPbrBloomApplyCs), s.p_bloom_apply)) {
+        !make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(BloomApplyPush), kPbrBloomApplyCs, sizeof(kPbrBloomApplyCs), s.p_bloom_apply) ||
+        !make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(DofPush), kPbrDofGatherCs, sizeof(kPbrDofGatherCs), s.p_dof_gather) ||
+        !make_pipe_obj(*dev, s.pool, 3, 1, 0, sizeof(WaterfallPush), kPbrWaterfallEnhanceCs, sizeof(kPbrWaterfallEnhanceCs), s.p_waterfall_enhance)) {
         NXLOG_E(kTag, "pipeline creation failed");
         pbr_shutdown();
         return false;
+    }
+    for (uint32_t i = 0; i < TargetEntry::kSsgiMips; ++i) {
+        if (!make_pipe_obj(*dev, s.pool, 2, 2, 0, sizeof(SsgiPrefilterPush), kPbrSsgiPrefilterCs, sizeof(kPbrSsgiPrefilterCs), s.p_ssgi_prefilter[i])) {
+            NXLOG_E(kTag, "ssgi prefilter pipeline creation failed");
+            pbr_shutdown();
+            return false;
+        }
     }
     for (uint32_t i = 0; i < OutEntry::kBloomMips; ++i) {
         if (!make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(BloomDownPush), kPbrBloomDownCs, sizeof(kPbrBloomDownCs), s.p_bloom_down[i])) {
@@ -1242,8 +1302,8 @@ TargetEntry* get_or_create_entry(gfx::Device& dev, uint32_t w, uint32_t h,
         !mk(e.gbuf_vel, w, h, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, "pbr_gbuf_vel") ||
         !mk(e.gbuf_sem, w, h, VK_FORMAT_R8_UINT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, "pbr_gbuf_sem") ||
         !mk(e.lin_depth, w, h, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, "pbr_lin_depth") ||
-        !mk(e.shadow_raw, hw, hh, VK_FORMAT_R16_SFLOAT, half_rw, "pbr_shadow_raw") ||
-        !mk(e.shadow_raw_full, w, h, VK_FORMAT_R16_SFLOAT, half_rw, "pbr_shadow_raw_full") ||
+        !mk(e.shadow_raw, hw, hh, VK_FORMAT_R16G16_SFLOAT, half_rw, "pbr_shadow_raw") ||
+        !mk(e.shadow_raw_full, w, h, VK_FORMAT_R16G16_SFLOAT, half_rw, "pbr_shadow_raw_full") ||
         !mk(e.shadow_mask, w, h, VK_FORMAT_R8G8B8A8_UNORM,
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
             "pbr_shadow_mask") ||
@@ -1270,6 +1330,21 @@ TargetEntry* get_or_create_entry(gfx::Device& dev, uint32_t w, uint32_t h,
         e.destroy(dev);
         NXLOG_E(kTag, "failed to create PBR G-buffer / Phase 2 targets (%ux%u)", w, h);
         return nullptr;
+    }
+    {
+        uint32_t mw = hw, mh = hh;
+        for (uint32_t m = 0; m < TargetEntry::kSsgiMips; ++m) {
+            mw = std::max(1u, (mw + 1u) / 2u);
+            mh = std::max(1u, (mh + 1u) / 2u);
+            e.ssgi_mip_w[m] = mw;
+            e.ssgi_mip_h[m] = mh;
+            if (!mk(e.ssgi_depth_mip[m], mw, mh, VK_FORMAT_R32_SFLOAT, half_rw, "pbr_ssgi_depth_mip") ||
+                !mk(e.ssgi_rad_mip[m], mw, mh, VK_FORMAT_R16G16B16A16_SFLOAT, half_rw, "pbr_ssgi_rad_mip")) {
+                e.destroy(dev);
+                NXLOG_E(kTag, "failed to create PBR SSGI mip pyramid (%ux%u)", mw, mh);
+                return nullptr;
+            }
+        }
     }
     e.csm_res = 1024;
 
@@ -2576,7 +2651,9 @@ void write_three_rate_json(const PbrThreeRateRaw& raw, const PbrThreeRateResult&
             "    \"sky_orig_y_mean\": %.5f, \"sky_scene_y_mean\": %.5f,\n"
             "    \"xegtao_mean_dark_pct\": %.3f, \"ssgi_mean_y\": %.5f, \"ssr_mean_y\": %.5f,\n"
             "    \"cs_mean_dark_pct\": %.3f, \"froxel_mean_1mtrans\": %.5f, \"froxel_mean_inscat_y\": %.5f,\n"
-            "    \"overexp_gt2_pct\": %.3f, \"overexp_gt4_px\": %u, \"nan_inf_px\": %u\n"
+            "    \"overexp_gt2_pct\": %.3f, \"overexp_gt4_px\": %u, \"nan_inf_px\": %u,\n"
+            "    \"y_final_p05\": %.5f, \"y_final_p50\": %.5f, \"y_final_p95\": %.5f,\n"
+            "    \"s2_near_gt5_pct\": %.3f, \"s2_far_gt5_pct\": %.3f\n"
             "  }\n"
             "}\n",
             ts, res.tag, res.scene_w, res.scene_h,
@@ -2635,7 +2712,9 @@ void write_three_rate_json(const PbrThreeRateRaw& raw, const PbrThreeRateResult&
             res.sky_orig_y_mean, res.sky_scene_y_mean,
             res.xegtao_mean_dark_pct, res.ssgi_mean_y, res.ssr_mean_y,
             res.cs_mean_dark_pct, sum_fp(27) / total, sum_fp(28) / total,
-            res.overexp_gt2_pct, raw.u[75], raw.u[76]);
+            res.overexp_gt2_pct, raw.u[75], raw.u[76],
+            res.y_final_p05, res.y_final_p50, res.y_final_p95,
+            res.s2_near_gt5_pct, res.s2_far_gt5_pct);
         std::fclose(f);
         std::error_code rec;
         std::filesystem::rename(tmp, dst, rec);
@@ -2751,6 +2830,8 @@ void stats_retire_completed(gfx::Device& dev, uint64_t completed) {
     res.s2_gt5_pct = pct(raw.u[67], total);
     res.bloom_rel_delta_pct = (sum_fp(4) > 1e-3) ? static_cast<float>(100.0 * sum_fp(19) / sum_fp(4)) : 0.0f;
     res.bloom_gt5_pct = pct(raw.u[69], total);
+    res.bloom_on_rt1_dy_mean = static_cast<float>(sum_fp(20) / static_cast<double>(std::max(raw.u[27], 1u)));
+    res.bloom_non_rt1_dy_mean = static_cast<float>(sum_fp(21) / static_cast<double>(std::max(total - raw.u[27], 1u)));
     res.sky_orig_y_mean = (sky > 0u) ? static_cast<float>(sum_fp(29) / d_sky) : 0.0f;
     res.sky_scene_y_mean = (sky > 0u) ? static_cast<float>(sum_fp(30) / d_sky) : 0.0f;
     res.xegtao_mean_dark_pct = static_cast<float>(100.0 * sum_fp(22) / d_opq);
@@ -2759,6 +2840,31 @@ void stats_retire_completed(gfx::Device& dev, uint64_t completed) {
     res.cs_mean_dark_pct = static_cast<float>(100.0 * sum_fp(26) / d_opq);
     res.overexp_gt2_pct = pct(raw.u[74], total);
     res.nan_inf_px = raw.u[76];
+    // R1: Interpolate P05/P50/P95 from 16-bin log2(y_fin) histogram [-10..+5] in u[200..215]
+    {
+        uint64_t htot = 0;
+        for (int b = 0; b < 16; ++b) htot += raw.u[200u + static_cast<uint32_t>(b)];
+        auto hist_q = [&](double q) -> float {
+            if (htot == 0) return 0.0f;
+            const double target = q * static_cast<double>(htot);
+            uint64_t acc = 0;
+            for (int b = 0; b < 16; ++b) {
+                const uint64_t c = raw.u[200u + static_cast<uint32_t>(b)];
+                if (static_cast<double>(acc + c) >= target && c > 0) {
+                    const double frac = (target - static_cast<double>(acc)) / static_cast<double>(c);
+                    const double log2_y = -10.0 + (static_cast<double>(b) + std::clamp(frac, 0.0, 1.0)) * (15.0 / 16.0);
+                    return static_cast<float>(std::exp2(log2_y));
+                }
+                acc += c;
+            }
+            return 32.0f;
+        };
+        res.y_final_p05 = hist_q(0.05);
+        res.y_final_p50 = hist_q(0.50);
+        res.y_final_p95 = hist_q(0.95);
+        res.s2_near_gt5_pct = (raw.u[216] > 0u) ? pct(raw.u[217], raw.u[216]) : 0.0f;
+        res.s2_far_gt5_pct  = (raw.u[218] > 0u) ? pct(raw.u[219], raw.u[218]) : 0.0f;
+    }
     copy_str(res.status, sizeof res.status, "ok");
 
     const WorldEnvDebugSnapshot env = world_env_debug_snapshot();
@@ -3152,30 +3258,43 @@ void build_comp_ubo(State& s, TargetEntry* e, const CameraInfo& cam,
     ubo.cfg2[1] = std::clamp(cfg.ssgi_saturation, 0.0f, 2.0f);
     ubo.cfg2[2] = cfg.ssr_enable ? 1.0f : 0.0f;
     ubo.cfg2[3] = std::clamp(cfg.ssr_strength, 0.0f, 2.0f);
+    // R1: Evaluate Map x Weather x Time art-direction profile (6 orthogonal scalars, smoothly damped).
+    static WorldProfileEngine s_world_profile_engine;
+    if (pbr_world_profile_consume_reload()) {
+        const bool ext = s_world_profile_engine.reload();
+        NXLOG_I(kTag, "world_profiles: reloaded (external_json=%d)", ext ? 1 : 0);
+    }
+    const WorldEnvDebugSnapshot wp_env = world_env_debug_snapshot();
+    const PbrWorldProfileSnapshot wp = s_world_profile_engine.tick(
+        wp_env, world_live.enabled && world_live.world_profiles_enable, advance_smooth);
+    if (advance_smooth) {
+        set_pbr_world_profile_snapshot(wp);
+    }
+
     ubo.cfg3[0] = cfg.ibl_enable ? 1.0f : 0.0f;
-    ubo.cfg3[1] = std::clamp(cfg.ibl_strength, 0.0f, 2.5f);
+    ubo.cfg3[1] = std::clamp(cfg.ibl_strength * wp.ibl_cap_scale, 0.0f, 2.5f);
     ubo.cfg3[2] = probe_job.active ? probe_job.px : -1.0f;
     ubo.cfg3[3] = probe_job.active ? probe_job.py : -1.0f;
-    ubo.cfg4[0] = std::clamp(cfg.skylight_strength, 0.0f, 2.0f);
+    ubo.cfg4[0] = cfg.skylight_enable ? std::clamp(cfg.skylight_strength, 0.0f, 2.0f) : 0.0f;
     ubo.cfg4[1] = std::clamp(cfg.shadow_contrast, 0.0f, 1.0f);
-    ubo.cfg4[2] = cfg.atmo_enable ? 1.0f : 0.0f;
-    ubo.cfg4[3] = std::clamp(cfg.atmo_strength, 0.0f, 1.5f);
-    ubo.cfg5[0] = std::clamp(cfg.atmo_density, 0.05f, 3.0f);
-    ubo.cfg5[1] = std::clamp(cfg.atmo_sun_halo, 0.0f, 2.5f);
-    ubo.cfg5[2] = std::clamp(cfg.atmo_start_dist, 10.0f, 200.0f);
+    ubo.cfg4[2] = cfg.legacy.atmo_enable ? 1.0f : 0.0f;
+    ubo.cfg4[3] = std::clamp(cfg.legacy.atmo_strength, 0.0f, 1.5f);
+    ubo.cfg5[0] = std::clamp(cfg.legacy.atmo_density, 0.05f, 3.0f);
+    ubo.cfg5[1] = std::clamp(cfg.legacy.atmo_sun_halo, 0.0f, 2.5f);
+    ubo.cfg5[2] = std::clamp(cfg.legacy.atmo_start_dist, 10.0f, 200.0f);
     ubo.cfg5[3] = 0.0f;
-    ubo.cfg6[0] = std::clamp(cfg.relink_ao_tint, 0.0f, 1.0f);
-    ubo.cfg6[1] = std::clamp(cfg.relink_shadow_tint, 0.0f, 1.0f);
-    ubo.cfg6[2] = std::clamp(cfg.relink_shadow_sat, 0.8f, 1.6f);
-    ubo.cfg6[3] = std::clamp(cfg.relink_terminator_sss, 0.0f, 1.5f);
-    ubo.cfg7[0] = std::clamp(cfg.relink_rim_strength, 0.0f, 1.5f);
-    ubo.cfg7[1] = std::clamp(cfg.relink_rim_width, 0.5f, 4.0f);
-    ubo.cfg7[2] = std::clamp(cfg.relink_rough_floor, 0.04f, 0.75f);
-    ubo.cfg7[3] = std::clamp(cfg.relink_metal_boost, 0.5f, 2.5f);
+    ubo.cfg6[0] = std::clamp(cfg.legacy.relink_ao_tint, 0.0f, 1.0f);
+    ubo.cfg6[1] = std::clamp(cfg.legacy.relink_shadow_tint, 0.0f, 1.0f);
+    ubo.cfg6[2] = std::clamp(cfg.legacy.relink_shadow_sat, 0.8f, 1.6f);
+    ubo.cfg6[3] = std::clamp(cfg.legacy.relink_terminator_sss, 0.0f, 1.5f);
+    ubo.cfg7[0] = std::clamp(cfg.legacy.relink_rim_strength, 0.0f, 1.5f);
+    ubo.cfg7[1] = std::clamp(cfg.legacy.relink_rim_width, 0.5f, 4.0f);
+    ubo.cfg7[2] = std::clamp(cfg.legacy.relink_rough_floor, 0.04f, 0.75f);
+    ubo.cfg7[3] = std::clamp(cfg.legacy.relink_metal_boost, 0.5f, 2.5f);
     ubo.cfg8[0] = cfg.eye_enable ? std::clamp(cfg.eye_strength, 0.0f, 1.5f) : 0.0f;
-    ubo.cfg8[1] = std::clamp(cfg.relink_black_lift, 0.0f, 0.01f);
+    ubo.cfg8[1] = std::clamp(cfg.legacy.relink_black_lift, 0.0f, 0.01f);
     ubo.cfg8[2] = e->shadow_mask_valid ? 1.0f : 0.0f;
-    ubo.cfg8[3] = cfg.point_light_pbr_enable ? std::clamp(cfg.point_light_pbr_strength, 0.0f, 2.5f) : 0.0f;
+    ubo.cfg8[3] = cfg.legacy.point_light_pbr_enable ? std::clamp(cfg.legacy.point_light_pbr_strength, 0.0f, 2.5f) : 0.0f;
     ubo.cfg9[0] = std::clamp(cfg.char_shadow_weight, 0.0f, 1.0f);
     ubo.cfg9[1] = std::clamp(cfg.char_armor_spec, 0.5f, 2.0f);
     ubo.cfg9[2] = cfg.contact_shadows_full_res ? 1.0f : 0.0f;
@@ -3183,12 +3302,12 @@ void build_comp_ubo(State& s, TargetEntry* e, const CameraInfo& cam,
                                (ls.sun_dir_ws[1] > 0.08f) && (std::clamp(ls.sun_weight, 0.0f, 1.0f) < 0.25f);
     out_moon_eff = (cfg.moon_enable && outdoor_night) ? std::clamp(cfg.moon_strength, 0.0f, 2.0f) : 0.0f;
     ubo.cfg9[3] = out_moon_eff;
-    ubo.cfg10[0] = std::clamp(cfg.relink_char_light_couple, 0.0f, 1.5f);
+    ubo.cfg10[0] = std::clamp(cfg.legacy.relink_char_light_couple, 0.0f, 1.5f);
     const bool wd_on = cfg.world_detail_enable;
     ubo.cfg10[1] = wd_on ? std::clamp(cfg.macro_variation, 0.0f, 1.5f) : 0.0f;
     ubo.cfg10[2] = wd_on ? std::clamp(cfg.micro_normal_strength, 0.0f, 1.5f) : 0.0f;
     ubo.cfg10[3] = 0.0f;  // retired delight_strength (Phase B4)
-    ubo.cfg11[0] = (wd_on && cfg.atmo_enable) ? std::clamp(cfg.atmo_height_fog, 0.0f, 2.0f) : 0.0f;
+    ubo.cfg11[0] = (wd_on && cfg.legacy.atmo_enable) ? std::clamp(cfg.legacy.atmo_height_fog, 0.0f, 2.0f) : 0.0f;
     ubo.cfg11[1] = wd_on ? std::clamp(cfg.crystal_refract_strength, 0.0f, 1.5f) : 0.0f;
     ubo.cfg11[2] = cfg.volumetric_enable ? std::clamp(cfg.volumetric_strength, 0.0f, 2.0f) : 0.0f;
     ubo.cfg11[3] = froxel_ready ? 1.0f : 0.0f;
@@ -3276,7 +3395,7 @@ void build_comp_ubo(State& s, TargetEntry* e, const CameraInfo& cam,
     ubo.gen2_light_cfg0[1] = 0.0f;
     ubo.gen2_light_cfg0[2] = std::clamp(light_live.pt_spec_scale, 0.0f, 2.0f);
     ubo.gen2_light_cfg0[3] = 0.0f;  // retired native_light_dedup_strength (Phase B4)
-    ubo.gen2_light_cfg1[0] = std::clamp(light_live.night_ambient_floor, 0.0f, 0.5f);
+    ubo.gen2_light_cfg1[0] = std::clamp(light_live.night_ambient_floor + wp.night_floor_offset, 0.0f, 0.5f);
     ubo.gen2_light_cfg1[1] = std::clamp(light_live.indoor_outdoor_blend, -1.0f, 1.0f);
     ubo.gen2_light_cfg1[2] = std::clamp(world_live.cloud_sea_shore_fog, 0.0f, 1.5f);
     ubo.gen2_light_cfg1[3] = stage_mode;
@@ -3305,7 +3424,7 @@ void build_comp_ubo(State& s, TargetEntry* e, const CameraInfo& cam,
             if (world_live.wetness_override >= 0.0f) {
                 target_wet = std::clamp(world_live.wetness_override, 0.0f, 1.0f);
             } else {
-                const WorldEnvDebugSnapshot env = world_env_debug_snapshot();
+                const WorldEnvDebugSnapshot& env = wp_env;
                 if (env.valid && env.current_slot != 5u) {
                     switch (env.current_weather_id) {
                         case 3u: target_wet = 0.75f; break;
@@ -3318,6 +3437,7 @@ void build_comp_ubo(State& s, TargetEntry* e, const CameraInfo& cam,
                         default: target_wet = 0.0f; break;
                     }
                 }
+                target_wet = (std::max)(target_wet, wp.wetness_base);
             }
         }
         if (!world_live.enabled) {
@@ -3334,7 +3454,7 @@ void build_comp_ubo(State& s, TargetEntry* e, const CameraInfo& cam,
     ubo.gen2_world_cfg0[2] = std::clamp(world_live.rain_roughness_drop, 0.0f, 1.0f);
     ubo.gen2_world_cfg0[3] = std::clamp(world_live.rain_albedo_darken, 0.0f, 0.6f);
     ubo.gen2_world_cfg1[0] = std::clamp(world_live.rain_puddle_strength, 0.0f, 1.5f);
-    ubo.gen2_world_cfg1[1] = std::clamp(world_live.aerial_strength, 0.0f, 1.5f);
+    ubo.gen2_world_cfg1[1] = std::clamp(world_live.aerial_strength * wp.aerial_scale, 0.0f, 1.5f);
     ubo.gen2_world_cfg1[2] = std::clamp(world_live.aerial_start_dist, 10.0f, 200.0f);
     ubo.gen2_world_cfg1[3] = std::clamp(world_live.aerial_height_falloff, 0.0f, 1.0f);
     ubo.gen2_world_cfg2[0] = std::clamp(world_live.foliage_translucency, 0.0f, 1.5f);
@@ -3345,13 +3465,18 @@ void build_comp_ubo(State& s, TargetEntry* e, const CameraInfo& cam,
     ubo.gen2_world_cfg3[1] = std::clamp(world_live.rock_triplanar_strength, 0.0f, 1.5f);
     ubo.gen2_world_cfg3[2] = std::clamp(world_live.rock_slope_detail, 0.0f, 1.5f);
     ubo.gen2_world_cfg3[3] = std::clamp(world_live.foliage_depth_detail, 0.0f, 1.5f);
+    ubo.gen2_water_cfg0[0] = (world_live.enabled && world_live.water_pbr_enable) ? 1.0f : 0.0f;
+    ubo.gen2_water_cfg0[1] = std::clamp(world_live.water_refl_strength, 0.0f, 1.5f);
+    ubo.gen2_water_cfg0[2] = std::clamp(world_live.water_glint_strength, 0.0f, 1.5f);
+    ubo.gen2_water_cfg0[3] = std::clamp(world_live.water_clarity_sss, 0.0f, 1.5f);
 }
 
 void dispatch_prep_half(gfx::Device& dev, VkCommandBuffer cb, State& s, TargetEntry* e,
                         uint32_t curr_idx, uint32_t hw, uint32_t hh,
                         VkImageView scene_color, VkImageLayout scene_layout,
                         const TrackedTex& sky_probe_tex, bool fill_sky,
-                        float mul_x, float mul_y, const CameraInfo& cam, const float inv_v_row1[4]) {
+                        float mul_x, float mul_y, const CameraInfo& cam, const float inv_v_row1[4],
+                        bool build_ssgi_mips = false) {
     transition_tex(cb, e->radiance_half, VK_IMAGE_LAYOUT_GENERAL,
                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
@@ -3391,6 +3516,65 @@ void dispatch_prep_half(gfx::Device& dev, VkCommandBuffer cb, State& s, TargetEn
     transition_tex(cb, e->lin_depth_half[curr_idx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+    // R5-A: Build 3-level Hi-Z depth + energy-preserving radiance mip pyramid only when R5-A Bitmask SSGI is enabled.
+    if (build_ssgi_mips) {
+        uint32_t src_w = hw, src_h = hh;
+        for (uint32_t m = 0; m < TargetEntry::kSsgiMips; ++m) {
+            const TrackedTex& src_d = (m == 0) ? e->lin_depth_half[curr_idx] : e->ssgi_depth_mip[m - 1];
+            const TrackedTex& src_r = (m == 0) ? e->radiance_half : e->ssgi_rad_mip[m - 1];
+            TrackedTex& dst_d = e->ssgi_depth_mip[m];
+            TrackedTex& dst_r = e->ssgi_rad_mip[m];
+            const uint32_t dst_w = e->ssgi_mip_w[m];
+            const uint32_t dst_h = e->ssgi_mip_h[m];
+
+            transition_tex(cb, dst_d, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            transition_tex(cb, dst_r, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+            SsgiPrefilterPush ppc = {};
+            ppc.dims[0] = static_cast<float>(dst_w);
+            ppc.dims[1] = static_cast<float>(dst_h);
+            ppc.dims[2] = static_cast<float>(src_w);
+            ppc.dims[3] = static_cast<float>(src_h);
+            ppc.params[0] = 16.0f;
+
+            PipeObj& po = s.p_ssgi_prefilter[m];
+            VkDescriptorSet pset = po.sets[po.next];
+            po.next = (po.next + 1) % PipeObj::kRing;
+            write_desc_compute(dev.device(), pset, {
+                {s.nearest, {src_d.img.view, src_d.layout}},
+                {s.linear,  {src_r.img.view, src_r.layout}},
+            }, {dst_d.img.view, dst_r.img.view});
+
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, po.pipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, po.pl, 0, 1, &pset, 0, nullptr);
+            vkCmdPushConstants(cb, po.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ppc, &ppc);
+            vkCmdDispatch(cb, (dst_w + 7) / 8, (dst_h + 7) / 8, 1);
+
+            transition_tex(cb, dst_d, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            transition_tex(cb, dst_r, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+            src_w = dst_w;
+            src_h = dst_h;
+        }
+    } else {
+        for (uint32_t m = 0; m < TargetEntry::kSsgiMips; ++m) {
+            if (e->ssgi_depth_mip[m].layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                clear_tex_ro(cb, e->ssgi_depth_mip[m], 10000.0f, 0.0f, 0.0f, 0.0f);
+            }
+            if (e->ssgi_rad_mip[m].layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                clear_tex_ro(cb, e->ssgi_rad_mip[m], 0.0f, 0.0f, 0.0f, 1.0f);
+            }
+        }
+    }
 }
 
 void dispatch_screen_space_passes(gfx::Device& dev, VkCommandBuffer cb, State& s, TargetEntry* e,
@@ -3402,7 +3586,8 @@ void dispatch_screen_space_passes(gfx::Device& dev, VkCommandBuffer cb, State& s
                                   const TrackedTex& sky_probe_tex,
                                   VkBuffer cluster_ssbo, bool has_cluster,
                                   M4& out_c2p, bool& out_reset_history,
-                                  float& out_prev_mul_x, float& out_prev_mul_y) {
+                                  float& out_prev_mul_x, float& out_prev_mul_y,
+                                  bool r5_ssgi_on = false) {
     const bool need_ssgi_pass = (dbg.debug_view == 0 && (cfg.gtao_enable || cfg.ssgi_enable)) ||
                                 dbg.debug_view == 6 || dbg.debug_view == 9;
     const bool do_ssgi_bounce = (dbg.debug_view == 0 && cfg.ssgi_enable) || dbg.debug_view == 9;
@@ -3435,19 +3620,39 @@ void dispatch_screen_space_passes(gfx::Device& dev, VkCommandBuffer cb, State& s
         pc.params1[2] = 0.0f;
         pc.params1[3] = (do_ssgi_bounce && wd_on) ? std::clamp(cfg.ssgi_emissive_boost, 0.0f, 2.5f) : 0.0f;
 
-        VkDescriptorSet set = s.p_ssgi.sets[s.p_ssgi.next];
-        s.p_ssgi.next = (s.p_ssgi.next + 1) % PipeObj::kRing;
-        write_desc_compute(dev.device(), set, {
-            {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
-            {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
-            {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
-            {s.linear, {e->radiance_half.img.view, e->radiance_half.layout}},
-        }, {e->gi_raw.img.view});
+        if (r5_ssgi_on) {
+            VkDescriptorSet set = s.p_ssgi_r5.sets[s.p_ssgi_r5.next];
+            s.p_ssgi_r5.next = (s.p_ssgi_r5.next + 1) % PipeObj::kRing;
+            write_desc_compute(dev.device(), set, {
+                {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
+                {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
+                {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
+                {s.linear,  {e->radiance_half.img.view, e->radiance_half.layout}},
+                {s.nearest, {e->ssgi_depth_mip[0].img.view, e->ssgi_depth_mip[0].layout}},
+                {s.nearest, {e->ssgi_depth_mip[1].img.view, e->ssgi_depth_mip[1].layout}},
+                {s.linear,  {e->ssgi_rad_mip[0].img.view, e->ssgi_rad_mip[0].layout}},
+                {s.linear,  {e->ssgi_rad_mip[1].img.view, e->ssgi_rad_mip[1].layout}},
+            }, {e->gi_raw.img.view});
 
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_ssgi.pipe);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_ssgi.pl, 0, 1, &set, 0, nullptr);
-        vkCmdPushConstants(cb, s.p_ssgi.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-        vkCmdDispatch(cb, (hw + 7) / 8, (hh + 7) / 8, 1);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_ssgi_r5.pipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_ssgi_r5.pl, 0, 1, &set, 0, nullptr);
+            vkCmdPushConstants(cb, s.p_ssgi_r5.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+            vkCmdDispatch(cb, (hw + 7) / 8, (hh + 7) / 8, 1);
+        } else {
+            VkDescriptorSet set = s.p_ssgi.sets[s.p_ssgi.next];
+            s.p_ssgi.next = (s.p_ssgi.next + 1) % PipeObj::kRing;
+            write_desc_compute(dev.device(), set, {
+                {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
+                {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
+                {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
+                {s.linear,  {e->radiance_half.img.view, e->radiance_half.layout}},
+            }, {e->gi_raw.img.view});
+
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_ssgi.pipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_ssgi.pl, 0, 1, &set, 0, nullptr);
+            vkCmdPushConstants(cb, s.p_ssgi.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+            vkCmdDispatch(cb, (hw + 7) / 8, (hh + 7) / 8, 1);
+        }
 
         transition_tex(cb, e->gi_raw, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -3555,7 +3760,7 @@ void dispatch_screen_space_passes(gfx::Device& dev, VkCommandBuffer cb, State& s
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     } else if (cs_dst.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-        clear_tex_ro(cb, cs_dst, 1.0f, 0.0f, 0.0f, 0.0f);
+        clear_tex_ro(cb, cs_dst, 1.0f, 1.0f, 0.0f, 0.0f);
     }
 
     if (need_ssr) {
@@ -3788,8 +3993,9 @@ bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
         }
     }
 
+    const bool r5_ssgi_on = world_live.enabled && world_live.r5_ssgi_enable;
     dispatch_prep_half(*dev, cb, s, e, curr_idx, hw, hh, oe->orig_hdr.img.view, oe->orig_hdr.layout,
-                       e->sky_probe[prev_idx], true, mul_x, mul_y, cam, ubo.inv_v_row1);
+                       e->sky_probe[prev_idx], true, mul_x, mul_y, cam, ubo.inv_v_row1, r5_ssgi_on);
 
     M4 c2p;
     bool reset_history = true;
@@ -3798,7 +4004,7 @@ bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
                                  curr_idx, prev_idx, hw, hh, mul_x, mul_y, moon_eff,
                                  frame_index, cslot, e->sky_probe[prev_idx],
                                  s.cluster_ssbos[dslot].buffer, has_cluster_cap,
-                                 c2p, reset_history, prev_mul_x, prev_mul_y);
+                                 c2p, reset_history, prev_mul_x, prev_mul_y, r5_ssgi_on);
 
     e->surface_done = true;
     e->surface_capture_gen = s.capture_gen;
@@ -4021,7 +4227,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                          VkImageView emissive_rt1,
                          VkImageLayout emissive_layout,
                          float bloom_exposure,
-                         float bloom_rt1_mul) {
+                         float bloom_rt1_mul,
+                         float tm_exposure) {
     auto* dev = static_cast<gfx::Device*>(gfx_device);
     State& s = st();
     TargetEntry* e = s.last_captured;
@@ -4190,7 +4397,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         fpc.prev_proj_xy[1] = prev_mul_y;
         fpc.prev_proj_xy[2] = static_cast<float>(e->prev_cam.jit_x);
         fpc.prev_proj_xy[3] = static_cast<float>(e->prev_cam.jit_y);
-        fpc.vol_params[0] = std::clamp(cfg.volumetric_density, 0.05f, 2.0f);
+        const PbrWorldProfileSnapshot wp_frox = pbr_world_profile_snapshot();
+        fpc.vol_params[0] = std::clamp(cfg.volumetric_density * wp_frox.froxel_density_scale, 0.05f, 2.0f);
         fpc.vol_params[1] = std::clamp(cfg.volumetric_anisotropy, 0.10f, 0.92f);
         fpc.vol_params[2] = std::clamp(cfg.volumetric_pt_boost, 0.0f, 2.5f);
         fpc.vol_params[3] = std::clamp(cfg.volumetric_height_falloff, 0.0f, 0.15f);
@@ -4325,178 +4533,207 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
 
-    // Pass 7 (optional): Modern 5-Mip Karis-Averaged Soft Bloom (lazily allocates mips only when enabled; skipped in debug views)
+    // Pass 7 (optional): Modern 5-Mip Karis-Averaged Soft Bloom + R2-A Exposure-Space Hue-Preserving ToneMap Soft Shoulder
+    // (lazily allocates mips only when Soft Bloom is enabled; bloom_out allocated whenever Soft Bloom or ToneMap Shoulder runs; skipped in debug views)
     TrackedTex* final_out = &oe->out_color;
+    const bool dbg_clean = (dbg.debug_view == 0 && !char_live.show_submat_mask && !mat_live.show_hit_mask);
     const bool want_soft_bloom = light_live.enabled && light_live.soft_bloom_enable &&
-                                 light_live.soft_bloom_strength > 0.001f &&
-                                 dbg.debug_view == 0 && !char_live.show_submat_mask && !mat_live.show_hit_mask;
-    if (want_soft_bloom && scene_extent.width >= 64 && scene_extent.height >= 64) {
-        if (!oe->bloom_ready) {
-            bool ok = true;
-            uint32_t mw = scene_extent.width, mh = scene_extent.height;
-            for (uint32_t i = 0; i < OutEntry::kBloomMips && ok; ++i) {
-                mw = std::max(mw / 2u, 1u);
-                mh = std::max(mh / 2u, 1u);
-                oe->bloom_w[i] = mw;
-                oe->bloom_h[i] = mh;
-                gfx::ImageDesc bd;
-                bd.format = VK_FORMAT_R16G16B16A16_SFLOAT;
-                bd.width = mw;
-                bd.height = mh;
-                bd.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
-                bd.name = "pbr_bloom_down";
-                if (dev->create_image(bd, &oe->bloom_down[i].img) != VK_SUCCESS) ok = false;
-                if (ok && i < OutEntry::kBloomMips - 1) {
-                    bd.name = "pbr_bloom_up";
-                    if (dev->create_image(bd, &oe->bloom_up[i].img) != VK_SUCCESS) ok = false;
+                                 light_live.soft_bloom_strength > 0.001f && dbg_clean;
+    const bool have_live_tm_exp = std::isfinite(tm_exposure) && tm_exposure > 0.05f && tm_exposure < 120.0f;
+    const float tm_exp_scale = have_live_tm_exp ? std::clamp(tm_exposure, 0.20f, 48.0f) : 0.0f;
+    const HdrState hs_live = hdr_state();
+    // Follow the live swapchain output kind (not just startup scene_hdr) so switching F1 HDR->Off takes effect immediately,
+    // and in live HDR output scale the shoulder ceiling to hs_live.peak_ratio so HDR peak luminance is never clipped.
+    const bool hdr_output_live = hs_live.scene_hdr && hs_live.output != OutputKind::Sdr8 && hs_live.peak_ratio > 1.05f;
+    const float tm_ceiling = hdr_output_live ? std::clamp(hs_live.peak_ratio, 1.05f, 12.0f) : 1.0f;
+    const float base_knee = std::clamp(light_live.tonemap_shoulder_knee, 0.40f, 0.95f);
+    const float tm_eff_knee = (hdr_output_live ? std::max(base_knee, 0.85f) : base_knee) * tm_ceiling;
+    const bool want_tm_shoulder = light_live.enabled && light_live.tonemap_shoulder_enable &&
+                                  light_live.tonemap_shoulder_strength > 0.001f &&
+                                  have_live_tm_exp && dbg_clean;
+    if ((want_soft_bloom || want_tm_shoulder) && scene_extent.width >= 64 && scene_extent.height >= 64) {
+        if (!oe->bloom_out.img) {
+            gfx::ImageDesc bo;
+            bo.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            bo.width = scene_extent.width;
+            bo.height = scene_extent.height;
+            bo.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            bo.name = "pbr_bloom_out";
+            (void)dev->create_image(bo, &oe->bloom_out.img);
+        }
+        bool bloom_chain_ok = false;
+        float exp_scale = 1.0f;
+        float b_str = 0.0f;
+        if (want_soft_bloom && oe->bloom_out.img) {
+            if (!oe->bloom_ready) {
+                bool ok = true;
+                uint32_t mw = scene_extent.width, mh = scene_extent.height;
+                for (uint32_t i = 0; i < OutEntry::kBloomMips && ok; ++i) {
+                    mw = std::max(mw / 2u, 1u);
+                    mh = std::max(mh / 2u, 1u);
+                    oe->bloom_w[i] = mw;
+                    oe->bloom_h[i] = mh;
+                    gfx::ImageDesc bd;
+                    bd.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+                    bd.width = mw;
+                    bd.height = mh;
+                    bd.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+                    bd.name = "pbr_bloom_down";
+                    if (dev->create_image(bd, &oe->bloom_down[i].img) != VK_SUCCESS) ok = false;
+                    if (ok && i < OutEntry::kBloomMips - 1) {
+                        bd.name = "pbr_bloom_up";
+                        if (dev->create_image(bd, &oe->bloom_up[i].img) != VK_SUCCESS) ok = false;
+                    }
+                }
+                if (ok) {
+                    oe->bloom_ready = true;
+                } else {
+                    for (auto& t : oe->bloom_down) t.destroy(*dev);
+                    for (auto& t : oe->bloom_up) t.destroy(*dev);
                 }
             }
-            if (ok) {
-                gfx::ImageDesc bo;
-                bo.format = VK_FORMAT_R16G16B16A16_SFLOAT;
-                bo.width = scene_extent.width;
-                bo.height = scene_extent.height;
-                bo.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-                bo.name = "pbr_bloom_out";
-                if (dev->create_image(bo, &oe->bloom_out.img) != VK_SUCCESS) ok = false;
-            }
-            if (ok) {
-                oe->bloom_ready = true;
-            } else {
-                for (auto& t : oe->bloom_down) t.destroy(*dev);
-                for (auto& t : oe->bloom_up) t.destroy(*dev);
-                oe->bloom_out.destroy(*dev);
+            if (oe->bloom_ready) {
+                const float sun_luma = 0.2126f * std::max(ubo.engine_sun_col[0], 0.0f) +
+                                       0.7152f * std::max(ubo.engine_sun_col[1], 0.0f) +
+                                       0.0722f * std::max(ubo.engine_sun_col[2], 0.0f);
+                const float day_w = std::clamp(ubo.engine_sun_dir[3] * std::clamp(sun_luma / 2.5f, 0.0f, 1.0f), 0.0f, 1.0f);
+                const float adapt_scale = 0.42f + 0.58f * day_w;
+                // Operate Soft Bloom in live exposed space (col * exp_scale -> prefilter & shoulder -> / exp_scale)
+                // using XC2's own per-frame bloom exposure (931dc23486c3f879 fp_c3[18].w), keeping Uraya cavern
+                // bioluminescent flora cores & halos exposure-invariant without blowing out sunny daytime scenes.
+                const bool have_live_exp = std::isfinite(bloom_exposure) && bloom_exposure > 0.05f && bloom_exposure < 120.0f;
+                exp_scale = have_live_exp ? std::clamp(bloom_exposure, 0.20f, 48.0f) : 1.0f;
+                const PbrWorldProfileSnapshot wp_blm = pbr_world_profile_snapshot();
+                const float eff_blm_thresh = std::clamp(light_live.soft_bloom_threshold * wp_blm.bloom_thresh_scale, 0.15f, 3.0f);
+                const float b_thresh = have_live_exp
+                    ? eff_blm_thresh
+                    : std::max(std::clamp(eff_blm_thresh, 0.2f, 3.0f) * adapt_scale, 0.08f);
+                const float b_knee = b_thresh * 0.65f;
+                const float b_radius = std::clamp(light_live.soft_bloom_radius, 0.2f, 1.2f);
+                b_str = std::clamp(light_live.soft_bloom_strength, 0.0f, 1.5f);
+
+                // Prefer live post-forward RT1 (t423/t503/t519), which preserves 7-MRT pre-deferred RT6 + native deferred
+                // emissive + post-deferred forward flora & VFX composite writes; fall back to Stage 1 oe->out_emissive only
+                // if live RT1 was unavailable.
+                const bool have_live_rt1 = (emissive_rt1 != VK_NULL_HANDLE && emissive_layout != VK_IMAGE_LAYOUT_UNDEFINED);
+                const bool have_stage1_rt1 = (!have_live_rt1 && stage1_ran && oe->emissive_written && static_cast<bool>(oe->out_emissive.img));
+                const bool have_rt1_emissive = have_live_rt1 || have_stage1_rt1;
+                const float vbloom_active = pbr_vanilla_bloom_scale();
+                // Vanilla Bloom amplifies raw RT1 by fp_c3[18].z (~9.0x-13.5x) and sums wide separable Gaussian octaves;
+                // calibrate Soft Bloom RT1 gain against apply_scale (b_str * 0.45) and native bloom_rt1_mul so thin
+                // glowing flora blades keep full halo energy while b_soft shoulder protects bright torches.
+                const float apply_scale = std::max(b_str * 0.45f, 0.06f);
+                const float native_rt1_scale = (std::isfinite(bloom_rt1_mul) && bloom_rt1_mul > 0.5f && bloom_rt1_mul < 80.0f)
+                    ? std::clamp(bloom_rt1_mul / 9.0f, 0.75f, 3.0f)
+                    : 1.0f;
+                const float rt1_em_gain = have_rt1_emissive
+                    ? (std::clamp((5.4f * native_rt1_scale) / apply_scale, 5.0f, 64.0f) * std::clamp(1.0f - vbloom_active, 0.0f, 1.0f))
+                    : 0.0f;
+                if (have_stage1_rt1) {
+                    transition_tex(cb, oe->out_emissive, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                   VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                }
+
+                // 5-mip Jimenez downsample chain (mip 0 uses Karis average on HDR RT0 + non-Karis 13-tap on live RT1 emissive)
+                for (uint32_t i = 0; i < OutEntry::kBloomMips; ++i) {
+                    TrackedTex& dst = oe->bloom_down[i];
+                    const VkImageView src_view = (i == 0) ? oe->out_color.img.view : oe->bloom_down[i - 1].img.view;
+                    const VkImageLayout src_lay = (i == 0) ? oe->out_color.layout : oe->bloom_down[i - 1].layout;
+                    const VkImageView em_view = (i == 0 && have_live_rt1) ? emissive_rt1
+                                              : (i == 0 && have_stage1_rt1) ? oe->out_emissive.img.view
+                                              : src_view;
+                    const VkImageLayout em_lay = (i == 0 && have_live_rt1) ? emissive_layout
+                                               : (i == 0 && have_stage1_rt1) ? oe->out_emissive.layout
+                                               : src_lay;
+                    const uint32_t sw = (i == 0) ? scene_extent.width : oe->bloom_w[i - 1];
+                    const uint32_t sh = (i == 0) ? scene_extent.height : oe->bloom_h[i - 1];
+                    transition_tex(cb, dst, VK_IMAGE_LAYOUT_GENERAL,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+                    VkDescriptorSet dset = s.p_bloom_down[i].sets[cslot];
+                    write_desc_compute(dev->device(), dset,
+                                       {{s.linear, {src_view, src_lay}}, {s.linear, {em_view, em_lay}}},
+                                       {dst.img.view});
+                    BloomDownPush bp = {};
+                    bp.dims[0] = static_cast<float>(oe->bloom_w[i]);
+                    bp.dims[1] = static_cast<float>(oe->bloom_h[i]);
+                    bp.dims[2] = 1.0f / static_cast<float>(std::max(sw, 1u));
+                    bp.dims[3] = 1.0f / static_cast<float>(std::max(sh, 1u));
+                    bp.params[0] = (i == 0) ? 1.0f : 0.0f;
+                    bp.params[1] = b_thresh;
+                    bp.params[2] = b_knee;
+                    bp.params[3] = 24.0f;
+                    bp.extra[0] = (i == 0) ? rt1_em_gain : 0.0f;
+                    bp.extra[1] = ubo.cfg0[3];
+                    bp.extra[2] = exp_scale;
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_down[i].pipe);
+                    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_down[i].pl, 0, 1, &dset, 0, nullptr);
+                    vkCmdPushConstants(cb, s.p_bloom_down[i].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof bp, &bp);
+                    vkCmdDispatch(cb, (oe->bloom_w[i] + 7) / 8, (oe->bloom_h[i] + 7) / 8, 1);
+                    transition_tex(cb, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                }
+
+                // 4-mip progressive 9-tap tent upsample chain
+                for (int i = static_cast<int>(OutEntry::kBloomMips) - 2; i >= 0; --i) {
+                    TrackedTex& prev_up = (i == static_cast<int>(OutEntry::kBloomMips) - 2) ? oe->bloom_down[i + 1] : oe->bloom_up[i + 1];
+                    TrackedTex& curr_dn = oe->bloom_down[i];
+                    TrackedTex& dst = oe->bloom_up[i];
+                    transition_tex(cb, dst, VK_IMAGE_LAYOUT_GENERAL,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+                    VkDescriptorSet uset = s.p_bloom_up[i].sets[cslot];
+                    write_desc_compute(dev->device(), uset,
+                                       {{s.linear, {prev_up.img.view, prev_up.layout}},
+                                        {s.linear, {curr_dn.img.view, curr_dn.layout}}},
+                                       {dst.img.view});
+                    BloomPush bp = {};
+                    bp.dims[0] = static_cast<float>(oe->bloom_w[i]);
+                    bp.dims[1] = static_cast<float>(oe->bloom_h[i]);
+                    bp.dims[2] = 1.0f / static_cast<float>(std::max(oe->bloom_w[i + 1], 1u));
+                    bp.dims[3] = 1.0f / static_cast<float>(std::max(oe->bloom_h[i + 1], 1u));
+                    bp.params[0] = 0.55f + 1.35f * b_radius;
+                    bp.params[1] = std::clamp(0.42f + 0.45f * b_radius, 0.30f, 0.90f);
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_up[i].pipe);
+                    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_up[i].pl, 0, 1, &uset, 0, nullptr);
+                    vkCmdPushConstants(cb, s.p_bloom_up[i].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof bp, &bp);
+                    vkCmdDispatch(cb, (oe->bloom_w[i] + 7) / 8, (oe->bloom_h[i] + 7) / 8, 1);
+                    transition_tex(cb, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                }
+                bloom_chain_ok = true;
             }
         }
-        if (oe->bloom_ready) {
-            const float sun_luma = 0.2126f * std::max(ubo.engine_sun_col[0], 0.0f) +
-                                   0.7152f * std::max(ubo.engine_sun_col[1], 0.0f) +
-                                   0.0722f * std::max(ubo.engine_sun_col[2], 0.0f);
-            const float day_w = std::clamp(ubo.engine_sun_dir[3] * std::clamp(sun_luma / 2.5f, 0.0f, 1.0f), 0.0f, 1.0f);
-            const float adapt_scale = 0.42f + 0.58f * day_w;
-            // Operate Soft Bloom in live exposed space (col * exp_scale -> prefilter & shoulder -> / exp_scale)
-            // using XC2's own per-frame bloom exposure (931dc23486c3f879 fp_c3[18].w), keeping Uraya cavern
-            // bioluminescent flora cores & halos exposure-invariant without blowing out sunny daytime scenes.
-            const bool have_live_exp = std::isfinite(bloom_exposure) && bloom_exposure > 0.05f && bloom_exposure < 120.0f;
-            const float exp_scale = have_live_exp ? std::clamp(bloom_exposure, 0.20f, 48.0f) : 1.0f;
-            const float b_thresh = have_live_exp
-                ? std::clamp(light_live.soft_bloom_threshold, 0.15f, 3.0f)
-                : std::max(std::clamp(light_live.soft_bloom_threshold, 0.2f, 3.0f) * adapt_scale, 0.08f);
-            const float b_knee = b_thresh * 0.65f;
-            const float b_radius = std::clamp(light_live.soft_bloom_radius, 0.2f, 1.2f);
-            const float b_str = std::clamp(light_live.soft_bloom_strength, 0.0f, 1.5f);
 
-            // Prefer live post-forward RT1 (t423/t503/t519), which preserves 7-MRT pre-deferred RT6 + native deferred
-            // emissive + post-deferred forward flora & VFX composite writes; fall back to Stage 1 oe->out_emissive only
-            // if live RT1 was unavailable.
-            const bool have_live_rt1 = (emissive_rt1 != VK_NULL_HANDLE && emissive_layout != VK_IMAGE_LAYOUT_UNDEFINED);
-            const bool have_stage1_rt1 = (!have_live_rt1 && stage1_ran && oe->emissive_written && static_cast<bool>(oe->out_emissive.img));
-            const bool have_rt1_emissive = have_live_rt1 || have_stage1_rt1;
-            const float vbloom_active = pbr_vanilla_bloom_scale();
-            // Vanilla Bloom amplifies raw RT1 by fp_c3[18].z (~9.0x-13.5x) and sums wide separable Gaussian octaves;
-            // calibrate Soft Bloom RT1 gain against apply_scale (b_str * 0.45) and native bloom_rt1_mul so thin
-            // glowing flora blades keep full halo energy while b_soft shoulder protects bright torches.
-            const float apply_scale = std::max(b_str * 0.45f, 0.06f);
-            const float native_rt1_scale = (std::isfinite(bloom_rt1_mul) && bloom_rt1_mul > 0.5f && bloom_rt1_mul < 80.0f)
-                ? std::clamp(bloom_rt1_mul / 9.0f, 0.75f, 3.0f)
-                : 1.0f;
-            const float rt1_em_gain = have_rt1_emissive
-                ? (std::clamp((5.4f * native_rt1_scale) / apply_scale, 5.0f, 64.0f) * std::clamp(1.0f - vbloom_active, 0.0f, 1.0f))
-                : 0.0f;
-            if (have_stage1_rt1) {
-                transition_tex(cb, oe->out_emissive, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                               VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            }
-
-            // 5-mip Jimenez downsample chain (mip 0 uses Karis average on HDR RT0 + non-Karis 13-tap on live RT1 emissive)
-            for (uint32_t i = 0; i < OutEntry::kBloomMips; ++i) {
-                TrackedTex& dst = oe->bloom_down[i];
-                const VkImageView src_view = (i == 0) ? oe->out_color.img.view : oe->bloom_down[i - 1].img.view;
-                const VkImageLayout src_lay = (i == 0) ? oe->out_color.layout : oe->bloom_down[i - 1].layout;
-                const VkImageView em_view = (i == 0 && have_live_rt1) ? emissive_rt1
-                                          : (i == 0 && have_stage1_rt1) ? oe->out_emissive.img.view
-                                          : src_view;
-                const VkImageLayout em_lay = (i == 0 && have_live_rt1) ? emissive_layout
-                                           : (i == 0 && have_stage1_rt1) ? oe->out_emissive.layout
-                                           : src_lay;
-                const uint32_t sw = (i == 0) ? scene_extent.width : oe->bloom_w[i - 1];
-                const uint32_t sh = (i == 0) ? scene_extent.height : oe->bloom_h[i - 1];
-                transition_tex(cb, dst, VK_IMAGE_LAYOUT_GENERAL,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-                VkDescriptorSet dset = s.p_bloom_down[i].sets[cslot];
-                write_desc_compute(dev->device(), dset,
-                                   {{s.linear, {src_view, src_lay}}, {s.linear, {em_view, em_lay}}},
-                                   {dst.img.view});
-                BloomDownPush bp = {};
-                bp.dims[0] = static_cast<float>(oe->bloom_w[i]);
-                bp.dims[1] = static_cast<float>(oe->bloom_h[i]);
-                bp.dims[2] = 1.0f / static_cast<float>(std::max(sw, 1u));
-                bp.dims[3] = 1.0f / static_cast<float>(std::max(sh, 1u));
-                bp.params[0] = (i == 0) ? 1.0f : 0.0f;
-                bp.params[1] = b_thresh;
-                bp.params[2] = b_knee;
-                bp.params[3] = 24.0f;
-                bp.extra[0] = (i == 0) ? rt1_em_gain : 0.0f;
-                bp.extra[1] = ubo.cfg0[3];
-                bp.extra[2] = exp_scale;
-                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_down[i].pipe);
-                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_down[i].pl, 0, 1, &dset, 0, nullptr);
-                vkCmdPushConstants(cb, s.p_bloom_down[i].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof bp, &bp);
-                vkCmdDispatch(cb, (oe->bloom_w[i] + 7) / 8, (oe->bloom_h[i] + 7) / 8, 1);
-                transition_tex(cb, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            }
-
-            // 4-mip progressive 9-tap tent upsample chain
-            for (int i = static_cast<int>(OutEntry::kBloomMips) - 2; i >= 0; --i) {
-                TrackedTex& prev_up = (i == static_cast<int>(OutEntry::kBloomMips) - 2) ? oe->bloom_down[i + 1] : oe->bloom_up[i + 1];
-                TrackedTex& curr_dn = oe->bloom_down[i];
-                TrackedTex& dst = oe->bloom_up[i];
-                transition_tex(cb, dst, VK_IMAGE_LAYOUT_GENERAL,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-                VkDescriptorSet uset = s.p_bloom_up[i].sets[cslot];
-                write_desc_compute(dev->device(), uset,
-                                   {{s.linear, {prev_up.img.view, prev_up.layout}},
-                                    {s.linear, {curr_dn.img.view, curr_dn.layout}}},
-                                   {dst.img.view});
-                BloomPush bp = {};
-                bp.dims[0] = static_cast<float>(oe->bloom_w[i]);
-                bp.dims[1] = static_cast<float>(oe->bloom_h[i]);
-                bp.dims[2] = 1.0f / static_cast<float>(std::max(oe->bloom_w[i + 1], 1u));
-                bp.dims[3] = 1.0f / static_cast<float>(std::max(oe->bloom_h[i + 1], 1u));
-                bp.params[0] = 0.55f + 1.35f * b_radius;
-                bp.params[1] = std::clamp(0.42f + 0.45f * b_radius, 0.30f, 0.90f);
-                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_up[i].pipe);
-                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_up[i].pl, 0, 1, &uset, 0, nullptr);
-                vkCmdPushConstants(cb, s.p_bloom_up[i].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof bp, &bp);
-                vkCmdDispatch(cb, (oe->bloom_w[i] + 7) / 8, (oe->bloom_h[i] + 7) / 8, 1);
-                transition_tex(cb, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            }
-
-            // Full-res energy-conserving soft bloom apply
+        if (oe->bloom_out.img && (bloom_chain_ok || want_tm_shoulder)) {
+            // Full-res energy-conserving soft bloom apply + R2-A exposure-space hue-preserving ToneMap soft shoulder
             transition_tex(cb, oe->bloom_out, VK_IMAGE_LAYOUT_GENERAL,
                            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
             VkDescriptorSet aset = s.p_bloom_apply.sets[cslot];
+            const VkImageView bloom_src_view = bloom_chain_ok ? oe->bloom_up[0].img.view : oe->out_color.img.view;
+            const VkImageLayout bloom_src_lay = bloom_chain_ok ? oe->bloom_up[0].layout : oe->out_color.layout;
             write_desc_compute(dev->device(), aset,
                                {{s.nearest, {oe->out_color.img.view, oe->out_color.layout}},
-                                {s.linear, {oe->bloom_up[0].img.view, oe->bloom_up[0].layout}}},
+                                {s.linear, {bloom_src_view, bloom_src_lay}}},
                                {oe->bloom_out.img.view});
-            BloomPush ap = {};
+            BloomApplyPush ap = {};
             ap.dims[0] = static_cast<float>(scene_extent.width);
             ap.dims[1] = static_cast<float>(scene_extent.height);
             ap.dims[2] = 1.0f / static_cast<float>(scene_extent.width);
             ap.dims[3] = 1.0f / static_cast<float>(scene_extent.height);
-            ap.params[0] = b_str;
+            ap.params[0] = bloom_chain_ok ? b_str : 0.0f;
             ap.params[1] = ubo.cfg0[3]; // split_x
             ap.params[2] = 1.0f / exp_scale;
+            ap.params[3] = want_tm_shoulder ? std::clamp(light_live.tonemap_shoulder_strength, 0.0f, 1.0f) : 0.0f;
+            ap.tm[0] = tm_eff_knee;
+            ap.tm[1] = want_tm_shoulder ? tm_exp_scale : 0.0f;
+            ap.tm[2] = (want_tm_shoulder && tm_exp_scale > 0.01f) ? (1.0f / tm_exp_scale) : 1.0f;
+            ap.tm[3] = tm_ceiling;
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_apply.pipe);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_apply.pl, 0, 1, &aset, 0, nullptr);
             vkCmdPushConstants(cb, s.p_bloom_apply.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ap, &ap);
@@ -4548,6 +4785,273 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     return final_out->img.view;
 }
 
+bool pbr_run_dof(void* gfx_device, VkCommandBuffer cb,
+                 VkImageView scene_color, VkImageLayout scene_layout,
+                 VkImageView depth24_view, VkImageLayout depth24_layout,
+                 VkExtent2D scene_extent, const float coc_params[4],
+                 float radius_u, uint64_t serial, uint64_t /*completed*/) {
+    auto* dev = static_cast<gfx::Device*>(gfx_device);
+    State& s = st();
+    if (!ensure_init(dev) || !cb || !scene_color || !depth24_view || !coc_params ||
+        scene_extent.width < 64 || scene_extent.height < 64 || !s.p_dof_gather.pipe) {
+        return false;
+    }
+    OutEntry* oe = get_or_create_out_entry(*dev, scene_extent.width, scene_extent.height);
+    if (!oe) return false;
+    oe->last_used = serial;
+    if (!oe->dof_out.img) {
+        gfx::ImageDesc dd;
+        dd.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        dd.width = scene_extent.width;
+        dd.height = scene_extent.height;
+        dd.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        dd.name = "pbr_dof_out";
+        if (dev->create_image(dd, &oe->dof_out.img) != VK_SUCCESS) return false;
+    }
+
+    const PbrDebugLive dbg = pbr_debug_live();
+    const PbrGen2LightingLive light_live = pbr_gen2_lighting_live();
+    const float rad_scale = std::clamp(light_live.dof_radius_scale, 0.50f, 1.50f);
+    const float eff_ru = std::clamp(radius_u * rad_scale, 0.002f, 0.036f);
+    const float aspect = static_cast<float>(scene_extent.width) / static_cast<float>(std::max(scene_extent.height, 1u));
+    const float eff_rv = eff_ru * aspect;
+    const float split_x = std::clamp(dbg.split_x, 0.0f, 1.0f);
+
+    transition_tex(cb, oe->dof_out, VK_IMAGE_LAYOUT_GENERAL,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                   VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+    const uint32_t dslot = s.p_dof_gather.next;
+    s.p_dof_gather.next = (s.p_dof_gather.next + 1u) % PipeObj::kRing;
+    VkDescriptorSet dset = s.p_dof_gather.sets[dslot];
+    write_desc_compute(dev->device(), dset,
+                       {{s.linear, {scene_color, scene_layout}},
+                        {s.nearest, {depth24_view, depth24_layout}}},
+                       {oe->dof_out.img.view});
+
+    DofPush dp = {};
+    dp.dims[0] = static_cast<float>(scene_extent.width);
+    dp.dims[1] = static_cast<float>(scene_extent.height);
+    dp.dims[2] = 1.0f / static_cast<float>(scene_extent.width);
+    dp.dims[3] = 1.0f / static_cast<float>(scene_extent.height);
+    dp.coc[0] = coc_params[0];
+    dp.coc[1] = coc_params[1];
+    dp.coc[2] = coc_params[2];
+    dp.coc[3] = coc_params[3];
+    dp.params[0] = eff_ru;
+    dp.params[1] = eff_rv;
+    dp.params[2] = split_x;
+    dp.params[3] = 0.0f;
+
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_dof_gather.pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_dof_gather.pl, 0, 1, &dset, 0, nullptr);
+    vkCmdPushConstants(cb, s.p_dof_gather.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof dp, &dp);
+    vkCmdDispatch(cb, (scene_extent.width + 7u) / 8u, (scene_extent.height + 7u) / 8u, 1u);
+    return true;
+}
+
+void pbr_copy_dof_back(void* gfx_device, VkCommandBuffer cb,
+                       VkImage dst_hdr_image, VkExtent2D scene_extent) {
+    auto* dev = static_cast<gfx::Device*>(gfx_device);
+    if (!ensure_init(dev) || !cb || !dst_hdr_image || scene_extent.width < 64 || scene_extent.height < 64) return;
+    OutEntry* oe = get_or_create_out_entry(*dev, scene_extent.width, scene_extent.height);
+    if (!oe || !oe->dof_out.img) return;
+
+    transition_tex(cb, oe->dof_out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+
+    VkImageBlit blit = {};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = {static_cast<int32_t>(oe->w), static_cast<int32_t>(oe->h), 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstOffsets[1] = {static_cast<int32_t>(scene_extent.width), static_cast<int32_t>(scene_extent.height), 1};
+    vkCmdBlitImage(cb, oe->dof_out.img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   dst_hdr_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &blit, VK_FILTER_NEAREST);
+}
+
+static bool ensure_waterfall_tex(gfx::Device& dev, TrackedTex& t, uint32_t w, uint32_t h, const char* name) {
+    if (t.img) return true;
+    gfx::ImageDesc d{};
+    d.width = w;
+    d.height = h;
+    d.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    d.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    d.name = name;
+    if (dev.create_image(d, &t.img) != VK_SUCCESS) return false;
+    t.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return true;
+}
+
+bool pbr_waterfall_capture_pre(void* gfx_device, VkCommandBuffer cb,
+                               VkImage src_hdr_image, VkExtent2D scene_extent) {
+    auto* dev = static_cast<gfx::Device*>(gfx_device);
+    if (!ensure_init(dev) || !cb || !src_hdr_image ||
+        scene_extent.width < 64 || scene_extent.height < 64 || !st().p_waterfall_enhance.pipe) {
+        return false;
+    }
+    OutEntry* oe = get_or_create_out_entry(*dev, scene_extent.width, scene_extent.height);
+    if (!oe || !ensure_waterfall_tex(*dev, oe->water_pre, oe->w, oe->h, "pbr_water_pre")) return false;
+
+    transition_tex(cb, oe->water_pre, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+    VkImageBlit blit = {};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = {static_cast<int32_t>(scene_extent.width), static_cast<int32_t>(scene_extent.height), 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstOffsets[1] = {static_cast<int32_t>(oe->w), static_cast<int32_t>(oe->h), 1};
+    vkCmdBlitImage(cb, src_hdr_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   oe->water_pre.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &blit, VK_FILTER_NEAREST);
+    return true;
+}
+
+bool pbr_waterfall_run(void* gfx_device, VkCommandBuffer cb,
+                       VkImage src_hdr_image, VkExtent2D scene_extent,
+                       uint32_t waterfall_draws, float live_exposure,
+                       uint64_t serial, uint64_t completed) {
+    (void)serial;
+    (void)completed;
+    auto* dev = static_cast<gfx::Device*>(gfx_device);
+    State& s = st();
+    if (!ensure_init(dev) || !cb || !src_hdr_image ||
+        scene_extent.width < 64 || scene_extent.height < 64 || !s.p_waterfall_enhance.pipe) {
+        return false;
+    }
+    const PbrGen2WorldLive wd = pbr_gen2_world_live();
+    if (!wd.enabled || !wd.waterfall_pbr_enable) return false;
+    OutEntry* oe = get_or_create_out_entry(*dev, scene_extent.width, scene_extent.height);
+    if (!oe || !oe->water_pre.img) return false;
+    if (!ensure_waterfall_tex(*dev, oe->water_post, oe->w, oe->h, "pbr_water_post") ||
+        !ensure_waterfall_tex(*dev, oe->water_out, oe->w, oe->h, "pbr_water_out")) {
+        return false;
+    }
+
+    transition_tex(cb, oe->water_post, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkImageBlit blit = {};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = {static_cast<int32_t>(scene_extent.width), static_cast<int32_t>(scene_extent.height), 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstOffsets[1] = {static_cast<int32_t>(oe->w), static_cast<int32_t>(oe->h), 1};
+    vkCmdBlitImage(cb, src_hdr_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   oe->water_post.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &blit, VK_FILTER_NEAREST);
+
+    transition_tex(cb, oe->water_pre, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    transition_tex(cb, oe->water_post, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    transition_tex(cb, oe->water_out, VK_IMAGE_LAYOUT_GENERAL,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+    VkImageView depth_view = s.dummy_white_2d.img.view;
+    VkImageLayout depth_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (s.last_captured && s.last_captured->lin_depth.img) {
+        transition_tex(cb, s.last_captured->lin_depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        depth_view = s.last_captured->lin_depth.img.view;
+        depth_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+
+    const uint32_t dslot = s.p_waterfall_enhance.next;
+    s.p_waterfall_enhance.next = (s.p_waterfall_enhance.next + 1u) % PipeObj::kRing;
+    VkDescriptorSet dset = s.p_waterfall_enhance.sets[dslot];
+    write_desc_compute(dev->device(), dset,
+                       {{s.linear, {oe->water_pre.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+                        {s.linear, {oe->water_post.img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}},
+                        {s.nearest, {depth_view, depth_layout}}},
+                       {oe->water_out.img.view});
+
+    const PbrDebugLive dbg = pbr_debug_live();
+    const PbrLightSnapshot el = pbr_light_snapshot();
+    const float split_x = std::clamp(dbg.split_x, 0.0f, 1.0f);
+    static const auto s_t0 = std::chrono::steady_clock::now();
+    const float time_s = std::chrono::duration<float>(std::chrono::steady_clock::now() - s_t0).count();
+
+    float sun_r = 1.0f, sun_g = 1.0f, sun_b = 1.0f, sun_w = 0.5f;
+    float sky_r = 0.85f, sky_g = 0.95f, sky_b = 1.05f;
+    if (el.valid) {
+        sun_w = std::clamp(el.sun_weight, 0.0f, 1.0f);
+        const float sl = std::max(0.2126f * std::max(el.sun_color[0], 0.0f) +
+                                  0.7152f * std::max(el.sun_color[1], 0.0f) +
+                                  0.0722f * std::max(el.sun_color[2], 0.0f), 1e-4f);
+        sun_r = std::clamp(el.sun_color[0] / sl, 0.70f, 1.35f);
+        sun_g = std::clamp(el.sun_color[1] / sl, 0.70f, 1.35f);
+        sun_b = std::clamp(el.sun_color[2] / sl, 0.70f, 1.35f);
+        const float al = std::max(0.2126f * std::max(el.ambient_color[0], 0.0f) +
+                                  0.7152f * std::max(el.ambient_color[1], 0.0f) +
+                                  0.0722f * std::max(el.ambient_color[2], 0.0f), 1e-4f);
+        sky_r = std::clamp(el.ambient_color[0] / al, 0.65f, 1.30f);
+        sky_g = std::clamp(el.ambient_color[1] / al, 0.65f, 1.30f);
+        sky_b = std::clamp(el.ambient_color[2] / al, 0.65f, 1.30f);
+    }
+
+    WaterfallPush wp{};
+    wp.dims[0] = static_cast<float>(oe->w);
+    wp.dims[1] = static_cast<float>(oe->h);
+    wp.dims[2] = 1.0f / static_cast<float>(oe->w);
+    wp.dims[3] = 1.0f / static_cast<float>(oe->h);
+    wp.params0[0] = std::clamp(wd.waterfall_refract_strength, 0.0f, 1.5f);
+    wp.params0[1] = std::clamp(wd.waterfall_foam_glow, 0.0f, 1.5f);
+    wp.params0[2] = time_s;
+    wp.params0[3] = split_x;
+    wp.sun_col_w[0] = sun_r;
+    wp.sun_col_w[1] = sun_g;
+    wp.sun_col_w[2] = sun_b;
+    wp.sun_col_w[3] = sun_w;
+    const float eff_exp = (std::isfinite(live_exposure) && live_exposure > 0.05f)
+        ? std::clamp(live_exposure, 0.25f, 24.0f) : 1.0f;
+    wp.sky_col_in[0] = sky_r;
+    wp.sky_col_in[1] = sky_g;
+    wp.sky_col_in[2] = sky_b;
+    wp.sky_col_in[3] = eff_exp;
+
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_waterfall_enhance.pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_waterfall_enhance.pl, 0, 1, &dset, 0, nullptr);
+    vkCmdPushConstants(cb, s.p_waterfall_enhance.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof wp, &wp);
+    vkCmdDispatch(cb, (oe->w + 7u) / 8u, (oe->h + 7u) / 8u, 1u);
+
+    PbrWaterfallLiveStatus st_live{};
+    st_live.active = true;
+    st_live.draws = waterfall_draws;
+    st_live.width = oe->w;
+    st_live.height = oe->h;
+    pbr_note_waterfall_live_status(st_live);
+    return true;
+}
+
+void pbr_waterfall_copy_back(void* gfx_device, VkCommandBuffer cb,
+                             VkImage dst_hdr_image, VkExtent2D scene_extent) {
+    auto* dev = static_cast<gfx::Device*>(gfx_device);
+    if (!ensure_init(dev) || !cb || !dst_hdr_image || scene_extent.width < 64 || scene_extent.height < 64) return;
+    OutEntry* oe = get_or_create_out_entry(*dev, scene_extent.width, scene_extent.height);
+    if (!oe || !oe->water_out.img) return;
+
+    transition_tex(cb, oe->water_out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+
+    VkImageBlit blit = {};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = {static_cast<int32_t>(oe->w), static_cast<int32_t>(oe->h), 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstOffsets[1] = {static_cast<int32_t>(scene_extent.width), static_cast<int32_t>(scene_extent.height), 1};
+    vkCmdBlitImage(cb, oe->water_out.img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   dst_hdr_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &blit, VK_FILTER_NEAREST);
+}
+
 void pbr_shutdown() {
     State& s = st();
     if (!s.dev) return;
@@ -4561,7 +5065,9 @@ void pbr_shutdown() {
     destroy_pipe_obj(d, s.p_lin);
     destroy_pipe_obj(d, s.p_prep);
     destroy_pipe_obj(d, s.p_sky);
+    for (auto& po : s.p_ssgi_prefilter) destroy_pipe_obj(d, po);
     destroy_pipe_obj(d, s.p_ssgi);
+    destroy_pipe_obj(d, s.p_ssgi_r5);
     destroy_pipe_obj(d, s.p_cs);
     destroy_pipe_obj(d, s.p_ssr);
     destroy_pipe_obj(d, s.p_temp);
@@ -4576,6 +5082,8 @@ void pbr_shutdown() {
     for (auto& p : s.p_bloom_down) destroy_pipe_obj(d, p);
     for (auto& p : s.p_bloom_up) destroy_pipe_obj(d, p);
     destroy_pipe_obj(d, s.p_bloom_apply);
+    destroy_pipe_obj(d, s.p_dof_gather);
+    destroy_pipe_obj(d, s.p_waterfall_enhance);
     for (auto& b : s.comp_ubos) {
         if (b) { s.dev->destroy_buffer(b); b = gfx::Buffer{}; }
     }

@@ -88,11 +88,15 @@ const uint kNumSum = 38u;
 const uint kSumBase = 104u;
 const uint kSemBase = 180u;
 const uint kNumSem = 18u;
+const uint kLumaHistBase = 200u; // u[200..215]: 16-bin log2(y_fin) histogram for P05/P50/P95 (R1)
+const uint kS2DistBase   = 216u; // u[216..219]: near_px, near_gt5_px, far_px, far_gt5_px (R1)
 const vec3 kLumaW = vec3(0.2126, 0.7152, 0.0722);
 
 shared uint s_cnt[84];
 shared uint s_sum[38];
 shared uint s_sem[18];
+shared uint s_lhist[16];
+shared uint s_s2dist[4];
 shared uint s_flags[256];
 shared uint s_trow[256];
 
@@ -144,6 +148,8 @@ void main() {
     if (lid < kNumCnt) s_cnt[lid] = 0u;
     if (lid < kNumSum) s_sum[lid] = 0u;
     if (lid < kNumSem) s_sem[lid] = 0u;
+    if (lid < 16u) s_lhist[lid] = 0u;
+    if (lid < 4u) s_s2dist[lid] = 0u;
     s_flags[lid] = 0u;
     s_trow[lid] = 0u;
     barrier();
@@ -422,12 +428,25 @@ void main() {
 
             float dy_s2 = abs(y_s2 - y_scene);
             float dy_blm = max(y_fin - y_s2, 0.0);
-            if (dy_s2 > 0.05 * max(y_scene, 0.02)) atomicAdd(s_cnt[67], 1u);
+            bool s2_gt5 = (dy_s2 > 0.05 * max(y_scene, 0.02));
+            if (s2_gt5) atomicAdd(s_cnt[67], 1u);
             if (dy_s2 > 0.15 * max(y_scene, 0.02)) atomicAdd(s_cnt[68], 1u);
             if (dy_blm > 0.05 * max(y_s2, 0.02)) atomicAdd(s_cnt[69], 1u);
             if (dy_blm > 0.15 * max(y_s2, 0.02)) atomicAdd(s_cnt[70], 1u);
             if (y_fin > 2.0) atomicAdd(s_cnt[74], 1u);
             if (y_fin > 4.0) atomicAdd(s_cnt[75], 1u);
+
+            // R1: 16-bin log2(y_fin) histogram [-10..+5] for P05/P50/P95 & near/far Stage 2 purity split
+            uint lbin = uint(clamp(int(floor((log2(max(y_fin, 1e-4)) + 10.0) * (16.0 / 15.0))), 0, 15));
+            atomicAdd(s_lhist[lbin], 1u);
+            float lin_z_b = textureLod(u_lin_depth, uv, 0.0).r;
+            if (lin_z_b > 0.01 && lin_z_b < 40.0) {
+                atomicAdd(s_s2dist[0], 1u);
+                if (s2_gt5) atomicAdd(s_s2dist[1], 1u);
+            } else if (lin_z_b > 120.0 && lin_z_b < 1800.0) {
+                atomicAdd(s_s2dist[2], 1u);
+                if (s2_gt5) atomicAdd(s_s2dist[3], 1u);
+            }
 
             vec3 live_em = has_live_rt1 ? textureLod(u_live_rt1, uv, 0.0).rgb
                          : (has_s1_rt1 ? textureLod(u_s1_rt1, uv, 0.0).rgb : vec3(0.0));
@@ -454,5 +473,8 @@ void main() {
         if (lid < kNumSem && s_sem[lid] != 0u) atomicAdd(stats.u[kSemBase + lid], s_sem[lid]);
         if (s_flags[lid] != 0u) atomicAdd(stats.flags_hist[lid], s_flags[lid]);
         if (s_trow[lid] != 0u) atomicAdd(stats.trow_hist[lid], s_trow[lid]);
+    } else {
+        if (lid < 16u && s_lhist[lid] != 0u) atomicAdd(stats.u[kLumaHistBase + lid], s_lhist[lid]);
+        if (lid < 4u && s_s2dist[lid] != 0u) atomicAdd(stats.u[kS2DistBase + lid], s_s2dist[lid]);
     }
 }

@@ -102,6 +102,7 @@ bool replay_tsr_jitter_block(uint32_t* words, size_t n_words);
 void replay_pbr_adjust_csm_bias(VkBool32* bias, float* factor, float* units);
 void replay_pbr_before_draw(const ProgLayout& pl);
 void replay_scene_upscale_for_draw(const ProgLayout& pl);
+bool replay_pbr_dof_replace_draw(const ProgLayout& pl);
 bool replay_scene_upscale_override(const Texture* tex, VkImageView* out_view);
 
 void replay_vanilla_bloom_prepare_draw();

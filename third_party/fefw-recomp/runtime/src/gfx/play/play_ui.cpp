@@ -1578,6 +1578,21 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                 t.shadow_res = res_choices[static_cast<size_t>(res)].first;
                 tuned = true;
             }
+            int sf_idx = extras::clamp_shadow_filter(t.shadow_filter);
+            std::vector<std::string> sf_labels = {
+                tr("关闭（原版阴影）", "Off (stock)"),
+                tr("双边柔化（Soft）", "Bilateral Soft"),
+                tr("PCSS 接触硬化（推荐）", "PCSS Contact-Hardening (Recommended)"),
+            };
+            if (card_choice_vec("pbr_shadow_filter", "阴影滤波模式", "Shadow filter",
+                                "PCSS 在接触处保持锐利、远端自然柔化并平滑级联过渡（需开启 PBR 光照）；双边柔化开销更低；"
+                                "关闭则保留原版阴影滤波。写入 [pbr] shadow_filter。",
+                                "PCSS keeps contact shadows crisp while softening distant penumbras with smooth cascade blends "
+                                "(requires PBR lighting); Bilateral Soft is lighter; Off keeps stock filtering. Writes [pbr] shadow_filter.",
+                                &sf_idx, sf_labels, false, true)) {
+                t.shadow_filter = sf_idx;
+                tuned = true;
+            }
             if (tuned) {
                 std::string err;
                 if (!extras::set_world_tuning(t, &err)) {

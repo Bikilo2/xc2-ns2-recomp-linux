@@ -1272,6 +1272,19 @@ fn tex_packs_context(app: &AppHandle, state: &State<play::PlayState>) -> Result<
     Ok((game_dir, tex_dir, running))
 }
 
+fn pbr_tools_env(repo: &Path, game_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    if let Some(tools) = package_tools() {
+        let py = payload_python(tools.parent().unwrap_or(repo))
+            .unwrap_or_else(|| tools.join("python").join("python.exe"));
+        (py, tools.join("pbr"), game_dir.join("scene_scan"))
+    } else {
+        let py = std::env::var_os("XC2_PYTHON")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("python"));
+        (py, repo.join("tools").join("pbr"), repo.join("work").join("scene_scan"))
+    }
+}
+
 #[tauri::command]
 fn list_tex_packs(app: AppHandle, state: State<play::PlayState>) -> Result<tex_packs::TexPacksSnapshot, String> {
     let (game_dir, tex_dir, running) = tex_packs_context(&app, &state)?;
@@ -1284,8 +1297,15 @@ fn save_tex_packs_state(
     state: State<play::PlayState>,
     input: tex_packs::SaveTexPacksStateInput,
 ) -> Result<tex_packs::TexPacksSnapshot, String> {
+    let cfg = load_config(&app);
+    let repo = need_repo(&cfg)?;
     let (game_dir, tex_dir, running) = tex_packs_context(&app, &state)?;
-    tex_packs::save_tex_packs_state(&game_dir, &tex_dir, input, running)
+    let snap = tex_packs::save_tex_packs_state(&game_dir, &tex_dir, input, running)?;
+    if running {
+        let (_, _, scan_dir) = pbr_tools_env(&repo, &game_dir);
+        let _ = tex_packs::trigger_live_tex_reload(&scan_dir);
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -1294,8 +1314,88 @@ fn import_tex_pack(
     state: State<play::PlayState>,
     source_path: String,
 ) -> Result<tex_packs::ImportTexPackResult, String> {
+    let cfg = load_config(&app);
+    let repo = need_repo(&cfg)?;
     let (game_dir, tex_dir, running) = tex_packs_context(&app, &state)?;
-    tex_packs::import_tex_pack(&game_dir, &tex_dir, Path::new(source_path.trim()), running)
+    let (py, pbr_dir, scan_dir) = pbr_tools_env(&repo, &game_dir);
+    let script = pbr_dir.join("pack_spec.py");
+    let audit_env = if script.is_file() {
+        Some((py.as_path(), script.as_path(), scan_dir.as_path()))
+    } else {
+        None
+    };
+    let res = tex_packs::import_tex_pack_with_audit(
+        &game_dir,
+        &tex_dir,
+        Path::new(source_path.trim()),
+        running,
+        audit_env,
+    )?;
+    if running && !res.auto_disabled {
+        let _ = tex_packs::trigger_live_tex_reload(&scan_dir);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+fn audit_tex_pack(app: AppHandle, name: String) -> Result<tex_packs::PackSpecAuditReport, String> {
+    let clean = name.trim();
+    if clean.is_empty() || clean.starts_with('.') || clean.contains('/') || clean.contains('\\') || clean.contains(':') || clean == ".." {
+        return Err(format!("Invalid texture pack folder name: '{name}'"));
+    }
+    let cfg = load_config(&app);
+    let repo = need_repo(&cfg)?;
+    let game_dir = game_dir_of(&cfg, &repo);
+    let pack_dir = tex_packs_dir_for(&repo, &game_dir).join(clean);
+    let (py, pbr_dir, scan_dir) = pbr_tools_env(&repo, &game_dir);
+    tex_packs::run_pack_spec_audit(&py, &pbr_dir.join("pack_spec.py"), &pack_dir, &scan_dir)
+}
+
+#[tauri::command]
+fn rollback_tex_packs_state(
+    app: AppHandle,
+    state: State<play::PlayState>,
+) -> Result<tex_packs::TexPacksSnapshot, String> {
+    let cfg = load_config(&app);
+    let repo = need_repo(&cfg)?;
+    let (game_dir, tex_dir, running) = tex_packs_context(&app, &state)?;
+    let snap = tex_packs::rollback_tex_packs_state(&game_dir, &tex_dir, running)?;
+    if running {
+        let (_, _, scan_dir) = pbr_tools_env(&repo, &game_dir);
+        let _ = tex_packs::trigger_live_tex_reload(&scan_dir);
+    }
+    Ok(snap)
+}
+
+#[tauri::command]
+fn reload_tex_packs_live(app: AppHandle, state: State<play::PlayState>) -> Result<(), String> {
+    let cfg = load_config(&app);
+    let repo = need_repo(&cfg)?;
+    let (game_dir, _, _running) = tex_packs_context(&app, &state)?;
+    let (_, _, scan_dir) = pbr_tools_env(&repo, &game_dir);
+    tex_packs::trigger_live_tex_reload(&scan_dir)
+}
+
+#[tauri::command]
+fn launch_pbr_workbench(app: AppHandle) -> Result<(), String> {
+    let cfg = load_config(&app);
+    let repo = need_repo(&cfg)?;
+    let game_dir = game_dir_of(&cfg, &repo);
+    let (py, pbr_dir, _) = pbr_tools_env(&repo, &game_dir);
+    let script = pbr_dir.join("workbench_server.py");
+    if !script.is_file() {
+        return Err(format!("workbench_server.py not found at {}", script.display()));
+    }
+    let mut c = std::process::Command::new(&py);
+    c.arg(&script).current_dir(&game_dir);
+    setup::host_env(&mut c);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    c.spawn().map_err(|e| format!("Failed to launch PBR Workbench: {e}"))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1751,6 +1851,10 @@ fn main() {
             list_tex_packs,
             save_tex_packs_state,
             import_tex_pack,
+            audit_tex_pack,
+            rollback_tex_packs_state,
+            reload_tex_packs_live,
+            launch_pbr_workbench,
             delete_tex_pack,
             open_tex_packs_dir,
             open_tex_pack_folder,

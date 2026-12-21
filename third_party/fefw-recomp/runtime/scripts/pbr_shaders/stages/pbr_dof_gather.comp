@@ -1,0 +1,127 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_scene;
+layout(set = 0, binding = 1) uniform sampler2D u_depth24;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D u_dst;
+
+layout(push_constant) uniform Push {
+    vec4 dims;    // x: w, y: h, z: 1/w, w: 1/h
+    vec4 coc;     // x: focus_dist, y: inv_focus_range, z: max_strength, w: coc_gamma (exact native fp_c3[1])
+    vec4 params;  // x: radius_u, y: radius_v, z: split_x, w: unused
+} pc;
+
+float decode_z24(vec3 d) {
+    return fma(d.z, 8128.125, fma(d.x, 0.125, d.y * 31.875));
+}
+
+float eval_coc(float z) {
+    float raw = clamp(abs(z - pc.coc.x) * pc.coc.y, 0.0, 1.0);
+    return pow(raw, max(pc.coc.w, 0.05)) * clamp(pc.coc.z, 0.0, 1.0);
+}
+
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.dims.x) || p.y >= int(pc.dims.y)) return;
+
+    vec4 sc0 = texelFetch(u_scene, p, 0);
+    vec3 col0 = max(sc0.rgb, vec3(0.0));
+    if (any(isnan(col0)) || any(isinf(col0))) col0 = vec3(0.0);
+
+    vec2 uv = (vec2(p) + 0.5) * pc.dims.zw;
+    if (uv.x > pc.params.z || pc.coc.z <= 0.0005 || pc.params.x <= 0.0001) {
+        imageStore(u_dst, p, vec4(col0, sc0.a));
+        return;
+    }
+
+    float z0 = decode_z24(texelFetch(u_depth24, p, 0).rgb);
+    float coc0 = eval_coc(z0);
+    vec2 max_rad = vec2(pc.params.x, pc.params.y);
+    float z_eps = max(z0 * 0.025, 0.06);
+
+    // Fast early-out for in-focus pixels (e.g. sharp character face/body) when no defocused foreground lies nearby.
+    if (coc0 < 0.004) {
+        vec2 probe = max_rad * 0.72;
+        float zn0 = decode_z24(textureLod(u_depth24, clamp(uv + vec2( probe.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).rgb);
+        float zn1 = decode_z24(textureLod(u_depth24, clamp(uv + vec2(-probe.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).rgb);
+        float zn2 = decode_z24(textureLod(u_depth24, clamp(uv + vec2(0.0,  probe.y), vec2(0.0), vec2(1.0)), 0.0).rgb);
+        float zn3 = decode_z24(textureLod(u_depth24, clamp(uv + vec2(0.0, -probe.y), vec2(0.0), vec2(1.0)), 0.0).rgb);
+        float z_min = min(min(zn0, zn1), min(zn2, zn3));
+        if (z_min >= z0 - z_eps || z_min >= pc.coc.x || eval_coc(z_min) < 0.05) {
+            imageStore(u_dst, p, vec4(col0, sc0.a));
+            return;
+        }
+    }
+
+    // 24-tap Vogel Golden-Angle rotated disc gather with foreground-safe depth gating & gentle Karis anti-firefly weight.
+    const int kTaps = 24;
+    const float kGolden = 2.39996323;
+    float rot = ign(vec2(p)) * 6.28318531;
+
+    float k0 = 1.0 / (1.0 + luma(col0) * 0.12);
+    vec3 bg_acc = col0 * k0;
+    float bg_w = k0;
+
+    vec3 fg_acc = vec3(0.0);
+    float fg_w = 0.0;
+    float fg_cov = 0.0;
+
+    for (int i = 0; i < kTaps; ++i) {
+        float r = sqrt((float(i) + 0.5) / float(kTaps));
+        float ang = float(i) * kGolden + rot;
+        vec2 suv = clamp(uv + vec2(cos(ang), sin(ang)) * (r * max_rad), vec2(0.0005), vec2(0.9995));
+
+        float sz = decode_z24(textureLod(u_depth24, suv, 0.0).rgb);
+        float scoc = eval_coc(sz);
+        vec3 scol = max(textureLod(u_scene, suv, 0.0).rgb, vec3(0.0));
+        if (any(isnan(scol)) || any(isinf(scol))) continue;
+
+        float wk = 1.0 / (1.0 + luma(scol) * 0.12);
+        bool is_near_fg = (sz < z0 - z_eps) && (sz < pc.coc.x);
+
+        if (is_near_fg) {
+            // Defocused foreground naturally bleeds softly over sharp/distant background.
+            float w_fg = smoothstep(r * 0.65, r * 1.05 + 0.02, scoc);
+            if (w_fg > 0.001) {
+                fg_acc += scol * (w_fg * wk);
+                fg_w += w_fg * wk;
+                fg_cov += w_fg;
+            }
+        } else {
+            // Background / same-plane gather: strictly gated by center CoC & sample depth so sharp foreground
+            // silhouettes and hair edges never bleed into background bokeh.
+            float w_bg = smoothstep(r * 0.65, r * 1.05 + 0.02, coc0);
+            if (sz < z0 - z_eps) {
+                // Sample is closer than center (in-focus foreground blocking background): reject it!
+                w_bg *= smoothstep(0.0, 0.15, scoc);
+            } else {
+                // Prevent sharp background pixels from polluting slightly blurred regions.
+                w_bg *= smoothstep(r * 0.45, r * 0.95 + 0.04, scoc);
+            }
+            if (w_bg > 0.001) {
+                bg_acc += scol * (w_bg * wk);
+                bg_w += w_bg * wk;
+            }
+        }
+    }
+
+    vec3 bg_col = bg_acc / max(bg_w, 1e-4);
+    vec3 out_col = mix(col0, bg_col, smoothstep(0.02, 0.25, coc0));
+
+    // Blend near-field defocused foreground softly over the background.
+    if (fg_w > 1e-4) {
+        vec3 fg_col = fg_acc / fg_w;
+        float fg_alpha = clamp((fg_cov / float(kTaps)) * 1.85, 0.0, 1.0);
+        out_col = mix(out_col, fg_col, fg_alpha);
+    }
+
+    imageStore(u_dst, p, vec4(max(out_col, vec3(0.0)), sc0.a));
+}

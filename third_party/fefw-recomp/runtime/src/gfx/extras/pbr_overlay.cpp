@@ -543,6 +543,11 @@ bool write_gen2_preset_file(const std::filesystem::path& p,
     wf("m2_soft_bloom_thresh", m2.soft_bloom_threshold);
     wf("m2_soft_bloom_radius", m2.soft_bloom_radius);
     wf("m2_vanilla_bloom_scale", m2.vanilla_bloom_scale);
+    wb("m2_tm_shoulder_en", m2.tonemap_shoulder_enable);
+    wf("m2_tm_shoulder_str", m2.tonemap_shoulder_strength);
+    wf("m2_tm_shoulder_knee", m2.tonemap_shoulder_knee);
+    wb("m2_dof_en", m2.dof_enable);
+    wf("m2_dof_radius", m2.dof_radius_scale);
 
     wb("m3_enabled", m3.enabled);
     wf("m3_skin_sss", m3.skin_sss_strength);
@@ -576,7 +581,15 @@ bool write_gen2_preset_file(const std::filesystem::path& p,
     wf("m4_cloud_sea_shore_fog", m4.cloud_sea_shore_fog);
     wf("m4_rock_triplanar", m4.rock_triplanar_strength);
     wf("m4_rock_slope", m4.rock_slope_detail);
-    wf("m4_foliage_depth", m4.foliage_depth_detail, true);
+    wf("m4_foliage_depth", m4.foliage_depth_detail);
+    wb("m4_water_pbr_en", m4.water_pbr_enable);
+    wf("m4_water_refl", m4.water_refl_strength);
+    wf("m4_water_glint", m4.water_glint_strength);
+    wf("m4_water_clarity", m4.water_clarity_sss);
+    wb("m4_waterfall_pbr_en", m4.waterfall_pbr_enable);
+    wb("m4_r5_ssgi_en", m4.r5_ssgi_enable);
+    wf("m4_waterfall_refract", m4.waterfall_refract_strength);
+    wf("m4_waterfall_foam", m4.waterfall_foam_glow, true);
     ofs << "}\n";
     return ofs.good();
 }
@@ -649,6 +662,11 @@ bool read_gen2_preset_file(const std::filesystem::path& p,
     rf("m2_soft_bloom_thresh", m2.soft_bloom_threshold, 0.2f, 3.0f);
     rf("m2_soft_bloom_radius", m2.soft_bloom_radius, 0.2f, 1.2f);
     rf("m2_vanilla_bloom_scale", m2.vanilla_bloom_scale, 0.0f, 1.0f);
+    rb("m2_tm_shoulder_en", m2.tonemap_shoulder_enable);
+    rf("m2_tm_shoulder_str", m2.tonemap_shoulder_strength, 0.0f, 1.0f);
+    rf("m2_tm_shoulder_knee", m2.tonemap_shoulder_knee, 0.40f, 0.95f);
+    rb("m2_dof_en", m2.dof_enable);
+    rf("m2_dof_radius", m2.dof_radius_scale, 0.50f, 1.50f);
 
     rb("m3_enabled", m3.enabled);
     rf("m3_skin_sss", m3.skin_sss_strength, 0.0f, 1.5f);
@@ -683,6 +701,14 @@ bool read_gen2_preset_file(const std::filesystem::path& p,
     rf("m4_rock_triplanar", m4.rock_triplanar_strength, 0.0f, 1.5f);
     rf("m4_rock_slope", m4.rock_slope_detail, 0.0f, 1.5f);
     rf("m4_foliage_depth", m4.foliage_depth_detail, 0.0f, 1.5f);
+    rb("m4_water_pbr_en", m4.water_pbr_enable);
+    rf("m4_water_refl", m4.water_refl_strength, 0.0f, 1.5f);
+    rf("m4_water_glint", m4.water_glint_strength, 0.0f, 1.5f);
+    rf("m4_water_clarity", m4.water_clarity_sss, 0.0f, 1.5f);
+    rb("m4_waterfall_pbr_en", m4.waterfall_pbr_enable);
+    rb("m4_r5_ssgi_en", m4.r5_ssgi_enable);
+    rf("m4_waterfall_refract", m4.waterfall_refract_strength, 0.0f, 1.5f);
+    rf("m4_waterfall_foam", m4.waterfall_foam_glow, 0.0f, 1.5f);
     return true;
 }
 
@@ -724,20 +750,20 @@ void refresh_preset_list(bool force) {
 PbrLookDevLive make_vivid_preset() {
     PbrLookDevLive s;
     s.enabled = true;
-    s.relink_mode = false;
+    s.legacy.relink_mode = false;
     s.toon_grad_enable = true;
     s.auto_sun = true;
     s.ibl_enable = true;
     s.ibl_strength = 1.25f;
-    s.wetness = 0.25f;
+    s.legacy.wetness = 0.25f;
     s.skylight_enable = true;
     s.skylight_strength = 0.90f;
     s.shadow_contrast = 0.50f;
-    s.atmo_enable = true;
-    s.atmo_strength = 0.48f;
-    s.atmo_density = 0.75f;
-    s.atmo_sun_halo = 0.95f;
-    s.atmo_start_dist = 60.0f;
+    s.legacy.atmo_enable = true;
+    s.legacy.atmo_strength = 0.48f;
+    s.legacy.atmo_density = 0.75f;
+    s.legacy.atmo_sun_halo = 0.95f;
+    s.legacy.atmo_start_dist = 60.0f;
     s.ssgi_enable = true;
     s.ssgi_strength = 1.65f;
     s.ssgi_saturation = 1.30f;
@@ -756,19 +782,19 @@ PbrLookDevLive make_vivid_preset() {
 PbrLookDevLive make_soft_preset() {
     PbrLookDevLive s;
     s.enabled = true;
-    s.relink_mode = false;
+    s.legacy.relink_mode = false;
     s.toon_grad_enable = true;
     s.auto_sun = true;
     s.ibl_enable = true;
     s.ibl_strength = 0.70f;
-    s.wetness = 0.10f;
+    s.legacy.wetness = 0.10f;
     s.skylight_enable = true;
     s.skylight_strength = 0.50f;
     s.shadow_contrast = 0.25f;
-    s.atmo_enable = true;
-    s.atmo_strength = 0.35f;
-    s.atmo_density = 0.55f;
-    s.atmo_sun_halo = 0.60f;
+    s.legacy.atmo_enable = true;
+    s.legacy.atmo_strength = 0.35f;
+    s.legacy.atmo_density = 0.55f;
+    s.legacy.atmo_sun_halo = 0.60f;
     s.ssgi_enable = true;
     s.ssgi_strength = 0.90f;
     s.ssgi_saturation = 1.05f;
@@ -787,7 +813,7 @@ PbrLookDevLive make_soft_preset() {
 PbrLookDevLive make_relink_preset() {
     PbrLookDevLive s;
     s.enabled = true;
-    s.relink_mode = true;
+    s.legacy.relink_mode = true;
     s.auto_sun = true;
     s.gtao_enable = true;
     s.gtao_strength = 0.45f;
@@ -804,24 +830,24 @@ PbrLookDevLive make_relink_preset() {
     s.ssr_max_roughness = 0.45f;
     s.ibl_enable = true;
     s.ibl_strength = 0.85f;
-    s.wetness = 0.0f;
+    s.legacy.wetness = 0.0f;
     s.skylight_enable = true;
     s.skylight_strength = 0.35f;
     s.shadow_contrast = 0.15f;
-    s.atmo_enable = true;
-    s.atmo_strength = 0.22f;
-    s.atmo_density = 0.65f;
-    s.atmo_sun_halo = 0.55f;
-    s.atmo_start_dist = 70.0f;
-    s.relink_ao_tint = 0.65f;
-    s.relink_shadow_tint = 0.45f;
-    s.relink_shadow_sat = 1.18f;
-    s.relink_terminator_sss = 0.55f;
-    s.relink_rim_strength = 0.60f;
-    s.relink_rough_floor = 0.38f;
-    s.relink_metal_boost = 1.40f;
-    s.relink_black_lift = 0.0f;
-    s.relink_char_light_couple = 0.75f;
+    s.legacy.atmo_enable = true;
+    s.legacy.atmo_strength = 0.22f;
+    s.legacy.atmo_density = 0.65f;
+    s.legacy.atmo_sun_halo = 0.55f;
+    s.legacy.atmo_start_dist = 70.0f;
+    s.legacy.relink_ao_tint = 0.65f;
+    s.legacy.relink_shadow_tint = 0.45f;
+    s.legacy.relink_shadow_sat = 1.18f;
+    s.legacy.relink_terminator_sss = 0.55f;
+    s.legacy.relink_rim_strength = 0.60f;
+    s.legacy.relink_rough_floor = 0.38f;
+    s.legacy.relink_metal_boost = 1.40f;
+    s.legacy.relink_black_lift = 0.0f;
+    s.legacy.relink_char_light_couple = 0.75f;
     return s;
 }
 
@@ -831,15 +857,15 @@ PbrLookDevLive make_relink_daylight_preset() {
     s.ssgi_strength = 0.70f;
     s.ssgi_saturation = 1.20f;
     s.ibl_strength = 0.95f;
-    s.atmo_strength = 0.32f;
-    s.atmo_sun_halo = 0.75f;
-    s.relink_ao_tint = 0.75f;
-    s.relink_shadow_tint = 0.55f;
-    s.relink_shadow_sat = 1.24f;
-    s.relink_terminator_sss = 0.68f;
-    s.relink_rim_strength = 0.78f;
-    s.relink_rim_width = 2.0f;
-    s.relink_black_lift = 0.001f;
+    s.legacy.atmo_strength = 0.32f;
+    s.legacy.atmo_sun_halo = 0.75f;
+    s.legacy.relink_ao_tint = 0.75f;
+    s.legacy.relink_shadow_tint = 0.55f;
+    s.legacy.relink_shadow_sat = 1.24f;
+    s.legacy.relink_terminator_sss = 0.68f;
+    s.legacy.relink_rim_strength = 0.78f;
+    s.legacy.relink_rim_width = 2.0f;
+    s.legacy.relink_black_lift = 0.001f;
     return s;
 }
 
@@ -1183,6 +1209,11 @@ void draw_tab_overview(PbrLookDevLive& look, bool& look_chg,
             g2lt.soft_bloom_threshold = 0.75f;
             g2lt.soft_bloom_radius = 0.65f;
             g2lt.vanilla_bloom_scale = 0.15f;
+            g2lt.tonemap_shoulder_enable = true;
+            g2lt.tonemap_shoulder_strength = 1.0f;
+            g2lt.tonemap_shoulder_knee = 0.75f;
+            g2lt.dof_enable = true;
+            g2lt.dof_radius_scale = 1.0f;
             g2lt_chg = true;
             const bool prev_m3_mask = g2ch.show_submat_mask;
             g2ch = PbrGen2CharacterLive{};
@@ -1462,9 +1493,11 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
             if (ue_slider("sky_str", tr("天光立体反差 (室内自动衰减)", "Skylight Contrast (Indoor Auto-Fade)"), &look.skylight_strength, 0.0f, 2.0f, 0.65f, "%.2f")) look_chg = true;
             if (ue_slider("shd_con", tr("暗部微对比度", "Shadow Micro-Contrast"), &look.shadow_contrast, 0.0f, 1.0f, 0.35f, "%.2f")) look_chg = true;
         }
-        if (ue_toggle("pt_pbr_on", tr("动态点光源 GGX 高光 (Top-8)", "Dynamic Point Light GGX Specular (Top-8)"), &look.point_light_pbr_enable)) look_chg = true;
-        if (look.point_light_pbr_enable) {
-            if (ue_slider("pt_pbr_str", tr("点光源高光强度", "Point Light Specular"), &look.point_light_pbr_strength, 0.0f, 2.5f, 0.85f, "%.2f")) look_chg = true;
+        if (!g2lt.deferred_takeover) {
+            if (ue_toggle("pt_pbr_on", tr("动态点光源 GGX 高光 (旧 Top-8 回退)", "Dynamic Point Light GGX Specular (Legacy Top-8)"), &look.legacy.point_light_pbr_enable)) look_chg = true;
+            if (look.legacy.point_light_pbr_enable) {
+                if (ue_slider("pt_pbr_str", tr("点光源高光强度 (旧回退)", "Point Light Specular (Legacy)"), &look.legacy.point_light_pbr_strength, 0.0f, 2.5f, 0.85f, "%.2f")) look_chg = true;
+            }
         }
         if (ue_toggle("moon_on", tr("野外夜间月光 (火把优先)", "Outdoor Night Moonlight (Torch Priority)"), &look.moon_enable)) look_chg = true;
         if (look.moon_enable) {
@@ -1491,6 +1524,11 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
             g2lt.soft_bloom_threshold = 0.75f;
             g2lt.soft_bloom_radius = 0.65f;
             g2lt.vanilla_bloom_scale = 0.15f;
+            g2lt.tonemap_shoulder_enable = true;
+            g2lt.tonemap_shoulder_strength = 1.0f;
+            g2lt.tonemap_shoulder_knee = 0.75f;
+            g2lt.dof_enable = true;
+            g2lt.dof_radius_scale = 1.0f;
             g2lt_chg = true;
         }
         ImGui::SameLine();
@@ -1510,6 +1548,44 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
             if (ue_slider("g2lt_blm_str", tr("柔和 Bloom 强度", "Soft Bloom Strength"), &g2lt.soft_bloom_strength, 0.0f, 1.50f, 0.30f, "%.2f")) g2lt_chg = true;
             if (ue_slider("g2lt_blm_thr", tr("高光提取阈值 (HDR)", "Bloom Threshold (HDR)"), &g2lt.soft_bloom_threshold, 0.20f, 3.00f, 0.75f, "%.2f")) g2lt_chg = true;
             if (ue_slider("g2lt_blm_rad", tr("辉光扩散半径", "Bloom Scatter Radius"), &g2lt.soft_bloom_radius, 0.20f, 1.20f, 0.65f, "%.2f")) g2lt_chg = true;
+        }
+        ImGui::Separator();
+        if (ue_toggle("g2lt_tmsh", tr("保色 ToneMap 软肩 (R2-A)", "Hue-Preserving ToneMap Shoulder (R2-A)"), &g2lt.tonemap_shoulder_enable)) g2lt_chg = true;
+        if (g2lt.tonemap_shoulder_enable) {
+            if (ue_slider("g2lt_tmsh_str", tr("软肩强度", "Shoulder Strength"), &g2lt.tonemap_shoulder_strength, 0.0f, 1.00f, 1.00f, "%.2f")) g2lt_chg = true;
+            if (ue_slider("g2lt_tmsh_kn", tr("软肩起拐比例 (峰值占比)", "Shoulder Knee (Peak Ratio)"), &g2lt.tonemap_shoulder_knee, 0.40f, 0.95f, 0.75f, "%.2f")) g2lt_chg = true;
+            const HdrState hs_tm = hdr_state();
+            const bool hdr_out = hs_tm.scene_hdr && hs_tm.output != OutputKind::Sdr8 && hs_tm.peak_ratio > 1.05f;
+            const float ceil_v = hdr_out ? std::clamp(hs_tm.peak_ratio, 1.05f, 12.0f) : 1.0f;
+            const float base_k = std::clamp(g2lt.tonemap_shoulder_knee, 0.40f, 0.95f);
+            const float eff_k = (hdr_out ? std::max(base_k, 0.85f) : base_k) * ceil_v;
+            if (hdr_out) {
+                ImGui::TextDisabled(tr("当前: HDR 峰值保护软肩 (上限 %.2fx 纸白, 起拐 %.2fx)", "Active: HDR peak-guard shoulder (ceiling %.2fx, knee %.2fx)"),
+                                    static_cast<double>(ceil_v), static_cast<double>(eff_k));
+            } else {
+                ImGui::TextDisabled(tr("当前: SDR 保色软肩 (上限 1.00x, 起拐 %.2fx)", "Active: SDR soft shoulder (ceiling 1.00x, knee %.2fx)"),
+                                    static_cast<double>(eff_k));
+            }
+        }
+        ImGui::Separator();
+        if (ue_toggle("g2lt_dof", tr("现代防渗透景深 DoF (R2-B)", "Foreground-Safe Full-Res DoF (R2-B)"), &g2lt.dof_enable)) g2lt_chg = true;
+        if (g2lt.dof_enable) {
+            if (ue_slider("g2lt_dof_rad", tr("景深散景半径倍率", "DoF Bokeh Radius Scale"), &g2lt.dof_radius_scale, 0.50f, 1.50f, 1.00f, "%.2f")) g2lt_chg = true;
+        }
+        {
+            const PbrDofStatusSnapshot ds = pbr_dof_status_snapshot();
+            const uint64_t cur_eval = pbr_diag_snapshot().eval_frames;
+            const bool recent = (ds.last_seen_frame > 0 && cur_eval >= ds.last_seen_frame &&
+                                 (cur_eval - ds.last_seen_frame) <= 4u);
+            if (recent) {
+                ImGui::TextDisabled(tr("DoF 状态: %s | %.8s 焦点 %.1fm 强度 %.2f 半径 %.4f",
+                                       "DoF live: %s | %.8s focus %.1fm str %.2f rad %.4f"),
+                                    ds.replaced ? tr("R2-B 生效中", "R2-B active") : tr("原版 DoF 回退", "vanilla fallback"),
+                                    ds.fs_hash, static_cast<double>(ds.focus_dist),
+                                    static_cast<double>(ds.max_strength), static_cast<double>(ds.radius_u));
+            } else {
+                ImGui::TextDisabled("%s", tr("DoF 状态: 当前画面未启用景深 Pass", "DoF live: no active DoF pass in current shot"));
+            }
         }
     }
     ue_card_end();
@@ -1569,6 +1645,23 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
             g2wd_chg = true;
         }
         ImGui::Separator();
+        if (ue_toggle("g2wd_prof", tr("一图一策艺术定标 (Map×Weather×Time)", "Per-Titan Art Profiles (Map x Weather x Time)"), &g2wd.world_profiles_enable)) {
+            g2wd_chg = true;
+        }
+        {
+            const PbrWorldProfileSnapshot wp = pbr_world_profile_snapshot();
+            ImGui::TextDisabled("%s: %s (%s) | %s | W%u%s",
+                                tr("当前定标", "Active Profile"),
+                                wp.profile_key, wp.map_res, wp.time_band, wp.weather_id,
+                                wp.external_loaded ? " [JSON]" : "");
+            ImGui::TextDisabled("  Aer=%.2fx Frox=%.2fx IBL=%.2fx BlmTh=%.2fx NFlr=%+.2f Wet=%.2f",
+                                wp.aerial_scale, wp.froxel_density_scale, wp.ibl_cap_scale,
+                                wp.bloom_thresh_scale, wp.night_floor_offset, wp.wetness_base);
+            if (ImGui::SmallButton(tr("重载 world_profiles.json##wp_rel", "Reload world_profiles.json##wp_rel"))) {
+                pbr_world_profile_request_reload();
+            }
+        }
+        ImGui::Separator();
         ImGui::TextDisabled("%s: %s", tr("湿润度模式", "Wetness Mode"),
                             g2wd.wetness_override < 0.0f ? tr("自动跟随当前原生天气", "Auto-follow native weather") : tr("手动覆写", "Manual override"));
         if (ImGui::Button(tr("自动天气##m4wa", "Auto##m4wa"))) { g2wd.wetness_override = -1.0f; g2wd_chg = true; }
@@ -1593,7 +1686,28 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
         if (ue_slider("g2wd_fsss", tr("草地/植被背光透光 (0x04/0x84)", "Foliage Backlit SSS (0x04/0x84)"), &g2wd.foliage_translucency, 0.0f, 1.5f, 0.45f, "%.2f")) g2wd_chg = true;
         if (ue_slider("g2wd_fsoft", tr("草地/植被高光柔化", "Foliage Specular Softening"), &g2wd.foliage_softness, 0.0f, 1.0f, 0.35f, "%.2f")) g2wd_chg = true;
         if (ue_slider("g2wd_fdep", tr("草地/植被微层次与根部暗化", "Grass / Foliage Relief & Root AO"), &g2wd.foliage_depth_detail, 0.0f, 1.5f, 0.65f, "%.2f")) g2wd_chg = true;
-        if (ue_slider("g2wd_wc", tr("水面/水晶菲涅尔增强", "Water / Crystal Fresnel Boost"), &g2wd.water_crystal_boost, 0.0f, 1.5f, 0.40f, "%.2f")) g2wd_chg = true;
+        if (ue_slider("g2wd_wc", tr("水晶/光滑非水体菲涅尔增强", "Crystal / Smooth Dielectric Fresnel"), &g2wd.water_crystal_boost, 0.0f, 1.5f, 0.40f, "%.2f")) g2wd_chg = true;
+        ImGui::Separator();
+        if (ue_toggle("g2wd_water_pbr", tr("次时代物理延迟水体 (R3-A, flags&0xF==9)", "Next-Gen Physical Deferred Water (R3-A)"), &g2wd.water_pbr_enable)) g2wd_chg = true;
+        if (g2wd.water_pbr_enable) {
+            if (ue_slider("g2wd_w_refl", tr("水面反射强度 (Fresnel + 专属 SSR/SkyProbe)", "Water Reflection (Fresnel + SSR/SkyProbe)"), &g2wd.water_refl_strength, 0.0f, 1.50f, 1.00f, "%.2f")) g2wd_chg = true;
+            if (ue_slider("g2wd_w_glint", tr("水面太阳/月光碎金波光 (双瓣 GGX)", "Water Sun/Moon Wave Glint (Dual-Lobe GGX)"), &g2wd.water_glint_strength, 0.0f, 1.50f, 1.00f, "%.2f")) g2wd_chg = true;
+            if (ue_slider("g2wd_w_clar", tr("水体清澈度与逆光青蓝透射 (SSS)", "Water Clarity & Backlit SSS"), &g2wd.water_clarity_sss, 0.0f, 1.50f, 0.55f, "%.2f")) g2wd_chg = true;
+        }
+        if (ue_toggle("g2wd_wf_pbr", tr("次时代前向瀑布增强 (R3-B, 自动识别 61 变体)", "Next-Gen Forward Waterfall (R3-B, auto 61 variants)"), &g2wd.waterfall_pbr_enable)) g2wd_chg = true;
+        if (g2wd.waterfall_pbr_enable) {
+            if (ue_slider("g2wd_wf_refr", tr("瀑布垂直水流折射与丝缕立体感", "Waterfall Flow Refraction & Relief"), &g2wd.waterfall_refract_strength, 0.0f, 1.50f, 0.85f, "%.2f")) g2wd_chg = true;
+            if (ue_slider("g2wd_wf_foam", tr("瀑布水花阳光/洞窟透射微光", "Waterfall Foam Sparkle & Mist Glow"), &g2wd.waterfall_foam_glow, 0.0f, 1.50f, 0.65f, "%.2f")) g2wd_chg = true;
+            const PbrWaterfallLiveStatus wfs = pbr_waterfall_live_status();
+            if (wfs.active) {
+                ImGui::TextDisabled(tr("  R3-B 状态: 生效中 (%ux%u, %u draws)", "  R3-B live: active (%ux%u, %u draws)"),
+                                    wfs.width, wfs.height, wfs.draws);
+            } else {
+                ImGui::TextDisabled("%s", tr("  R3-B 状态: 当前画面无前向瀑布 (0 开销)", "  R3-B live: no forward waterfall in view (0 cost)"));
+            }
+        }
+        ImGui::Separator();
+        if (ue_toggle("g2wd_r5_ssgi", tr("R5-A: Hi-Z 位掩码 SSGI (实验性, 防薄物黑边)", "R5-A: Hi-Z Bitmask SSGI (Experimental)"), &g2wd.r5_ssgi_enable)) g2wd_chg = true;
         ImGui::Separator();
         if (ue_slider("g2wd_cs_rel", tr("云海层次立体感", "Cloud Sea Volume Relief"), &g2wd.cloud_sea_relief, 0.0f, 1.5f, 0.55f, "%.2f")) g2wd_chg = true;
         if (ue_slider("g2wd_cs_trn", tr("云海阳光透射 / 银边", "Cloud Sea Sun Transmittance"), &g2wd.cloud_sea_transmittance, 0.0f, 1.5f, 0.65f, "%.2f")) g2wd_chg = true;
@@ -1750,7 +1864,6 @@ void draw_tab_world(EnhancementToggles& et, bool& et_chg, bool pbr_active,
                          "Live MPF grass distance (<=1.60x recommended; model/NPC LOD follow this category)"),
                       &eff_lod, &lod_toggled, alpha)) {
         if (ue_slider("grass_dist", tr("草地/植被视距", "Grass / Foliage Distance"), &world.grass_dist_scale, kGrassScaleMin, kGrassScaleMax, WorldTuning{}.grass, "%.2fx")) world_chg = true;
-        if (ue_slider("world_lod", tr("地图/模型 LOD 距离（退役）", "Map/Model LOD Distance (Retired)"), &world.world_lod_scale, 1.00f, 4.00f, 1.00f, "%.2fx")) world_chg = true;
     }
     ue_card_end();
     if (lod_toggled) {
@@ -1784,13 +1897,23 @@ void draw_tab_world(EnhancementToggles& et, bool& et_chg, bool pbr_active,
         if (ue_slider("csm_nbias", tr("Slope/Normal 偏移 Bias", "Slope / Normal Bias"), &world.csm_normal_bias, 0.00f, 4.00f, 1.00f, "%.2f")) world_chg = true;
 
         ImGui::Separator();
-        ImGui::TextDisabled("%s", tr("进阶阴影增强（默认关闭）", "Advanced Shadow Overrides (Off by Default)"));
+        ImGui::TextDisabled("%s", tr("阴影滤波与进阶选项（默认 PCSS）", "Shadow Filter & Advanced Options (Default PCSS)"));
         if (ue_toggle("csm_d32", tr("32-bit 浮点阴影深度 (D16→D32)", "32-bit Float Shadow Depth (D16->D32)"), &world.csm_d32_depth)) world_chg = true;
-        if (ue_toggle("shw_soft_on", tr("SunShadowMask 双边软阴影滤波（需开启 PBR）", "SunShadowMask Bilateral Soft Filter (Requires PBR)"), &world.shadow_soft_filter)) world_chg = true;
+        int sf_mode = world.shadow_pcss_enable ? kShadowFilterPcss
+                    : (world.shadow_soft_filter ? kShadowFilterSoft : kShadowFilterOff);
+        const char* sf_items[3] = {
+            tr("关闭 (原版阴影)", "Off (Stock)"),
+            tr("双边柔化 (Soft)", "Bilateral Soft"),
+            tr("PCSS 接触硬化 (推荐)", "PCSS Contact-Hardening (Default)"),
+        };
+        if (ImGui::Combo(tr("阴影滤波模式##shw_flt", "Shadow Filter Mode##shw_flt"), &sf_mode, sf_items, 3)) {
+            world.shadow_pcss_enable = (sf_mode == kShadowFilterPcss);
+            world.shadow_soft_filter = (sf_mode == kShadowFilterSoft);
+            world_chg = true;
+        }
         if (world.shadow_soft_filter) {
             if (ue_slider("shw_soft_rad", tr("软阴影滤波半径", "Soft Filter Radius"), &world.shadow_soft_radius, 0.5f, 4.0f, 1.75f, "%.2f px")) world_chg = true;
         }
-        if (ue_toggle("shw_pcss_on", tr("PCSS 接触硬化软阴影 + CSM 平滑过渡（需开启 PBR）", "PCSS Contact-Hardening + CSM Smooth Blend (Requires PBR)"), &world.shadow_pcss_enable)) world_chg = true;
         if (world.shadow_pcss_enable) {
             if (ue_slider("shw_pcss_sz", tr("PCSS 光源柔度 (接触锐利/远影柔和)", "PCSS Light Size (Contact-Hardening)"), &world.shadow_pcss_light_size, 0.2f, 3.0f, 1.15f, "%.2f")) world_chg = true;
             if (ue_slider("shw_csm_bld", tr("CSM 级联平滑过渡带", "CSM Cascade Blend Band"), &world.shadow_csm_blend, 0.0f, 0.35f, 0.15f, "%.2f")) world_chg = true;
@@ -2602,6 +2725,47 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, 
                                     trr.y_s1_rt1_mean, trr.y_live_rt1_mean,
                                     trr.sky_orig_y_mean, trr.sky_scene_y_mean,
                                     trr.overexp_gt2_pct, trr.nan_inf_px);
+                // R1 Live Profile Health Check (mirrors tools/pbr/check_world_profile.py)
+                {
+                    const float y_ratio = (trr.y_orig_mean > 1e-4f) ? (trr.y_s1_mean / trr.y_orig_mean) : 1.0f;
+                    const float c2_d = trr.s1_cls_delta_pct[2];
+                    int sev = 0;  // 0=GREEN, 1=YELLOW, 2=RED
+                    std::string hints;
+                    auto add_hint = [&](int lvl, const char* msg) {
+                        if (lvl > sev) sev = lvl;
+                        if (!hints.empty()) hints += " | ";
+                        hints += msg;
+                    };
+                    if (trr.nan_inf_px > 0u) add_hint(2, tr("存在 NaN/Inf", "NaN/Inf detected"));
+                    if (trr.y_orig_mean > 1e-4f) {
+                        if (y_ratio < 0.82f) add_hint(2, tr("整体偏暗(Y_ratio<0.82)", "Too dark (Y_ratio<0.82)"));
+                        else if (y_ratio > 1.22f) add_hint(2, tr("整体偏亮(Y_ratio>1.22)", "Too bright (Y_ratio>1.22)"));
+                        else if (y_ratio < 0.88f || y_ratio > 1.15f) add_hint(1, tr("亮度接近边界", "Y_ratio near edge"));
+                    }
+                    if (c2_d > 18.0f) add_hint(2, tr("角色偏移>18%", "Char(C2)>18%"));
+                    else if (c2_d > 12.0f) add_hint(1, tr("角色偏移>12%", "Char(C2)>12%"));
+                    if (trr.overexp_gt2_pct > 8.0f) add_hint(2, tr("过曝>8%", "Overexp>8%"));
+                    else if (trr.overexp_gt2_pct > 4.0f) add_hint(1, tr("过曝>4%", "Overexp>4%"));
+                    if (trr.y_final_p05 > 0.0f && trr.y_final_p05 < 0.0015f) add_hint(1, tr("暗部P05偏黑", "P05 very dark"));
+                    if (trr.s2_near_gt5_pct > 3.5f) add_hint(2, tr("近景发蒙(S2_near>3.5%)", "Near haze>3.5%"));
+                    else if (trr.s2_near_gt5_pct > 1.5f) add_hint(1, tr("近景轻雾>1.5%", "Near haze>1.5%"));
+                    if (trr.bloom_non_rt1_dy_mean > 0.05f) add_hint(2, tr("非自发光泛糊(提Bloom阈值)", "Non-RT1 bloom>0.05"));
+                    else if (trr.bloom_non_rt1_dy_mean > 0.025f) add_hint(1, tr("非自发光轻泛糊", "Non-RT1 bloom>0.025"));
+
+                    const ImVec4 badge_col = (sev == 0) ? ImVec4(0.35f, 0.92f, 0.48f, 1.0f)
+                                           : (sev == 1) ? ImVec4(0.96f, 0.80f, 0.25f, 1.0f)
+                                                        : ImVec4(0.96f, 0.35f, 0.35f, 1.0f);
+                    const char* badge_txt = (sev == 0) ? "[GREEN]" : (sev == 1) ? "[YELLOW]" : "[RED]";
+                    ImGui::TextColored(badge_col, "%s %s", badge_txt, tr("R1 体检:", "R1 Check:"));
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("Y_ratio=%.3f C2=%.1f%% P05/50/95=%.4f/%.3f/%.2f S2(n/f)=%.1f%%/%.1f%% Blm(rt1/non)=%.4f/%.4f",
+                                        y_ratio, c2_d, trr.y_final_p05, trr.y_final_p50, trr.y_final_p95,
+                                        trr.s2_near_gt5_pct, trr.s2_far_gt5_pct,
+                                        trr.bloom_on_rt1_dy_mean, trr.bloom_non_rt1_dy_mean);
+                    if (!hints.empty()) {
+                        ImGui::TextColored(badge_col, "  -> %s", hints.c_str());
+                    }
+                }
             }
         }
 
@@ -3420,16 +3584,16 @@ void write_diag_pack_meta(const std::filesystem::path& dir, const char* ts_str,
         "    \"point_lights\": [\n",
         ts_str,
         cfg.enabled ? "true" : "false",
-        cfg.relink_mode ? "true" : "false", cfg.relink_char_light_couple,
+        cfg.legacy.relink_mode ? "true" : "false", cfg.legacy.relink_char_light_couple,
         cfg.toon_protection, cfg.char_shadow_weight, cfg.char_armor_spec,
         cfg.gtao_strength, cfg.contact_shadows_full_res ? "true" : "false", cfg.contact_shadows_strength,
         cfg.ssgi_strength, cfg.ssr_strength, cfg.ibl_strength, cfg.skylight_strength,
-        cfg.shadow_contrast, cfg.point_light_pbr_strength,
+        cfg.shadow_contrast, cfg.legacy.point_light_pbr_strength,
         cfg.moon_enable ? "true" : "false", cfg.moon_strength,
         cfg.world_detail_enable ? "true" : "false",
         cfg.temporal_motion_vectors ? "true" : "false",
-        cfg.macro_variation, cfg.micro_normal_strength, cfg.delight_strength,
-        cfg.ssgi_emissive_boost, cfg.atmo_height_fog, cfg.crystal_refract_strength,
+        cfg.macro_variation, cfg.micro_normal_strength, cfg.legacy.delight_strength,
+        cfg.ssgi_emissive_boost, cfg.legacy.atmo_height_fog, cfg.crystal_refract_strength,
         cfg.volumetric_enable ? "true" : "false",
         cfg.volumetric_strength, cfg.volumetric_density, cfg.volumetric_anisotropy,
         cfg.volumetric_pt_boost, cfg.volumetric_height_falloff,
