@@ -199,7 +199,7 @@ struct WorldOverrideLive {
     bool csm_d32_depth = false;
     bool shadow_soft_filter = false;
     float shadow_soft_radius = 1.75f;
-    bool shadow_pcss_enable = false;
+    bool shadow_pcss_enable = true;
     float shadow_pcss_light_size = 1.15f; // 0.2..3.0: angular sun size (contact stays sharp, far penumbra softens)
     float shadow_csm_blend = 0.15f;       // 0.0..0.35: smooth cascade 0->1 & 1->2 transition band
     float shadow_far_fade = 0.18f;        // 0.0..0.40: smooth far-distance fade-out at Cascade 2 edge
@@ -221,15 +221,22 @@ struct WorldOverrideLive {
 WorldOverrideLive world_override_live();
 void set_world_override_live(const WorldOverrideLive& s, const WorldOverrideLive* before = nullptr);
 
-// The World settings shown in F1, saved as [pbr] grass_distance / shadow_distance / shadow_quality.
+// The World settings shown in F1, saved as [pbr] grass_distance / shadow_distance / shadow_quality / shadow_filter.
 // F1, the Graphics Tuner and the hooks all use these ranges, so the panels cannot drift apart.
 constexpr float kGrassScaleMin = 0.5f, kGrassScaleMax = 4.0f;
 constexpr float kShadowDistMin = 0.5f, kShadowDistMax = 2.5f;
 constexpr float kShadowResMin = 1.0f, kShadowResMax = 4.0f;
+enum ShadowFilterMode : int {
+    kShadowFilterOff = 0,
+    kShadowFilterSoft = 1,
+    kShadowFilterPcss = 2,
+};
+inline int clamp_shadow_filter(int m) { return std::clamp(m, static_cast<int>(kShadowFilterOff), static_cast<int>(kShadowFilterPcss)); }
 struct WorldTuning {
-    float grass = 1.6f;       // grass_dist_scale
-    float shadow = 1.5f;      // csm_dist_scale, mirrored into shadow_dist_scale
-    float shadow_res = 2.0f;  // csm_res_scale
+    float grass = 1.6f;                         // grass_dist_scale
+    float shadow = 1.5f;                        // csm_dist_scale, mirrored into shadow_dist_scale
+    float shadow_res = 2.0f;                    // csm_res_scale
+    int shadow_filter = kShadowFilterPcss;      // 0=off, 1=soft bilateral, 2=pcss (default)
 };
 // NaN and infinities (from the ini or a typed value) fall back to the default; std::clamp would let NaN through.
 inline float clamp_grass_scale(float v) { return std::isfinite(v) ? std::clamp(v, kGrassScaleMin, kGrassScaleMax) : WorldTuning{}.grass; }
@@ -260,6 +267,32 @@ bool world_any_override_enabled();
 bool pbr_lighting_enabled();
 bool pbr_sim_sun_enabled();
 
+// Legacy fallback fields retired under Stage 2B single-pass deferred_takeover=true + Gen-2 M1..M4.
+// Kept isolated here solely for backward-compatible JSON preset parsing and deferred_takeover=false A/B fallback.
+struct PbrLegacyFallbackLive {
+    float wetness = 0.15f;
+    bool point_light_pbr_enable = true;
+    float point_light_pbr_strength = 0.85f;
+    bool atmo_enable = true;
+    float atmo_strength = 0.45f;
+    float atmo_density = 0.65f;
+    float atmo_sun_halo = 0.75f;
+    float atmo_start_dist = 55.0f;
+    float atmo_height_fog = 0.55f;
+    float delight_strength = 0.0f;
+    bool relink_mode = false;
+    float relink_ao_tint = 0.65f;
+    float relink_shadow_tint = 0.45f;
+    float relink_shadow_sat = 1.18f;
+    float relink_terminator_sss = 0.55f;
+    float relink_rim_strength = 0.60f;
+    float relink_rim_width = 1.0f;
+    float relink_rough_floor = 0.38f;
+    float relink_metal_boost = 1.40f;
+    float relink_black_lift = 0.0f;
+    float relink_char_light_couple = 0.75f;
+};
+
 struct PbrLookDevLive {
     // Off by default: `[pbr] lighting` (F1 > Graphics) is the master switch.
     bool enabled = false;
@@ -282,26 +315,17 @@ struct PbrLookDevLive {
     bool temporal_denoise = true;
     bool temporal_motion_vectors = true;
 
-    // Sky IBL, point lights & moon lighting (8)
+    // Sky IBL & night moon lighting (5)
     bool auto_sun = true;
     bool ibl_enable = true;
     float ibl_strength = 0.85f;
-    float wetness = 0.15f;
-    bool point_light_pbr_enable = true;
-    float point_light_pbr_strength = 0.85f;
     bool moon_enable = true;
     float moon_strength = 0.75f;
 
-    // Atmosphere & 3D Froxel volumetrics (15)
+    // Skylight contrast & 3D Froxel volumetrics (9)
     bool skylight_enable = true;
     float skylight_strength = 0.65f;
     float shadow_contrast = 0.35f;
-    bool atmo_enable = true;
-    float atmo_strength = 0.45f;
-    float atmo_density = 0.65f;
-    float atmo_sun_halo = 0.75f;
-    float atmo_start_dist = 55.0f;
-    float atmo_height_fog = 0.55f;
     bool volumetric_enable = true;
     float volumetric_strength = 0.75f;
     float volumetric_density = 0.55f;
@@ -309,25 +333,13 @@ struct PbrLookDevLive {
     float volumetric_pt_boost = 0.45f;
     float volumetric_height_falloff = 0.035f;
 
-    // World surface micro-detail (5)
+    // World surface micro-detail (4)
     bool world_detail_enable = true;
     float macro_variation = 0.55f;
     float micro_normal_strength = 0.50f;
-    float delight_strength = 0.0f;            // retired in Stage 2B Phase B4 (single-pass XeGTAO replaces t447)
     float crystal_refract_strength = 0.75f;
 
-    // Character & anime stylization (25) — relink_mode defaults off during M1/M2 material & lighting baseline
-    bool relink_mode = false;
-    float relink_ao_tint = 0.65f;
-    float relink_shadow_tint = 0.45f;
-    float relink_shadow_sat = 1.18f;
-    float relink_terminator_sss = 0.55f;
-    float relink_rim_strength = 0.60f;
-    float relink_rim_width = 1.0f;
-    float relink_rough_floor = 0.38f;
-    float relink_metal_boost = 1.40f;
-    float relink_black_lift = 0.0f;
-    float relink_char_light_couple = 0.75f;
+    // Character base protection, official ToonGrad LUT & Eye Jewel 2.1 (14)
     float toon_protection = 0.75f;
     float char_shadow_weight = 0.70f;
     float char_armor_spec = 1.25f;
@@ -344,6 +356,9 @@ struct PbrLookDevLive {
     float eye_sky_strength = 0.20f;
     float eye_layer_strength = 0.70f;
     float eye_highlight_strength = 1.0f;
+
+    // Retired Gen-1 / legacy fallback fields (kept for JSON preset compatibility & deferred_takeover=false A/B).
+    PbrLegacyFallbackLive legacy;
 };
 PbrLookDevLive pbr_lookdev_live();
 void set_pbr_lookdev_live(const PbrLookDevLive& s, const PbrLookDevLive* before = nullptr);
@@ -467,9 +482,32 @@ struct PbrGen2WorldLive {
     float rock_slope_detail = 0.50f;      // 0..1.5: cliff ledge moss/damp transition & steep strata crevices
     // Grass / Vegetation (0x04 / 0x84) world-space tuft relief, root contact darkening & canopy scatter
     float foliage_depth_detail = 0.65f;   // 0..1.5: anti-aliased grass tuft relief, root AO & tip stratification
+    // R1: Map x Weather x Time orthogonal art-direction profile engine (default on; off = global static baseline)
+    bool world_profiles_enable = true;
 };
 PbrGen2WorldLive pbr_gen2_world_live();
 void set_pbr_gen2_world_live(const PbrGen2WorldLive& s);
+
+struct PbrWorldProfileSnapshot {
+    bool enabled = true;
+    bool matched_map = false;
+    bool external_loaded = false;
+    uint32_t map_id = 0;
+    uint32_t weather_id = 0;
+    char map_res[16] = "-";
+    char profile_key[24] = "default";
+    char time_band[12] = "day";
+    float aerial_scale = 1.0f;
+    float froxel_density_scale = 1.0f;
+    float night_floor_offset = 0.0f;
+    float ibl_cap_scale = 1.0f;
+    float bloom_thresh_scale = 1.0f;
+    float wetness_base = 0.0f;
+};
+PbrWorldProfileSnapshot pbr_world_profile_snapshot();
+void set_pbr_world_profile_snapshot(const PbrWorldProfileSnapshot& s);
+void pbr_world_profile_request_reload();
+bool pbr_world_profile_consume_reload();
 
 struct PbrProbeResult {
     bool valid = false;
@@ -729,6 +767,8 @@ struct PbrThreeRateResult {
     float s2_gt5_pct = 0.0f;
     float bloom_rel_delta_pct = 0.0f;
     float bloom_gt5_pct = 0.0f;
+    float bloom_on_rt1_dy_mean = 0.0f;
+    float bloom_non_rt1_dy_mean = 0.0f;
     float sky_orig_y_mean = 0.0f;      // Stage 1 pre-sky radiance_half sky mean
     float sky_scene_y_mean = 0.0f;     // Post-#394 true sky radiance mean
     float xegtao_mean_dark_pct = 0.0f;
@@ -737,6 +777,12 @@ struct PbrThreeRateResult {
     float cs_mean_dark_pct = 0.0f;
     float overexp_gt2_pct = 0.0f;
     uint32_t nan_inf_px = 0;
+    // R1: Profile validation metrics (16-bin log2 luma percentiles + near/far Stage 2 purity)
+    float y_final_p05 = 0.0f;
+    float y_final_p50 = 0.0f;
+    float y_final_p95 = 0.0f;
+    float s2_near_gt5_pct = 0.0f;
+    float s2_far_gt5_pct = 0.0f;
 
     char tag[64] = {};
     char json_path[260] = {};

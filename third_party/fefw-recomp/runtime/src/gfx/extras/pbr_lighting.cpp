@@ -2,6 +2,7 @@
 // Phase 1 PBR & screen-space lighting pass: G-Buffer capture, depth linearization,
 // half-res XeGTAO, half-res screen-space contact shadows, and bilateral composite.
 #include "extras/pbr_lighting.h"
+#include "extras/pbr_world_profile.h"
 #include "live_snapshot.h"
 
 #include <algorithm>
@@ -773,10 +774,10 @@ void maybe_write_diag_json(bool force = false) {
         cfg.temporal_denoise ? "true" : "false",
         cfg.ssr_enable ? "true" : "false", cfg.ssr_strength, cfg.ssr_max_roughness,
         cfg.auto_sun ? "true" : "false",
-        cfg.ibl_enable ? "true" : "false", cfg.ibl_strength, cfg.wetness,
+        cfg.ibl_enable ? "true" : "false", cfg.ibl_strength, cfg.legacy.wetness,
         cfg.skylight_enable ? "true" : "false", cfg.skylight_strength, cfg.shadow_contrast,
-        cfg.atmo_enable ? "true" : "false", cfg.atmo_strength, cfg.atmo_density, cfg.atmo_sun_halo,
-        cfg.relink_mode ? "true" : "false",
+        cfg.legacy.atmo_enable ? "true" : "false", cfg.legacy.atmo_strength, cfg.legacy.atmo_density, cfg.legacy.atmo_sun_halo,
+        cfg.legacy.relink_mode ? "true" : "false",
         cfg.toon_grad_enable ? "true" : "false", cfg.toon_grad_strength,
         cfg.toon_grad_dlc ? "true" : "false", dbg.toon_grad_albedo ? "true" : "false",
         dbg.toon_grad_day_override, dbg.flags_hist ? "true" : "false",
@@ -2576,7 +2577,9 @@ void write_three_rate_json(const PbrThreeRateRaw& raw, const PbrThreeRateResult&
             "    \"sky_orig_y_mean\": %.5f, \"sky_scene_y_mean\": %.5f,\n"
             "    \"xegtao_mean_dark_pct\": %.3f, \"ssgi_mean_y\": %.5f, \"ssr_mean_y\": %.5f,\n"
             "    \"cs_mean_dark_pct\": %.3f, \"froxel_mean_1mtrans\": %.5f, \"froxel_mean_inscat_y\": %.5f,\n"
-            "    \"overexp_gt2_pct\": %.3f, \"overexp_gt4_px\": %u, \"nan_inf_px\": %u\n"
+            "    \"overexp_gt2_pct\": %.3f, \"overexp_gt4_px\": %u, \"nan_inf_px\": %u,\n"
+            "    \"y_final_p05\": %.5f, \"y_final_p50\": %.5f, \"y_final_p95\": %.5f,\n"
+            "    \"s2_near_gt5_pct\": %.3f, \"s2_far_gt5_pct\": %.3f\n"
             "  }\n"
             "}\n",
             ts, res.tag, res.scene_w, res.scene_h,
@@ -2635,7 +2638,9 @@ void write_three_rate_json(const PbrThreeRateRaw& raw, const PbrThreeRateResult&
             res.sky_orig_y_mean, res.sky_scene_y_mean,
             res.xegtao_mean_dark_pct, res.ssgi_mean_y, res.ssr_mean_y,
             res.cs_mean_dark_pct, sum_fp(27) / total, sum_fp(28) / total,
-            res.overexp_gt2_pct, raw.u[75], raw.u[76]);
+            res.overexp_gt2_pct, raw.u[75], raw.u[76],
+            res.y_final_p05, res.y_final_p50, res.y_final_p95,
+            res.s2_near_gt5_pct, res.s2_far_gt5_pct);
         std::fclose(f);
         std::error_code rec;
         std::filesystem::rename(tmp, dst, rec);
@@ -2751,6 +2756,8 @@ void stats_retire_completed(gfx::Device& dev, uint64_t completed) {
     res.s2_gt5_pct = pct(raw.u[67], total);
     res.bloom_rel_delta_pct = (sum_fp(4) > 1e-3) ? static_cast<float>(100.0 * sum_fp(19) / sum_fp(4)) : 0.0f;
     res.bloom_gt5_pct = pct(raw.u[69], total);
+    res.bloom_on_rt1_dy_mean = static_cast<float>(sum_fp(20) / static_cast<double>(std::max(raw.u[27], 1u)));
+    res.bloom_non_rt1_dy_mean = static_cast<float>(sum_fp(21) / static_cast<double>(std::max(total - raw.u[27], 1u)));
     res.sky_orig_y_mean = (sky > 0u) ? static_cast<float>(sum_fp(29) / d_sky) : 0.0f;
     res.sky_scene_y_mean = (sky > 0u) ? static_cast<float>(sum_fp(30) / d_sky) : 0.0f;
     res.xegtao_mean_dark_pct = static_cast<float>(100.0 * sum_fp(22) / d_opq);
@@ -2759,6 +2766,31 @@ void stats_retire_completed(gfx::Device& dev, uint64_t completed) {
     res.cs_mean_dark_pct = static_cast<float>(100.0 * sum_fp(26) / d_opq);
     res.overexp_gt2_pct = pct(raw.u[74], total);
     res.nan_inf_px = raw.u[76];
+    // R1: Interpolate P05/P50/P95 from 16-bin log2(y_fin) histogram [-10..+5] in u[200..215]
+    {
+        uint64_t htot = 0;
+        for (int b = 0; b < 16; ++b) htot += raw.u[200u + static_cast<uint32_t>(b)];
+        auto hist_q = [&](double q) -> float {
+            if (htot == 0) return 0.0f;
+            const double target = q * static_cast<double>(htot);
+            uint64_t acc = 0;
+            for (int b = 0; b < 16; ++b) {
+                const uint64_t c = raw.u[200u + static_cast<uint32_t>(b)];
+                if (static_cast<double>(acc + c) >= target && c > 0) {
+                    const double frac = (target - static_cast<double>(acc)) / static_cast<double>(c);
+                    const double log2_y = -10.0 + (static_cast<double>(b) + std::clamp(frac, 0.0, 1.0)) * (15.0 / 16.0);
+                    return static_cast<float>(std::exp2(log2_y));
+                }
+                acc += c;
+            }
+            return 32.0f;
+        };
+        res.y_final_p05 = hist_q(0.05);
+        res.y_final_p50 = hist_q(0.50);
+        res.y_final_p95 = hist_q(0.95);
+        res.s2_near_gt5_pct = (raw.u[216] > 0u) ? pct(raw.u[217], raw.u[216]) : 0.0f;
+        res.s2_far_gt5_pct  = (raw.u[218] > 0u) ? pct(raw.u[219], raw.u[218]) : 0.0f;
+    }
     copy_str(res.status, sizeof res.status, "ok");
 
     const WorldEnvDebugSnapshot env = world_env_debug_snapshot();
@@ -3152,30 +3184,43 @@ void build_comp_ubo(State& s, TargetEntry* e, const CameraInfo& cam,
     ubo.cfg2[1] = std::clamp(cfg.ssgi_saturation, 0.0f, 2.0f);
     ubo.cfg2[2] = cfg.ssr_enable ? 1.0f : 0.0f;
     ubo.cfg2[3] = std::clamp(cfg.ssr_strength, 0.0f, 2.0f);
+    // R1: Evaluate Map x Weather x Time art-direction profile (6 orthogonal scalars, smoothly damped).
+    static WorldProfileEngine s_world_profile_engine;
+    if (pbr_world_profile_consume_reload()) {
+        const bool ext = s_world_profile_engine.reload();
+        NXLOG_I(kTag, "world_profiles: reloaded (external_json=%d)", ext ? 1 : 0);
+    }
+    const WorldEnvDebugSnapshot wp_env = world_env_debug_snapshot();
+    const PbrWorldProfileSnapshot wp = s_world_profile_engine.tick(
+        wp_env, world_live.enabled && world_live.world_profiles_enable, advance_smooth);
+    if (advance_smooth) {
+        set_pbr_world_profile_snapshot(wp);
+    }
+
     ubo.cfg3[0] = cfg.ibl_enable ? 1.0f : 0.0f;
-    ubo.cfg3[1] = std::clamp(cfg.ibl_strength, 0.0f, 2.5f);
+    ubo.cfg3[1] = std::clamp(cfg.ibl_strength * wp.ibl_cap_scale, 0.0f, 2.5f);
     ubo.cfg3[2] = probe_job.active ? probe_job.px : -1.0f;
     ubo.cfg3[3] = probe_job.active ? probe_job.py : -1.0f;
-    ubo.cfg4[0] = std::clamp(cfg.skylight_strength, 0.0f, 2.0f);
+    ubo.cfg4[0] = cfg.skylight_enable ? std::clamp(cfg.skylight_strength, 0.0f, 2.0f) : 0.0f;
     ubo.cfg4[1] = std::clamp(cfg.shadow_contrast, 0.0f, 1.0f);
-    ubo.cfg4[2] = cfg.atmo_enable ? 1.0f : 0.0f;
-    ubo.cfg4[3] = std::clamp(cfg.atmo_strength, 0.0f, 1.5f);
-    ubo.cfg5[0] = std::clamp(cfg.atmo_density, 0.05f, 3.0f);
-    ubo.cfg5[1] = std::clamp(cfg.atmo_sun_halo, 0.0f, 2.5f);
-    ubo.cfg5[2] = std::clamp(cfg.atmo_start_dist, 10.0f, 200.0f);
+    ubo.cfg4[2] = cfg.legacy.atmo_enable ? 1.0f : 0.0f;
+    ubo.cfg4[3] = std::clamp(cfg.legacy.atmo_strength, 0.0f, 1.5f);
+    ubo.cfg5[0] = std::clamp(cfg.legacy.atmo_density, 0.05f, 3.0f);
+    ubo.cfg5[1] = std::clamp(cfg.legacy.atmo_sun_halo, 0.0f, 2.5f);
+    ubo.cfg5[2] = std::clamp(cfg.legacy.atmo_start_dist, 10.0f, 200.0f);
     ubo.cfg5[3] = 0.0f;
-    ubo.cfg6[0] = std::clamp(cfg.relink_ao_tint, 0.0f, 1.0f);
-    ubo.cfg6[1] = std::clamp(cfg.relink_shadow_tint, 0.0f, 1.0f);
-    ubo.cfg6[2] = std::clamp(cfg.relink_shadow_sat, 0.8f, 1.6f);
-    ubo.cfg6[3] = std::clamp(cfg.relink_terminator_sss, 0.0f, 1.5f);
-    ubo.cfg7[0] = std::clamp(cfg.relink_rim_strength, 0.0f, 1.5f);
-    ubo.cfg7[1] = std::clamp(cfg.relink_rim_width, 0.5f, 4.0f);
-    ubo.cfg7[2] = std::clamp(cfg.relink_rough_floor, 0.04f, 0.75f);
-    ubo.cfg7[3] = std::clamp(cfg.relink_metal_boost, 0.5f, 2.5f);
+    ubo.cfg6[0] = std::clamp(cfg.legacy.relink_ao_tint, 0.0f, 1.0f);
+    ubo.cfg6[1] = std::clamp(cfg.legacy.relink_shadow_tint, 0.0f, 1.0f);
+    ubo.cfg6[2] = std::clamp(cfg.legacy.relink_shadow_sat, 0.8f, 1.6f);
+    ubo.cfg6[3] = std::clamp(cfg.legacy.relink_terminator_sss, 0.0f, 1.5f);
+    ubo.cfg7[0] = std::clamp(cfg.legacy.relink_rim_strength, 0.0f, 1.5f);
+    ubo.cfg7[1] = std::clamp(cfg.legacy.relink_rim_width, 0.5f, 4.0f);
+    ubo.cfg7[2] = std::clamp(cfg.legacy.relink_rough_floor, 0.04f, 0.75f);
+    ubo.cfg7[3] = std::clamp(cfg.legacy.relink_metal_boost, 0.5f, 2.5f);
     ubo.cfg8[0] = cfg.eye_enable ? std::clamp(cfg.eye_strength, 0.0f, 1.5f) : 0.0f;
-    ubo.cfg8[1] = std::clamp(cfg.relink_black_lift, 0.0f, 0.01f);
+    ubo.cfg8[1] = std::clamp(cfg.legacy.relink_black_lift, 0.0f, 0.01f);
     ubo.cfg8[2] = e->shadow_mask_valid ? 1.0f : 0.0f;
-    ubo.cfg8[3] = cfg.point_light_pbr_enable ? std::clamp(cfg.point_light_pbr_strength, 0.0f, 2.5f) : 0.0f;
+    ubo.cfg8[3] = cfg.legacy.point_light_pbr_enable ? std::clamp(cfg.legacy.point_light_pbr_strength, 0.0f, 2.5f) : 0.0f;
     ubo.cfg9[0] = std::clamp(cfg.char_shadow_weight, 0.0f, 1.0f);
     ubo.cfg9[1] = std::clamp(cfg.char_armor_spec, 0.5f, 2.0f);
     ubo.cfg9[2] = cfg.contact_shadows_full_res ? 1.0f : 0.0f;
@@ -3183,12 +3228,12 @@ void build_comp_ubo(State& s, TargetEntry* e, const CameraInfo& cam,
                                (ls.sun_dir_ws[1] > 0.08f) && (std::clamp(ls.sun_weight, 0.0f, 1.0f) < 0.25f);
     out_moon_eff = (cfg.moon_enable && outdoor_night) ? std::clamp(cfg.moon_strength, 0.0f, 2.0f) : 0.0f;
     ubo.cfg9[3] = out_moon_eff;
-    ubo.cfg10[0] = std::clamp(cfg.relink_char_light_couple, 0.0f, 1.5f);
+    ubo.cfg10[0] = std::clamp(cfg.legacy.relink_char_light_couple, 0.0f, 1.5f);
     const bool wd_on = cfg.world_detail_enable;
     ubo.cfg10[1] = wd_on ? std::clamp(cfg.macro_variation, 0.0f, 1.5f) : 0.0f;
     ubo.cfg10[2] = wd_on ? std::clamp(cfg.micro_normal_strength, 0.0f, 1.5f) : 0.0f;
     ubo.cfg10[3] = 0.0f;  // retired delight_strength (Phase B4)
-    ubo.cfg11[0] = (wd_on && cfg.atmo_enable) ? std::clamp(cfg.atmo_height_fog, 0.0f, 2.0f) : 0.0f;
+    ubo.cfg11[0] = (wd_on && cfg.legacy.atmo_enable) ? std::clamp(cfg.legacy.atmo_height_fog, 0.0f, 2.0f) : 0.0f;
     ubo.cfg11[1] = wd_on ? std::clamp(cfg.crystal_refract_strength, 0.0f, 1.5f) : 0.0f;
     ubo.cfg11[2] = cfg.volumetric_enable ? std::clamp(cfg.volumetric_strength, 0.0f, 2.0f) : 0.0f;
     ubo.cfg11[3] = froxel_ready ? 1.0f : 0.0f;
@@ -3276,7 +3321,7 @@ void build_comp_ubo(State& s, TargetEntry* e, const CameraInfo& cam,
     ubo.gen2_light_cfg0[1] = 0.0f;
     ubo.gen2_light_cfg0[2] = std::clamp(light_live.pt_spec_scale, 0.0f, 2.0f);
     ubo.gen2_light_cfg0[3] = 0.0f;  // retired native_light_dedup_strength (Phase B4)
-    ubo.gen2_light_cfg1[0] = std::clamp(light_live.night_ambient_floor, 0.0f, 0.5f);
+    ubo.gen2_light_cfg1[0] = std::clamp(light_live.night_ambient_floor + wp.night_floor_offset, 0.0f, 0.5f);
     ubo.gen2_light_cfg1[1] = std::clamp(light_live.indoor_outdoor_blend, -1.0f, 1.0f);
     ubo.gen2_light_cfg1[2] = std::clamp(world_live.cloud_sea_shore_fog, 0.0f, 1.5f);
     ubo.gen2_light_cfg1[3] = stage_mode;
@@ -3305,7 +3350,7 @@ void build_comp_ubo(State& s, TargetEntry* e, const CameraInfo& cam,
             if (world_live.wetness_override >= 0.0f) {
                 target_wet = std::clamp(world_live.wetness_override, 0.0f, 1.0f);
             } else {
-                const WorldEnvDebugSnapshot env = world_env_debug_snapshot();
+                const WorldEnvDebugSnapshot& env = wp_env;
                 if (env.valid && env.current_slot != 5u) {
                     switch (env.current_weather_id) {
                         case 3u: target_wet = 0.75f; break;
@@ -3318,6 +3363,7 @@ void build_comp_ubo(State& s, TargetEntry* e, const CameraInfo& cam,
                         default: target_wet = 0.0f; break;
                     }
                 }
+                target_wet = (std::max)(target_wet, wp.wetness_base);
             }
         }
         if (!world_live.enabled) {
@@ -3334,7 +3380,7 @@ void build_comp_ubo(State& s, TargetEntry* e, const CameraInfo& cam,
     ubo.gen2_world_cfg0[2] = std::clamp(world_live.rain_roughness_drop, 0.0f, 1.0f);
     ubo.gen2_world_cfg0[3] = std::clamp(world_live.rain_albedo_darken, 0.0f, 0.6f);
     ubo.gen2_world_cfg1[0] = std::clamp(world_live.rain_puddle_strength, 0.0f, 1.5f);
-    ubo.gen2_world_cfg1[1] = std::clamp(world_live.aerial_strength, 0.0f, 1.5f);
+    ubo.gen2_world_cfg1[1] = std::clamp(world_live.aerial_strength * wp.aerial_scale, 0.0f, 1.5f);
     ubo.gen2_world_cfg1[2] = std::clamp(world_live.aerial_start_dist, 10.0f, 200.0f);
     ubo.gen2_world_cfg1[3] = std::clamp(world_live.aerial_height_falloff, 0.0f, 1.0f);
     ubo.gen2_world_cfg2[0] = std::clamp(world_live.foliage_translucency, 0.0f, 1.5f);
@@ -4190,7 +4236,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
         fpc.prev_proj_xy[1] = prev_mul_y;
         fpc.prev_proj_xy[2] = static_cast<float>(e->prev_cam.jit_x);
         fpc.prev_proj_xy[3] = static_cast<float>(e->prev_cam.jit_y);
-        fpc.vol_params[0] = std::clamp(cfg.volumetric_density, 0.05f, 2.0f);
+        const PbrWorldProfileSnapshot wp_frox = pbr_world_profile_snapshot();
+        fpc.vol_params[0] = std::clamp(cfg.volumetric_density * wp_frox.froxel_density_scale, 0.05f, 2.0f);
         fpc.vol_params[1] = std::clamp(cfg.volumetric_anisotropy, 0.10f, 0.92f);
         fpc.vol_params[2] = std::clamp(cfg.volumetric_pt_boost, 0.0f, 2.5f);
         fpc.vol_params[3] = std::clamp(cfg.volumetric_height_falloff, 0.0f, 0.15f);
@@ -4379,9 +4426,11 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
             // bioluminescent flora cores & halos exposure-invariant without blowing out sunny daytime scenes.
             const bool have_live_exp = std::isfinite(bloom_exposure) && bloom_exposure > 0.05f && bloom_exposure < 120.0f;
             const float exp_scale = have_live_exp ? std::clamp(bloom_exposure, 0.20f, 48.0f) : 1.0f;
+            const PbrWorldProfileSnapshot wp_blm = pbr_world_profile_snapshot();
+            const float eff_blm_thresh = std::clamp(light_live.soft_bloom_threshold * wp_blm.bloom_thresh_scale, 0.15f, 3.0f);
             const float b_thresh = have_live_exp
-                ? std::clamp(light_live.soft_bloom_threshold, 0.15f, 3.0f)
-                : std::max(std::clamp(light_live.soft_bloom_threshold, 0.2f, 3.0f) * adapt_scale, 0.08f);
+                ? eff_blm_thresh
+                : std::max(std::clamp(eff_blm_thresh, 0.2f, 3.0f) * adapt_scale, 0.08f);
             const float b_knee = b_thresh * 0.65f;
             const float b_radius = std::clamp(light_live.soft_bloom_radius, 0.2f, 1.2f);
             const float b_str = std::clamp(light_live.soft_bloom_strength, 0.0f, 1.5f);

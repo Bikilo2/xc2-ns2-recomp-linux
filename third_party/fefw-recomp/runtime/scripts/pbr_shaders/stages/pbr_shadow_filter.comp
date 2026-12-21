@@ -25,7 +25,7 @@ layout(set = 0, binding = 8, std140) uniform ShadowFilterUbo {
     vec4 shadow_tone;   // x: fp_c3[29].x (contrast), y: fp_c3[29].y (floor), z: lit_ceil, w: has_tone
 } ubo;
 
-shared vec4 s_tile[8][8]; // rgb = pre-denoise shadow mask, a = linear depth
+shared vec4 s_tile[10][10]; // 8x8 workgroup + 1-px halo: rgb = pre-denoise shadow mask, a = linear depth
 
 const float kGoldenAngle = 2.39996323;
 
@@ -287,7 +287,36 @@ void main() {
         }
     }
 
-    s_tile[ly][lx] = vec4(out_rgb, z_c);
+    // Populate 10x10 shared tile (8x8 interior + 1-px halo) so 3x3 spatial denoise has zero workgroup-border seam.
+    s_tile[ly + 1u][lx + 1u] = vec4(out_rgb, z_c);
+    ivec2 wg_origin = ivec2(gl_WorkGroupID.xy) * 8;
+    ivec2 max_pix = ivec2(int(ubo.dims.x) - 1, int(ubo.dims.y) - 1);
+    if (lx == 0u) {
+        ivec2 hp = clamp(wg_origin + ivec2(-1, int(ly)), ivec2(0), max_pix);
+        s_tile[ly + 1u][0u] = vec4(texelFetch(u_shadow_mask_raw, hp, 0).rgb, texelFetch(u_lin_depth, hp, 0).r);
+    }
+    if (lx == 7u) {
+        ivec2 hp = clamp(wg_origin + ivec2(8, int(ly)), ivec2(0), max_pix);
+        s_tile[ly + 1u][9u] = vec4(texelFetch(u_shadow_mask_raw, hp, 0).rgb, texelFetch(u_lin_depth, hp, 0).r);
+    }
+    if (ly == 0u) {
+        ivec2 hp = clamp(wg_origin + ivec2(int(lx), -1), ivec2(0), max_pix);
+        s_tile[0u][lx + 1u] = vec4(texelFetch(u_shadow_mask_raw, hp, 0).rgb, texelFetch(u_lin_depth, hp, 0).r);
+    }
+    if (ly == 7u) {
+        ivec2 hp = clamp(wg_origin + ivec2(int(lx), 8), ivec2(0), max_pix);
+        s_tile[9u][lx + 1u] = vec4(texelFetch(u_shadow_mask_raw, hp, 0).rgb, texelFetch(u_lin_depth, hp, 0).r);
+    }
+    if (lx == 0u && ly == 0u) {
+        ivec2 c00 = clamp(wg_origin + ivec2(-1, -1), ivec2(0), max_pix);
+        ivec2 c90 = clamp(wg_origin + ivec2( 8, -1), ivec2(0), max_pix);
+        ivec2 c09 = clamp(wg_origin + ivec2(-1,  8), ivec2(0), max_pix);
+        ivec2 c99 = clamp(wg_origin + ivec2( 8,  8), ivec2(0), max_pix);
+        s_tile[0u][0u] = vec4(texelFetch(u_shadow_mask_raw, c00, 0).rgb, texelFetch(u_lin_depth, c00, 0).r);
+        s_tile[0u][9u] = vec4(texelFetch(u_shadow_mask_raw, c90, 0).rgb, texelFetch(u_lin_depth, c90, 0).r);
+        s_tile[9u][0u] = vec4(texelFetch(u_shadow_mask_raw, c09, 0).rgb, texelFetch(u_lin_depth, c09, 0).r);
+        s_tile[9u][9u] = vec4(texelFetch(u_shadow_mask_raw, c99, 0).rgb, texelFetch(u_lin_depth, c99, 0).r);
+    }
     barrier();
 
     if (!in_bounds) return;
@@ -296,11 +325,13 @@ void main() {
         vec3 acc = out_rgb * 2.0;
         float wsum = 2.0;
         float dz_inv = 1.0 / max(z_c * 0.02, 0.04);
+        int cx = int(lx) + 1;
+        int cy = int(ly) + 1;
         for (int dy = -1; dy <= 1; ++dy) {
-            int ny = clamp(int(ly) + dy, 0, 7);
+            int ny = cy + dy;
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) continue;
-                int nx = clamp(int(lx) + dx, 0, 7);
+                int nx = cx + dx;
                 vec4 nb = s_tile[ny][nx];
                 if (nb.a <= 0.01 || nb.a > 2000.0) continue;
                 float dz = abs(nb.a - z_c) * dz_inv;
