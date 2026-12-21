@@ -74,6 +74,7 @@ float g_vanilla_bloom_draw_scale = -1.0f;
 // Live native Auto-Exposure / Bloom UBO capture from 931dc23486c3f879/60e9f029daba9f13 fp_c3[18..19]
 // (used to run Soft Bloom in exposure-adapted space across dark caverns like Uraya and bright daytime plains).
 float g_pbr_bloom_exp = 0.0f;
+float g_pbr_last_bloom_exp = 0.0f;
 float g_pbr_bloom_thresh = 0.0f;
 float g_pbr_bloom_rt1_mul = 0.0f;
 float g_pbr_dof_step_uv = 0.0f;
@@ -1166,16 +1167,26 @@ void replay_pbr_before_draw(const ProgLayout& pl) {
                         replay_host_end_pass();
                         tex_ensure_current(rt0, *F);
                         tex_transition(rt0, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-                        const float wf_exp = (g_pbr_bloom_exp > 0.05f && std::isfinite(g_pbr_bloom_exp)) ? g_pbr_bloom_exp : 1.0f;
+                        const float wf_exp = (g_pbr_bloom_exp > 0.05f && std::isfinite(g_pbr_bloom_exp))
+                            ? g_pbr_bloom_exp
+                            : ((g_pbr_last_bloom_exp > 0.05f && std::isfinite(g_pbr_last_bloom_exp))
+                                   ? g_pbr_last_bloom_exp
+                                   : 1.0f);
                         if (extras::pbr_waterfall_run(&device(), F->cb, tex_image(rt0), VkExtent2D{se.width, se.height},
                                                       g_pbr_waterfall_total_draws, wf_exp, F->serial, completed_serial())) {
                             tex_transition(rt0, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
                             extras::pbr_waterfall_copy_back(&device(), F->cb, tex_image(rt0), VkExtent2D{se.width, se.height});
                             static uint32_t s_logged_wf_batches = 0;
-                            if (g_pbr_waterfall_batches > s_logged_wf_batches) {
-                                s_logged_wf_batches = g_pbr_waterfall_batches;
-                                NXLOG_I(kTag, "pbr: R3-B forward waterfall enhancement active (%ux%u, batches=%u, total_draws=%u)",
-                                        se.width, se.height, g_pbr_waterfall_batches, g_pbr_waterfall_total_draws);
+                            static float s_logged_wf_exp = -1.0f;
+                            if (g_pbr_waterfall_batches > s_logged_wf_batches ||
+                                (s_logged_wf_exp > 0.0f && std::fabs(wf_exp - s_logged_wf_exp) > s_logged_wf_exp * 0.25f)) {
+                                if (g_pbr_waterfall_batches > s_logged_wf_batches) {
+                                    s_logged_wf_batches = g_pbr_waterfall_batches;
+                                }
+                                s_logged_wf_exp = wf_exp;
+                                NXLOG_I(kTag, "pbr: R3-B forward waterfall enhancement active (%ux%u, batches=%u, total_draws=%u, exp=%.2f)",
+                                        se.width, se.height, g_pbr_waterfall_batches, g_pbr_waterfall_total_draws,
+                                        static_cast<double>(wf_exp));
                             }
                         }
                         replay_host_mark_dirty(kAllDirty);
@@ -1285,6 +1296,9 @@ void replay_scene_upscale_for_draw(const ProgLayout& pl) {
                     // and map-lowered native bloom thresholds (c3[18].x < 1.0 in dark caverns).
                     const float base_exp = (std::max)(g_pbr_bloom_exp, tm_c3_3x);
                     const float tm_live_exp = (tm_c3_3x > 0.05f) ? tm_c3_3x : g_pbr_bloom_exp;
+                    if (tm_live_exp > 0.05f && std::isfinite(tm_live_exp)) {
+                        g_pbr_last_bloom_exp = tm_live_exp;
+                    }
                     const float th_norm = (g_pbr_bloom_thresh > 0.05f && g_pbr_bloom_thresh < 4.0f) ? g_pbr_bloom_thresh : 1.0f;
                     const float eff_bloom_exp = (base_exp > 0.05f) ? std::clamp(base_exp / th_norm, 0.20f, 48.0f) : 0.0f;
                     static float s_last_logged_eff_exp = -1.0f;
@@ -1562,6 +1576,7 @@ void replay_vanilla_bloom_prepare_draw() {
                 std::memcpy(c3_19, static_cast<const uint8_t*>(hp) + 19u * 16u, sizeof c3_19);
                 if (std::isfinite(c3_18[3]) && c3_18[3] > 0.05f && c3_18[3] < 120.0f) {
                     g_pbr_bloom_exp = c3_18[3];
+                    g_pbr_last_bloom_exp = c3_18[3];
                     if (std::isfinite(c3_18[0]) && c3_18[0] > 0.01f && c3_18[0] < 16.0f) {
                         g_pbr_bloom_thresh = c3_18[0];
                     }

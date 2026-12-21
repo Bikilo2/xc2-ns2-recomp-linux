@@ -40,19 +40,19 @@ void main() {
 
     vec2 uv = (vec2(p) + 0.5) * pc.dims.zw;
     vec3 post = max(texelFetch(u_post, p, 0).rgb, vec3(0.0));
-    if (pc.params0.w > 0.001 && uv.x < pc.params0.w) {
+    if (uv.x > pc.params0.w) {
         imageStore(u_out, p, vec4(post, 1.0));
         return;
     }
 
     vec3 pre = max(texelFetch(u_pre, p, 0).rgb, vec3(0.0));
     vec3 diff = post - pre;
-    // Operate in native exposure-adapted space so bright plains (exp~1) and dark Uraya caverns (exp~8) behave identically.
-    float live_exp = clamp(pc.sky_col_in.a, 0.25, 16.0);
+    // Operate in native exposure-adapted space so bright plains (exp~1) and dark Uraya caverns (exp~4..9) behave identically.
+    float live_exp = clamp(pc.sky_col_in.a, 0.25, 24.0);
     float inv_exp = 1.0 / live_exp;
 
     float d_mag_exp = length(diff) * live_exp;
-    float w_mask = smoothstep(0.015, 0.11, d_mag_exp);
+    float w_mask = smoothstep(0.008, 0.085, d_mag_exp);
     if (w_mask <= 0.001) {
         imageStore(u_out, p, vec4(post, 1.0));
         return;
@@ -62,67 +62,108 @@ void main() {
     float foam_glow = clamp(pc.params0.y, 0.0, 1.5);
     float time_s = pc.params0.z;
     float sun_w = clamp(pc.sun_col_w.a, 0.0, 1.0);
+    float aspect = max(pc.dims.x * pc.dims.w, 0.5);
+    vec2 p_uv = vec2(uv.x * aspect, uv.y);
 
-    // 4-tap neighborhood in exposure-adapted space to extract crisp water-streak normals & micro-relief.
-    vec2 step2 = pc.dims.zw * 2.5;
-    vec2 uvR = clamp(uv + vec2( step2.x, 0.0), vec2(0.001), vec2(0.999));
-    vec2 uvL = clamp(uv - vec2( step2.x, 0.0), vec2(0.001), vec2(0.999));
-    vec2 uvD = clamp(uv + vec2(0.0,  step2.y), vec2(0.001), vec2(0.999));
-    vec2 uvU = clamp(uv - vec2(0.0,  step2.y), vec2(0.001), vec2(0.999));
+    // 1) Crisp resolution-independent anisotropic neighborhood (~4.5px / 11px at 1440p — works for both close & distant narrow falls).
+    float dx1 = 0.0018;
+    float dx2 = 0.0045;
+    float dy1 = 0.0032;
+    vec3 pR1 = max(textureLod(u_post, clamp(uv + vec2( dx1, 0.0), vec2(0.001), vec2(0.999)), 0.0).rgb, vec3(0.0));
+    vec3 pL1 = max(textureLod(u_post, clamp(uv - vec2( dx1, 0.0), vec2(0.001), vec2(0.999)), 0.0).rgb, vec3(0.0));
+    vec3 pR2 = max(textureLod(u_post, clamp(uv + vec2( dx2, 0.0), vec2(0.001), vec2(0.999)), 0.0).rgb, vec3(0.0));
+    vec3 pL2 = max(textureLod(u_post, clamp(uv - vec2( dx2, 0.0), vec2(0.001), vec2(0.999)), 0.0).rgb, vec3(0.0));
+    vec3 pD1 = max(textureLod(u_post, clamp(uv + vec2(0.0,  dy1), vec2(0.001), vec2(0.999)), 0.0).rgb, vec3(0.0));
+    vec3 pU1 = max(textureLod(u_post, clamp(uv - vec2(0.0,  dy1), vec2(0.001), vec2(0.999)), 0.0).rgb, vec3(0.0));
 
-    vec3 pR = max(textureLod(u_post, uvR, 0.0).rgb, vec3(0.0));
-    vec3 pL = max(textureLod(u_post, uvL, 0.0).rgb, vec3(0.0));
-    vec3 pD = max(textureLod(u_post, uvD, 0.0).rgb, vec3(0.0));
-    vec3 pU = max(textureLod(u_post, uvU, 0.0).rgb, vec3(0.0));
+    float lC  = dot(post, kLumaW) * live_exp;
+    float lR1 = dot(pR1,  kLumaW) * live_exp;
+    float lL1 = dot(pL1,  kLumaW) * live_exp;
+    float lR2 = dot(pR2,  kLumaW) * live_exp;
+    float lL2 = dot(pL2,  kLumaW) * live_exp;
+    float lD1 = dot(pD1,  kLumaW) * live_exp;
+    float lU1 = dot(pU1,  kLumaW) * live_exp;
 
-    float lC_exp = dot(post, kLumaW) * live_exp;
-    float lR_exp = dot(pR, kLumaW) * live_exp;
-    float lL_exp = dot(pL, kLumaW) * live_exp;
-    float lD_exp = dot(pD, kLumaW) * live_exp;
-    float lU_exp = dot(pU, kLumaW) * live_exp;
+    float gx = clamp((lR1 - lL1) * 2.0 + (lR2 - lL2) * 1.2, -1.0, 1.0);
+    float gy = clamp((lD1 - lU1) * 1.8, -1.0, 1.0);
+    float local_avg = (lR1 + lL1 + lR2 + lL2) * 0.21 + (lD1 + lU1) * 0.08;
+    float macro_ridge = clamp(lC - local_avg, -0.40, 0.50);
 
-    float gx = clamp((lR_exp - lL_exp) * 3.5, -1.0, 1.0);
-    float gy = clamp((lD_exp - lU_exp) * 3.5, -1.0, 1.0);
+    // 2) Fine high-frequency falling water threads (supplements vanilla structure without creating smooth gelatinous tubes).
+    float warp_x = (vnoise2(vec2(p_uv.x * 28.0, p_uv.y * 8.0 - time_s * 1.8)) - 0.5) * 0.30;
+    float sx_coord = (p_uv.x + warp_x * 0.016) * 120.0;
+    float sy_coord = p_uv.y * 12.0 - time_s * 4.2;
+    float strand1   = vnoise2(vec2(sx_coord, sy_coord));
+    float strand1_r = vnoise2(vec2(sx_coord + 0.35, sy_coord));
+    float strand2   = vnoise2(vec2((p_uv.x - warp_x * 0.012) * 240.0 + 19.3, p_uv.y * 24.0 - time_s * 6.5));
+    float droplet   = vnoise2(vec2(p_uv.x * 320.0 + 7.1, p_uv.y * 52.0 - time_s * 9.0));
 
-    // 1) Depth-safe screen-space vertical flow refraction of the wet rock/scenery behind the waterfall + subtle curtain shimmer.
+    float f_raw = strand1 * 0.55 + strand2 * 0.45;
+    float filament = clamp((f_raw - 0.50) * 2.8, -1.0, 1.0);
+    float f_slope_x = clamp((strand1_r - strand1) * 4.2, -1.0, 1.0);
+
+    // Vanilla macro structure leads; fine procedural threads add crisp high-frequency detail.
+    float total_ridge = clamp(macro_ridge * 2.0 + filament * 0.18, -1.0, 1.0);
+    // Trough factor: strictly limited to thinner/darker water valleys so white foam & airy mist stay clean white.
+    float trough_w = clamp(smoothstep(0.75, 0.15, lC) * 0.55 + smoothstep(0.10, -0.50, total_ridge) * 0.50, 0.0, 1.0);
+
+    // 3) Crisp curtain shimmer + depth-safe background wet-rock refraction (no blurry plastic warp).
     vec3 result = post;
     if (refr_str > 0.005) {
-        vec2 flow_uv = vec2(uv.x * 28.0, uv.y * 14.0 - time_s * 3.2);
-        float n0 = vnoise2(flow_uv) - 0.5;
-        float n1 = vnoise2(flow_uv * 2.3 + vec2(7.3, -time_s * 2.2)) - 0.5;
-        vec2 flow_n = vec2(n0 * 0.72 + n1 * 0.28, n1 * 0.60);
-        vec2 off = clamp((vec2(gx, gy) * 0.85 + flow_n * 0.75) * (0.011 * refr_str * w_mask), vec2(-0.022), vec2(0.022));
-        vec2 refr_uv = clamp(uv + off, vec2(0.002), vec2(0.998));
+        vec2 flow_dir = vec2(warp_x * 1.15 + f_slope_x * 0.55, (strand2 - 0.5) * 0.70);
+
+        // Subtle interior-safe liquid micro-shimmer (4-5px at 1440p) keeps spray edges crisp and dry.
+        vec2 wf_off = clamp((vec2(gx * 0.25, gy * 0.15) + flow_dir * 0.75) * (0.0020 * refr_str * w_mask),
+                            vec2(-0.005), vec2(0.005));
+        vec2 wf_uv = clamp(uv + wf_off, vec2(0.002), vec2(0.998));
+        vec3 post_w = max(textureLod(u_post, wf_uv, 0.0).rgb, vec3(0.0));
+        vec3 pre_w  = max(textureLod(u_pre,  wf_uv, 0.0).rgb, vec3(0.0));
 
         float z_c = textureLod(u_lin_depth, uv, 0.0).r;
-        float z_r = textureLod(u_lin_depth, refr_uv, 0.0).r;
-        float depth_ok = (z_c <= 0.05 || z_r >= z_c * 0.92) ? 1.0 : 0.0;
-        vec3 pre_refr = max(textureLod(u_pre, refr_uv, 0.0).rgb, vec3(0.0));
-        // Subtle cool water absorption on refracted rock behind the curtain.
-        pre_refr *= mix(vec3(1.0), vec3(0.90, 1.02, 1.08), 0.45 * w_mask * depth_ok * clamp(refr_str, 0.0, 1.0));
-        // Also gently refract the waterfall layer itself along vertical streaks for liquid fluidity.
-        vec2 w_off = clamp(flow_n * (0.0035 * refr_str * w_mask), vec2(-0.008), vec2(0.008));
-        vec3 post_shimmer = max(textureLod(u_post, clamp(uv + w_off, vec2(0.002), vec2(0.998)), 0.0).rgb, vec3(0.0));
-        vec3 diff_shimmer = mix(diff, post_shimmer - pre_refr, 0.45 * depth_ok);
-        result = mix(pre, pre_refr, 0.85 * depth_ok) + diff_shimmer;
+        float z_w = textureLod(u_lin_depth, wf_uv, 0.0).r;
+        float depth_ok_w = (z_c <= 0.05 || z_w >= z_c * 0.92) ? 1.0 : 0.0;
+        float wf_mask_w = smoothstep(0.008, 0.085, length(post_w - pre_w) * live_exp);
+        float warp_ok = depth_ok_w * wf_mask_w * smoothstep(0.18, 0.55, w_mask);
+
+        vec3 warped_curtain = mix(post, post_w, 0.55 * warp_ok);
+
+        // Subtle depth-safe wet-rock refraction behind translucent water valleys.
+        vec2 bg_off = clamp((vec2(gx * 0.55, gy * 0.35) + flow_dir * 1.05) * (0.0080 * refr_str * w_mask),
+                            vec2(-0.016), vec2(0.016));
+        vec2 bg_uv = clamp(uv + bg_off, vec2(0.002), vec2(0.998));
+        float z_b = textureLod(u_lin_depth, bg_uv, 0.0).r;
+        float depth_ok_b = (z_c <= 0.05 || z_b >= z_c * 0.92) ? 1.0 : 0.0;
+        vec3 pre_refr = max(textureLod(u_pre, bg_uv, 0.0).rgb, vec3(0.0));
+        vec3 rock_abs = mix(vec3(1.0), vec3(0.84, 0.95, 1.03), 0.55 * w_mask * clamp(refr_str, 0.0, 1.2));
+        vec3 bg_delta = (pre_refr * rock_abs - pre) * (0.38 * depth_ok_b * w_mask * (0.30 + 0.70 * trough_w));
+
+        result = max(warped_curtain + bg_delta, vec3(0.0));
     }
 
-    // 2) Crisp water-streak micro-relief in exposure-adapted space.
-    float avg_l_exp = 0.25 * (lR_exp + lL_exp + lD_exp + lU_exp);
-    float streak_exp = clamp(lC_exp - avg_l_exp, -0.25, 0.35);
-    float relief_mul = 1.0 + streak_exp * (1.35 * w_mask * clamp(0.45 + 0.55 * refr_str, 0.35, 1.35));
-    result *= clamp(relief_mul, 0.76, 1.42);
+    // 4) Restrained cool clarity + airy crisp relief (no saturated blue jelly, no muddy darkening).
+    vec3 sky_t = clamp(pc.sky_col_in.rgb, vec3(0.72), vec3(1.25));
+    vec3 sun_t = clamp(pc.sun_col_w.rgb, vec3(0.76), vec3(1.28));
+    float relief_str = clamp(0.25 + 0.75 * refr_str, 0.0, 1.40);
 
-    // 3) Exposure-adapted sunlit/cavern foam clarity & mist sparkle (clearly visible & feeds Soft Bloom cleanly).
+    vec3 water_abs_tint = vec3(0.80, 0.95, 1.05) * mix(vec3(1.0), sky_t, 0.25);
+    float abs_amt = trough_w * w_mask * clamp(0.30 * relief_str, 0.0, 0.36);
+    result *= mix(vec3(1.0), water_abs_tint * 0.95, abs_amt);
+
+    float relief_mul = clamp(1.0 + total_ridge * (0.34 * w_mask * relief_str), 0.82, 1.32);
+    result *= relief_mul;
+
+    // 5) Crisp aerated foam crest & dancing droplet sparkle feeding airy Soft Bloom mist halo.
     if (foam_glow > 0.005) {
-        float foam_w = smoothstep(0.14, 0.65, lC_exp) * w_mask;
-        vec3 sun_t = clamp(pc.sun_col_w.rgb, vec3(0.70), vec3(1.35));
-        vec3 sky_t = clamp(pc.sky_col_in.rgb, vec3(0.65), vec3(1.30));
-        vec3 mist_tint = mix(sky_t * vec3(0.86, 1.04, 1.16), mix(vec3(1.0), sun_t, 0.42), sun_w);
-        // Compute additive glow in exposed [0..1+] space, then divide by live_exp back into raw t502 HDR units!
-        float add_exp = foam_w * foam_glow * (0.28 + 0.42 * clamp(lC_exp, 0.0, 1.2));
-        vec3 foam_add = mist_tint * (min(add_exp, 1.15) * inv_exp);
-        result += foam_add;
+        float foam_luma = smoothstep(0.24, 0.82, lC);
+        float filament_crest = smoothstep(0.04, 0.65, total_ridge);
+        float glint_peak = smoothstep(0.38, 0.88, droplet * (0.55 + 0.45 * abs(f_slope_x))) *
+                           smoothstep(0.00, 0.65, filament);
+
+        vec3 mist_tint = mix(sky_t * vec3(0.88, 1.02, 1.12), mix(vec3(1.0), sun_t, 0.35), sun_w);
+        float crest_add = foam_luma * filament_crest * (0.50 + 0.50 * sun_w);
+        float spark_add = (0.25 + 0.75 * foam_luma) * glint_peak * (0.85 + 0.70 * sun_w);
+        float add_exp = w_mask * foam_glow * (crest_add * 0.62 + spark_add * 0.78);
+        result += mist_tint * (min(add_exp, 1.85) * inv_exp);
     }
 
     imageStore(u_out, p, vec4(max(result, vec3(0.0)), 1.0));

@@ -4860,7 +4860,7 @@ bool pbr_waterfall_run(void* gfx_device, VkCommandBuffer cb,
     const float time_s = std::chrono::duration<float>(std::chrono::steady_clock::now() - s_t0).count();
 
     float sun_r = 1.0f, sun_g = 1.0f, sun_b = 1.0f, sun_w = 0.5f;
-    float sky_r = 0.85f, sky_g = 0.95f, sky_b = 1.05f, indoor_w = 0.0f;
+    float sky_r = 0.85f, sky_g = 0.95f, sky_b = 1.05f;
     if (el.valid) {
         sun_w = std::clamp(el.sun_weight, 0.0f, 1.0f);
         const float sl = std::max(0.2126f * std::max(el.sun_color[0], 0.0f) +
@@ -4875,7 +4875,6 @@ bool pbr_waterfall_run(void* gfx_device, VkCommandBuffer cb,
         sky_r = std::clamp(el.ambient_color[0] / al, 0.65f, 1.30f);
         sky_g = std::clamp(el.ambient_color[1] / al, 0.65f, 1.30f);
         sky_b = std::clamp(el.ambient_color[2] / al, 0.65f, 1.30f);
-        if (sun_w < 0.25f) indoor_w = 0.65f;
     }
 
     WaterfallPush wp{};
@@ -4892,7 +4891,7 @@ bool pbr_waterfall_run(void* gfx_device, VkCommandBuffer cb,
     wp.sun_col_w[2] = sun_b;
     wp.sun_col_w[3] = sun_w;
     const float eff_exp = (std::isfinite(live_exposure) && live_exposure > 0.05f)
-        ? std::clamp(live_exposure, 0.25f, 16.0f) : 1.0f;
+        ? std::clamp(live_exposure, 0.25f, 24.0f) : 1.0f;
     wp.sky_col_in[0] = sky_r;
     wp.sky_col_in[1] = sky_g;
     wp.sky_col_in[2] = sky_b;
