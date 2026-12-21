@@ -15,11 +15,63 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const ORDER_FILE: &str = "_order.json";
+pub const ORDER_BACKUP_FILE: &str = "_order.prev.json";
 const MAX_CONFLICT_SAMPLES_PER_PACK: usize = 60;
 const MAX_ERROR_SAMPLES_PER_PACK: usize = 10;
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct SpecAuditIssue {
+    pub level: String,
+    pub file: String,
+    pub msg_en: String,
+    pub msg_zh: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct SpecAuditCheck {
+    pub id: String,
+    pub title_en: String,
+    pub title_zh: String,
+    pub status: String,
+    pub summary_en: String,
+    pub summary_zh: String,
+    #[serde(default)]
+    pub issues: Vec<SpecAuditIssue>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct SpecAuditSummary {
+    pub files: usize,
+    pub dds: usize,
+    pub png: usize,
+    pub hashes: usize,
+    pub est_vram_mb: f64,
+    pub pass: usize,
+    pub warn: usize,
+    pub fail: usize,
+    pub char_risk_count: usize,
+    pub semantic_tags: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct PackSpecAuditReport {
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub pack_dir: String,
+    #[serde(default)]
+    pub pack_name: String,
+    #[serde(default)]
+    pub summary: SpecAuditSummary,
+    #[serde(default)]
+    pub checks: Vec<SpecAuditCheck>,
+}
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
@@ -83,6 +135,7 @@ pub struct TexPackItem {
 pub struct TexPacksSnapshot {
     pub tex_dir: String,
     pub game_running: bool,
+    pub can_rollback: bool,
     pub root_loose_count: usize,
     pub total_unique_hashes: usize,
     pub total_conflicts: usize,
@@ -94,6 +147,8 @@ pub struct ImportTexPackResult {
     pub folder: String,
     pub dds_count: usize,
     pub png_count: usize,
+    pub auto_disabled: bool,
+    pub audit: Option<PackSpecAuditReport>,
     pub warnings: Vec<String>,
     pub snapshot: TexPacksSnapshot,
 }
@@ -198,10 +253,90 @@ fn read_order_file(tex_dir: &Path) -> Option<TexPackOrderFile> {
     serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
 }
 
+fn backup_order_file(tex_dir: &Path) {
+    let cur = tex_dir.join(ORDER_FILE);
+    if let Ok(text) = fs::read_to_string(&cur) {
+        let _ = write_atomic(&tex_dir.join(ORDER_BACKUP_FILE), &text);
+    }
+}
+
 fn write_order_file(tex_dir: &Path, order: &TexPackOrderFile) -> Result<(), String> {
     fs::create_dir_all(tex_dir).map_err(|e| format!("cannot create {}: {e}", tex_dir.display()))?;
+    backup_order_file(tex_dir);
     let json = serde_json::to_string_pretty(order).map_err(|e| format!("cannot serialize _order.json: {e}"))?;
     write_atomic(&tex_dir.join(ORDER_FILE), &(json + "\n"))
+}
+
+/// Runs `tools/pbr/pack_spec.py validate <pack_dir> --json` (with optional `hash_dict.json` and
+/// `semantic_mat.bin` from `scene_scan_dir`) and parses the structured 6-point audit report.
+pub fn run_pack_spec_audit(
+    python: &Path,
+    pack_spec_script: &Path,
+    pack_dir: &Path,
+    scene_scan_dir: &Path,
+) -> Result<PackSpecAuditReport, String> {
+    if !pack_spec_script.is_file() {
+        return Err(format!("pack_spec.py not found at {}", pack_spec_script.display()));
+    }
+    if !pack_dir.is_dir() {
+        return Err(format!("Texture pack folder not found: {}", pack_dir.display()));
+    }
+    let mut cmd = Command::new(python);
+    cmd.arg(pack_spec_script).arg("validate").arg(pack_dir).arg("--json");
+    let hdict = scene_scan_dir.join("hash_dict.json");
+    if hdict.is_file() {
+        cmd.arg("--dict").arg(&hdict);
+    }
+    let sem = scene_scan_dir.join("semantic_mat.bin");
+    if sem.is_file() {
+        cmd.arg("--semantic").arg(&sem);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to run {}: {e}", python.display()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("pack_spec.py returned empty output (exit {:?})", out.status.code())
+        } else {
+            format!("pack_spec.py failed: {stderr}")
+        });
+    }
+    serde_json::from_str::<PackSpecAuditReport>(&stdout)
+        .map_err(|e| format!("Failed to parse pack_spec.py JSON: {e}"))
+}
+
+/// Triggers live `tex_override` hot reload in the running game via `scene_scan/workbench_cmd.json`.
+pub fn trigger_live_tex_reload(scene_scan_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(scene_scan_dir)
+        .map_err(|e| format!("cannot create {}: {e}", scene_scan_dir.display()))?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let payload = format!("{{\"action\":\"reload\",\"ts\":{ts}}}\n");
+    write_atomic(&scene_scan_dir.join("workbench_cmd.json"), &payload)
+}
+
+/// Restores the previous `_order.prev.json` snapshot (swapping with current so rollback is reversible).
+pub fn rollback_tex_packs_state(
+    game_dir: &Path,
+    tex_dir: &Path,
+    game_running: bool,
+) -> Result<TexPacksSnapshot, String> {
+    let bak = tex_dir.join(ORDER_BACKUP_FILE);
+    let prev_text = fs::read_to_string(&bak)
+        .map_err(|_| "No previous texture pack state available to roll back.".to_string())?;
+    let prev_order: TexPackOrderFile = serde_json::from_str(prev_text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("Backup _order.prev.json is invalid: {e}"))?;
+    write_order_file(tex_dir, &prev_order)?;
+    Ok(scan_tex_packs(game_dir, tex_dir, game_running))
 }
 
 struct ScannedTexEntry {
@@ -653,6 +788,7 @@ pub fn scan_tex_packs(game_dir: &Path, tex_dir: &Path, game_running: bool) -> Te
     TexPacksSnapshot {
         tex_dir: crate::dump::fwd(tex_dir),
         game_running,
+        can_rollback: tex_dir.join(ORDER_BACKUP_FILE).is_file(),
         root_loose_count: count_root_loose_textures(tex_dir),
         total_unique_hashes: hash_owners.len(),
         total_conflicts,
@@ -761,12 +897,24 @@ fn pick_unique_folder_name(tex_dir: &Path, base: &str) -> String {
 }
 
 /// Imports a `.zip`, `.7z`, or folder into `<tex_dir>/`, validates that it contains at least one
-/// `<16hex>*.{dds,png}` texture override, and registers it at the top of `_order.json` (enabled).
+/// `<16hex>*.{dds,png}` texture override, optionally runs the 6-point `pack_spec.py` audit,
+/// and registers it at the top of `_order.json` (auto-disabled if the Spec audit reports FAILs).
+#[cfg(test)]
 pub fn import_tex_pack(
     game_dir: &Path,
     tex_dir: &Path,
     source: &Path,
     game_running: bool,
+) -> Result<ImportTexPackResult, String> {
+    import_tex_pack_with_audit(game_dir, tex_dir, source, game_running, None)
+}
+
+pub fn import_tex_pack_with_audit(
+    game_dir: &Path,
+    tex_dir: &Path,
+    source: &Path,
+    game_running: bool,
+    audit_env: Option<(&Path, &Path, &Path)>,
 ) -> Result<ImportTexPackResult, String> {
     if !source.exists() {
         return Err(format!("Path does not exist: {}", source.display()));
@@ -853,10 +1001,42 @@ pub fn import_tex_pack(
         ));
     }
 
-    // Update `_order.json` so the newly installed pack is enabled at the top (highest priority).
+    // Optional 6-point Spec audit (via pack_spec.py + semantic_mat.bin).
+    // If any FAIL is reported (corrupt DDS, missing mipmaps, format mismatch), install the pack
+    // safely in disabled state so the player can inspect the diagnostics without breaking visuals.
+    let mut audit: Option<PackSpecAuditReport> = None;
+    let mut auto_disabled = false;
+    if let Some((py, script, scan_dir)) = audit_env {
+        match run_pack_spec_audit(py, script, &dst, scan_dir) {
+            Ok(rep) => {
+                if rep.summary.fail > 0 {
+                    auto_disabled = true;
+                    warnings.push(format!(
+                        "Spec audit found {} FAIL(s) — imported safely as DISABLED. Expand the pack card to inspect diagnostics before enabling.",
+                        rep.summary.fail
+                    ));
+                }
+                if rep.summary.char_risk_count > 0 {
+                    warnings.push(format!(
+                        "Character guard: {} texture(s) touch character models (skin/hair/eye). Verify anime facial shading in-game.",
+                        rep.summary.char_risk_count
+                    ));
+                }
+                audit = Some(rep);
+            }
+            Err(e) => {
+                warnings.push(format!("Skipped automatic 6-point Spec audit: {e}"));
+            }
+        }
+    }
+
+    // Update `_order.json` so the newly installed pack sits at the top (enabled unless auto_disabled).
     let prev_snap = scan_tex_packs(game_dir, tex_dir, game_running);
     let mut new_order: Vec<String> = vec![folder.clone()];
     let mut new_disabled: Vec<String> = Vec::new();
+    if auto_disabled {
+        new_disabled.push(folder.clone());
+    }
     for p in prev_snap.packs {
         if p.folder == folder {
             continue;
@@ -873,6 +1053,8 @@ pub fn import_tex_pack(
         folder,
         dds_count: scanned.dds_count,
         png_count: scanned.png_count,
+        auto_disabled,
+        audit,
         warnings,
         snapshot,
     })
@@ -1056,6 +1238,60 @@ mod tests {
         let del = delete_tex_pack(&root, &tex_dir, "uraya_2k", false).unwrap();
         assert_eq!(del.deleted, "uraya_2k");
         assert!(del.snapshot.packs.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_and_live_reload_signal() {
+        let root = mk_temp("rollback");
+        let tex_dir = root.join("tex_override");
+        let p_a = tex_dir.join("01_alpha");
+        let p_b = tex_dir.join("02_beta");
+        fs::create_dir_all(&p_a).unwrap();
+        fs::create_dir_all(&p_b).unwrap();
+        fs::write(p_a.join("1111111111111111_a.dds"), b"DDS ").unwrap();
+        fs::write(p_b.join("2222222222222222_b.dds"), b"DDS ").unwrap();
+
+        // First save creates _order.json (no backup yet)
+        let s1 = save_tex_packs_state(
+            &root,
+            &tex_dir,
+            SaveTexPacksStateInput {
+                order: vec!["01_alpha".into(), "02_beta".into()],
+                disabled: vec![],
+            },
+            false,
+        )
+        .unwrap();
+        assert!(!s1.can_rollback);
+        assert_eq!(s1.packs[0].folder, "01_alpha");
+
+        // Second save backs up previous order into _order.prev.json
+        let s2 = save_tex_packs_state(
+            &root,
+            &tex_dir,
+            SaveTexPacksStateInput {
+                order: vec!["02_beta".into(), "01_alpha".into()],
+                disabled: vec!["01_alpha".into()],
+            },
+            false,
+        )
+        .unwrap();
+        assert!(s2.can_rollback);
+        assert_eq!(s2.packs[0].folder, "02_beta");
+        assert!(!s2.packs[1].enabled);
+
+        // Rollback restores s1 order and enabled state
+        let s3 = rollback_tex_packs_state(&root, &tex_dir, false).unwrap();
+        assert_eq!(s3.packs[0].folder, "01_alpha");
+        assert!(s3.packs[0].enabled);
+
+        // Live reload writes workbench_cmd.json
+        let scan_dir = root.join("scene_scan");
+        trigger_live_tex_reload(&scan_dir).unwrap();
+        let cmd_txt = fs::read_to_string(scan_dir.join("workbench_cmd.json")).unwrap();
+        assert!(cmd_txt.contains("\"action\":\"reload\""));
 
         let _ = fs::remove_dir_all(&root);
     }

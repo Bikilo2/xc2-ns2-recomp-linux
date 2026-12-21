@@ -243,11 +243,59 @@ def _load_hash_dict(dict_path: Path | None) -> dict[str, dict]:
         return {}
 
 
+SEM_NAMES: dict[int, str] = {
+    0: "Unknown",
+    1: "StoneRock",
+    2: "WoodBark",
+    3: "MetalArmor",
+    4: "SoilSand",
+    5: "SnowIce",
+    6: "GrassFoliage",
+    7: "GlowingFlora",
+    8: "WaterLiquid",
+    9: "CharSkin",
+    10: "CharHair",
+    11: "ClothLeather",
+    12: "CharEye",
+    13: "CrystalGlass",
+    14: "CloudSkyVfx",
+    15: "Architecture",
+    16: "EmissiveLamp",
+    17: "TitanBody",
+}
+SEM_CHAR_SENSITIVE = {9, 10, 12}  # CharSkin, CharHair, CharEye
+FLAG_CHAR_MODEL = 1 << 0
+
+
+def load_semantic_table(sem_path: Path | None) -> dict[str, tuple[int, int, int]]:
+    """Load `semantic_mat.bin` (XCSM v1) into {hex16_lower: (sem_id, conf, flags)}."""
+    if not sem_path or not sem_path.is_file():
+        return {}
+    try:
+        data = sem_path.read_bytes()
+    except OSError:
+        return {}
+    if len(data) < 16 or data[:4] != b"XCSM":
+        return {}
+    version, count, _reserved = struct.unpack_from("<III", data, 4)
+    if version != 1 or len(data) < 16 + count * 12:
+        return {}
+    out: dict[str, tuple[int, int, int]] = {}
+    off = 16
+    for _ in range(count):
+        h_u64, sem_id, conf, flags = struct.unpack_from("<QBBH", data, off)
+        out[f"{h_u64:016x}"] = (sem_id, conf, flags)
+        off += 12
+    return out
+
+
 def validate_pack(
     pack_dir: Path,
     *,
     hash_dict: dict[str, dict] | None = None,
     dict_path: Path | None = None,
+    semantic_table: dict[str, tuple[int, int, int]] | None = None,
+    semantic_path: Path | None = None,
     is_root_loose: bool = False,
 ) -> dict:
     """
@@ -265,6 +313,8 @@ def validate_pack(
 
     if hash_dict is None:
         hash_dict = _load_hash_dict(dict_path)
+    if semantic_table is None:
+        semantic_table = load_semantic_table(semantic_path)
 
     # Collect texture files (for root loose mode, do not recurse into pack subfolders)
     if is_root_loose:
@@ -517,7 +567,27 @@ def validate_pack(
                 "msg_zh": f"同一材质包内存在重复哈希 {h}（共 {len(flist)} 个文件）。",
             })
 
-    # --- Check 6: dictionary existence, cross-map impact & Early-Z pairing ---
+    # --- Check 6: dictionary existence, semantic_mat.bin character guard, cross-map impact & Early-Z pairing ---
+    char_risk_count = 0
+    sem_counts: dict[str, int] = {}
+    if semantic_table:
+        for h in sorted(present_hashes):
+            sem_entry = semantic_table.get(h)
+            if not sem_entry:
+                continue
+            sem_id, _conf, flags = sem_entry
+            sem_name = SEM_NAMES.get(sem_id, f"Sem{sem_id}")
+            if sem_id != 0:
+                sem_counts[sem_name] = sem_counts.get(sem_name, 0) + 1
+            if (sem_id in SEM_CHAR_SENSITIVE) or (flags & FLAG_CHAR_MODEL):
+                char_risk_count += 1
+                c6_issues.append({
+                    "level": "warn",
+                    "file": hash_to_files[h][0],
+                    "msg_en": f"Touches character model texture ({sem_name}, mat_id=2 guard): verify anime facial shading & skin/eye tones are not degraded.",
+                    "msg_zh": f"涉及角色模型贴图（{sem_name}，角色护栏）：请确认未破坏二次元脸部/皮肤/眼部明暗或引入写实高频噪点。",
+                })
+
     if hash_dict:
         # Build quick lookup from asset_name -> hash for Early-Z pairing check
         name_to_hash: dict[str, str] = {}
@@ -569,14 +639,25 @@ def validate_pack(
                             "msg_zh": f"替换了 {info.get('name')} 但未成套包含配对透明贴图 {alp_cand}（{alp_hash}），请在游戏内确认透明边缘是否对齐。",
                         })
         c6_summary_en = (
-            f"Checked {len(present_hashes)} hash(es) against XC2 index ({unknown_cnt} unknown, {shared_cnt} global-shared)."
+            f"Checked {len(present_hashes)} hash(es) against XC2 index ({unknown_cnt} unknown, {shared_cnt} global-shared"
+            + (f", {char_risk_count} character-guard" if semantic_table else "")
+            + ")."
         )
         c6_summary_zh = (
-            f"已对照 XC2 全图字典校验 {len(present_hashes)} 个哈希（{unknown_cnt} 个未命中，{shared_cnt} 个全局共享）。"
+            f"已对照 XC2 全图字典校验 {len(present_hashes)} 个哈希（{unknown_cnt} 个未命中，{shared_cnt} 个全局共享"
+            + (f"，{char_risk_count} 个涉及角色护栏" if semantic_table else "")
+            + "）。"
+        )
+    elif semantic_table:
+        c6_summary_en = (
+            f"Checked {len(present_hashes)} hash(es) via semantic_mat.bin ({char_risk_count} character-guard hit(s); hash_dict.json not loaded)."
+        )
+        c6_summary_zh = (
+            f"已通过 semantic_mat.bin 校验 {len(present_hashes)} 个哈希（{char_risk_count} 个涉及角色护栏；未加载全图 hash_dict.json）。"
         )
     else:
-        c6_summary_en = "Local hash_dict.json not loaded — skipped dictionary & Early-Z pairing audit (pass --dict to enable)."
-        c6_summary_zh = "未加载本机 hash_dict.json，已跳过字典命中与 Early-Z 成套校验（可传 --dict 或先建索引启用）。"
+        c6_summary_en = "Local hash_dict.json / semantic_mat.bin not loaded — skipped dictionary & character-guard audit."
+        c6_summary_zh = "未加载本机 hash_dict.json / semantic_mat.bin，已跳过字典与角色护栏校验。"
 
     checks = [
         {
@@ -639,6 +720,8 @@ def validate_pack(
     warn_cnt = sum(1 for c in checks if c["status"] == "warn")
     fail_cnt = sum(1 for c in checks if c["status"] == "fail")
 
+    top_sem_tags = [k for k, _ in sorted(sem_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]]
+
     return {
         "ok": True,
         "pack_dir": str(pack_dir),
@@ -652,6 +735,8 @@ def validate_pack(
             "pass": pass_cnt,
             "warn": warn_cnt,
             "fail": fail_cnt,
+            "char_risk_count": char_risk_count,
+            "semantic_tags": top_sem_tags,
         },
         "checks": checks,
     }
@@ -918,6 +1003,7 @@ def main() -> int:
     p_val = sub.add_parser("validate", help="Run the 6-item XC2 PBR Spec audit on a texture pack directory")
     p_val.add_argument("pack_dir", help="Path to a texture pack folder inside tex_override/")
     p_val.add_argument("--dict", dest="dict_path", default="", help="Optional hash_dict.json path for hash & Early-Z checks")
+    p_val.add_argument("--semantic", dest="semantic_path", default="", help="Optional semantic_mat.bin path for character-guard checks")
     p_val.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
     p_exp = sub.add_parser("export-ref", help="Export full-res vanilla PNG reference kit for one or more 16-hex hashes")
@@ -929,11 +1015,15 @@ def main() -> int:
 
     args = ap.parse_args()
     repo_root = PBR_DIR.parents[1]
-    default_dict = repo_root / "work" / "scene_scan" / "hash_dict.json"
+    is_installed = repo_root.name.lower() == "app" and (repo_root.parent / "xc2_boot.exe").exists()
+    scan_dir = (repo_root.parent / "scene_scan") if is_installed else (repo_root / "work" / "scene_scan")
+    default_dict = scan_dir / "hash_dict.json"
+    default_sem = scan_dir / "semantic_mat.bin"
 
     if args.cmd == "validate":
         dp = Path(args.dict_path) if args.dict_path else (default_dict if default_dict.exists() else None)
-        rep = validate_pack(Path(args.pack_dir), dict_path=dp)
+        sp = Path(args.semantic_path) if args.semantic_path else (default_sem if default_sem.exists() else None)
+        rep = validate_pack(Path(args.pack_dir), dict_path=dp, semantic_path=sp)
         if args.json:
             print(json.dumps(rep, indent=2, ensure_ascii=False))
         else:

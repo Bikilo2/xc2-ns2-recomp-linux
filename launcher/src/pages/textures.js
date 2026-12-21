@@ -1,6 +1,6 @@
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { api, esc, icon, refreshIcons, errText, toast } from '../util.js';
-import { t } from '../i18n.js';
+import { t, getLang } from '../i18n.js';
 
 function formatBytes(bytes) {
   if (!bytes || bytes <= 0) return '0 B';
@@ -16,7 +16,10 @@ export async function render(el, ctx) {
   let draftDisabled = new Set();
   let importNotices = null; // { name, warnings }
   let logModal = null; // { file, lines, total_matched }
+  let mapFilter = ''; // '' = all maps, else pack.meta.map_res
   const expanded = new Set();
+  const auditCache = new Map(); // folder -> PackSpecAuditReport
+  const auditing = new Set(); // folder currently running audit
   let dragSource = null;
 
   function syncDraft(snap) {
@@ -43,6 +46,7 @@ export async function render(el, ctx) {
       p.meta_error ||
       p.meta?.description ||
       p.conflicts.length ||
+      auditCache.has(p.folder) ||
       (p.runtime_status?.error_samples?.length ?? 0) > 0,
     );
   }
@@ -120,14 +124,55 @@ export async function render(el, ctx) {
     </div>`;
   }
 
+  function renderAuditReport(p) {
+    const rep = auditCache.get(p.folder);
+    if (!rep) return '';
+    const isZh = (getLang?.() || 'en').startsWith('zh');
+    const s = rep.summary || {};
+    const header = t('textures.auditHeader', {
+      pass: s.pass ?? 0,
+      warn: s.warn ?? 0,
+      fail: s.fail ?? 0,
+      vram: Number(s.est_vram_mb || 0).toFixed(1),
+    });
+    const rows = (rep.checks || []).map((c) => {
+      const cls = c.status === 'pass' ? 'ok' : c.status === 'fail' ? 'danger' : 'warn';
+      const title = isZh ? (c.title_zh || c.title_en) : (c.title_en || c.title_zh);
+      const sum = isZh ? (c.summary_zh || c.summary_en) : (c.summary_en || c.summary_zh);
+      const issHtml = (c.issues || []).length
+        ? `<ul class="mod-conflicts" style="margin:4px 0 6px 14px">${c.issues
+            .slice(0, 12)
+            .map((iss) => {
+              const msg = isZh ? (iss.msg_zh || iss.msg_en) : (iss.msg_en || iss.msg_zh);
+              return `<li><span class="mod-chip ${iss.level === 'fail' ? 'danger' : iss.level === 'warn' ? 'warn' : ''}">${esc(iss.level.toUpperCase())}</span> <code>${esc(iss.file)}</code> — ${esc(msg)}</li>`;
+            })
+            .join('')}${c.issues.length > 12 ? `<li class="dim">… +${c.issues.length - 12}</li>` : ''}</ul>`
+        : '';
+      return `<div style="margin-bottom:6px">
+        <div class="row" style="gap:6px;align-items:center">
+          <span class="mod-chip ${cls}">${esc(c.status.toUpperCase())}</span>
+          <strong style="font-size:var(--font-size-xs)">${esc(title)}</strong>
+          <span class="dim" style="font-size:var(--font-size-xs)">${esc(sum)}</span>
+        </div>
+        ${issHtml}
+      </div>`;
+    }).join('');
+    return `<div>
+      <div class="mod-subhead">${esc(header)}</div>
+      ${rows}
+    </div>`;
+  }
+
   function renderPackCard(p, idx, total) {
     const enabled = !draftDisabled.has(p.folder);
     const isOpen = expanded.has(p.folder);
     const drawerAvail = hasDrawer(p);
     const hl = healthLabel(p, enabled);
+    const auditRep = auditCache.get(p.folder);
+    const auditBusy = auditing.has(p.folder);
     const cardState = !enabled
-      ? 'disabled'
-      : hl.light === 'red'
+      ? (auditRep?.summary?.fail > 0 ? 'danger' : 'disabled')
+      : (hl.light === 'red' || auditRep?.summary?.fail > 0)
         ? 'danger'
         : hl.light === 'yellow' && p.health_reason === 'partial'
           ? 'warn'
@@ -143,6 +188,18 @@ export async function render(el, ctx) {
     if (enabled) {
       const hlCls = hl.light === 'green' ? 'ok' : hl.light === 'red' ? 'danger' : 'warn';
       badges.push(chipHtml(hlCls, hl.text, hl.tip));
+    }
+    if (auditRep) {
+      const s = auditRep.summary || {};
+      if (s.fail > 0) badges.push(chipHtml('danger', t('textures.auditFail', { fail: s.fail })));
+      else if (s.warn > 0) badges.push(chipHtml('warn', t('textures.auditWarn', { warn: s.warn })));
+      else badges.push(chipHtml('ok', t('textures.auditPass')));
+      if (s.char_risk_count > 0) {
+        badges.push(chipHtml('warn', t('textures.charGuardChip', { count: s.char_risk_count }), t('textures.charGuardTip', { count: s.char_risk_count })));
+      }
+      if (s.semantic_tags?.length) {
+        badges.push(chipHtml('', s.semantic_tags.slice(0, 3).join(' · ')));
+      }
     }
     if (p.dds_count > 0) badges.push(chipHtml('cat', `DDS · ${p.dds_count}`));
     if (p.png_count > 0) badges.push(chipHtml('cat', `PNG · ${p.png_count}`));
@@ -161,6 +218,7 @@ export async function render(el, ctx) {
       drawerHtml = `<div class="mod-drawer">
         ${p.meta_error ? `<div class="banner warn">${icon('triangle-alert')}<div>${esc(p.meta_error)}</div></div>` : ''}
         ${p.meta?.description ? `<p class="dim">${esc(p.meta.description)}</p>` : ''}
+        ${renderAuditReport(p)}
         ${renderRuntimeErrors(p)}
         ${renderConflicts(p)}
       </div>`;
@@ -179,6 +237,7 @@ export async function render(el, ctx) {
         </div>
         <span class="mod-rank">${esc(rankLabel)}</span>
         <div class="mod-actions">
+          <button class="btn icon-sm" data-audit-pack="${esc(p.folder)}" ${auditBusy ? 'disabled' : ''} title="${esc(auditBusy ? t('textures.auditing') : t('textures.auditPack'))}">${icon('shield-check')}</button>
           <button class="btn icon-sm" data-move="${esc(p.folder)}" data-dir="-1" ${idx === 0 ? 'disabled' : ''} title="${esc(t('mods.moveUp'))}">${icon('chevron-up')}</button>
           <button class="btn icon-sm" data-move="${esc(p.folder)}" data-dir="1" ${idx === total - 1 ? 'disabled' : ''} title="${esc(t('mods.moveDown'))}">${icon('chevron-down')}</button>
           <button class="btn icon-sm" data-open-pack="${esc(p.folder)}" title="${esc(t('textures.openOneFolder'))}">${icon('folder-open')}</button>
@@ -218,6 +277,9 @@ export async function render(el, ctx) {
 
     const packByFolder = new Map(snapshot.packs.map((p) => [p.folder, p]));
     const orderedPacks = draftOrder.map((f) => packByFolder.get(f)).filter(Boolean);
+    const mapTags = Array.from(new Set(orderedPacks.map((p) => p.meta?.map_res).filter(Boolean))).sort();
+    if (mapFilter && !mapTags.includes(mapFilter)) mapFilter = '';
+    const visiblePacks = mapFilter ? orderedPacks.filter((p) => p.meta?.map_res === mapFilter) : orderedPacks;
     const enabledCount = orderedPacks.filter((p) => !draftDisabled.has(p.folder)).length;
     const disabledCount = orderedPacks.length - enabledCount;
     const dirty = dirtyCount();
@@ -248,11 +310,20 @@ export async function render(el, ctx) {
           <div class="mods-toolbar-group">
             <button class="btn sm" id="import-tex-file" title="${esc(t('textures.pickFileTitle'))}">${icon('upload')}${esc(t('textures.importFile'))}</button>
             <button class="btn sm" id="add-tex-folder">${icon('plus')}${esc(t('textures.addFolder'))}</button>
+            <button class="btn sm" id="launch-pbr-workbench" title="${esc(t('textures.workbenchTitle'))}">${icon('palette')}${esc(t('textures.workbench'))}</button>
             <button class="btn sm" id="view-tex-log">${icon('scroll-text')}${esc(t('textures.viewLog'))}</button>
             <button class="btn sm" id="open-tex-root">${icon('folder-open')}${esc(t('textures.openDirShort'))}</button>
+            ${snapshot.can_rollback ? `<button class="btn sm" id="rollback-tex" title="${esc(t('textures.rollbackTitle'))}">${icon('undo-2')}${esc(t('textures.rollback'))}</button>` : ''}
+            ${snapshot.game_running ? `<button class="btn sm" id="hot-reload-tex" title="${esc(t('textures.hotReloadTitle'))}">${icon('zap')}${esc(t('textures.hotReload'))}</button>` : ''}
+            ${orderedPacks.length > 0 ? `<button class="btn sm" id="toggle-all-tex">${icon(enabledCount > 0 ? 'eye-off' : 'eye')}${esc(enabledCount > 0 ? t('textures.toggleAllOff') : t('textures.toggleAllOn'))}</button>` : ''}
             <button class="btn sm icon-sm" id="refresh-tex" title="${esc(t('mods.refresh'))}">${icon('refresh-cw')}</button>
           </div>
         </div>
+
+        ${mapTags.length > 0 ? `<div class="row wrap" style="gap:6px;margin-bottom:10px">
+          <button class="btn sm ${mapFilter === '' ? 'primary' : ''}" data-map-filter="">${esc(t('textures.filterAll'))}</button>
+          ${mapTags.map((m) => `<button class="btn sm ${mapFilter === m ? 'primary' : ''}" data-map-filter="${esc(m)}">${esc(m)}</button>`).join('')}
+        </div>` : ''}
 
         ${importNotices?.warnings?.length ? `<div class="banner warn">
           ${icon('triangle-alert')}
@@ -274,7 +345,7 @@ export async function render(el, ctx) {
               <div>${esc(t('textures.dropHint'))}</div>
               <div class="mod-drop-path">${esc(snapshot.tex_dir)}</div>
             </div>`
-          : `<div class="mod-list">${orderedPacks.map((p, i) => renderPackCard(p, i, orderedPacks.length)).join('')}</div>
+          : `<div class="mod-list">${visiblePacks.map((p) => renderPackCard(p, orderedPacks.indexOf(p), orderedPacks.length)).join('')}</div>
              <div class="mod-dropzone compact" id="tex-dropzone">
                ${icon('upload')}<span>${esc(t('textures.dropHintCompact'))}</span>
              </div>`}
@@ -297,11 +368,37 @@ export async function render(el, ctx) {
     try {
       const res = await api('import_tex_pack', { sourcePath });
       syncDraft(res.snapshot);
+      if (res.audit) {
+        auditCache.set(res.folder, res.audit);
+      }
+      if (res.auto_disabled) {
+        expanded.add(res.folder);
+      }
       importNotices = res.warnings?.length ? { name: res.folder, warnings: res.warnings } : null;
       draw();
-      toast(t('textures.added', { name: res.folder, count: res.dds_count + res.png_count }), 'ok');
+      if (res.auto_disabled) {
+        toast(t('textures.addedDisabled', { name: res.folder, fail: res.audit?.summary?.fail ?? 1 }), 'warn');
+      } else {
+        toast(t('textures.added', { name: res.folder, count: res.dds_count + res.png_count }), 'ok');
+      }
     } catch (e) {
       toast(errText(e), 'error');
+    }
+  }
+
+  async function runAudit(folder) {
+    if (auditing.has(folder)) return;
+    auditing.add(folder);
+    draw();
+    try {
+      const rep = await api('audit_tex_pack', { name: folder });
+      auditCache.set(folder, rep);
+      expanded.add(folder);
+    } catch (e) {
+      toast(errText(e), 'error');
+    } finally {
+      auditing.delete(folder);
+      draw();
     }
   }
 
@@ -316,6 +413,50 @@ export async function render(el, ctx) {
   function wireEvents() {
     el.querySelector('#refresh-tex')?.addEventListener('click', load);
     el.querySelector('#open-tex-root')?.addEventListener('click', () => api('open_tex_packs_dir').catch((e) => toast(errText(e), 'error')));
+    el.querySelector('#launch-pbr-workbench')?.addEventListener('click', async () => {
+      try {
+        await api('launch_pbr_workbench');
+        toast(t('textures.workbenchStarted'), 'ok');
+      } catch (e) {
+        toast(errText(e), 'error');
+      }
+    });
+    el.querySelector('#rollback-tex')?.addEventListener('click', async () => {
+      try {
+        const snap = await api('rollback_tex_packs_state');
+        syncDraft(snap);
+        draw();
+        toast(t('textures.rolledBack'), 'ok');
+      } catch (e) {
+        toast(errText(e), 'error');
+      }
+    });
+    el.querySelector('#hot-reload-tex')?.addEventListener('click', async () => {
+      try {
+        await api('reload_tex_packs_live');
+        toast(t('textures.hotReloadSent'), 'ok');
+      } catch (e) {
+        toast(errText(e), 'error');
+      }
+    });
+    el.querySelector('#toggle-all-tex')?.addEventListener('click', () => {
+      const anyEnabled = draftOrder.some((f) => !draftDisabled.has(f));
+      if (anyEnabled) {
+        draftOrder.forEach((f) => draftDisabled.add(f));
+      } else {
+        draftDisabled.clear();
+      }
+      draw();
+    });
+    el.querySelectorAll('[data-map-filter]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        mapFilter = btn.dataset.mapFilter || '';
+        draw();
+      }),
+    );
+    el.querySelectorAll('[data-audit-pack]').forEach((btn) =>
+      btn.addEventListener('click', () => runAudit(btn.dataset.auditPack)),
+    );
     el.querySelector('#dismiss-tex-notices')?.addEventListener('click', () => {
       importNotices = null;
       draw();
@@ -410,7 +551,7 @@ export async function render(el, ctx) {
         });
         syncDraft(snap);
         draw();
-        toast(t('textures.saved'), 'ok');
+        toast(snap.game_running ? t('textures.savedLive') : t('textures.saved'), 'ok');
       } catch (e) {
         toast(errText(e), 'error');
       }

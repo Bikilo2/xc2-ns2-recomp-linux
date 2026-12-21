@@ -322,7 +322,7 @@ Copy-Item (Join-Path $root 'tools\mods\arh_index.py') (Join-Path $Out 'tools\mod
 New-Item -ItemType Directory -Force (Join-Path $Out 'tools\voice') | Out-Null
 Copy-Item (Join-Path $root 'tools\voice\extract_bdat_speakers.py') (Join-Path $Out 'tools\voice') -Force
 New-Item -ItemType Directory -Force (Join-Path $Out 'tools\pbr') | Out-Null
-foreach ($f in @('workbench_server.py', 'workbench_html.py', 'build_hash_dict.py', 'build_semantic_table.py', 'decode_scene_scan.py', 'mibl_thumb.py', 'dds_codec.py', 'pack_spec.py', 'launch-workbench.cmd')) {
+foreach ($f in @('workbench_server.py', 'workbench_html.py', 'build_hash_dict.py', 'build_semantic_table.py', 'decode_scene_scan.py', 'mibl_thumb.py', 'dds_codec.py', 'pack_spec.py', 'stylize_pbr.py', 'launch-workbench.cmd')) {
     $s = Join-Path $root ('tools\pbr\' + $f)
     if (Test-Path $s) { Copy-Item $s (Join-Path $Out 'tools\pbr') -Force }
 }

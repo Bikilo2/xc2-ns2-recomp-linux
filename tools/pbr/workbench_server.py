@@ -51,6 +51,7 @@ import dds_codec  # noqa: E402
 import decode_scene_scan  # noqa: E402
 import mibl_thumb  # noqa: E402
 import pack_spec  # noqa: E402
+import stylize_pbr  # noqa: E402
 import workbench_html  # noqa: E402
 
 # Installed layout: save_dir is <install_root>/save, so C++ tex_work_subdir() resolves to
@@ -62,6 +63,7 @@ REF_KIT_DIR = WORK_BASE / "ref_kits"
 OVERRIDE_DIR = WORK_BASE / "tex_override"
 DRAFT_PACK_DIR = OVERRIDE_DIR / "90_workbench_draft"
 HASH_DICT_PATH = SCAN_DIR / "hash_dict.json"
+SEMANTIC_BIN_PATH = SCAN_DIR / "semantic_mat.bin"
 PICKED_PATH = SCAN_DIR / "picked_asset.json"
 CMD_PATH = SCAN_DIR / "workbench_cmd.json"
 ALIVE_PATH = SCAN_DIR / "workbench_alive.json"
@@ -551,6 +553,41 @@ def _load_image_bytes(data: bytes, size: int, is_rgb: bool) -> np.ndarray:
     return arr
 
 
+def _load_vanilla_rgb_for_hash(tex_hash: str, size: int) -> np.ndarray | None:
+    """Resolve the highest-quality available vanilla RGB reference for `tex_hash` (bf2.ard -> tex_export -> thumb)."""
+    th = (tex_hash or "").strip().lower()
+    if len(th) != 16:
+        return None
+    dinfo = STATE.hashes.get(th, {}) if STATE.hashes else {}
+    source = str(dinfo.get("source") or "")
+    if STATE.ard and source and STATE.ard.available():
+        try:
+            mibl = STATE.ard._extract_mibl_by_source(source)
+            if mibl:
+                rgba = mibl_thumb.decode_mibl_to_rgba(mibl)
+                if rgba is not None:
+                    im = Image.fromarray(rgba[:, :, :3], mode="RGB")
+                    if im.size != (size, size):
+                        im = im.resize((size, size), Image.Resampling.LANCZOS)
+                    return np.asarray(im, dtype=np.float32) / 255.0
+        except Exception:
+            pass
+    if EXPORT_DIR.exists():
+        cands = sorted(EXPORT_DIR.glob(f"{th}_*.png"))
+        if cands:
+            try:
+                return stylize_pbr.load_image_f32(cands[-1], size=size, is_rgb=True)
+            except Exception:
+                pass
+    thumb = STATE.get_thumb_path(th)
+    if thumb and thumb.exists():
+        try:
+            return stylize_pbr.load_image_f32(thumb, size=size, is_rgb=True)
+        except Exception:
+            pass
+    return None
+
+
 def import_cc0_bundle(
     filename: str,
     file_bytes: bytes,
@@ -558,13 +595,16 @@ def import_cc0_bundle(
     *,
     size: int = 2048,
     match_tone: bool = True,
-    normal_strength: float = 0.85,
+    stylize: bool = True,
+    preset: str = "default",
+    detail_strength: float | None = None,
+    normal_strength: float | None = None,
 ) -> dict:
     """
     Accept a CC0 `.zip` (ambientCG / Poly Haven) or a single PNG/JPG image,
-    auto-detect PBR channels, flip NormalDX -> NormalGL if needed, convert
-    Roughness -> Gloss, encode pre-mipped DDS into `90_workbench_draft/`,
-    and trigger live in-game Hot Reload.
+    auto-detect PBR channels, apply optional Painterly Style Fusion (画风保真融合)
+    stylization, flip NormalDX -> NormalGL if needed, convert Roughness -> Gloss,
+    encode pre-mipped DDS into `90_workbench_draft/`, and trigger live in-game Hot Reload.
     """
     DRAFT_PACK_DIR.mkdir(parents=True, exist_ok=True)
     pjson = DRAFT_PACK_DIR / "pack.json"
@@ -587,35 +627,10 @@ def import_cc0_bundle(
         )
 
     lower_name = filename.lower()
-    channels: dict[str, tuple[str, bytes]] = {}
-    notes: list[str] = []
-
     if lower_name.endswith(".zip"):
-        with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                bn = Path(info.filename).name
-                bl = bn.lower()
-                if not bl.endswith((".png", ".jpg", ".jpeg", ".tga", ".webp")):
-                    continue
-                raw = zf.read(info)
-                if any(k in bl for k in ("color", "albedo", "diff", "basecolor", "col.", "_col", "-col")):
-                    channels.setdefault("color", (bn, raw))
-                elif any(k in bl for k in ("normalgl", "norm_gl", "nor_gl", "nrm_gl")):
-                    channels["normal_gl"] = (bn, raw)
-                elif any(k in bl for k in ("normaldx", "norm_dx", "nor_dx", "nrm_dx")):
-                    channels.setdefault("normal_dx", (bn, raw))
-                elif any(k in bl for k in ("normal", "_nrm", "-nrm", "_nor", "-nor")):
-                    channels.setdefault("normal_gl", (bn, raw))
-                elif any(k in bl for k in ("rough", "_rgh", "-rgh")):
-                    channels.setdefault("roughness", (bn, raw))
-                elif any(k in bl for k in ("ambientocclusion", "_ao", "-ao", "occlusion")):
-                    channels.setdefault("ao", (bn, raw))
-                elif any(k in bl for k in ("opacity", "alpha", "mask")):
-                    channels.setdefault("alpha", (bn, raw))
+        channels = stylize_pbr.detect_pbr_channels_from_zip(file_bytes)
     else:
-        # Single image upload -> bind to the primary target provided
+        channels = {}
         if targets.get("albedo"):
             channels["color"] = (filename, file_bytes)
         elif targets.get("normal"):
@@ -623,96 +638,30 @@ def import_cc0_bundle(
         elif targets.get("alpha"):
             channels["alpha"] = (filename, file_bytes)
 
-    written: list[dict] = []
     stem_base = re.sub(r"[^0-9a-zA-Z]+", "_", Path(filename).stem).strip("_").lower()[:24] or "custom"
-
-    # 1. Albedo
     alb_hash = str(targets.get("albedo", "")).strip().lower()
-    if alb_hash and "color" in channels:
-        cname, cbytes = channels["color"]
-        col = _load_image_bytes(cbytes, size, is_rgb=True)
-        if match_tone:
-            orig_thumb = STATE.get_thumb_path(alb_hash)
-            if orig_thumb and orig_thumb.exists():
-                orig = np.array(Image.open(orig_thumb).convert("RGB"), dtype=np.float32) / 255.0
-                om = orig.mean(axis=(0, 1))
-                cm = np.maximum(col.mean(axis=(0, 1)), 1e-4)
-                # Gentle 65% blend toward original mean tone to avoid neon/washed look
-                scale = 0.35 + 0.65 * (om / cm)
-                col = np.clip(col * scale, 0.0, 1.0)
-                notes.append(f"Albedo 已参考原图平均色调温和对齐 ({cname})")
-        rgba = np.full((size, size, 4), 255, dtype=np.uint8)
-        rgba[:, :, :3] = np.round(col * 255.0).astype(np.uint8)
-        if "alpha" in channels:
-            alp = _load_image_bytes(channels["alpha"][1], size, is_rgb=False)
-            rgba[:, :, 3] = np.round(np.clip(alp, 0.0, 1.0) * 255.0).astype(np.uint8)
-        out_p = DRAFT_PACK_DIR / f"{alb_hash}_{stem_base}_col_{size}.dds"
-        fmt, mips, pbytes = dds_codec.encode_rgba_to_dds(rgba, out_p, "bc7_srgb", is_normal=False)
-        written.append({"hash": alb_hash, "role": "Albedo", "file": out_p.name, "fmt": fmt, "mips": mips, "mb": round(pbytes / (1024 * 1024), 2)})
-
-    # 2. Normal (auto-flip DX -> GL if only NormalDX exists)
     nrm_hash = str(targets.get("normal", "")).strip().lower()
-    if nrm_hash and ("normal_gl" in channels or "normal_dx" in channels):
-        if "normal_gl" in channels:
-            nname, nbytes = channels["normal_gl"]
-            flip_g = False
-        else:
-            nname, nbytes = channels["normal_dx"]
-            flip_g = True
-            notes.append(f"检测到 DirectX 法线 ({nname})，已自动翻转 G 通道适配 XC2 OpenGL +Y")
-        nrm = _load_image_bytes(nbytes, size, is_rgb=True)
-        if flip_g:
-            nrm[:, :, 1] = 1.0 - nrm[:, :, 1]
-        v = nrm * 2.0 - 1.0
-        v[:, :, 0] *= normal_strength
-        v[:, :, 1] *= normal_strength
-        v /= np.maximum(np.sqrt(np.sum(v ** 2, axis=-1, keepdims=True)), 1e-6)
-        rgba = np.full((size, size, 4), 255, dtype=np.uint8)
-        rgba[:, :, :3] = np.clip(np.round((v * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
-        nrm_fmt = str(targets.get("normal_fmt", "bc7_unorm")).lower()
-        out_p = DRAFT_PACK_DIR / f"{nrm_hash}_{stem_base}_nrm_{size}.dds"
-        fmt, mips, pbytes = dds_codec.encode_rgba_to_dds(rgba, out_p, nrm_fmt, is_normal=True)
-        written.append({"hash": nrm_hash, "role": "NormalGL", "file": out_p.name, "fmt": fmt, "mips": mips, "mb": round(pbytes / (1024 * 1024), 2)})
 
-    # 3. Early-Z / Alpha BC4 Mask
-    alp_hash = str(targets.get("alpha", "")).strip().lower()
-    if alp_hash and "alpha" in channels:
-        aname, abytes = channels["alpha"]
-        alp = _load_image_bytes(abytes, size, is_rgb=False)
-        u8 = np.round(np.clip(alp, 0.0, 1.0) * 255.0).astype(np.uint8)
-        rgba = np.full((size, size, 4), 255, dtype=np.uint8)
-        rgba[:, :, 0] = u8
-        rgba[:, :, 1] = u8
-        rgba[:, :, 2] = u8
-        out_p = DRAFT_PACK_DIR / f"{alp_hash}_{stem_base}_alp_{size}.dds"
-        fmt, mips, pbytes = dds_codec.encode_rgba_to_dds(rgba, out_p, "bc4_unorm", is_normal=False)
-        written.append({"hash": alp_hash, "role": "Early-Z Alpha Mask", "file": out_p.name, "fmt": fmt, "mips": mips, "mb": round(pbytes / (1024 * 1024), 2)})
-        notes.append(f"已同步生成 Early-Z BC4 镂空蒙版 ({aname})")
+    van_alb = _load_vanilla_rgb_for_hash(alb_hash, size) if (stylize and match_tone and alb_hash) else None
+    van_nrm = _load_vanilla_rgb_for_hash(nrm_hash, size) if (stylize and nrm_hash) else None
 
-    # 4. Gloss / AO scalar if mapped
-    gloss_hash = str(targets.get("gloss", "")).strip().lower()
-    if gloss_hash and ("roughness" in channels or "ao" in channels):
-        rgba = np.full((size, size, 4), 255, dtype=np.uint8)
-        if "roughness" in channels:
-            rgh = _load_image_bytes(channels["roughness"][1], size, is_rgb=False)
-            gloss = np.clip((1.0 - rgh - (1.0 - rgh).mean()) * 1.1 + 0.25, 0.05, 0.65)
-            g_u8 = np.round(gloss * 255.0).astype(np.uint8)
-            rgba[:, :, 0] = g_u8
-            rgba[:, :, 1] = g_u8
-            rgba[:, :, 2] = g_u8
-            notes.append("已将 Roughness 自动反转为 XC2 Glossiness 并限制合理光泽区间")
-        if "ao" in channels:
-            ao = _load_image_bytes(channels["ao"][1], size, is_rgb=False)
-            rgba[:, :, 1] = np.round(np.clip(ao * 0.94 + 0.06, 0.20, 1.0) * 255.0).astype(np.uint8)
-        gfmt = str(targets.get("gloss_fmt", "bc7_unorm")).lower()
-        out_p = DRAFT_PACK_DIR / f"{gloss_hash}_{stem_base}_gloss_{size}.dds"
-        fmt, mips, pbytes = dds_codec.encode_rgba_to_dds(rgba, out_p, gfmt, is_normal=False)
-        written.append({"hash": gloss_hash, "role": "Gloss/AO", "file": out_p.name, "fmt": fmt, "mips": mips, "mb": round(pbytes / (1024 * 1024), 2)})
-
-    if written:
+    res = stylize_pbr.convert_material_set(
+        channels,
+        targets,
+        DRAFT_PACK_DIR,
+        stem_base=stem_base,
+        size=size,
+        preset=preset,
+        stylized=stylize,
+        detail_strength=detail_strength,
+        normal_strength=normal_strength,
+        vanilla_albedo=van_alb,
+        vanilla_normal=van_nrm,
+    )
+    if res["written"]:
         send_game_cmd({"action": "reload"})
-        notes.append("已自动通知运行中的游戏执行热重载 (Hot Reload Textures)")
-    return {"ok": len(written) > 0, "written": written, "notes": notes, "detected_channels": sorted(channels.keys())}
+        res["notes"].append("已自动通知运行中的游戏执行热重载 (Hot Reload Textures)")
+    return res
 
 
 LIVE_UI_HTML = r"""<!DOCTYPE html>
@@ -1231,11 +1180,32 @@ function render() {
           <div class="form-row"><label>${tr('法线贴图 (Normal，DX自动转GL) 目标', 'Normal Map (Auto DX -> GL) Target')}</label><select id="tNrm">${optList(nrmDef ? nrmDef.hash : '')}</select></div>
           <div class="form-row"><label>${tr('Early-Z / Alpha 镂空蒙版 (BC4) 目标', 'Early-Z / Alpha Cutout Mask (BC4) Target')}</label><select id="tAlp">${optList(alpDef ? alpDef.hash : '')}</select></div>
           <div class="form-row"><label>${tr('光泽/AO/参数贴图 (Roughness自动转Gloss) 目标', 'Gloss / AO / Param (Auto Roughness -> Gloss) Target')}</label><select id="tGls">${optList(glsDef ? glsDef.hash : '')}</select></div>
-          <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;">
-            <div style="flex:1;"><label class="muted">${tr('输出分辨率', 'Output Resolution')}</label>
+          <div style="display:flex;gap:10px;align-items:center;margin-bottom:8px;flex-wrap:wrap;">
+            <div style="flex:1;min-width:140px;"><label class="muted">${tr('输出分辨率', 'Output Resolution')}</label>
               <select id="tSize"><option value="2048" selected>2048 × 2048 (${tr('推荐 2K', 'Recommended 2K')})</option><option value="1024">1024 × 1024 (${tr('轻量 1K', 'Light 1K')})</option></select>
             </div>
-            <label style="margin-top:14px;font-size:12px;"><input type="checkbox" id="tTone" checked /> ${tr('自动对齐原图色调', 'Match Original Tone')}</label>
+            <div style="flex:1;min-width:150px;"><label class="muted">${tr('画风保真材质预设', 'Painterly Style Preset')}</label>
+              <select id="tPreset">
+                <option value="default" selected>${tr('通用风格化 (均衡)', 'Balanced Stylized')}</option>
+                <option value="rock">${tr('岩石 / 悬崖 / 地面', 'Rock / Cliff / Ground')}</option>
+                <option value="foliage">${tr('草地 / 苔藓 / 植被', 'Grass / Moss / Foliage')}</option>
+                <option value="wood_arch">${tr('木石建筑 / 城墙', 'Wood & Masonry')}</option>
+                <option value="cloth">${tr('织物 / 皮革 / 旗帜', 'Cloth / Leather')}</option>
+              </select>
+            </div>
+            <div style="flex:0.8;min-width:110px;"><label class="muted">${tr('法线大尺度强度', 'Normal Relief')}</label>
+              <select id="tNrmStr">
+                <option value="">${tr('按预设 (0.55–0.68)', 'Preset (0.55-0.68)')}</option>
+                <option value="0.55">0.55 (${tr('柔和', 'Soft')})</option>
+                <option value="0.62">0.62 (${tr('均衡', 'Balanced')})</option>
+                <option value="0.70">0.70 (${tr('立体', 'Crisp')})</option>
+                <option value="0.85">0.85 (${tr('强凹凸', 'Strong')})</option>
+              </select>
+            </div>
+          </div>
+          <div style="display:flex;gap:14px;align-items:center;margin-bottom:10px;flex-wrap:wrap;">
+            <label style="font-size:12px;font-weight:600;color:var(--accent);"><input type="checkbox" id="tStylize" checked /> ${tr('启用「画风保真融合」（保留原版低频大色块 + 去碎噪法线）', 'Enable Painterly Style Fusion (keep vanilla low-freq palette + denoised relief)')}</label>
+            <label style="font-size:12px;"><input type="checkbox" id="tTone" checked /> ${tr('保留原图底色骨架', 'Use Vanilla Color Base')}</label>
           </div>
           <div class="dropzone" id="dz" onclick="document.getElementById('fileIn').click()">
             <b>${tr('把下载的 CC0 .zip 压缩包（或单张 PNG）拖到这里', 'Drop a CC0 .zip bundle (or single PNG) here')}</b>
@@ -1278,6 +1248,7 @@ async function handleFiles(files) {
     alpha: document.getElementById('tAlp').value,
     gloss: document.getElementById('tGls').value,
   };
+  const nrmStrRaw = document.getElementById('tNrmStr')?.value || '';
   const r = await fetch('/api/import_cc0', {
     method: 'POST',
     headers: {'Content-Type':'application/json'},
@@ -1287,6 +1258,9 @@ async function handleFiles(files) {
       targets,
       size: parseInt(document.getElementById('tSize').value, 10),
       match_tone: document.getElementById('tTone').checked,
+      stylize: document.getElementById('tStylize')?.checked ?? true,
+      preset: document.getElementById('tPreset')?.value || 'default',
+      normal_strength: nrmStrRaw ? parseFloat(nrmStrRaw) : null,
     })
   });
   const j = await r.json();
@@ -1590,12 +1564,18 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/import_cc0":
             try:
                 fbytes = base64.b64decode(data.get("data_b64", ""))
+                nrm_str = data.get("normal_strength")
+                det_str = data.get("detail_strength")
                 res = import_cc0_bundle(
                     str(data.get("filename", "upload.zip")),
                     fbytes,
                     dict(data.get("targets", {})),
                     size=int(data.get("size", 2048)),
                     match_tone=bool(data.get("match_tone", True)),
+                    stylize=bool(data.get("stylize", True)),
+                    preset=str(data.get("preset", "default")),
+                    detail_strength=(float(det_str) if det_str is not None else None),
+                    normal_strength=(float(nrm_str) if nrm_str is not None else None),
                 )
                 self._send_json(res)
             except Exception as exc:
@@ -1614,15 +1594,16 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/validate_pack":
             folder = str(data.get("folder", "")).strip()
+            sem_p = SEMANTIC_BIN_PATH if SEMANTIC_BIN_PATH.is_file() else None
             if folder == ".":
-                rep = pack_spec.validate_pack(OVERRIDE_DIR, hash_dict=STATE.hashes, is_root_loose=True)
+                rep = pack_spec.validate_pack(OVERRIDE_DIR, hash_dict=STATE.hashes, semantic_path=sem_p, is_root_loose=True)
                 self._send_json(rep)
                 return
             if not folder or "/" in folder or "\\" in folder or folder in (".", ".."):
                 self._send_json({"ok": False, "error": "Invalid pack folder name"}, status=400)
                 return
             target_dir = OVERRIDE_DIR / folder
-            rep = pack_spec.validate_pack(target_dir, hash_dict=STATE.hashes)
+            rep = pack_spec.validate_pack(target_dir, hash_dict=STATE.hashes, semantic_path=sem_p)
             self._send_json(rep)
             return
 

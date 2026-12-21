@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT / "tools" / "pbr"))
 if not _MISSING_DEPS:
     import dds_codec  # noqa: E402
     import pack_spec  # noqa: E402
+    import stylize_pbr  # noqa: E402
 
 
 @unittest.skipIf(_MISSING_DEPS, f"PBR test dependencies missing: {_MISSING_DEPS}")
@@ -136,6 +137,101 @@ class PbrPackSpecTests(unittest.TestCase):
             manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["textures"][0]["target_override_dds"], "deadbeef00112233_MA07A_ROCK_COL.dds")
             self.assertTrue((out_dir / manifest["textures"][0]["reference_png"]).exists())
+
+    def test_semantic_mat_bin_character_guard(self):
+        import struct
+        with tempfile.TemporaryDirectory(prefix="xc2_sem_guard_") as td:
+            base = Path(td)
+            pack = base / "01_char_risk_pack"
+            pack.mkdir()
+            (pack / "pack.json").write_text(json.dumps({"name": "Char Risk Pack"}), encoding="utf-8")
+            alb = np.full((64, 64, 4), [140, 120, 110, 255], dtype=np.uint8)
+            dds_codec.encode_rgba_to_dds(alb, pack / "1111222233334444_face_col.dds", "bc1_srgb")
+            rock = np.full((64, 64, 4), [110, 115, 110, 255], dtype=np.uint8)
+            dds_codec.encode_rgba_to_dds(rock, pack / "5555666677778888_rock_col.dds", "bc1_srgb")
+
+            # Build minimal XCSM v1 semantic_mat.bin (sorted by hash)
+            sem_bin = base / "semantic_mat.bin"
+            hdr = struct.pack("<4sIII", b"XCSM", 1, 2, 0)
+            e1 = struct.pack("<QBBH", 0x1111222233334444, 9, 235, 1)  # CharSkin + FLAG_CHAR_MODEL
+            e2 = struct.pack("<QBBH", 0x5555666677778888, 1, 220, 0)  # StoneRock
+            sem_bin.write_bytes(hdr + e1 + e2)
+
+            rep = pack_spec.validate_pack(pack, semantic_path=sem_bin)
+            self.assertTrue(rep["ok"])
+            self.assertEqual(rep["summary"]["fail"], 0)
+            self.assertEqual(rep["summary"]["char_risk_count"], 1)
+            self.assertIn("CharSkin", rep["summary"]["semantic_tags"])
+            self.assertIn("StoneRock", rep["summary"]["semantic_tags"])
+            c6 = next(c for c in rep["checks"] if c["id"] == "dict_pairing")
+            self.assertEqual(c6["status"], "warn")
+
+    def test_stylize_pbr_borrow_skeleton_and_validate_6of6(self):
+        with tempfile.TemporaryDirectory(prefix="xc2_stylize_") as td:
+            base = Path(td)
+            # Build synthetic vanilla albedo (warm mossy green gradient) & noisy photorealistic PBR rock
+            y, x = np.mgrid[0:256, 0:256].astype(np.float32) / 255.0
+            van_alb = np.stack([0.28 + 0.12 * x, 0.45 + 0.15 * y, 0.22 + 0.08 * x], axis=-1)
+            rng = np.random.default_rng(42)
+            pbr_alb = np.clip(0.55 + 0.15 * np.sin(x * 24.0) * np.cos(y * 24.0) + rng.normal(0, 0.06, (256, 256)), 0, 1)
+            pbr_alb_rgb = np.stack([pbr_alb, pbr_alb * 0.95, pbr_alb * 0.9], axis=-1).astype(np.float32)
+
+            out_alb = stylize_pbr.stylize_albedo(pbr_alb_rgb, van_alb, preset="rock")
+            # Low-frequency mean color must stay close to vanilla mossy green (not shift to neutral grey!)
+            self.assertAlmostEqual(float(out_alb[:, :, 1].mean()), float(van_alb[:, :, 1].mean()), delta=0.05)
+            self.assertGreater(float(out_alb[:, :, 1].mean()), float(out_alb[:, :, 0].mean()) + 0.10)
+
+            # Noisy DirectX normal -> denoised OpenGL +Y normal with strong +Z
+            dx_nrm = np.full((256, 256, 3), [0.5, 0.5, 1.0], dtype=np.float32)
+            dx_nrm[:, :, 0] = np.clip(0.5 + 0.25 * np.sin(x * 16.0) + rng.normal(0, 0.12, (256, 256)), 0, 1)
+            dx_nrm[:, :, 1] = np.clip(0.5 + 0.25 * np.cos(y * 16.0) + rng.normal(0, 0.12, (256, 256)), 0, 1)
+            out_nrm = stylize_pbr.stylize_normal(dx_nrm, flip_y=True, preset="rock")
+            self.assertGreater(float(out_nrm[:, :, 2].mean()), 0.92)  # Strong +Z
+
+            # End-to-end convert_material_set -> pack_spec.validate_pack 6/6 PASS
+            import io
+            def to_png_bytes(arr_f32: np.ndarray, mode: str) -> bytes:
+                buf = io.BytesIO()
+                u8 = np.clip(np.round(arr_f32 * 255.0), 0, 255).astype(np.uint8)
+                Image.fromarray(u8, mode=mode).save(buf, format="PNG")
+                return buf.getvalue()
+
+            channels = {
+                "color": ("Rock_Color.png", to_png_bytes(pbr_alb_rgb, "RGB")),
+                "normal_dx": ("Rock_NormalDX.png", to_png_bytes(dx_nrm, "RGB")),
+                "roughness": ("Rock_Roughness.png", to_png_bytes(np.full((256, 256), 0.7, dtype=np.float32), "L")),
+                "ao": ("Rock_AO.png", to_png_bytes(np.full((256, 256), 0.85, dtype=np.float32), "L")),
+            }
+            out_pack = base / "01_stylized_rock"
+            res = stylize_pbr.convert_material_set(
+                channels,
+                {
+                    "albedo": "1111222233334444",
+                    "normal": "9999aaaabbbbcccc",
+                    "gloss": "aaaa1111bbbb2222",
+                    "albedo_fmt": "bc1_srgb",
+                    "normal_fmt": "bc5_unorm",
+                    "gloss_fmt": "bc1_unorm",
+                },
+                out_pack,
+                stem_base="gormott_rock",
+                size=256,
+                preset="rock",
+                stylized=True,
+                vanilla_albedo=van_alb,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(res["written"]), 3)
+            (out_pack / "pack.json").write_text(json.dumps({"name": "Stylized Rock"}), encoding="utf-8")
+            hdict = {
+                "1111222233334444": {"name": "MA05A_ROCK_COL", "fmt": "BC1", "maps": ["ma05a"]},
+                "9999aaaabbbbcccc": {"name": "MA05A_ROCK_NRM", "fmt": "RGTC2", "maps": ["ma05a"]},
+                "aaaa1111bbbb2222": {"name": "MA05A_ROCK_GLS", "fmt": "BC1", "maps": ["ma05a"]},
+            }
+            rep = pack_spec.validate_pack(out_pack, hash_dict=hdict)
+            self.assertEqual(rep["summary"]["fail"], 0)
+            self.assertEqual(rep["summary"]["warn"], 0)
+            self.assertEqual(rep["summary"]["pass"], 6)
 
 
 if __name__ == "__main__":
