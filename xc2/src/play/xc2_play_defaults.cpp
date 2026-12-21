@@ -226,9 +226,12 @@ const nxrt::play::GameToggle kXc2Toggles[] = {
         "光焰同屏（探索伴随）",
         "Dual Aegis (Pyra & Mythra together)",
         "开启：大地图探索时同时唤醒雷克斯未出战的另一位天之圣杯（焰 / 光），通过原生 9 槽编队与防撞墙错峰轨迹伴随跑动；"
+        "仅在本体剧情、雷克斯位于主力队、焰与光均已入队并装备于雷克斯且当前出战为焰/光时生效（未解锁光、剧情离队、派遣佣兵团、二周目卸下或即时切队主控光/焰本人时自动暂停）；"
         "进战斗、过场动画、打开主菜单、快速传送或切换光焰时自动干净退场，不改动存档与战力。写入 [xc2] dual_aegis，实时生效。",
         "On: brings out Rex's inactive Aegis form (Pyra / Mythra) as a field companion during exploration using native 9-slot formation "
-        "and staggered anti-wall-clip trail following; cleanly leaves on battle, cutscenes, main menu, fast-travel, or form swap with zero "
+        "and staggered anti-wall-clip trail following. Requires base game, Rex in the active 3-member party, both Pyra and Mythra present and "
+        "equipped on Rex (auto-pauses before Mythra joins, during story absence, Merc Missions, NG+ unequip, or when Pyra/Mythra is player-controlled "
+        "via party_switch), and Pyra or Mythra as Rex's active Blade; cleanly leaves on battle, cutscenes, main menu, fast-travel, or form swap with zero "
         "save or combat impact. Writes [xc2] dual_aegis; applies live.",
         "光焰同屏已开启",
         "Dual Aegis field companion on",
