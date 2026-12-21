@@ -530,6 +530,8 @@ bool write_gen2_preset_file(const std::filesystem::path& p,
     wb("m2_tm_shoulder_en", m2.tonemap_shoulder_enable);
     wf("m2_tm_shoulder_str", m2.tonemap_shoulder_strength);
     wf("m2_tm_shoulder_knee", m2.tonemap_shoulder_knee);
+    wb("m2_dof_en", m2.dof_enable);
+    wf("m2_dof_radius", m2.dof_radius_scale);
 
     wb("m3_enabled", m3.enabled);
     wf("m3_skin_sss", m3.skin_sss_strength);
@@ -639,6 +641,8 @@ bool read_gen2_preset_file(const std::filesystem::path& p,
     rb("m2_tm_shoulder_en", m2.tonemap_shoulder_enable);
     rf("m2_tm_shoulder_str", m2.tonemap_shoulder_strength, 0.0f, 1.0f);
     rf("m2_tm_shoulder_knee", m2.tonemap_shoulder_knee, 0.40f, 0.95f);
+    rb("m2_dof_en", m2.dof_enable);
+    rf("m2_dof_radius", m2.dof_radius_scale, 0.50f, 1.50f);
 
     rb("m3_enabled", m3.enabled);
     rf("m3_skin_sss", m3.skin_sss_strength, 0.0f, 1.5f);
@@ -1176,6 +1180,8 @@ void draw_tab_overview(PbrLookDevLive& look, bool& look_chg,
             g2lt.tonemap_shoulder_enable = true;
             g2lt.tonemap_shoulder_strength = 1.0f;
             g2lt.tonemap_shoulder_knee = 0.75f;
+            g2lt.dof_enable = true;
+            g2lt.dof_radius_scale = 1.0f;
             g2lt_chg = true;
             const bool prev_m3_mask = g2ch.show_submat_mask;
             g2ch = PbrGen2CharacterLive{};
@@ -1489,6 +1495,8 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
             g2lt.tonemap_shoulder_enable = true;
             g2lt.tonemap_shoulder_strength = 1.0f;
             g2lt.tonemap_shoulder_knee = 0.75f;
+            g2lt.dof_enable = true;
+            g2lt.dof_radius_scale = 1.0f;
             g2lt_chg = true;
         }
         ImGui::SameLine();
@@ -1525,6 +1533,26 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
             } else {
                 ImGui::TextDisabled(tr("当前: SDR 保色软肩 (上限 1.00x, 起拐 %.2fx)", "Active: SDR soft shoulder (ceiling 1.00x, knee %.2fx)"),
                                     static_cast<double>(eff_k));
+            }
+        }
+        ImGui::Separator();
+        if (ue_toggle("g2lt_dof", tr("现代防渗透景深 DoF (R2-B)", "Foreground-Safe Full-Res DoF (R2-B)"), &g2lt.dof_enable)) g2lt_chg = true;
+        if (g2lt.dof_enable) {
+            if (ue_slider("g2lt_dof_rad", tr("景深散景半径倍率", "DoF Bokeh Radius Scale"), &g2lt.dof_radius_scale, 0.50f, 1.50f, 1.00f, "%.2f")) g2lt_chg = true;
+        }
+        {
+            const PbrDofStatusSnapshot ds = pbr_dof_status_snapshot();
+            const uint64_t cur_eval = pbr_diag_snapshot().eval_frames;
+            const bool recent = (ds.last_seen_frame > 0 && cur_eval >= ds.last_seen_frame &&
+                                 (cur_eval - ds.last_seen_frame) <= 4u);
+            if (recent) {
+                ImGui::TextDisabled(tr("DoF 状态: %s | %.8s 焦点 %.1fm 强度 %.2f 半径 %.4f",
+                                       "DoF live: %s | %.8s focus %.1fm str %.2f rad %.4f"),
+                                    ds.replaced ? tr("R2-B 生效中", "R2-B active") : tr("原版 DoF 回退", "vanilla fallback"),
+                                    ds.fs_hash, static_cast<double>(ds.focus_dist),
+                                    static_cast<double>(ds.max_strength), static_cast<double>(ds.radius_u));
+            } else {
+                ImGui::TextDisabled("%s", tr("DoF 状态: 当前画面未启用景深 Pass", "DoF live: no active DoF pass in current shot"));
             }
         }
     }

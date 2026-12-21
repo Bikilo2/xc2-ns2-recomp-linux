@@ -248,6 +248,13 @@ struct BloomApplyPush {
 };
 static_assert(sizeof(BloomApplyPush) == 48);
 
+struct DofPush {
+    float dims[4];
+    float coc[4];
+    float params[4];
+};
+static_assert(sizeof(DofPush) == 48);
+
 struct BloomDownPush {
     float dims[4];
     float params[4];
@@ -458,6 +465,7 @@ struct OutEntry {
     TrackedTex bloom_down[kBloomMips];
     TrackedTex bloom_up[kBloomMips - 1];
     TrackedTex bloom_out;
+    TrackedTex dof_out;        // R2-B: lazily allocated full-res foreground-safe DoF output (RGBA16F)
     uint32_t bloom_w[kBloomMips] = {};
     uint32_t bloom_h[kBloomMips] = {};
     bool bloom_ready = false;
@@ -471,6 +479,7 @@ struct OutEntry {
         for (auto& t : bloom_down) t.destroy(dev);
         for (auto& t : bloom_up) t.destroy(dev);
         bloom_out.destroy(dev);
+        dof_out.destroy(dev);
         bloom_ready = false;
     }
 };
@@ -521,6 +530,7 @@ struct State {
     PipeObj p_bloom_down[OutEntry::kBloomMips];
     PipeObj p_bloom_up[OutEntry::kBloomMips - 1];
     PipeObj p_bloom_apply;
+    PipeObj p_dof_gather;
     gfx::Buffer comp_ubos[PipeObj::kRing] = {};
     gfx::Buffer shadow_ubos[PipeObj::kRing] = {};
     gfx::Buffer deferred_ubos[PipeObj::kRing] = {};
@@ -1001,7 +1011,8 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 22, 2, 2, 0, kPbrDeferredTakeoverCs, sizeof(kPbrDeferredTakeoverCs), s.p_deferred, 4) ||
         !make_pipe_obj(*dev, s.pool, 11, 0, 1, sizeof(ProbePush), kPbrProbeCs, sizeof(kPbrProbeCs), s.p_probe, 1) ||
         !make_pipe_obj(*dev, s.pool, 15, 0, 2, sizeof(StatsPush), kPbrStatsCs, sizeof(kPbrStatsCs), s.p_stats, 2) ||
-        !make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(BloomApplyPush), kPbrBloomApplyCs, sizeof(kPbrBloomApplyCs), s.p_bloom_apply)) {
+        !make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(BloomApplyPush), kPbrBloomApplyCs, sizeof(kPbrBloomApplyCs), s.p_bloom_apply) ||
+        !make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(DofPush), kPbrDofGatherCs, sizeof(kPbrDofGatherCs), s.p_dof_gather)) {
         NXLOG_E(kTag, "pipeline creation failed");
         pbr_shutdown();
         return false;
@@ -4632,6 +4643,93 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     return final_out->img.view;
 }
 
+bool pbr_run_dof(void* gfx_device, VkCommandBuffer cb,
+                 VkImageView scene_color, VkImageLayout scene_layout,
+                 VkImageView depth24_view, VkImageLayout depth24_layout,
+                 VkExtent2D scene_extent, const float coc_params[4],
+                 float radius_u, uint64_t serial, uint64_t /*completed*/) {
+    auto* dev = static_cast<gfx::Device*>(gfx_device);
+    State& s = st();
+    if (!ensure_init(dev) || !cb || !scene_color || !depth24_view || !coc_params ||
+        scene_extent.width < 64 || scene_extent.height < 64 || !s.p_dof_gather.pipe) {
+        return false;
+    }
+    OutEntry* oe = get_or_create_out_entry(*dev, scene_extent.width, scene_extent.height);
+    if (!oe) return false;
+    oe->last_used = serial;
+    if (!oe->dof_out.img) {
+        gfx::ImageDesc dd;
+        dd.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        dd.width = scene_extent.width;
+        dd.height = scene_extent.height;
+        dd.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        dd.name = "pbr_dof_out";
+        if (dev->create_image(dd, &oe->dof_out.img) != VK_SUCCESS) return false;
+    }
+
+    const PbrDebugLive dbg = pbr_debug_live();
+    const PbrGen2LightingLive light_live = pbr_gen2_lighting_live();
+    const float rad_scale = std::clamp(light_live.dof_radius_scale, 0.50f, 1.50f);
+    const float eff_ru = std::clamp(radius_u * rad_scale, 0.002f, 0.036f);
+    const float aspect = static_cast<float>(scene_extent.width) / static_cast<float>(std::max(scene_extent.height, 1u));
+    const float eff_rv = eff_ru * aspect;
+    const float split_x = std::clamp(dbg.split_x, 0.0f, 1.0f);
+
+    transition_tex(cb, oe->dof_out, VK_IMAGE_LAYOUT_GENERAL,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                   VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+    const uint32_t dslot = s.p_dof_gather.next;
+    s.p_dof_gather.next = (s.p_dof_gather.next + 1u) % PipeObj::kRing;
+    VkDescriptorSet dset = s.p_dof_gather.sets[dslot];
+    write_desc_compute(dev->device(), dset,
+                       {{s.linear, {scene_color, scene_layout}},
+                        {s.nearest, {depth24_view, depth24_layout}}},
+                       {oe->dof_out.img.view});
+
+    DofPush dp = {};
+    dp.dims[0] = static_cast<float>(scene_extent.width);
+    dp.dims[1] = static_cast<float>(scene_extent.height);
+    dp.dims[2] = 1.0f / static_cast<float>(scene_extent.width);
+    dp.dims[3] = 1.0f / static_cast<float>(scene_extent.height);
+    dp.coc[0] = coc_params[0];
+    dp.coc[1] = coc_params[1];
+    dp.coc[2] = coc_params[2];
+    dp.coc[3] = coc_params[3];
+    dp.params[0] = eff_ru;
+    dp.params[1] = eff_rv;
+    dp.params[2] = split_x;
+    dp.params[3] = 0.0f;
+
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_dof_gather.pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_dof_gather.pl, 0, 1, &dset, 0, nullptr);
+    vkCmdPushConstants(cb, s.p_dof_gather.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof dp, &dp);
+    vkCmdDispatch(cb, (scene_extent.width + 7u) / 8u, (scene_extent.height + 7u) / 8u, 1u);
+    return true;
+}
+
+void pbr_copy_dof_back(void* gfx_device, VkCommandBuffer cb,
+                       VkImage dst_hdr_image, VkExtent2D scene_extent) {
+    auto* dev = static_cast<gfx::Device*>(gfx_device);
+    if (!ensure_init(dev) || !cb || !dst_hdr_image || scene_extent.width < 64 || scene_extent.height < 64) return;
+    OutEntry* oe = get_or_create_out_entry(*dev, scene_extent.width, scene_extent.height);
+    if (!oe || !oe->dof_out.img) return;
+
+    transition_tex(cb, oe->dof_out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+
+    VkImageBlit blit = {};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = {static_cast<int32_t>(oe->w), static_cast<int32_t>(oe->h), 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstOffsets[1] = {static_cast<int32_t>(scene_extent.width), static_cast<int32_t>(scene_extent.height), 1};
+    vkCmdBlitImage(cb, oe->dof_out.img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   dst_hdr_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &blit, VK_FILTER_NEAREST);
+}
+
 void pbr_shutdown() {
     State& s = st();
     if (!s.dev) return;
@@ -4660,6 +4758,7 @@ void pbr_shutdown() {
     for (auto& p : s.p_bloom_down) destroy_pipe_obj(d, p);
     for (auto& p : s.p_bloom_up) destroy_pipe_obj(d, p);
     destroy_pipe_obj(d, s.p_bloom_apply);
+    destroy_pipe_obj(d, s.p_dof_gather);
     for (auto& b : s.comp_ubos) {
         if (b) { s.dev->destroy_buffer(b); b = gfx::Buffer{}; }
     }

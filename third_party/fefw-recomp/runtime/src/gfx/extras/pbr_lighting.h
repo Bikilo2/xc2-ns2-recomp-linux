@@ -140,6 +140,19 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                          float bloom_rt1_mul = 0.0f,
                          float tm_exposure = 0.0f);
 
+// R2-B: Runs full-res foreground-safe 24-tap Vogel disc DoF gather into OutEntry::dof_out using native
+// fp_c3[1] = (focus_dist, inv_focus_range, max_strength, coc_gamma) and 24-bit linear depth texture.
+// Returns true when dof_out was written and ready for pbr_copy_dof_back().
+bool pbr_run_dof(void* gfx_device, VkCommandBuffer cb,
+                 VkImageView scene_color, VkImageLayout scene_layout,
+                 VkImageView depth24_view, VkImageLayout depth24_layout,
+                 VkExtent2D scene_extent, const float coc_params[4],
+                 float radius_u, uint64_t serial, uint64_t completed);
+
+// Blits OutEntry::dof_out (RGBA16F) back to XC2's main HDR scene target (dst_hdr_image in TRANSFER_DST_OPTIMAL).
+void pbr_copy_dof_back(void* gfx_device, VkCommandBuffer cb,
+                       VkImage dst_hdr_image, VkExtent2D scene_extent);
+
 void pbr_shutdown();
 
 }  // namespace nxrt::extras

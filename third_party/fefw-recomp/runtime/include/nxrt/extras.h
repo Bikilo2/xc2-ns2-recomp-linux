@@ -433,9 +433,25 @@ struct PbrGen2LightingLive {
     bool tonemap_shoulder_enable = true;
     float tonemap_shoulder_strength = 1.0f;   // 0..1.0
     float tonemap_shoulder_knee = 0.75f;      // 0.40..0.95 exposed linear knee (0.75 ~= 0.88 sRGB; HDR floors at 0.85x peak)
+    // R2-B: Foreground-safe full-res Scatter-as-Gather DoF replacing native half-res hexagonal composite
+    // (100% preserves native focus_dist/inv_range/max_strength/coc_gamma; off = bit-exact vanilla DoF)
+    bool dof_enable = true;
+    float dof_radius_scale = 1.0f;            // 0.50..1.50 multiplier on native bokeh disc radius
 };
 PbrGen2LightingLive pbr_gen2_lighting_live();
 void set_pbr_gen2_lighting_live(const PbrGen2LightingLive& s);
+
+struct PbrDofStatusSnapshot {
+    uint64_t last_seen_frame = 0;
+    bool replaced = false;
+    char fs_hash[20] = "-";
+    float focus_dist = 0.0f;
+    float inv_range = 0.0f;
+    float max_strength = 0.0f;
+    float radius_u = 0.0f;
+};
+PbrDofStatusSnapshot pbr_dof_status_snapshot();
+void set_pbr_dof_status_snapshot(const PbrDofStatusSnapshot& s);
 // Lock-free hot-path getter for NVN replay (returns 1.0f when PBR/M2 is off unless NXRT_VANILLA_BLOOM_SCALE is set).
 float pbr_vanilla_bloom_scale();
 

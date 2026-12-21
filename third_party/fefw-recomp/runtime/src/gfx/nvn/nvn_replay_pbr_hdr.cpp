@@ -76,6 +76,7 @@ float g_vanilla_bloom_draw_scale = -1.0f;
 float g_pbr_bloom_exp = 0.0f;
 float g_pbr_bloom_thresh = 0.0f;
 float g_pbr_bloom_rt1_mul = 0.0f;
+float g_pbr_dof_step_uv = 0.0f;
 bool g_pbr_shadow_mask_captured = false;
 uint32_t g_pbr_frame = 0;
 uint32_t g_pbr_gbuf_draws = 0;
@@ -233,6 +234,7 @@ void reset_pbr_per_frame_state(bool clear_gbuf_refs) {
     g_pbr_bloom_exp = 0.0f;
     g_pbr_bloom_thresh = 0.0f;
     g_pbr_bloom_rt1_mul = 0.0f;
+    g_pbr_dof_step_uv = 0.0f;
     g_pbr_gbuf_draws = 0;
     g_pbr_gbuf_draws_after = 0;
     g_vanilla_bloom_pending = false;
@@ -1302,6 +1304,169 @@ bool replay_scene_upscale_override(const Texture* tex, VkImageView* out_view) {
         return true;
     }
     return false;
+}
+
+bool replay_pbr_dof_replace_draw(const ProgLayout& pl) {
+    const ShaderInfo* fs = replay_host_stage(kFragment);
+    if (!fs || fs->hash.empty()) return false;
+    const char c0 = fs->hash[0];
+    if (c0 != 'c' && c0 != '5' && c0 != '7' && c0 != 'b') return false;
+
+    // Capture native DoF bokeh step UV from separable hex blur Pass 1 (c2a67517c3959729 fp_c3[1].xy).
+    if (fs->hash == "c2a67517c3959729") {
+        const ReplayUboBind u = replay_host_ubo(kFragment, 0);
+        if (u.addr && (u.size == 0 || u.size >= 32u)) {
+            if (const void* hp = host_ptr(u.addr)) {
+                float c3_1[4] = {};
+                std::memcpy(c3_1, static_cast<const uint8_t*>(hp) + 16u, sizeof c3_1);
+                const float step_uv = std::hypot(c3_1[0], c3_1[1]);
+                if (std::isfinite(step_uv) && step_uv > 1e-5f && step_uv < 0.05f) {
+                    g_pbr_dof_step_uv = step_uv;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Intercept all 3 native full-res DoF composite FS variants writing into the main HDR scene target:
+    //   5902c268704f4372 (title/standard), 793ac0c55f8945df (field/cutscene), b05ab4239763ca67 (auto-focus/cutscene).
+    const bool is_dof_comp = (fs->hash == "5902c268704f4372" ||
+                              fs->hash == "793ac0c55f8945df" ||
+                              fs->hash == "b05ab4239763ca67");
+    if (!is_dof_comp) return false;
+    if (replay_host_ncolor() != 1) return false;
+    Texture* target = replay_host_color_tex(0);
+    if (!target || !tex_gpu(target)) return false;
+
+    const ReplayUboBind u = replay_host_ubo(kFragment, 0);
+    if (!u.addr || (u.size != 0 && u.size < 32u)) return false;
+    const void* hp = host_ptr(u.addr);
+    if (!hp) return false;
+    float coc[4] = {};
+    std::memcpy(coc, static_cast<const uint8_t*>(hp) + 16u, sizeof coc);
+    // For b05ab4239763ca67 (VS-forwarded focus/range), fall back to vp_c3[1].xy if fp_c3[1].xy is zero.
+    if (fs->hash == "b05ab4239763ca67" && std::fabs(coc[1]) <= 1e-6f) {
+        const ReplayUboBind vu = replay_host_ubo(kVertex, 0);
+        if (vu.addr && (vu.size == 0 || vu.size >= 32u)) {
+            if (const void* vhp = host_ptr(vu.addr)) {
+                float vc3_1[4] = {};
+                std::memcpy(vc3_1, static_cast<const uint8_t*>(vhp) + 16u, sizeof vc3_1);
+                if (std::isfinite(vc3_1[0]) && std::isfinite(vc3_1[1]) && std::fabs(vc3_1[1]) > 1e-6f) {
+                    coc[0] = vc3_1[0];
+                    coc[1] = vc3_1[1];
+                }
+            }
+        }
+    }
+    if (!std::isfinite(coc[0]) || !std::isfinite(coc[1]) || !std::isfinite(coc[2]) || !std::isfinite(coc[3])) return false;
+    coc[1] = std::fabs(coc[1]);
+    if (coc[1] <= 1e-6f || coc[2] <= 0.0005f) return false;
+
+    // Native Pass 1 step_uv * 6 taps reproduces 720p-equivalent bokeh disc diameter; fallback 0.011 UV (~14 px @ 720p).
+    const float radius_u = (g_pbr_dof_step_uv > 1e-5f)
+        ? std::clamp(g_pbr_dof_step_uv * 6.0f, 0.004f, 0.028f)
+        : 0.011f;
+
+    auto publish_dof_status = [&](bool replaced) {
+        extras::PbrDofStatusSnapshot st{};
+        st.last_seen_frame = g_pbr_frame;
+        st.replaced = replaced;
+        std::snprintf(st.fs_hash, sizeof(st.fs_hash), "%s", fs->hash.c_str());
+        st.focus_dist = coc[0];
+        st.inv_range = coc[1];
+        st.max_strength = coc[2];
+        st.radius_u = radius_u;
+        extras::set_pbr_dof_status_snapshot(st);
+    };
+
+    if (!extras::pbr_lighting_wanted()) {
+        publish_dof_status(false);
+        return false;
+    }
+    const extras::PbrGen2LightingLive light_live = extras::pbr_gen2_lighting_live();
+    const extras::PbrDebugLive dbg = extras::pbr_debug_live();
+    if (!light_live.enabled || !light_live.dof_enable || dbg.debug_view != 0) {
+        publish_dof_status(false);
+        return false;
+    }
+
+    const VkExtent3D te = tex_image_extent(target, 0);
+    if (te.width < 64 || te.height < 64) {
+        publish_dof_status(false);
+        return false;
+    }
+
+    // Resolve binding 128 (full-res 24-bit linear depth; fp_t_tcb_8 on 5902c268/b05ab423, fp_t_tcb_A on 793ac0c5).
+    TexResolved dep_r{};
+    const DescriptorBinding* dep_b = nullptr;
+    for (const BindingDesc& d : pl.bindings) {
+        if (d.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) continue;
+        const DescriptorBinding& b = d.shader->refl.bindings[d.index];
+        if (b.nvn.source != NvnSource::SamplerBinding && b.nvn.source != NvnSource::HandleInUniform) continue;
+        if (replay_host_view_type_for(b) != VK_IMAGE_VIEW_TYPE_2D) continue;
+        TexResolved r = replay_host_resolve_texture(d);
+        if (!r.tex || !tex_gpu(r.tex) || replay_host_shares_image(r.tex, target)) continue;
+        if (b.binding == 128u) {
+            dep_r = r;
+            dep_b = &b;
+            break;
+        }
+        const VkExtent3D de = tex_image_extent(r.tex, 0);
+        if (!dep_b && de.width == te.width && de.height == te.height) {
+            dep_r = r;
+            dep_b = &b;
+        }
+    }
+    if (!dep_b || !dep_r.tex) {
+        publish_dof_status(false);
+        return false;
+    }
+
+    Frame* F = replay_host_frame();
+    if (!F || !F->cb) {
+        publish_dof_status(false);
+        return false;
+    }
+
+    replay_host_end_pass();
+    tex_ensure_current(target, *F);
+    tex_transition(target, *F, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    tex_ensure_current(dep_r.tex, *F);
+    const VkImageLayout dep_lay = tex_sampled_layout(dep_r.tex);
+    tex_transition(dep_r.tex, *F, dep_lay);
+
+    VkImageView scene_view = tex_sampled_view(target, ViewRequest{});
+    VkImageView depth_view = tex_sampled_view(dep_r.tex, replay_host_make_request(*dep_b, dep_r));
+    if (!scene_view || !depth_view) {
+        publish_dof_status(false);
+        return false;
+    }
+
+    const bool ran = extras::pbr_run_dof(&device(), F->cb,
+                                         scene_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                         depth_view, dep_lay,
+                                         VkExtent2D{te.width, te.height}, coc,
+                                         radius_u, F->serial, completed_serial());
+    if (!ran) {
+        publish_dof_status(false);
+        return false;
+    }
+
+    tex_transition(target, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    extras::pbr_copy_dof_back(&device(), F->cb, tex_image(target), VkExtent2D{te.width, te.height});
+    replay_host_mark_dirty(kAllDirty);
+    publish_dof_status(true);
+
+    static std::string s_logged_dof_hash;
+    if (s_logged_dof_hash != fs->hash) {
+        s_logged_dof_hash = fs->hash;
+        NXLOG_I(kTag, "pbr: R2-B foreground-safe DoF active (fs=%s %ux%u, focus=%.2fm, inv_range=%.4f, str=%.2f, gamma=%.2f, rad_u=%.4f)",
+                fs->hash.c_str(), te.width, te.height,
+                static_cast<double>(coc[0]), static_cast<double>(coc[1]),
+                static_cast<double>(coc[2]), static_cast<double>(coc[3]),
+                static_cast<double>(radius_u));
+    }
+    return true;
 }
 
 void replay_vanilla_bloom_prepare_draw() {

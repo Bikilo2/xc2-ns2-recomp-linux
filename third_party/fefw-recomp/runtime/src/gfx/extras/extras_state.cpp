@@ -416,6 +416,8 @@ PbrGen2WorldLive g_pbr_gen2_world_live;
 std::mutex g_pbr_world_prof_mu;
 PbrWorldProfileSnapshot g_pbr_world_prof_snap;
 std::atomic<bool> g_pbr_world_prof_reload{false};
+std::mutex g_pbr_dof_status_mu;
+PbrDofStatusSnapshot g_pbr_dof_status_snap;
 
 // Three-layer graphics enhancement toggles (Layer 1 Master -> Layer 2 Categories: lighting / lod / shadows).
 // Shared by F1 > Graphics and the Graphics Tuner (End), persisted under [pbr] master / lighting / lod / shadows.
@@ -573,6 +575,12 @@ void apply_gen2_recommended_defaults(PbrGen2MaterialLive& mat, PbrGen2LightingLi
     }
     lt.tonemap_shoulder_strength = 1.0f;
     lt.tonemap_shoulder_knee = 0.75f;
+    lt.dof_enable = config_get_bool("pbr", "dof", true);
+    if (const char* dof_env = std::getenv("NXRT_PBR_DOF"); dof_env && dof_env[0]) {
+        const std::string v = lower(dof_env);
+        lt.dof_enable = !(v == "0" || v == "false" || v == "off");
+    }
+    lt.dof_radius_scale = 1.0f;
 
     ch = PbrGen2CharacterLive{};
     ch.enabled = true;
@@ -928,6 +936,16 @@ PbrWorldProfileSnapshot pbr_world_profile_snapshot() {
 void set_pbr_world_profile_snapshot(const PbrWorldProfileSnapshot& s) {
     std::lock_guard lock(g_pbr_world_prof_mu);
     g_pbr_world_prof_snap = s;
+}
+
+PbrDofStatusSnapshot pbr_dof_status_snapshot() {
+    std::lock_guard lock(g_pbr_dof_status_mu);
+    return g_pbr_dof_status_snap;
+}
+
+void set_pbr_dof_status_snapshot(const PbrDofStatusSnapshot& s) {
+    std::lock_guard lock(g_pbr_dof_status_mu);
+    g_pbr_dof_status_snap = s;
 }
 
 void pbr_world_profile_request_reload() {

@@ -5056,6 +5056,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         }
         replay_scene_upscale_for_draw(*pl);
         rs_mark(kRsPrepUpscale);
+        if (replay_pbr_dof_replace_draw(*pl)) return false;
     }
     rs_mark(kRsPrep);
     if (S.ncolor && hudless_candidate(S.color_tex[0].get(), (S.color.blend_enable_mask & 1u) != 0)) {   // the scene before the UI (nvn_hudless.h)
