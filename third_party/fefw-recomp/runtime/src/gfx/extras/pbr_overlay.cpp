@@ -571,6 +571,7 @@ bool write_gen2_preset_file(const std::filesystem::path& p,
     wf("m4_water_glint", m4.water_glint_strength);
     wf("m4_water_clarity", m4.water_clarity_sss);
     wb("m4_waterfall_pbr_en", m4.waterfall_pbr_enable);
+    wb("m4_r5_ssgi_en", m4.r5_ssgi_enable);
     wf("m4_waterfall_refract", m4.waterfall_refract_strength);
     wf("m4_waterfall_foam", m4.waterfall_foam_glow, true);
     ofs << "}\n";
@@ -689,6 +690,7 @@ bool read_gen2_preset_file(const std::filesystem::path& p,
     rf("m4_water_glint", m4.water_glint_strength, 0.0f, 1.5f);
     rf("m4_water_clarity", m4.water_clarity_sss, 0.0f, 1.5f);
     rb("m4_waterfall_pbr_en", m4.waterfall_pbr_enable);
+    rb("m4_r5_ssgi_en", m4.r5_ssgi_enable);
     rf("m4_waterfall_refract", m4.waterfall_refract_strength, 0.0f, 1.5f);
     rf("m4_waterfall_foam", m4.waterfall_foam_glow, 0.0f, 1.5f);
     return true;
@@ -1688,6 +1690,8 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
                 ImGui::TextDisabled("%s", tr("  R3-B 状态: 当前画面无前向瀑布 (0 开销)", "  R3-B live: no forward waterfall in view (0 cost)"));
             }
         }
+        ImGui::Separator();
+        if (ue_toggle("g2wd_r5_ssgi", tr("R5-A: Hi-Z 位掩码 SSGI (实验性, 防薄物黑边)", "R5-A: Hi-Z Bitmask SSGI (Experimental)"), &g2wd.r5_ssgi_enable)) g2wd_chg = true;
         ImGui::Separator();
         if (ue_slider("g2wd_cs_rel", tr("云海层次立体感", "Cloud Sea Volume Relief"), &g2wd.cloud_sea_relief, 0.0f, 1.5f, 0.55f, "%.2f")) g2wd_chg = true;
         if (ue_slider("g2wd_cs_trn", tr("云海阳光透射 / 银边", "Cloud Sea Sun Transmittance"), &g2wd.cloud_sea_transmittance, 0.0f, 1.5f, 0.65f, "%.2f")) g2wd_chg = true;

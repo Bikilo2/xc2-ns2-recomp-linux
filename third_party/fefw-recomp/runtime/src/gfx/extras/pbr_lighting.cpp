@@ -152,6 +152,12 @@ struct SkyProbePush {
 };
 static_assert(sizeof(SkyProbePush) == 128);
 
+struct SsgiPrefilterPush {
+    float dims[4];
+    float params[4];
+};
+static_assert(sizeof(SsgiPrefilterPush) == 32);
+
 struct SsgiPush {
     float dims[4];
     float proj_xy[4];
@@ -387,7 +393,10 @@ struct TargetEntry {
     TrackedTex csm_depth[3];
     bool csm_valid = false;
     uint32_t csm_res = 0;
+    static constexpr uint32_t kSsgiMips = 3;
     TrackedTex radiance_half, lin_depth_half[2];
+    TrackedTex ssgi_depth_mip[kSsgiMips], ssgi_rad_mip[kSsgiMips];
+    uint32_t ssgi_mip_w[kSsgiMips] = {}, ssgi_mip_h[kSsgiMips] = {};
     TrackedTex sky_probe[2];
     TrackedTex gi_raw, ssr_raw;
     TrackedTex gi_hist[2], ssr_hist[2];
@@ -435,6 +444,11 @@ struct TargetEntry {
         radiance_half.destroy(dev);
         lin_depth_half[0].destroy(dev);
         lin_depth_half[1].destroy(dev);
+        for (uint32_t m = 0; m < kSsgiMips; ++m) {
+            ssgi_depth_mip[m].destroy(dev);
+            ssgi_rad_mip[m].destroy(dev);
+            ssgi_mip_w[m] = ssgi_mip_h[m] = 0;
+        }
         sky_probe[0].destroy(dev);
         sky_probe[1].destroy(dev);
         gi_raw.destroy(dev);
@@ -542,7 +556,8 @@ struct State {
     bool cloud_vol_3d_uploaded = false;
     TrackedTex dummy_white_2d;
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    PipeObj p_lin, p_prep, p_sky, p_ssgi, p_cs, p_ssr, p_temp, p_shadow_filter, p_csm_copy, p_froxel_inject, p_froxel_integrate, p_comp, p_deferred, p_probe, p_stats;
+    PipeObj p_lin, p_prep, p_sky, p_ssgi, p_ssgi_r5, p_cs, p_ssr, p_temp, p_shadow_filter, p_csm_copy, p_froxel_inject, p_froxel_integrate, p_comp, p_deferred, p_probe, p_stats;
+    PipeObj p_ssgi_prefilter[TargetEntry::kSsgiMips];
     PipeObj p_bloom_down[OutEntry::kBloomMips];
     PipeObj p_bloom_up[OutEntry::kBloomMips - 1];
     PipeObj p_bloom_apply;
@@ -1017,6 +1032,7 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 3, 2, 0, sizeof(PrepHalfPush), kPbrPrepHalfCs, sizeof(kPbrPrepHalfCs), s.p_prep) ||
         !make_pipe_obj(*dev, s.pool, 4, 1, 0, sizeof(SkyProbePush), kPbrSkyProbeCs, sizeof(kPbrSkyProbeCs), s.p_sky) ||
         !make_pipe_obj(*dev, s.pool, 4, 1, 0, sizeof(SsgiPush), kPbrSsgiCs, sizeof(kPbrSsgiCs), s.p_ssgi) ||
+        !make_pipe_obj(*dev, s.pool, 8, 1, 0, sizeof(SsgiPush), kPbrSsgiR5Cs, sizeof(kPbrSsgiR5Cs), s.p_ssgi_r5) ||
         !make_pipe_obj(*dev, s.pool, 4, 1, 1, sizeof(ContactShadowsPush), kPbrContactShadowsCs, sizeof(kPbrContactShadowsCs), s.p_cs, 1) ||
         !make_pipe_obj(*dev, s.pool, 4, 1, 1, sizeof(SsrPush), kPbrSsrCs, sizeof(kPbrSsrCs), s.p_ssr) ||
         !make_pipe_obj(*dev, s.pool, 7, 2, 0, sizeof(TemporalPush), kPbrTemporalDenoiseCs, sizeof(kPbrTemporalDenoiseCs), s.p_temp) ||
@@ -1034,6 +1050,13 @@ bool ensure_init(gfx::Device* dev) {
         NXLOG_E(kTag, "pipeline creation failed");
         pbr_shutdown();
         return false;
+    }
+    for (uint32_t i = 0; i < TargetEntry::kSsgiMips; ++i) {
+        if (!make_pipe_obj(*dev, s.pool, 2, 2, 0, sizeof(SsgiPrefilterPush), kPbrSsgiPrefilterCs, sizeof(kPbrSsgiPrefilterCs), s.p_ssgi_prefilter[i])) {
+            NXLOG_E(kTag, "ssgi prefilter pipeline creation failed");
+            pbr_shutdown();
+            return false;
+        }
     }
     for (uint32_t i = 0; i < OutEntry::kBloomMips; ++i) {
         if (!make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(BloomDownPush), kPbrBloomDownCs, sizeof(kPbrBloomDownCs), s.p_bloom_down[i])) {
@@ -1307,6 +1330,21 @@ TargetEntry* get_or_create_entry(gfx::Device& dev, uint32_t w, uint32_t h,
         e.destroy(dev);
         NXLOG_E(kTag, "failed to create PBR G-buffer / Phase 2 targets (%ux%u)", w, h);
         return nullptr;
+    }
+    {
+        uint32_t mw = hw, mh = hh;
+        for (uint32_t m = 0; m < TargetEntry::kSsgiMips; ++m) {
+            mw = std::max(1u, (mw + 1u) / 2u);
+            mh = std::max(1u, (mh + 1u) / 2u);
+            e.ssgi_mip_w[m] = mw;
+            e.ssgi_mip_h[m] = mh;
+            if (!mk(e.ssgi_depth_mip[m], mw, mh, VK_FORMAT_R32_SFLOAT, half_rw, "pbr_ssgi_depth_mip") ||
+                !mk(e.ssgi_rad_mip[m], mw, mh, VK_FORMAT_R16G16B16A16_SFLOAT, half_rw, "pbr_ssgi_rad_mip")) {
+                e.destroy(dev);
+                NXLOG_E(kTag, "failed to create PBR SSGI mip pyramid (%ux%u)", mw, mh);
+                return nullptr;
+            }
+        }
     }
     e.csm_res = 1024;
 
@@ -3437,7 +3475,8 @@ void dispatch_prep_half(gfx::Device& dev, VkCommandBuffer cb, State& s, TargetEn
                         uint32_t curr_idx, uint32_t hw, uint32_t hh,
                         VkImageView scene_color, VkImageLayout scene_layout,
                         const TrackedTex& sky_probe_tex, bool fill_sky,
-                        float mul_x, float mul_y, const CameraInfo& cam, const float inv_v_row1[4]) {
+                        float mul_x, float mul_y, const CameraInfo& cam, const float inv_v_row1[4],
+                        bool build_ssgi_mips = false) {
     transition_tex(cb, e->radiance_half, VK_IMAGE_LAYOUT_GENERAL,
                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
@@ -3477,6 +3516,65 @@ void dispatch_prep_half(gfx::Device& dev, VkCommandBuffer cb, State& s, TargetEn
     transition_tex(cb, e->lin_depth_half[curr_idx], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+    // R5-A: Build 3-level Hi-Z depth + energy-preserving radiance mip pyramid only when R5-A Bitmask SSGI is enabled.
+    if (build_ssgi_mips) {
+        uint32_t src_w = hw, src_h = hh;
+        for (uint32_t m = 0; m < TargetEntry::kSsgiMips; ++m) {
+            const TrackedTex& src_d = (m == 0) ? e->lin_depth_half[curr_idx] : e->ssgi_depth_mip[m - 1];
+            const TrackedTex& src_r = (m == 0) ? e->radiance_half : e->ssgi_rad_mip[m - 1];
+            TrackedTex& dst_d = e->ssgi_depth_mip[m];
+            TrackedTex& dst_r = e->ssgi_rad_mip[m];
+            const uint32_t dst_w = e->ssgi_mip_w[m];
+            const uint32_t dst_h = e->ssgi_mip_h[m];
+
+            transition_tex(cb, dst_d, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            transition_tex(cb, dst_r, VK_IMAGE_LAYOUT_GENERAL,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+
+            SsgiPrefilterPush ppc = {};
+            ppc.dims[0] = static_cast<float>(dst_w);
+            ppc.dims[1] = static_cast<float>(dst_h);
+            ppc.dims[2] = static_cast<float>(src_w);
+            ppc.dims[3] = static_cast<float>(src_h);
+            ppc.params[0] = 16.0f;
+
+            PipeObj& po = s.p_ssgi_prefilter[m];
+            VkDescriptorSet pset = po.sets[po.next];
+            po.next = (po.next + 1) % PipeObj::kRing;
+            write_desc_compute(dev.device(), pset, {
+                {s.nearest, {src_d.img.view, src_d.layout}},
+                {s.linear,  {src_r.img.view, src_r.layout}},
+            }, {dst_d.img.view, dst_r.img.view});
+
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, po.pipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, po.pl, 0, 1, &pset, 0, nullptr);
+            vkCmdPushConstants(cb, po.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ppc, &ppc);
+            vkCmdDispatch(cb, (dst_w + 7) / 8, (dst_h + 7) / 8, 1);
+
+            transition_tex(cb, dst_d, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            transition_tex(cb, dst_r, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+            src_w = dst_w;
+            src_h = dst_h;
+        }
+    } else {
+        for (uint32_t m = 0; m < TargetEntry::kSsgiMips; ++m) {
+            if (e->ssgi_depth_mip[m].layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                clear_tex_ro(cb, e->ssgi_depth_mip[m], 10000.0f, 0.0f, 0.0f, 0.0f);
+            }
+            if (e->ssgi_rad_mip[m].layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                clear_tex_ro(cb, e->ssgi_rad_mip[m], 0.0f, 0.0f, 0.0f, 1.0f);
+            }
+        }
+    }
 }
 
 void dispatch_screen_space_passes(gfx::Device& dev, VkCommandBuffer cb, State& s, TargetEntry* e,
@@ -3488,7 +3586,8 @@ void dispatch_screen_space_passes(gfx::Device& dev, VkCommandBuffer cb, State& s
                                   const TrackedTex& sky_probe_tex,
                                   VkBuffer cluster_ssbo, bool has_cluster,
                                   M4& out_c2p, bool& out_reset_history,
-                                  float& out_prev_mul_x, float& out_prev_mul_y) {
+                                  float& out_prev_mul_x, float& out_prev_mul_y,
+                                  bool r5_ssgi_on = false) {
     const bool need_ssgi_pass = (dbg.debug_view == 0 && (cfg.gtao_enable || cfg.ssgi_enable)) ||
                                 dbg.debug_view == 6 || dbg.debug_view == 9;
     const bool do_ssgi_bounce = (dbg.debug_view == 0 && cfg.ssgi_enable) || dbg.debug_view == 9;
@@ -3521,19 +3620,39 @@ void dispatch_screen_space_passes(gfx::Device& dev, VkCommandBuffer cb, State& s
         pc.params1[2] = 0.0f;
         pc.params1[3] = (do_ssgi_bounce && wd_on) ? std::clamp(cfg.ssgi_emissive_boost, 0.0f, 2.5f) : 0.0f;
 
-        VkDescriptorSet set = s.p_ssgi.sets[s.p_ssgi.next];
-        s.p_ssgi.next = (s.p_ssgi.next + 1) % PipeObj::kRing;
-        write_desc_compute(dev.device(), set, {
-            {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
-            {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
-            {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
-            {s.linear, {e->radiance_half.img.view, e->radiance_half.layout}},
-        }, {e->gi_raw.img.view});
+        if (r5_ssgi_on) {
+            VkDescriptorSet set = s.p_ssgi_r5.sets[s.p_ssgi_r5.next];
+            s.p_ssgi_r5.next = (s.p_ssgi_r5.next + 1) % PipeObj::kRing;
+            write_desc_compute(dev.device(), set, {
+                {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
+                {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
+                {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
+                {s.linear,  {e->radiance_half.img.view, e->radiance_half.layout}},
+                {s.nearest, {e->ssgi_depth_mip[0].img.view, e->ssgi_depth_mip[0].layout}},
+                {s.nearest, {e->ssgi_depth_mip[1].img.view, e->ssgi_depth_mip[1].layout}},
+                {s.linear,  {e->ssgi_rad_mip[0].img.view, e->ssgi_rad_mip[0].layout}},
+                {s.linear,  {e->ssgi_rad_mip[1].img.view, e->ssgi_rad_mip[1].layout}},
+            }, {e->gi_raw.img.view});
 
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_ssgi.pipe);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_ssgi.pl, 0, 1, &set, 0, nullptr);
-        vkCmdPushConstants(cb, s.p_ssgi.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-        vkCmdDispatch(cb, (hw + 7) / 8, (hh + 7) / 8, 1);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_ssgi_r5.pipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_ssgi_r5.pl, 0, 1, &set, 0, nullptr);
+            vkCmdPushConstants(cb, s.p_ssgi_r5.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+            vkCmdDispatch(cb, (hw + 7) / 8, (hh + 7) / 8, 1);
+        } else {
+            VkDescriptorSet set = s.p_ssgi.sets[s.p_ssgi.next];
+            s.p_ssgi.next = (s.p_ssgi.next + 1) % PipeObj::kRing;
+            write_desc_compute(dev.device(), set, {
+                {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
+                {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
+                {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
+                {s.linear,  {e->radiance_half.img.view, e->radiance_half.layout}},
+            }, {e->gi_raw.img.view});
+
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_ssgi.pipe);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_ssgi.pl, 0, 1, &set, 0, nullptr);
+            vkCmdPushConstants(cb, s.p_ssgi.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+            vkCmdDispatch(cb, (hw + 7) / 8, (hh + 7) / 8, 1);
+        }
 
         transition_tex(cb, e->gi_raw, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -3874,8 +3993,9 @@ bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
         }
     }
 
+    const bool r5_ssgi_on = world_live.enabled && world_live.r5_ssgi_enable;
     dispatch_prep_half(*dev, cb, s, e, curr_idx, hw, hh, oe->orig_hdr.img.view, oe->orig_hdr.layout,
-                       e->sky_probe[prev_idx], true, mul_x, mul_y, cam, ubo.inv_v_row1);
+                       e->sky_probe[prev_idx], true, mul_x, mul_y, cam, ubo.inv_v_row1, r5_ssgi_on);
 
     M4 c2p;
     bool reset_history = true;
@@ -3884,7 +4004,7 @@ bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
                                  curr_idx, prev_idx, hw, hh, mul_x, mul_y, moon_eff,
                                  frame_index, cslot, e->sky_probe[prev_idx],
                                  s.cluster_ssbos[dslot].buffer, has_cluster_cap,
-                                 c2p, reset_history, prev_mul_x, prev_mul_y);
+                                 c2p, reset_history, prev_mul_x, prev_mul_y, r5_ssgi_on);
 
     e->surface_done = true;
     e->surface_capture_gen = s.capture_gen;
@@ -4945,7 +5065,9 @@ void pbr_shutdown() {
     destroy_pipe_obj(d, s.p_lin);
     destroy_pipe_obj(d, s.p_prep);
     destroy_pipe_obj(d, s.p_sky);
+    for (auto& po : s.p_ssgi_prefilter) destroy_pipe_obj(d, po);
     destroy_pipe_obj(d, s.p_ssgi);
+    destroy_pipe_obj(d, s.p_ssgi_r5);
     destroy_pipe_obj(d, s.p_cs);
     destroy_pipe_obj(d, s.p_ssr);
     destroy_pipe_obj(d, s.p_temp);

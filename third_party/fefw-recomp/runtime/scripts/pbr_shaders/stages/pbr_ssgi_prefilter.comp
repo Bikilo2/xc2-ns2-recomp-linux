@@ -1,0 +1,80 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// R5-A: Depth-aware 2x2 downsample for Hi-Z linear depth + energy-preserving 2x2 radiance mip pyramid
+// (inspired by XeGTAO / Skyrim Community Shaders Screen Space GI prefilter passes).
+layout(set = 0, binding = 0) uniform sampler2D u_src_depth;
+layout(set = 0, binding = 1) uniform sampler2D u_src_rad;
+layout(set = 0, binding = 2, r32f) writeonly uniform image2D u_dst_depth;
+layout(set = 0, binding = 3, rgba16f) writeonly uniform image2D u_dst_rad;
+
+layout(push_constant) uniform Push {
+    vec4 dims;    // x: dst_w, y: dst_h, z: src_w, w: src_h
+    vec4 params;  // x: max_rad_clamp, yzw: unused
+} pc;
+
+void main() {
+    ivec2 dp = ivec2(gl_GlobalInvocationID.xy);
+    if (dp.x >= int(pc.dims.x) || dp.y >= int(pc.dims.y)) return;
+
+    ivec2 src_max = max(ivec2(int(pc.dims.z) - 1, int(pc.dims.w) - 1), ivec2(0));
+    ivec2 sp00 = clamp(dp * 2 + ivec2(0, 0), ivec2(0), src_max);
+    ivec2 sp10 = clamp(dp * 2 + ivec2(1, 0), ivec2(0), src_max);
+    ivec2 sp01 = clamp(dp * 2 + ivec2(0, 1), ivec2(0), src_max);
+    ivec2 sp11 = clamp(dp * 2 + ivec2(1, 1), ivec2(0), src_max);
+
+    float d[4];
+    d[0] = texelFetch(u_src_depth, sp00, 0).r;
+    d[1] = texelFetch(u_src_depth, sp10, 0).r;
+    d[2] = texelFetch(u_src_depth, sp01, 0).r;
+    d[3] = texelFetch(u_src_depth, sp11, 0).r;
+
+    vec3 r[4];
+    r[0] = texelFetch(u_src_rad, sp00, 0).rgb;
+    r[1] = texelFetch(u_src_rad, sp10, 0).rgb;
+    r[2] = texelFetch(u_src_rad, sp01, 0).rgb;
+    r[3] = texelFetch(u_src_rad, sp11, 0).rgb;
+
+    float d_min = 1e9;
+    for (int i = 0; i < 4; ++i) {
+        if (d[i] > 0.01 && d[i] < 10000.0) {
+            d_min = min(d_min, d[i]);
+        }
+    }
+
+    float out_d = 10000.0;
+    vec3 rad_sum = vec3(0.0);
+    float rad_w = 0.0;
+    float clamp_lim = max(pc.params.x, 4.0);
+
+    if (d_min < 1e8) {
+        float d_sum = 0.0;
+        float dw_sum = 0.0;
+        float inv_th = 1.0 / max(d_min * 0.16, 0.25);
+        for (int i = 0; i < 4; ++i) {
+            vec3 c = (any(isnan(r[i])) || any(isinf(r[i]))) ? vec3(0.0) : clamp(r[i], vec3(0.0), vec3(clamp_lim));
+            if (d[i] > 0.01 && d[i] < 10000.0) {
+                float w = exp(-abs(d[i] - d_min) * inv_th);
+                d_sum += d[i] * w;
+                dw_sum += w;
+                rad_sum += c;
+                rad_w += 1.0;
+            } else {
+                // Keep a modest contribution from sky samples so horizon/sky mip radiance stays continuous.
+                rad_sum += c * 0.25;
+                rad_w += 0.25;
+            }
+        }
+        out_d = (dw_sum > 1e-5) ? (d_sum / dw_sum) : d_min;
+    } else {
+        for (int i = 0; i < 4; ++i) {
+            vec3 c = (any(isnan(r[i])) || any(isinf(r[i]))) ? vec3(0.0) : clamp(r[i], vec3(0.0), vec3(clamp_lim));
+            rad_sum += c;
+            rad_w += 1.0;
+        }
+    }
+
+    vec3 out_rad = (rad_w > 1e-5) ? (rad_sum / rad_w) : vec3(0.0);
+    imageStore(u_dst_depth, dp, vec4(out_d, 0.0, 0.0, 0.0));
+    imageStore(u_dst_rad, dp, vec4(out_rad, 1.0));
+}

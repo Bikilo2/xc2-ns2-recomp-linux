@@ -602,6 +602,11 @@ void apply_gen2_recommended_defaults(PbrGen2MaterialLive& mat, PbrGen2LightingLi
         const std::string v = lower(wf_env);
         wd.waterfall_pbr_enable = !(v == "0" || v == "false" || v == "off");
     }
+    wd.r5_ssgi_enable = config_get_bool("pbr", "r5_ssgi", false);
+    if (const char* r5s_env = std::getenv("NXRT_PBR_R5_SSGI"); r5s_env && r5s_env[0]) {
+        const std::string v = lower(r5s_env);
+        wd.r5_ssgi_enable = !(v == "0" || v == "false" || v == "off");
+    }
 }
 
 void init_pbr_live_once() {
