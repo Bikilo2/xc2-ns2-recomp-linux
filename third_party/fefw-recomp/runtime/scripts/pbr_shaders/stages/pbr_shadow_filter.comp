@@ -150,6 +150,50 @@ float sf_eval_csm_pcss(int casc, vec3 p_csm, vec3 N_geom, float rot, bool is_cha
     return vis_sum * (1.0 / 16.0);
 }
 
+// R4-A1: Far Screen-Space Shadows beyond CSM range (fills 3x LOD hills/cliffs/giant trees macro shadows).
+// Only active on landscape/architecture outside or fading out of Cascade 2; never touches characters.
+float sf_eval_far_sss(vec2 uv, vec3 view_pos, float z_c, vec3 N_geom, vec3 L_vs, float jit) {
+    if (z_c < 25.0 || z_c > 1450.0) return 1.0;
+    float ndotl = dot(N_geom, L_vs);
+    if (ndotl <= 0.03) return 1.0;
+
+    float dist_fade = smoothstep(25.0, 48.0, z_c) * (1.0 - smoothstep(900.0, 1450.0, z_c));
+    if (dist_fade <= 0.001) return 1.0;
+
+    vec3 ray_start = view_pos + N_geom * clamp(z_c * 0.003, 0.06, 0.9);
+    float world_ray_len = clamp(z_c * 0.90, 40.0, 340.0);
+    float max_occ = 0.0;
+
+    for (int i = 0; i < 24; ++i) {
+        float u = (float(i) + 0.30 + 0.70 * jit) * (1.0 / 24.0);
+        float t = u * (0.28 + 0.72 * u);
+        vec3 sample_pos = ray_start + L_vs * (t * world_ray_len);
+        float ray_dist = -sample_pos.z;
+        if (ray_dist <= 0.5) break;
+
+        vec2 suv = view_to_uv_proj(sample_pos, ubo.proj_xy);
+        float edge_min = min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y));
+        if (edge_min <= 0.002) break;
+
+        float scene_dist = textureLod(u_lin_depth, suv, 0.0).r;
+        if (scene_dist <= 0.01 || scene_dist > 1950.0) continue;
+
+        float depth_diff = ray_dist - scene_dist;
+        float min_bias = max(0.12, ray_dist * 0.0035) * (1.0 + 0.65 * (1.0 - ndotl));
+        float thickness = clamp(ray_dist * (0.08 + 0.12 * t), 3.0, 75.0);
+        if (depth_diff > min_bias && depth_diff < thickness) {
+            float soft_in = smoothstep(min_bias, min_bias + max(0.20, ray_dist * 0.0035), depth_diff);
+            float soft_out = 1.0 - smoothstep(thickness * 0.60, thickness, depth_diff);
+            float t_fade = 1.0 - smoothstep(0.78, 1.0, t);
+            float scr_fade = smoothstep(0.002, 0.04, edge_min);
+            max_occ = max(max_occ, soft_in * soft_out * t_fade * scr_fade);
+        }
+    }
+
+    float n_fade = smoothstep(0.03, 0.20, ndotl);
+    return 1.0 - clamp(max_occ * n_fade * dist_fade * 0.95, 0.0, 0.95);
+}
+
 vec3 sf_bilateral_mask(vec2 uv, vec3 sm_c_rgb, float z_c, vec3 N_c, float rot, int taps) {
     float rad = ubo.filter_params.x;
     if (rad <= 0.05) return sm_c_rgb;
@@ -259,13 +303,31 @@ void main() {
                         float d2 = ubo.csm_dist.z;
                         float f_z  = (d2 > 1.0) ? smoothstep(d2 * (1.0 - far_fade), d2, z_c) : 0.0;
                         float f_uv = 1.0 - smoothstep(0.002, 0.002 + far_fade * 0.45, sf_edge_dist(p2));
-                        vis_pcss = mix(vis_pcss, 1.0, max(f_z, f_uv));
+                        float f_far = max(f_z, f_uv);
+                        float far_target = (!is_char && f_far > 0.001)
+                            ? sf_eval_far_sss(uv, view_pos, z_c, N_geom, sf_csm_light_dir_vs(2), rot * 0.15915494)
+                            : 1.0;
+                        vis_pcss = mix(vis_pcss, far_target, f_far);
                     }
                 }
 
                 vec3 sm_bilat = sf_bilateral_mask(uv, sm_c.rgb, z_c, N_c, rot, 8);
                 if (primary_casc < 0) {
-                    out_rgb = sm_bilat;
+                    float sun_w = clamp(ubo.csm_zdepth.w, 0.0, 1.0);
+                    float far_w = smoothstep(0.08, 0.25, sun_w);
+                    if (!is_char && far_w > 0.001 && z_c >= 25.0 && z_c <= 1450.0) {
+                        float vis_far = sf_eval_far_sss(uv, view_pos, z_c, N_geom, sf_csm_light_dir_vs(2), rot * 0.15915494);
+                        float tone_c = (ubo.shadow_tone.w > 0.5) ? ubo.shadow_tone.x : (1.0 - mix(0.30, 0.0, smoothstep(0.12, 0.60, sun_w)));
+                        float tone_f = (ubo.shadow_tone.w > 0.5) ? ubo.shadow_tone.y : mix(0.30, 0.0, smoothstep(0.12, 0.60, sun_w));
+                        float char_vis = (tone_c > 0.01) ? clamp((sm_bilat.g - tone_f) / tone_c, 0.0, 1.0) : 1.0;
+                        float out_r = clamp((vis_far * char_vis) * tone_c + tone_f, 0.0, 1.0);
+                        float out_b = clamp(vis_far * tone_c + tone_f, 0.0, 1.0);
+                        vec3 far_rgb = vec3(out_r, sm_bilat.g, out_b);
+                        out_rgb = mix(sm_bilat, far_rgb, far_w);
+                        do_tile_denoise = true;
+                    } else {
+                        out_rgb = sm_bilat;
+                    }
                 } else {
                     // Exact XC2 SunShadowMask channel layout (a299a459f92d0361.frag):
                     //   R = fma(csm * char, tone_c, tone_f)

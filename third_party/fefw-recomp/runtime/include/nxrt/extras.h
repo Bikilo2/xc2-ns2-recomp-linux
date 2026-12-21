@@ -208,7 +208,7 @@ struct WorldOverrideLive {
     float csm_depth_bias = 1.0f;
     float csm_normal_bias = 1.0f;
     float csm_char_dist = 100.0f;
-    bool csm_true_sun_angle = false;
+    bool csm_true_sun_angle = true;
     float csm_min_sun_pitch = 18.0f;
 
     // Native cloud shadows & sun direction smoothing (5)

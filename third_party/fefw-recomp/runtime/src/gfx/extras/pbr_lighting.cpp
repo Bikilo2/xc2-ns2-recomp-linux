@@ -1279,8 +1279,8 @@ TargetEntry* get_or_create_entry(gfx::Device& dev, uint32_t w, uint32_t h,
         !mk(e.gbuf_vel, w, h, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, "pbr_gbuf_vel") ||
         !mk(e.gbuf_sem, w, h, VK_FORMAT_R8_UINT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, "pbr_gbuf_sem") ||
         !mk(e.lin_depth, w, h, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, "pbr_lin_depth") ||
-        !mk(e.shadow_raw, hw, hh, VK_FORMAT_R16_SFLOAT, half_rw, "pbr_shadow_raw") ||
-        !mk(e.shadow_raw_full, w, h, VK_FORMAT_R16_SFLOAT, half_rw, "pbr_shadow_raw_full") ||
+        !mk(e.shadow_raw, hw, hh, VK_FORMAT_R16G16_SFLOAT, half_rw, "pbr_shadow_raw") ||
+        !mk(e.shadow_raw_full, w, h, VK_FORMAT_R16G16_SFLOAT, half_rw, "pbr_shadow_raw_full") ||
         !mk(e.shadow_mask, w, h, VK_FORMAT_R8G8B8A8_UNORM,
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
             "pbr_shadow_mask") ||
@@ -3641,7 +3641,7 @@ void dispatch_screen_space_passes(gfx::Device& dev, VkCommandBuffer cb, State& s
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     } else if (cs_dst.layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-        clear_tex_ro(cb, cs_dst, 1.0f, 0.0f, 0.0f, 0.0f);
+        clear_tex_ro(cb, cs_dst, 1.0f, 1.0f, 0.0f, 0.0f);
     }
 
     if (need_ssr) {

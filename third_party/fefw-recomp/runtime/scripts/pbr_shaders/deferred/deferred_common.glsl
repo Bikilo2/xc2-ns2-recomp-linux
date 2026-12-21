@@ -251,12 +251,12 @@ void def_bilateral_sample(vec2 uv, float center_z, vec3 center_N, out vec4 out_g
     out_ssr = ssr_sum / max(ssr_w_sum, 1e-5);
 }
 
-float def_sample_contact_shadow(vec2 uv, float center_z, vec3 center_N, bool full_res) {
-    if (center_z <= 0.01 || center_z > 1500.0) return 1.0;
+vec2 def_sample_contact_shadow(vec2 uv, float center_z, vec3 center_N, bool full_res) {
+    if (center_z <= 0.01 || center_z > 1500.0) return vec2(1.0);
     vec2 step_uv = full_res ? ubo.dims.zw : (ubo.dims.zw * 2.0);
     float z_scale = 1.0 / max(center_z * 0.018, 0.025);
     float w_sum = 0.0;
-    float cs_sum = 0.0;
+    vec2 cs_sum = vec2(0.0);
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             vec2 suv = clamp(uv + vec2(float(dx), float(dy)) * step_uv, vec2(0.0), vec2(1.0));
@@ -267,7 +267,7 @@ float def_sample_contact_shadow(vec2 uv, float center_z, vec3 center_N, bool ful
             float w_z = exp(-dz * dz);
             float w_n = pow(max(dot(center_N, sample_N), 0.0), 8.0);
             float w = w_sp * w_z * w_n;
-            cs_sum += textureLod(u_shadow_raw, suv, 0.0).r * w;
+            cs_sum += textureLod(u_shadow_raw, suv, 0.0).rg * w;
             w_sum += w;
         }
     }

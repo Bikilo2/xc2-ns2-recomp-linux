@@ -321,6 +321,9 @@
         float eff_cs = (ubo.cfg1.z > 0.5 && ubo.cfg0.y > 0.001)
             ? mix(1.0, cs, clamp(ubo.cfg0.y * fol_cs_scale, 0.0, 1.0))
             : 1.0;
+        float eff_local_cs = (ubo.cfg1.z > 0.5 && ubo.cfg0.y > 0.001)
+            ? mix(1.0, cs_local, clamp(ubo.cfg0.y * fol_cs_scale, 0.0, 1.0))
+            : 1.0;
 
         vec3 F0 = r3_water_on ? vec3(0.02) : mix(vec3(0.04), speccol_lin, eff_metal);
         vec3 one_m_F0 = 1.0 - F0;
@@ -418,8 +421,8 @@
             }
             local_accum += w * contrib * sl.col_inner.rgb;
         }
-        // Subtle contact-shadow grounding on clustered local lights (strongest when sun is down).
-        local_accum *= mix(mix(0.45, 1.0, eff_cs), mix(0.75, 1.0, eff_cs), sun_w);
+        // R4-A2: Independent Top-2 local point/spot light screen-space occlusion (active both day indoors/caves and night).
+        local_accum *= mix(0.28, 1.0, eff_local_cs);
 
         // 5) Primary (C3[13]/C3[15]) & Secondary (C3[14]/C3[16]) Directional Lights
         float sun_shadow = ((tex_mask & kTexShadowMask) != 0u) ? textureLod(u_def_shadow_mask, half_uv, 0.0).x : 1.0;
