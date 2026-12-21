@@ -137,7 +137,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                          VkImageView emissive_rt1 = VK_NULL_HANDLE,
                          VkImageLayout emissive_layout = VK_IMAGE_LAYOUT_UNDEFINED,
                          float bloom_exposure = 0.0f,
-                         float bloom_rt1_mul = 0.0f);
+                         float bloom_rt1_mul = 0.0f,
+                         float tm_exposure = 0.0f);
 
 void pbr_shutdown();
 

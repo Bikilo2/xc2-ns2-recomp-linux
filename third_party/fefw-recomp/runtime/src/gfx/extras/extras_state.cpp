@@ -566,6 +566,13 @@ void apply_gen2_recommended_defaults(PbrGen2MaterialLive& mat, PbrGen2LightingLi
     lt.soft_bloom_threshold = 0.75f;
     lt.soft_bloom_radius = 0.65f;
     lt.vanilla_bloom_scale = 0.15f;
+    lt.tonemap_shoulder_enable = config_get_bool("pbr", "tonemap_shoulder", true);
+    if (const char* tm_env = std::getenv("NXRT_PBR_TONEMAP_SHOULDER"); tm_env && tm_env[0]) {
+        const std::string v = lower(tm_env);
+        lt.tonemap_shoulder_enable = !(v == "0" || v == "false" || v == "off");
+    }
+    lt.tonemap_shoulder_strength = 1.0f;
+    lt.tonemap_shoulder_knee = 0.75f;
 
     ch = PbrGen2CharacterLive{};
     ch.enabled = true;

@@ -428,6 +428,11 @@ struct PbrGen2LightingLive {
     // Source-level scaling of XC2's vanilla Bloom (scales first blur pass after bright-pass extract,
     // preserving temporal history and sun god-rays; 1.0 = bit-exact vanilla, 0.0 = off)
     float vanilla_bloom_scale = 1.0f;         // 0..1.0
+    // R2-A: Exposure-space hue-preserving ToneMap soft shoulder (runs before native ToneMap;
+    // bit-identical <= knee, auto-bypassed when HDR scene pipeline is active)
+    bool tonemap_shoulder_enable = true;
+    float tonemap_shoulder_strength = 1.0f;   // 0..1.0
+    float tonemap_shoulder_knee = 0.75f;      // 0.40..0.95 exposed linear knee (0.75 ~= 0.88 sRGB; HDR floors at 0.85x peak)
 };
 PbrGen2LightingLive pbr_gen2_lighting_live();
 void set_pbr_gen2_lighting_live(const PbrGen2LightingLive& s);

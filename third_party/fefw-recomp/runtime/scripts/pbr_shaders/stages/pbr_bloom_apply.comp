@@ -7,7 +7,8 @@ layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D u_dst;
 
 layout(push_constant) uniform Push {
     vec4 dims;    // x: w, y: h, z: 1/w, w: 1/h
-    vec4 params;  // x: strength, y: split_x, z: inv_exposure_scale, w: unused
+    vec4 params;  // x: bloom_strength, y: split_x, z: inv_bloom_exp_scale, w: shoulder_strength
+    vec4 tm;      // x: eff_knee, y: tm_exp_scale, z: inv_tm_exp_scale, w: ceiling (1.0 SDR, peak_ratio HDR)
 } pc;
 
 void main() {
@@ -20,11 +21,43 @@ void main() {
         imageStore(u_dst, p, sc);
         return;
     }
-    vec3 b = max(textureLod(u_bloom, uv, 0.0).rgb, vec3(0.0));
-    // Soft highlight shoulder in exposed space prevents eye/face blowouts while preserving silky atmospheric halo,
-    // then converts back to linear HDR via inv_exposure_scale (1 / E) before ToneMap.
-    vec3 b_norm = b * (pc.params.x * 0.45);
-    vec3 b_soft = b_norm / (vec3(1.0) + b_norm * 0.25);
-    float inv_exp = max(pc.params.z, 0.01);
-    imageStore(u_dst, p, vec4(max(sc.rgb + b_soft * inv_exp, vec3(0.0)), sc.a));
+
+    vec3 col = max(sc.rgb, vec3(0.0));
+    if (any(isnan(col)) || any(isinf(col))) col = vec3(0.0);
+
+    // Optional modern Soft Bloom in live exposed space -> linear HDR
+    if (pc.params.x > 0.0001) {
+        vec3 b = max(textureLod(u_bloom, uv, 0.0).rgb, vec3(0.0));
+        // Soft highlight shoulder in exposed space prevents eye/face blowouts while preserving silky atmospheric halo,
+        // then converts back to linear HDR via inv_bloom_exp_scale (1 / E) before ToneMap.
+        vec3 b_norm = b * (pc.params.x * 0.45);
+        vec3 b_soft = b_norm / (vec3(1.0) + b_norm * 0.25);
+        float inv_exp = max(pc.params.z, 0.01);
+        col = max(col + b_soft * inv_exp, vec3(0.0));
+    }
+
+    // R2-A: Exposure-space hue-preserving ToneMap soft shoulder (SDR ceiling=1.0; HDR ceiling=live peak_ratio).
+    // Bit-identical for all pixels with max(col * tm_exp) <= knee; C1-continuous asymptotic roll-off into [knee, ceiling)
+    // with gentle AgX-inspired path-to-white in strong overdrive, preventing hard channel clipping & hue twist.
+    float sh_str = clamp(pc.params.w, 0.0, 1.0);
+    float tm_exp = pc.tm.y;
+    if (sh_str > 0.0001 && tm_exp > 0.01) {
+        float ceiling = max(pc.tm.w, 1.0);
+        float knee = clamp(pc.tm.x, 0.30, ceiling * 0.95);
+        vec3 e = col * tm_exp;
+        float M = max(e.r, max(e.g, e.b));
+        if (M > knee) {
+            float L = max(ceiling - knee, 0.05);
+            float d = M - knee;
+            float M_new = knee + (L * d) / (d + L);
+            vec3 e_hue = e * (M_new / M);
+            float comp = clamp(1.0 - (M_new / M), 0.0, 1.0);
+            float white_mix = comp * comp * 0.42;
+            vec3 e_mapped = mix(e_hue, vec3(M_new), white_mix);
+            vec3 e_out = mix(e, e_mapped, sh_str);
+            col = max(e_out * pc.tm.z, vec3(0.0));
+        }
+    }
+
+    imageStore(u_dst, p, vec4(col, sc.a));
 }

@@ -1207,6 +1207,7 @@ void replay_scene_upscale_for_draw(const ProgLayout& pl) {
                     // Effective exposure accounts for both explicit exposure multipliers (c3[18].w / fc98f9a3 c3[3].x)
                     // and map-lowered native bloom thresholds (c3[18].x < 1.0 in dark caverns).
                     const float base_exp = (std::max)(g_pbr_bloom_exp, tm_c3_3x);
+                    const float tm_live_exp = (tm_c3_3x > 0.05f) ? tm_c3_3x : g_pbr_bloom_exp;
                     const float th_norm = (g_pbr_bloom_thresh > 0.05f && g_pbr_bloom_thresh < 4.0f) ? g_pbr_bloom_thresh : 1.0f;
                     const float eff_bloom_exp = (base_exp > 0.05f) ? std::clamp(base_exp / th_norm, 0.20f, 48.0f) : 0.0f;
                     static float s_last_logged_eff_exp = -1.0f;
@@ -1227,7 +1228,7 @@ void replay_scene_upscale_for_draw(const ProgLayout& pl) {
                                                     VkExtent2D{se.width, se.height}, ++g_pbr_frame, F->serial, completed_serial(), &pbr_img,
                                                     late ? g_pbr_late_depth_mode : 0,
                                                     rt1_view, rt1_layout,
-                                                    eff_bloom_exp, g_pbr_bloom_rt1_mul);
+                                                    eff_bloom_exp, g_pbr_bloom_rt1_mul, tm_live_exp);
                     replay_host_mark_dirty(kAllDirty);
                     if (pbr_view) {
                         pbr_tex = best_r.tex;

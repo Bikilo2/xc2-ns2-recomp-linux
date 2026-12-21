@@ -527,6 +527,9 @@ bool write_gen2_preset_file(const std::filesystem::path& p,
     wf("m2_soft_bloom_thresh", m2.soft_bloom_threshold);
     wf("m2_soft_bloom_radius", m2.soft_bloom_radius);
     wf("m2_vanilla_bloom_scale", m2.vanilla_bloom_scale);
+    wb("m2_tm_shoulder_en", m2.tonemap_shoulder_enable);
+    wf("m2_tm_shoulder_str", m2.tonemap_shoulder_strength);
+    wf("m2_tm_shoulder_knee", m2.tonemap_shoulder_knee);
 
     wb("m3_enabled", m3.enabled);
     wf("m3_skin_sss", m3.skin_sss_strength);
@@ -633,6 +636,9 @@ bool read_gen2_preset_file(const std::filesystem::path& p,
     rf("m2_soft_bloom_thresh", m2.soft_bloom_threshold, 0.2f, 3.0f);
     rf("m2_soft_bloom_radius", m2.soft_bloom_radius, 0.2f, 1.2f);
     rf("m2_vanilla_bloom_scale", m2.vanilla_bloom_scale, 0.0f, 1.0f);
+    rb("m2_tm_shoulder_en", m2.tonemap_shoulder_enable);
+    rf("m2_tm_shoulder_str", m2.tonemap_shoulder_strength, 0.0f, 1.0f);
+    rf("m2_tm_shoulder_knee", m2.tonemap_shoulder_knee, 0.40f, 0.95f);
 
     rb("m3_enabled", m3.enabled);
     rf("m3_skin_sss", m3.skin_sss_strength, 0.0f, 1.5f);
@@ -1167,6 +1173,9 @@ void draw_tab_overview(PbrLookDevLive& look, bool& look_chg,
             g2lt.soft_bloom_threshold = 0.75f;
             g2lt.soft_bloom_radius = 0.65f;
             g2lt.vanilla_bloom_scale = 0.15f;
+            g2lt.tonemap_shoulder_enable = true;
+            g2lt.tonemap_shoulder_strength = 1.0f;
+            g2lt.tonemap_shoulder_knee = 0.75f;
             g2lt_chg = true;
             const bool prev_m3_mask = g2ch.show_submat_mask;
             g2ch = PbrGen2CharacterLive{};
@@ -1477,6 +1486,9 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
             g2lt.soft_bloom_threshold = 0.75f;
             g2lt.soft_bloom_radius = 0.65f;
             g2lt.vanilla_bloom_scale = 0.15f;
+            g2lt.tonemap_shoulder_enable = true;
+            g2lt.tonemap_shoulder_strength = 1.0f;
+            g2lt.tonemap_shoulder_knee = 0.75f;
             g2lt_chg = true;
         }
         ImGui::SameLine();
@@ -1496,6 +1508,24 @@ void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
             if (ue_slider("g2lt_blm_str", tr("柔和 Bloom 强度", "Soft Bloom Strength"), &g2lt.soft_bloom_strength, 0.0f, 1.50f, 0.30f, "%.2f")) g2lt_chg = true;
             if (ue_slider("g2lt_blm_thr", tr("高光提取阈值 (HDR)", "Bloom Threshold (HDR)"), &g2lt.soft_bloom_threshold, 0.20f, 3.00f, 0.75f, "%.2f")) g2lt_chg = true;
             if (ue_slider("g2lt_blm_rad", tr("辉光扩散半径", "Bloom Scatter Radius"), &g2lt.soft_bloom_radius, 0.20f, 1.20f, 0.65f, "%.2f")) g2lt_chg = true;
+        }
+        ImGui::Separator();
+        if (ue_toggle("g2lt_tmsh", tr("保色 ToneMap 软肩 (R2-A)", "Hue-Preserving ToneMap Shoulder (R2-A)"), &g2lt.tonemap_shoulder_enable)) g2lt_chg = true;
+        if (g2lt.tonemap_shoulder_enable) {
+            if (ue_slider("g2lt_tmsh_str", tr("软肩强度", "Shoulder Strength"), &g2lt.tonemap_shoulder_strength, 0.0f, 1.00f, 1.00f, "%.2f")) g2lt_chg = true;
+            if (ue_slider("g2lt_tmsh_kn", tr("软肩起拐比例 (峰值占比)", "Shoulder Knee (Peak Ratio)"), &g2lt.tonemap_shoulder_knee, 0.40f, 0.95f, 0.75f, "%.2f")) g2lt_chg = true;
+            const HdrState hs_tm = hdr_state();
+            const bool hdr_out = hs_tm.scene_hdr && hs_tm.output != OutputKind::Sdr8 && hs_tm.peak_ratio > 1.05f;
+            const float ceil_v = hdr_out ? std::clamp(hs_tm.peak_ratio, 1.05f, 12.0f) : 1.0f;
+            const float base_k = std::clamp(g2lt.tonemap_shoulder_knee, 0.40f, 0.95f);
+            const float eff_k = (hdr_out ? std::max(base_k, 0.85f) : base_k) * ceil_v;
+            if (hdr_out) {
+                ImGui::TextDisabled(tr("当前: HDR 峰值保护软肩 (上限 %.2fx 纸白, 起拐 %.2fx)", "Active: HDR peak-guard shoulder (ceiling %.2fx, knee %.2fx)"),
+                                    static_cast<double>(ceil_v), static_cast<double>(eff_k));
+            } else {
+                ImGui::TextDisabled(tr("当前: SDR 保色软肩 (上限 1.00x, 起拐 %.2fx)", "Active: SDR soft shoulder (ceiling 1.00x, knee %.2fx)"),
+                                    static_cast<double>(eff_k));
+            }
         }
     }
     ue_card_end();

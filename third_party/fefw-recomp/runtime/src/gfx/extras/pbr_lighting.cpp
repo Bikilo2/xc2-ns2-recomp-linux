@@ -241,6 +241,13 @@ struct BloomPush {
 };
 static_assert(sizeof(BloomPush) == 32);
 
+struct BloomApplyPush {
+    float dims[4];
+    float params[4];
+    float tm[4];
+};
+static_assert(sizeof(BloomApplyPush) == 48);
+
 struct BloomDownPush {
     float dims[4];
     float params[4];
@@ -994,7 +1001,7 @@ bool ensure_init(gfx::Device* dev) {
         !make_pipe_obj(*dev, s.pool, 22, 2, 2, 0, kPbrDeferredTakeoverCs, sizeof(kPbrDeferredTakeoverCs), s.p_deferred, 4) ||
         !make_pipe_obj(*dev, s.pool, 11, 0, 1, sizeof(ProbePush), kPbrProbeCs, sizeof(kPbrProbeCs), s.p_probe, 1) ||
         !make_pipe_obj(*dev, s.pool, 15, 0, 2, sizeof(StatsPush), kPbrStatsCs, sizeof(kPbrStatsCs), s.p_stats, 2) ||
-        !make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(BloomPush), kPbrBloomApplyCs, sizeof(kPbrBloomApplyCs), s.p_bloom_apply)) {
+        !make_pipe_obj(*dev, s.pool, 2, 1, 0, sizeof(BloomApplyPush), kPbrBloomApplyCs, sizeof(kPbrBloomApplyCs), s.p_bloom_apply)) {
         NXLOG_E(kTag, "pipeline creation failed");
         pbr_shutdown();
         return false;
@@ -4067,7 +4074,8 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                          VkImageView emissive_rt1,
                          VkImageLayout emissive_layout,
                          float bloom_exposure,
-                         float bloom_rt1_mul) {
+                         float bloom_rt1_mul,
+                         float tm_exposure) {
     auto* dev = static_cast<gfx::Device*>(gfx_device);
     State& s = st();
     TargetEntry* e = s.last_captured;
@@ -4372,180 +4380,207 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
 
-    // Pass 7 (optional): Modern 5-Mip Karis-Averaged Soft Bloom (lazily allocates mips only when enabled; skipped in debug views)
+    // Pass 7 (optional): Modern 5-Mip Karis-Averaged Soft Bloom + R2-A Exposure-Space Hue-Preserving ToneMap Soft Shoulder
+    // (lazily allocates mips only when Soft Bloom is enabled; bloom_out allocated whenever Soft Bloom or ToneMap Shoulder runs; skipped in debug views)
     TrackedTex* final_out = &oe->out_color;
+    const bool dbg_clean = (dbg.debug_view == 0 && !char_live.show_submat_mask && !mat_live.show_hit_mask);
     const bool want_soft_bloom = light_live.enabled && light_live.soft_bloom_enable &&
-                                 light_live.soft_bloom_strength > 0.001f &&
-                                 dbg.debug_view == 0 && !char_live.show_submat_mask && !mat_live.show_hit_mask;
-    if (want_soft_bloom && scene_extent.width >= 64 && scene_extent.height >= 64) {
-        if (!oe->bloom_ready) {
-            bool ok = true;
-            uint32_t mw = scene_extent.width, mh = scene_extent.height;
-            for (uint32_t i = 0; i < OutEntry::kBloomMips && ok; ++i) {
-                mw = std::max(mw / 2u, 1u);
-                mh = std::max(mh / 2u, 1u);
-                oe->bloom_w[i] = mw;
-                oe->bloom_h[i] = mh;
-                gfx::ImageDesc bd;
-                bd.format = VK_FORMAT_R16G16B16A16_SFLOAT;
-                bd.width = mw;
-                bd.height = mh;
-                bd.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
-                bd.name = "pbr_bloom_down";
-                if (dev->create_image(bd, &oe->bloom_down[i].img) != VK_SUCCESS) ok = false;
-                if (ok && i < OutEntry::kBloomMips - 1) {
-                    bd.name = "pbr_bloom_up";
-                    if (dev->create_image(bd, &oe->bloom_up[i].img) != VK_SUCCESS) ok = false;
+                                 light_live.soft_bloom_strength > 0.001f && dbg_clean;
+    const bool have_live_tm_exp = std::isfinite(tm_exposure) && tm_exposure > 0.05f && tm_exposure < 120.0f;
+    const float tm_exp_scale = have_live_tm_exp ? std::clamp(tm_exposure, 0.20f, 48.0f) : 0.0f;
+    const HdrState hs_live = hdr_state();
+    // Follow the live swapchain output kind (not just startup scene_hdr) so switching F1 HDR->Off takes effect immediately,
+    // and in live HDR output scale the shoulder ceiling to hs_live.peak_ratio so HDR peak luminance is never clipped.
+    const bool hdr_output_live = hs_live.scene_hdr && hs_live.output != OutputKind::Sdr8 && hs_live.peak_ratio > 1.05f;
+    const float tm_ceiling = hdr_output_live ? std::clamp(hs_live.peak_ratio, 1.05f, 12.0f) : 1.0f;
+    const float base_knee = std::clamp(light_live.tonemap_shoulder_knee, 0.40f, 0.95f);
+    const float tm_eff_knee = (hdr_output_live ? std::max(base_knee, 0.85f) : base_knee) * tm_ceiling;
+    const bool want_tm_shoulder = light_live.enabled && light_live.tonemap_shoulder_enable &&
+                                  light_live.tonemap_shoulder_strength > 0.001f &&
+                                  have_live_tm_exp && dbg_clean;
+    if ((want_soft_bloom || want_tm_shoulder) && scene_extent.width >= 64 && scene_extent.height >= 64) {
+        if (!oe->bloom_out.img) {
+            gfx::ImageDesc bo;
+            bo.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            bo.width = scene_extent.width;
+            bo.height = scene_extent.height;
+            bo.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            bo.name = "pbr_bloom_out";
+            (void)dev->create_image(bo, &oe->bloom_out.img);
+        }
+        bool bloom_chain_ok = false;
+        float exp_scale = 1.0f;
+        float b_str = 0.0f;
+        if (want_soft_bloom && oe->bloom_out.img) {
+            if (!oe->bloom_ready) {
+                bool ok = true;
+                uint32_t mw = scene_extent.width, mh = scene_extent.height;
+                for (uint32_t i = 0; i < OutEntry::kBloomMips && ok; ++i) {
+                    mw = std::max(mw / 2u, 1u);
+                    mh = std::max(mh / 2u, 1u);
+                    oe->bloom_w[i] = mw;
+                    oe->bloom_h[i] = mh;
+                    gfx::ImageDesc bd;
+                    bd.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+                    bd.width = mw;
+                    bd.height = mh;
+                    bd.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+                    bd.name = "pbr_bloom_down";
+                    if (dev->create_image(bd, &oe->bloom_down[i].img) != VK_SUCCESS) ok = false;
+                    if (ok && i < OutEntry::kBloomMips - 1) {
+                        bd.name = "pbr_bloom_up";
+                        if (dev->create_image(bd, &oe->bloom_up[i].img) != VK_SUCCESS) ok = false;
+                    }
+                }
+                if (ok) {
+                    oe->bloom_ready = true;
+                } else {
+                    for (auto& t : oe->bloom_down) t.destroy(*dev);
+                    for (auto& t : oe->bloom_up) t.destroy(*dev);
                 }
             }
-            if (ok) {
-                gfx::ImageDesc bo;
-                bo.format = VK_FORMAT_R16G16B16A16_SFLOAT;
-                bo.width = scene_extent.width;
-                bo.height = scene_extent.height;
-                bo.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-                bo.name = "pbr_bloom_out";
-                if (dev->create_image(bo, &oe->bloom_out.img) != VK_SUCCESS) ok = false;
-            }
-            if (ok) {
-                oe->bloom_ready = true;
-            } else {
-                for (auto& t : oe->bloom_down) t.destroy(*dev);
-                for (auto& t : oe->bloom_up) t.destroy(*dev);
-                oe->bloom_out.destroy(*dev);
+            if (oe->bloom_ready) {
+                const float sun_luma = 0.2126f * std::max(ubo.engine_sun_col[0], 0.0f) +
+                                       0.7152f * std::max(ubo.engine_sun_col[1], 0.0f) +
+                                       0.0722f * std::max(ubo.engine_sun_col[2], 0.0f);
+                const float day_w = std::clamp(ubo.engine_sun_dir[3] * std::clamp(sun_luma / 2.5f, 0.0f, 1.0f), 0.0f, 1.0f);
+                const float adapt_scale = 0.42f + 0.58f * day_w;
+                // Operate Soft Bloom in live exposed space (col * exp_scale -> prefilter & shoulder -> / exp_scale)
+                // using XC2's own per-frame bloom exposure (931dc23486c3f879 fp_c3[18].w), keeping Uraya cavern
+                // bioluminescent flora cores & halos exposure-invariant without blowing out sunny daytime scenes.
+                const bool have_live_exp = std::isfinite(bloom_exposure) && bloom_exposure > 0.05f && bloom_exposure < 120.0f;
+                exp_scale = have_live_exp ? std::clamp(bloom_exposure, 0.20f, 48.0f) : 1.0f;
+                const PbrWorldProfileSnapshot wp_blm = pbr_world_profile_snapshot();
+                const float eff_blm_thresh = std::clamp(light_live.soft_bloom_threshold * wp_blm.bloom_thresh_scale, 0.15f, 3.0f);
+                const float b_thresh = have_live_exp
+                    ? eff_blm_thresh
+                    : std::max(std::clamp(eff_blm_thresh, 0.2f, 3.0f) * adapt_scale, 0.08f);
+                const float b_knee = b_thresh * 0.65f;
+                const float b_radius = std::clamp(light_live.soft_bloom_radius, 0.2f, 1.2f);
+                b_str = std::clamp(light_live.soft_bloom_strength, 0.0f, 1.5f);
+
+                // Prefer live post-forward RT1 (t423/t503/t519), which preserves 7-MRT pre-deferred RT6 + native deferred
+                // emissive + post-deferred forward flora & VFX composite writes; fall back to Stage 1 oe->out_emissive only
+                // if live RT1 was unavailable.
+                const bool have_live_rt1 = (emissive_rt1 != VK_NULL_HANDLE && emissive_layout != VK_IMAGE_LAYOUT_UNDEFINED);
+                const bool have_stage1_rt1 = (!have_live_rt1 && stage1_ran && oe->emissive_written && static_cast<bool>(oe->out_emissive.img));
+                const bool have_rt1_emissive = have_live_rt1 || have_stage1_rt1;
+                const float vbloom_active = pbr_vanilla_bloom_scale();
+                // Vanilla Bloom amplifies raw RT1 by fp_c3[18].z (~9.0x-13.5x) and sums wide separable Gaussian octaves;
+                // calibrate Soft Bloom RT1 gain against apply_scale (b_str * 0.45) and native bloom_rt1_mul so thin
+                // glowing flora blades keep full halo energy while b_soft shoulder protects bright torches.
+                const float apply_scale = std::max(b_str * 0.45f, 0.06f);
+                const float native_rt1_scale = (std::isfinite(bloom_rt1_mul) && bloom_rt1_mul > 0.5f && bloom_rt1_mul < 80.0f)
+                    ? std::clamp(bloom_rt1_mul / 9.0f, 0.75f, 3.0f)
+                    : 1.0f;
+                const float rt1_em_gain = have_rt1_emissive
+                    ? (std::clamp((5.4f * native_rt1_scale) / apply_scale, 5.0f, 64.0f) * std::clamp(1.0f - vbloom_active, 0.0f, 1.0f))
+                    : 0.0f;
+                if (have_stage1_rt1) {
+                    transition_tex(cb, oe->out_emissive, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                                   VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                }
+
+                // 5-mip Jimenez downsample chain (mip 0 uses Karis average on HDR RT0 + non-Karis 13-tap on live RT1 emissive)
+                for (uint32_t i = 0; i < OutEntry::kBloomMips; ++i) {
+                    TrackedTex& dst = oe->bloom_down[i];
+                    const VkImageView src_view = (i == 0) ? oe->out_color.img.view : oe->bloom_down[i - 1].img.view;
+                    const VkImageLayout src_lay = (i == 0) ? oe->out_color.layout : oe->bloom_down[i - 1].layout;
+                    const VkImageView em_view = (i == 0 && have_live_rt1) ? emissive_rt1
+                                              : (i == 0 && have_stage1_rt1) ? oe->out_emissive.img.view
+                                              : src_view;
+                    const VkImageLayout em_lay = (i == 0 && have_live_rt1) ? emissive_layout
+                                               : (i == 0 && have_stage1_rt1) ? oe->out_emissive.layout
+                                               : src_lay;
+                    const uint32_t sw = (i == 0) ? scene_extent.width : oe->bloom_w[i - 1];
+                    const uint32_t sh = (i == 0) ? scene_extent.height : oe->bloom_h[i - 1];
+                    transition_tex(cb, dst, VK_IMAGE_LAYOUT_GENERAL,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+                    VkDescriptorSet dset = s.p_bloom_down[i].sets[cslot];
+                    write_desc_compute(dev->device(), dset,
+                                       {{s.linear, {src_view, src_lay}}, {s.linear, {em_view, em_lay}}},
+                                       {dst.img.view});
+                    BloomDownPush bp = {};
+                    bp.dims[0] = static_cast<float>(oe->bloom_w[i]);
+                    bp.dims[1] = static_cast<float>(oe->bloom_h[i]);
+                    bp.dims[2] = 1.0f / static_cast<float>(std::max(sw, 1u));
+                    bp.dims[3] = 1.0f / static_cast<float>(std::max(sh, 1u));
+                    bp.params[0] = (i == 0) ? 1.0f : 0.0f;
+                    bp.params[1] = b_thresh;
+                    bp.params[2] = b_knee;
+                    bp.params[3] = 24.0f;
+                    bp.extra[0] = (i == 0) ? rt1_em_gain : 0.0f;
+                    bp.extra[1] = ubo.cfg0[3];
+                    bp.extra[2] = exp_scale;
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_down[i].pipe);
+                    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_down[i].pl, 0, 1, &dset, 0, nullptr);
+                    vkCmdPushConstants(cb, s.p_bloom_down[i].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof bp, &bp);
+                    vkCmdDispatch(cb, (oe->bloom_w[i] + 7) / 8, (oe->bloom_h[i] + 7) / 8, 1);
+                    transition_tex(cb, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                }
+
+                // 4-mip progressive 9-tap tent upsample chain
+                for (int i = static_cast<int>(OutEntry::kBloomMips) - 2; i >= 0; --i) {
+                    TrackedTex& prev_up = (i == static_cast<int>(OutEntry::kBloomMips) - 2) ? oe->bloom_down[i + 1] : oe->bloom_up[i + 1];
+                    TrackedTex& curr_dn = oe->bloom_down[i];
+                    TrackedTex& dst = oe->bloom_up[i];
+                    transition_tex(cb, dst, VK_IMAGE_LAYOUT_GENERAL,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+                    VkDescriptorSet uset = s.p_bloom_up[i].sets[cslot];
+                    write_desc_compute(dev->device(), uset,
+                                       {{s.linear, {prev_up.img.view, prev_up.layout}},
+                                        {s.linear, {curr_dn.img.view, curr_dn.layout}}},
+                                       {dst.img.view});
+                    BloomPush bp = {};
+                    bp.dims[0] = static_cast<float>(oe->bloom_w[i]);
+                    bp.dims[1] = static_cast<float>(oe->bloom_h[i]);
+                    bp.dims[2] = 1.0f / static_cast<float>(std::max(oe->bloom_w[i + 1], 1u));
+                    bp.dims[3] = 1.0f / static_cast<float>(std::max(oe->bloom_h[i + 1], 1u));
+                    bp.params[0] = 0.55f + 1.35f * b_radius;
+                    bp.params[1] = std::clamp(0.42f + 0.45f * b_radius, 0.30f, 0.90f);
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_up[i].pipe);
+                    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_up[i].pl, 0, 1, &uset, 0, nullptr);
+                    vkCmdPushConstants(cb, s.p_bloom_up[i].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof bp, &bp);
+                    vkCmdDispatch(cb, (oe->bloom_w[i] + 7) / 8, (oe->bloom_h[i] + 7) / 8, 1);
+                    transition_tex(cb, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                }
+                bloom_chain_ok = true;
             }
         }
-        if (oe->bloom_ready) {
-            const float sun_luma = 0.2126f * std::max(ubo.engine_sun_col[0], 0.0f) +
-                                   0.7152f * std::max(ubo.engine_sun_col[1], 0.0f) +
-                                   0.0722f * std::max(ubo.engine_sun_col[2], 0.0f);
-            const float day_w = std::clamp(ubo.engine_sun_dir[3] * std::clamp(sun_luma / 2.5f, 0.0f, 1.0f), 0.0f, 1.0f);
-            const float adapt_scale = 0.42f + 0.58f * day_w;
-            // Operate Soft Bloom in live exposed space (col * exp_scale -> prefilter & shoulder -> / exp_scale)
-            // using XC2's own per-frame bloom exposure (931dc23486c3f879 fp_c3[18].w), keeping Uraya cavern
-            // bioluminescent flora cores & halos exposure-invariant without blowing out sunny daytime scenes.
-            const bool have_live_exp = std::isfinite(bloom_exposure) && bloom_exposure > 0.05f && bloom_exposure < 120.0f;
-            const float exp_scale = have_live_exp ? std::clamp(bloom_exposure, 0.20f, 48.0f) : 1.0f;
-            const PbrWorldProfileSnapshot wp_blm = pbr_world_profile_snapshot();
-            const float eff_blm_thresh = std::clamp(light_live.soft_bloom_threshold * wp_blm.bloom_thresh_scale, 0.15f, 3.0f);
-            const float b_thresh = have_live_exp
-                ? eff_blm_thresh
-                : std::max(std::clamp(eff_blm_thresh, 0.2f, 3.0f) * adapt_scale, 0.08f);
-            const float b_knee = b_thresh * 0.65f;
-            const float b_radius = std::clamp(light_live.soft_bloom_radius, 0.2f, 1.2f);
-            const float b_str = std::clamp(light_live.soft_bloom_strength, 0.0f, 1.5f);
 
-            // Prefer live post-forward RT1 (t423/t503/t519), which preserves 7-MRT pre-deferred RT6 + native deferred
-            // emissive + post-deferred forward flora & VFX composite writes; fall back to Stage 1 oe->out_emissive only
-            // if live RT1 was unavailable.
-            const bool have_live_rt1 = (emissive_rt1 != VK_NULL_HANDLE && emissive_layout != VK_IMAGE_LAYOUT_UNDEFINED);
-            const bool have_stage1_rt1 = (!have_live_rt1 && stage1_ran && oe->emissive_written && static_cast<bool>(oe->out_emissive.img));
-            const bool have_rt1_emissive = have_live_rt1 || have_stage1_rt1;
-            const float vbloom_active = pbr_vanilla_bloom_scale();
-            // Vanilla Bloom amplifies raw RT1 by fp_c3[18].z (~9.0x-13.5x) and sums wide separable Gaussian octaves;
-            // calibrate Soft Bloom RT1 gain against apply_scale (b_str * 0.45) and native bloom_rt1_mul so thin
-            // glowing flora blades keep full halo energy while b_soft shoulder protects bright torches.
-            const float apply_scale = std::max(b_str * 0.45f, 0.06f);
-            const float native_rt1_scale = (std::isfinite(bloom_rt1_mul) && bloom_rt1_mul > 0.5f && bloom_rt1_mul < 80.0f)
-                ? std::clamp(bloom_rt1_mul / 9.0f, 0.75f, 3.0f)
-                : 1.0f;
-            const float rt1_em_gain = have_rt1_emissive
-                ? (std::clamp((5.4f * native_rt1_scale) / apply_scale, 5.0f, 64.0f) * std::clamp(1.0f - vbloom_active, 0.0f, 1.0f))
-                : 0.0f;
-            if (have_stage1_rt1) {
-                transition_tex(cb, oe->out_emissive, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                               VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            }
-
-            // 5-mip Jimenez downsample chain (mip 0 uses Karis average on HDR RT0 + non-Karis 13-tap on live RT1 emissive)
-            for (uint32_t i = 0; i < OutEntry::kBloomMips; ++i) {
-                TrackedTex& dst = oe->bloom_down[i];
-                const VkImageView src_view = (i == 0) ? oe->out_color.img.view : oe->bloom_down[i - 1].img.view;
-                const VkImageLayout src_lay = (i == 0) ? oe->out_color.layout : oe->bloom_down[i - 1].layout;
-                const VkImageView em_view = (i == 0 && have_live_rt1) ? emissive_rt1
-                                          : (i == 0 && have_stage1_rt1) ? oe->out_emissive.img.view
-                                          : src_view;
-                const VkImageLayout em_lay = (i == 0 && have_live_rt1) ? emissive_layout
-                                           : (i == 0 && have_stage1_rt1) ? oe->out_emissive.layout
-                                           : src_lay;
-                const uint32_t sw = (i == 0) ? scene_extent.width : oe->bloom_w[i - 1];
-                const uint32_t sh = (i == 0) ? scene_extent.height : oe->bloom_h[i - 1];
-                transition_tex(cb, dst, VK_IMAGE_LAYOUT_GENERAL,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-                VkDescriptorSet dset = s.p_bloom_down[i].sets[cslot];
-                write_desc_compute(dev->device(), dset,
-                                   {{s.linear, {src_view, src_lay}}, {s.linear, {em_view, em_lay}}},
-                                   {dst.img.view});
-                BloomDownPush bp = {};
-                bp.dims[0] = static_cast<float>(oe->bloom_w[i]);
-                bp.dims[1] = static_cast<float>(oe->bloom_h[i]);
-                bp.dims[2] = 1.0f / static_cast<float>(std::max(sw, 1u));
-                bp.dims[3] = 1.0f / static_cast<float>(std::max(sh, 1u));
-                bp.params[0] = (i == 0) ? 1.0f : 0.0f;
-                bp.params[1] = b_thresh;
-                bp.params[2] = b_knee;
-                bp.params[3] = 24.0f;
-                bp.extra[0] = (i == 0) ? rt1_em_gain : 0.0f;
-                bp.extra[1] = ubo.cfg0[3];
-                bp.extra[2] = exp_scale;
-                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_down[i].pipe);
-                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_down[i].pl, 0, 1, &dset, 0, nullptr);
-                vkCmdPushConstants(cb, s.p_bloom_down[i].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof bp, &bp);
-                vkCmdDispatch(cb, (oe->bloom_w[i] + 7) / 8, (oe->bloom_h[i] + 7) / 8, 1);
-                transition_tex(cb, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            }
-
-            // 4-mip progressive 9-tap tent upsample chain
-            for (int i = static_cast<int>(OutEntry::kBloomMips) - 2; i >= 0; --i) {
-                TrackedTex& prev_up = (i == static_cast<int>(OutEntry::kBloomMips) - 2) ? oe->bloom_down[i + 1] : oe->bloom_up[i + 1];
-                TrackedTex& curr_dn = oe->bloom_down[i];
-                TrackedTex& dst = oe->bloom_up[i];
-                transition_tex(cb, dst, VK_IMAGE_LAYOUT_GENERAL,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-                VkDescriptorSet uset = s.p_bloom_up[i].sets[cslot];
-                write_desc_compute(dev->device(), uset,
-                                   {{s.linear, {prev_up.img.view, prev_up.layout}},
-                                    {s.linear, {curr_dn.img.view, curr_dn.layout}}},
-                                   {dst.img.view});
-                BloomPush bp = {};
-                bp.dims[0] = static_cast<float>(oe->bloom_w[i]);
-                bp.dims[1] = static_cast<float>(oe->bloom_h[i]);
-                bp.dims[2] = 1.0f / static_cast<float>(std::max(oe->bloom_w[i + 1], 1u));
-                bp.dims[3] = 1.0f / static_cast<float>(std::max(oe->bloom_h[i + 1], 1u));
-                bp.params[0] = 0.55f + 1.35f * b_radius;
-                bp.params[1] = std::clamp(0.42f + 0.45f * b_radius, 0.30f, 0.90f);
-                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_up[i].pipe);
-                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_up[i].pl, 0, 1, &uset, 0, nullptr);
-                vkCmdPushConstants(cb, s.p_bloom_up[i].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof bp, &bp);
-                vkCmdDispatch(cb, (oe->bloom_w[i] + 7) / 8, (oe->bloom_h[i] + 7) / 8, 1);
-                transition_tex(cb, dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            }
-
-            // Full-res energy-conserving soft bloom apply
+        if (oe->bloom_out.img && (bloom_chain_ok || want_tm_shoulder)) {
+            // Full-res energy-conserving soft bloom apply + R2-A exposure-space hue-preserving ToneMap soft shoulder
             transition_tex(cb, oe->bloom_out, VK_IMAGE_LAYOUT_GENERAL,
                            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
             VkDescriptorSet aset = s.p_bloom_apply.sets[cslot];
+            const VkImageView bloom_src_view = bloom_chain_ok ? oe->bloom_up[0].img.view : oe->out_color.img.view;
+            const VkImageLayout bloom_src_lay = bloom_chain_ok ? oe->bloom_up[0].layout : oe->out_color.layout;
             write_desc_compute(dev->device(), aset,
                                {{s.nearest, {oe->out_color.img.view, oe->out_color.layout}},
-                                {s.linear, {oe->bloom_up[0].img.view, oe->bloom_up[0].layout}}},
+                                {s.linear, {bloom_src_view, bloom_src_lay}}},
                                {oe->bloom_out.img.view});
-            BloomPush ap = {};
+            BloomApplyPush ap = {};
             ap.dims[0] = static_cast<float>(scene_extent.width);
             ap.dims[1] = static_cast<float>(scene_extent.height);
             ap.dims[2] = 1.0f / static_cast<float>(scene_extent.width);
             ap.dims[3] = 1.0f / static_cast<float>(scene_extent.height);
-            ap.params[0] = b_str;
+            ap.params[0] = bloom_chain_ok ? b_str : 0.0f;
             ap.params[1] = ubo.cfg0[3]; // split_x
             ap.params[2] = 1.0f / exp_scale;
+            ap.params[3] = want_tm_shoulder ? std::clamp(light_live.tonemap_shoulder_strength, 0.0f, 1.0f) : 0.0f;
+            ap.tm[0] = tm_eff_knee;
+            ap.tm[1] = want_tm_shoulder ? tm_exp_scale : 0.0f;
+            ap.tm[2] = (want_tm_shoulder && tm_exp_scale > 0.01f) ? (1.0f / tm_exp_scale) : 1.0f;
+            ap.tm[3] = tm_ceiling;
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_apply.pipe);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_bloom_apply.pl, 0, 1, &aset, 0, nullptr);
             vkCmdPushConstants(cb, s.p_bloom_apply.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ap, &ap);
