@@ -1850,6 +1850,44 @@ bool pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
     return true;
 }
 
+bool pbr_refresh_gbuffer_mrts(void* gfx_device, VkCommandBuffer cb,
+                              VkImage col, VkImage etc, VkImage nom,
+                              VkExtent2D extent) {
+    State& s = st();
+    TargetEntry* e = s.last_captured;
+    if (!gfx_device || !cb || !e || !col || !etc || !nom) return false;
+    if (e->w != extent.width || e->h != extent.height) return false;
+
+    transition_tex(cb, e->gbuf_col, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    transition_tex(cb, e->gbuf_etc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    transition_tex(cb, e->gbuf_nom, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+    VkImageCopy region = {};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.extent = {extent.width, extent.height, 1};
+    vkCmdCopyImage(cb, col, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, e->gbuf_col.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    vkCmdCopyImage(cb, etc, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, e->gbuf_etc.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    vkCmdCopyImage(cb, nom, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, e->gbuf_nom.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+    transition_tex(cb, e->gbuf_col, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    transition_tex(cb, e->gbuf_etc, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    transition_tex(cb, e->gbuf_nom, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    return true;
+}
+
 bool pbr_note_shadow_mask_ubo(const float* fp_c3, size_t n_floats) {
     if (!fp_c3 || n_floats < 120) return false;  // need at least vec4[0..29] (120 floats = 480 B)
     // SunShadowMask fp_c3 layout (verified in 292faa92cb07ee59.frag / a299a459f92d0361.frag):

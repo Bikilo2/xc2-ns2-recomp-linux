@@ -47,6 +47,7 @@ uint32_t g_pbr_csm_count = 0;
 int g_pbr_depth_mode = 0;
 bool g_pbr_gbuf_seen = false;
 bool g_pbr_gbuf_cam_captured = false;
+bool g_pbr_gbuf_dirty_after_capture = false;
 int g_pbr_late_depth_mode = 0;               // 0=none, 1=generic depth-writing foreground, 2=includes Cloud Sea
 bool g_pbr_deferred_seen = false;            // native DrShdLgtClustered pass_kind=6 draws observed this frame
 uint32_t g_pbr_deferred_draws = 0;
@@ -221,6 +222,7 @@ void reset_pbr_per_frame_state(bool clear_gbuf_refs) {
     g_pbr_vel = Ref<Texture>{};
     g_pbr_gbuf_seen = false;
     g_pbr_gbuf_cam_captured = false;
+    g_pbr_gbuf_dirty_after_capture = false;
     g_pbr_capture = {};
     g_pbr_late_depth_mode = 0;
     g_pbr_deferred_seen = false;
@@ -397,6 +399,29 @@ void pbr_capture_now(const char* trigger) {
             }
         }
     }
+}
+
+void pbr_refresh_gbuffer_if_dirty() {
+    if (!g_pbr_gbuf_dirty_after_capture || !g_pbr_capture.valid) return;
+    g_pbr_gbuf_dirty_after_capture = false;
+    Frame* F = replay_host_frame();
+    Texture* col = g_pbr_col.get();
+    Texture* etc = g_pbr_etc.get();
+    Texture* nom = g_pbr_nom.get();
+    if (!col || !etc || !nom || !tex_gpu(col) || !tex_gpu(etc) || !tex_gpu(nom)) return;
+    if (!tex_copy_source_ok(col) || !tex_copy_source_ok(etc) || !tex_copy_source_ok(nom)) return;
+    const VkExtent3D ce = tex_image_extent(col, 0), ee = tex_image_extent(etc, 0), ne = tex_image_extent(nom, 0);
+    if (ce.width != ee.width || ce.height != ee.height || ce.width != ne.width || ce.height != ne.height) return;
+    replay_host_end_pass();
+    tex_ensure_current(col, *F);
+    tex_ensure_current(etc, *F);
+    tex_ensure_current(nom, *F);
+    tex_transition(col, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    tex_transition(etc, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    tex_transition(nom, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    extras::pbr_refresh_gbuffer_mrts(&device(), F->cb, tex_image(col), tex_image(etc), tex_image(nom),
+                                     VkExtent2D{ce.width, ce.height});
+    replay_host_mark_dirty(kAllDirty);
 }
 
 void pbr_capture_shadow_mask_now(const char* trigger) {
@@ -606,6 +631,7 @@ void pbr_run_surface_now(const char* trigger) {
     if (!g_pbr_deferred_seen || g_pbr_surface_done) return;
     g_pbr_surface_done = true;
     if (g_pbr_gbuf_seen && !g_pbr_capture.attempted) pbr_capture_now("before_surface");
+    pbr_refresh_gbuffer_if_dirty();
     if (g_pbr_shadow_mask_seen && !g_pbr_shadow_mask_captured) pbr_capture_shadow_mask_now("before_surface");
     if (!g_pbr_capture.valid) return;
     Texture* rt0 = g_pbr_hdr_rt0.get();
@@ -971,17 +997,32 @@ void replay_pbr_before_draw(const ProgLayout& pl) {
         } else {
             ++g_pbr_gbuf_draws_after;
         }
-    } else if (g_pbr_gbuf_seen && !g_pbr_capture.attempted) {
+    } else if (g_pbr_gbuf_seen) {
         const char* trig = nullptr;
+        bool writes_gbuf_mrt = false;
         for (uint32_t i = 0; i < ncolor; ++i) {
             Texture* ct = replay_host_color_tex(i);
             if (!ct) continue;
-            if (ct == g_pbr_col.get()) { trig = "overwrite_col"; break; }
-            if (ct == g_pbr_etc.get()) { trig = "overwrite_etc"; break; }
-            if (ct == g_pbr_nom.get()) { trig = "overwrite_nom"; break; }
-            if (ct == g_pbr_vel.get()) { trig = "overwrite_vel"; break; }
+            if (ct == g_pbr_col.get()) { writes_gbuf_mrt = true; if (!trig) trig = "overwrite_col"; }
+            if (ct == g_pbr_etc.get()) { writes_gbuf_mrt = true; if (!trig) trig = "overwrite_etc"; }
+            if (ct == g_pbr_nom.get()) { writes_gbuf_mrt = true; if (!trig) trig = "overwrite_nom"; }
+            if (ct == g_pbr_vel.get()) { if (!trig) trig = "overwrite_vel"; }
         }
-        if (trig) pbr_capture_now(trig);
+        // Issue #262: Deferred decals (roof/wall moss, grime, pillar markings) bind 1..3 G-Buffer MRTs (COL/ETC/NOM)
+        // with !depth_write BEFORE DrShdLgtClustered. Do not prematurely snapshot G-Buffer before decals finish; if an
+        // earlier capture (e.g. before_shadow_mask) already ran, mark MRTs dirty to refresh right before lighting.
+        const bool is_gbuf_decal = (!g_pbr_deferred_seen && writes_gbuf_mrt && !ds.depth_write);
+        if (is_gbuf_decal) {
+            static bool s_logged_decal = false;
+            if (!s_logged_decal) {
+                s_logged_decal = true;
+                NXLOG_I(kTag, "pbr: deferred decal pass detected (ncolor=%u fs=%s captured=%d)",
+                        ncolor, fs ? fs->hash.c_str() : "-", g_pbr_capture.attempted ? 1 : 0);
+            }
+            if (g_pbr_capture.attempted) g_pbr_gbuf_dirty_after_capture = true;
+        } else if (!g_pbr_capture.attempted && trig) {
+            pbr_capture_now(trig);
+        }
     }
 
     if (g_pbr_shadow_mask_seen && !g_pbr_shadow_mask_captured) {
@@ -1093,6 +1134,7 @@ void replay_pbr_before_draw(const ProgLayout& pl) {
              fs && fs->hash == "b0a58cada3375428" && replay_host_shares_image(c0, g_pbr_hdr_rt0.get()));
         if (is_deferred_light) {
             if (!g_pbr_deferred_seen) {
+                pbr_refresh_gbuffer_if_dirty();
                 g_pbr_hdr_rt0 = replay_host_color_tex_ref(0);
                 g_pbr_hdr_rt1 = replay_host_color_tex_ref(1);
                 g_pbr_deferred_seen = true;
