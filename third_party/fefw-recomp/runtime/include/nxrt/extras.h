@@ -514,8 +514,6 @@ struct PbrGen2WorldLive {
     bool waterfall_pbr_enable = true;
     float waterfall_refract_strength = 0.85f;  // 0..1.5: depth-safe vertical screen-space refraction & micro-relief
     float waterfall_foam_glow = 0.65f;         // 0..1.5: sunlit/cavern-anchored foam sparkle feeding Soft Bloom
-    // R5-A (opt-in): Hi-Z Mip + 32-bit Visibility Bitmask SSGI (isolated shader, zero overhead when off)
-    bool r5_ssgi_enable = false;
 };
 PbrGen2WorldLive pbr_gen2_world_live();
 void set_pbr_gen2_world_live(const PbrGen2WorldLive& s);
