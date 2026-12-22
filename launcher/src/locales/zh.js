@@ -417,6 +417,8 @@ export const zh = {
     'settings.upscaler.bilinear': '双线性（无历史帧）',
     'settings.lockRenderSize.label': '锁定渲染分辨率',
   'settings.lockRenderSize.hint': '让 3D 始终跑满 1280x720，不再在负载升高时降到 1024x576 / 960x540。画面更清晰稳定，重场景会略慢。已知：部分金属材质可能出现轻微闪烁。',
+  'settings.upscaler.fsr3Linux': 'AMD FSR 3.1（任意显卡）',
+  'settings.upscaler.hintLinux': '替代主机上的 DLSS。两者都已内置：TAAU 为默认，速度较快；FSR 3.1 自带锐化（F1 菜单「画质」页）。',
   'settings.upscaler.auto': '自动（DLSS，其次 FSR 3，最后 TAAU）',
     'settings.dlssDll.label': 'DLSS（Streamline）文件夹',
     'settings.dlssDll.hint': 'NVIDIA 文件，本项目不附带：Streamline SDK 里的 sl.interposer.dll、sl.common.dll、sl.dlss.dll 与 nvngx_dlss.dll。留空则使用启动器旁的 upscalers/streamline。',
@@ -433,8 +435,8 @@ export const zh = {
 
     // 游戏语言
     'settings.gameLang.label': '游戏语言',
-    'settings.gameLang.hint': '游戏文字的语言。自动会使用你的 Windows 显示语言（若游戏支持），否则英文。下次启动游戏生效。',
-    'settings.gameLang.auto': '自动（Windows 语言）',
+    'settings.gameLang.hint': '游戏文字的语言。自动会使用你的系统显示语言（若游戏支持），否则英文。下次启动游戏生效。',
+    'settings.gameLang.auto': '自动（系统语言）',
     'settings.gameLang.americanEnglish': 'English (US)',
     'settings.gameLang.britishEnglish': 'English (UK)',
     'settings.gameLang.japanese': '日本語',
@@ -656,7 +658,7 @@ export const zh = {
     'settings.audioChannels.label': '音频声道',
     'settings.audioChannels.stereo': '立体声（2 声道）',
     'settings.audioChannels.surround51': '5.1 环绕声（6 声道）',
-    'settings.audioChannels.hint': '游戏音频渲染器使用的声道布局。开启 5.1 环绕声需要 Windows 输出设备本身已设为 5.1。',
+    'settings.audioChannels.hint': '游戏音频渲染器使用的声道布局。开启 5.1 环绕声需要输出设备本身已设为 5.1。',
     'settings.audioLatency.label': '音频延迟（毫秒）',
     'settings.audioLatency.hint': '输出延迟，越小越跟手，但可能断音。',
     'settings.controls.label': '按键配置文件',

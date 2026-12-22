@@ -48,8 +48,8 @@ An ahead-of-time ("static") recompilation of the **Nintendo Switch 2 program of 
 | Subsystem | Implementation |
 |---|---|
 | **Recompilation & Link** | `nxrecomp` lifts all 7 Switch 2 NSO modules (`main`, `sdk`, `subsdk0..3`, `rtld`) to C++ and links natively with bundled Zig/Clang or MSVC/clang-cl |
-| **Graphics & Upscaling** | NVN / NVN2 → Vulkan 1.3 replay; Maxwell & Ampere SASS translated offline to SPIR-V; built-in **TAAU**, configurable render-quality & output presets (`1080p`/`1440p`/`4K`), plus optional official downloaders in the launcher for **AMD FSR 3/4** and **NVIDIA DLSS** |
-| **Movies & Cutscenes** | 4K AV1 (`3840×2160`) hardware decoding via FFmpeg Vulkan Video / D3D11VA / NVDEC with `dav1d` software fallback (the Linux path) and live cutscene hand-back |
+| **Graphics & Upscaling** | NVN / NVN2 → Vulkan 1.3 replay; Maxwell & Ampere SASS translated offline to SPIR-V; built-in **TAAU**, configurable render-quality & output presets (`1080p`/`1440p`/`4K`), plus optional official downloaders in the launcher for **AMD FSR 3/4** and **NVIDIA DLSS** (Windows); on Linux **FSR 3.1** is built in |
+| **Movies & Cutscenes** | 4K AV1 (`3840×2160`) hardware decoding via FFmpeg Vulkan Video / D3D11VA / NVDEC (Vulkan Video / NVDEC on Linux) with `dav1d` software fallback and live cutscene hand-back |
 | **Audio** | Software Opus + `nn::audio` routed to Windows XAudio2 (SDL3 audio on Linux) |
 | **Languages** | All 11 retail text languages selectable in the launcher (`zh-Hans`, `zh-Hant`, `ja`, `en-GB`, `fr`, `de`, `it`, `es`, `ko`, etc.); Japanese & English voices |
 | **Input & UI** | Keyboard/mouse and gamepad remapping; live **F1** in-game overlay (display, upscaling, audio, pad, keybindings; Chinese, English and German menus); launcher handles pre-boot options and one-click diagnostic reports |
@@ -74,7 +74,7 @@ No Visual Studio, Python, .NET, or Zig installation is required.
 
 No Wine or Proton: the game runs as a native Linux program, and the AppImage carries everything it needs (compiler, Python, shader translator, prebuilt runtime).
 
-1. **Download** `XC2-launcher-<version>-linux-x86_64.AppImage` from the [releases of this fork](https://github.com/shikosu/xc2-ns2-recomp-linux/releases), then `chmod +x` it and run it. Needs a 64-bit desktop with **glibc 2.36 or newer** (Debian 12+, Ubuntu 24.04+, Fedora 38+) and **FUSE 2**; without FUSE start it as `./XC2-launcher-*.AppImage --appimage-extract-and-run`. On start it adds itself to your application menu (`XC2_NO_DESKTOP_ENTRY=1` turns that off).
+1. **Download** `XC2-launcher-<version>-linux-x86_64.AppImage` from the [releases of this fork](https://github.com/shikosu/xc2-ns2-recomp-linux/releases), then `chmod +x` it and run it. Needs a 64-bit desktop with **glibc 2.36 or newer** (Debian 12+, Ubuntu 24.04+, Fedora 38+) and **FUSE 2**; without FUSE start it as `./XC2-launcher-*.AppImage --appimage-extract-and-run`. If it stops with a message about `libGLESv2.so.2`, install your distribution's OpenGL ES library (`libgles2` on Debian and Ubuntu). On start it adds itself to your application menu (`XC2_NO_DESKTOP_ENTRY=1` turns that off).
 2. **Set up** — choose your own 3.0.1 dump and click **Set up**. Your game is lifted and compiled on your machine into `~/.local/share/xc2-ns2-recomp/play` (about 4–5 minutes on the first run; no game data is in the AppImage).
 3. **Play** — the launcher opens on **Play** once setup is done. `XC2_PLAY=1 ./XC2-launcher-*.AppImage` starts the game directly (handy for Steam launch options; add `XC2_SAFE_MODE=1` to skip mods).
 
@@ -86,7 +86,7 @@ The launcher and the in-game F1 menu come in Chinese, English and German. Buildi
 | What | Where / Notes |
 |---|---|
 | **3.0.1 Game Dump** (`.nup` or `exefs/` + `romfs/`) | Selected in Launcher → **Set up** (add-on content under `<id>/romfs` or `<id>/0/romfs` is picked up automatically) |
-| **Upscaler DLLs** *(optional)* | TAAU works out of the box; for FSR 3/4 or DLSS, use **Launcher → Settings → Upscaler** to fetch official NVIDIA Streamline / AMD FidelityFX packages into `upscalers/` |
+| **Upscaler DLLs** *(optional, Windows)* | TAAU works out of the box, on Linux FSR 3.1 as well; for FSR 3/4 or DLSS on Windows, use **Launcher → Settings → Upscaler** to fetch official NVIDIA Streamline / AMD FidelityFX packages into `upscalers/` |
 | **Saves & Config** | Saved next to the launcher in `save/`, `nxrt.ini` (runtime), and `controls.ini` (in-game F1 overlay settings); on Linux inside the play folder, `~/.local/share/xc2-ns2-recomp/play` for the AppImage |
 
 * **In-game hotkeys**: `F1` — Settings overlay · `F10` — FPS counter · `F11` / `Alt+Enter` — Fullscreen toggle
@@ -228,8 +228,8 @@ The launcher (`launcher/`, Tauri) does the same Set up and Play from its window:
 | 子系统 | 实现能力 |
 |---|---|
 | **静态重编译与链接** | 通过 `nxrecomp` 举升全套 7 个 Switch 2 NSO 模块（`main`、`sdk`、`subsdk0..3`、`rtld`），并用自带 Zig/Clang 或 MSVC/clang-cl 链接为原生程序 |
-| **图形渲染与超分** | NVN / NVN2 → Vulkan 1.3 重放；Maxwell / Ampere 着色器离线转译为 SPIR-V；内建 **TAAU**，支持多档渲染质量与输出分辨率预设（`1080p` / `1440p` / `4K`），启动器内置 **AMD FSR 3/4** 与 **NVIDIA DLSS** 官方直链可选下载 |
-| **4K 影片与过场** | FFmpeg Vulkan Video / D3D11VA / NVDEC 硬件解码 4K AV1 影片（`dav1d` 软解兜底，Linux 即走此路径），叠加实时过场可无缝交还场景 |
+| **图形渲染与超分** | NVN / NVN2 → Vulkan 1.3 重放；Maxwell / Ampere 着色器离线转译为 SPIR-V；内建 **TAAU**，支持多档渲染质量与输出分辨率预设（`1080p` / `1440p` / `4K`），启动器内置 **AMD FSR 3/4** 与 **NVIDIA DLSS** 官方直链可选下载（Windows）；Linux 版内建 **FSR 3.1** |
+| **4K 影片与过场** | FFmpeg Vulkan Video / D3D11VA / NVDEC 硬件解码 4K AV1 影片（Linux 为 Vulkan Video / NVDEC；`dav1d` 软解兜底），叠加实时过场可无缝交还场景 |
 | **音频** | 软件 Opus 解码 + `nn::audio` 路由至 Windows XAudio2（Linux 使用 SDL3 音频） |
 | **多语言支持** | 启动器直接切换零售 3.0.1 自带的全部 11 种文本语言（含简繁中文、日、英、法、德、意、西、韩等）；支持日/英双语语音 |
 | **操作与交互** | 键鼠与手柄自定义重映射；游戏内按 **F1** 呼出实时设置浮层（显示、画质、音频、手柄、按键绑定；菜单支持中、英、德文）；启动器负责前置配置与一键诊断打包 |
@@ -254,7 +254,7 @@ The launcher (`launcher/`, Tauri) does the same Set up and Play from its window:
 
 无需 Wine 或 Proton：游戏作为原生 Linux 程序运行，AppImage 自带全部所需组件（编译器、Python、着色器翻译器、预编译运行时）。
 
-1. **下载** [本 Fork 的 Releases](https://github.com/shikosu/xc2-ns2-recomp-linux/releases) 中的 `XC2-launcher-<版本>-linux-x86_64.AppImage`，执行 `chmod +x` 后运行。需要 64 位桌面系统，**glibc 2.36 及以上**（Debian 12+、Ubuntu 24.04+、Fedora 38+）并安装 **FUSE 2**；没有 FUSE 时用 `./XC2-launcher-*.AppImage --appimage-extract-and-run` 启动。启动时会自动在应用程序菜单中添加入口（设置 `XC2_NO_DESKTOP_ENTRY=1` 可关闭）。
+1. **下载** [本 Fork 的 Releases](https://github.com/shikosu/xc2-ns2-recomp-linux/releases) 中的 `XC2-launcher-<版本>-linux-x86_64.AppImage`，执行 `chmod +x` 后运行。需要 64 位桌面系统，**glibc 2.36 及以上**（Debian 12+、Ubuntu 24.04+、Fedora 38+）并安装 **FUSE 2**；没有 FUSE 时用 `./XC2-launcher-*.AppImage --appimage-extract-and-run` 启动。若提示缺少 `libGLESv2.so.2`，请安装发行版的 OpenGL ES 库（Debian / Ubuntu 为 `libgles2`）。启动时会自动在应用程序菜单中添加入口（设置 `XC2_NO_DESKTOP_ENTRY=1` 可关闭）。
 2. **Set up**：选择你自己的 3.0.1 游戏副本并点击 **Set up**。游戏会在你的机器上举升并编译，输出到 `~/.local/share/xc2-ns2-recomp/play`（首次约 4–5 分钟；AppImage 内不含任何游戏数据）。
 3. **Play**：初始化完成后启动器直接打开 **Play** 页。`XC2_PLAY=1 ./XC2-launcher-*.AppImage` 可直接启动游戏（适合 Steam 启动选项，加 `XC2_SAFE_MODE=1` 可跳过模组）。
 
@@ -266,7 +266,7 @@ The launcher (`launcher/`, Tauri) does the same Set up and Play from its window:
 | 需要准备 | 说明 |
 |---|---|
 | **3.0.1 游戏副本**（`.nup` 或 `exefs/` + `romfs/`） | 在启动器 **Set up** 指定；符合 `<id>/romfs` 或 `<id>/0/romfs` 结构的 DLC 会自动挂载 |
-| **超分厂商 DLL** *(可选)* | 内建 TAAU 开箱即用；如需 FSR 3/4 或 DLSS，可在 **启动器 → 设置 → 超分** 勾选许可后一键从 NVIDIA / AMD 官方渠道下载至 `upscalers/` |
+| **超分厂商 DLL** *(可选，Windows)* | 内建 TAAU 开箱即用，Linux 另内建 FSR 3.1；如需在 Windows 上使用 FSR 3/4 或 DLSS，可在 **启动器 → 设置 → 超分** 勾选许可后一键从 NVIDIA / AMD 官方渠道下载至 `upscalers/` |
 | **存档与配置位置** | 均保存在启动器同级的 `save/`、`nxrt.ini`（运行时配置）与 `controls.ini`（游戏内 F1 设置与键位）中；Linux 下位于 play 目录（AppImage 为 `~/.local/share/xc2-ns2-recomp/play`） |
 
 * **游戏内快捷键**：`F1` —— 打开设置浮层 · `F10` —— 帧率监控 · `F11` / `Alt+Enter` —— 切换全屏

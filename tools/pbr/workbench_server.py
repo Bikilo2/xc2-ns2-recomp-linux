@@ -41,8 +41,10 @@ import numpy as np
 from PIL import Image
 
 PBR_DIR = Path(__file__).resolve().parent
-IS_INSTALLED_LAYOUT = PBR_DIR.parents[1].name.lower() == "app" and (PBR_DIR.parents[2] / "xc2_boot.exe").exists()
-APP_ROOT = PBR_DIR.parents[2] if IS_INSTALLED_LAYOUT else PBR_DIR.parents[1]
+# XC2_INSTALL_DIR: the run folder, when these scripts are not in it (the launcher sets it for the read-only AppImage)
+INSTALL_DIR = os.environ.get("XC2_INSTALL_DIR", "")
+IS_INSTALLED_LAYOUT = bool(INSTALL_DIR) or PBR_DIR.parents[1].name.lower() == "app" and (PBR_DIR.parents[2] / "xc2_boot.exe").exists()
+APP_ROOT = Path(INSTALL_DIR) if INSTALL_DIR else PBR_DIR.parents[2] if IS_INSTALLED_LAYOUT else PBR_DIR.parents[1]
 REPO_ROOT = APP_ROOT
 sys.path.insert(0, str(PBR_DIR))
 
@@ -74,6 +76,8 @@ def _detect_workbench_version() -> str:
     """Read version from PAYLOAD-VERSION (installed) or launcher tauri.conf.json (dev)."""
     try:
         pv = APP_ROOT / "PAYLOAD-VERSION"
+        if not pv.is_file():
+            pv = PBR_DIR.parents[1] / "PAYLOAD-VERSION"
         if pv.is_file():
             txt = pv.read_text(encoding="utf-8", errors="ignore").strip()
             if txt:
@@ -1646,6 +1650,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                         subprocess.Popen(["explorer.exe", norm])
                     except Exception:
                         os.startfile(norm)  # type: ignore[attr-defined]
+                else:
+                    subprocess.Popen(["xdg-open", norm], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self._send_json({"ok": True, "path": norm})
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=500)

@@ -1015,6 +1015,7 @@ Device::~Device() {
     }
     unregister_vma_gauges();   // before the allocator goes: the gauges read it (the registry lock makes this wait for a running read)
     extras::framegen_shutdown(this);
+    extras::temporal_ffx_shutdown(this);
     if (vma_ && stream_tex_pool_) {
         vmaDestroyPool(vma_, stream_tex_pool_);   // the blocks go with it; every image has been destroyed by now
         stream_tex_pool_ = nullptr;

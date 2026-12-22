@@ -417,6 +417,8 @@ export const en = {
     'settings.upscaler.taau': 'Built-in temporal (TAAU)',
     'settings.upscaler.dlss': 'NVIDIA DLSS (RTX; needs the Streamline files)',
     'settings.upscaler.fsr3': "AMD FSR 3 upscaling (any GPU; needs AMD's files)",
+    'settings.upscaler.fsr3Linux': 'AMD FSR 3.1 (any GPU)',
+    'settings.upscaler.hintLinux': 'Stands in for the console\'s DLSS. Both are part of the launcher\'s package: TAAU is the default and the faster of the two; FSR 3.1 has its own sharpening (F1 menu, Graphics).',
     'settings.upscaler.bilinear': 'Bilinear (no history)',
     'settings.lockRenderSize.label': 'Lock render resolution',
   'settings.lockRenderSize.hint': 'Keeps the 3D pass at its full 1280x720 instead of dropping to 1024x576 / 960x540 when the load rises. Sharper and steadier; a little slower in heavy scenes. Known: some metal surfaces may shimmer slightly.',
@@ -473,8 +475,8 @@ export const en = {
 
     // game language
     'settings.gameLang.label': 'Game language',
-    'settings.gameLang.hint': "The language of the game's text. Automatic uses your Windows display language when the game has it, else English. Applies at the next start of the game.",
-    'settings.gameLang.auto': 'Automatic (Windows language)',
+    'settings.gameLang.hint': "The language of the game's text. Automatic uses the language of your system when the game has it, else English. Applies at the next start of the game.",
+    'settings.gameLang.auto': 'Automatic (system language)',
     'settings.gameLang.americanEnglish': 'English (US)',
     'settings.gameLang.britishEnglish': 'English (UK)',
     'settings.gameLang.japanese': '日本語 (Japanese)',
@@ -657,7 +659,7 @@ export const en = {
     'settings.audioChannels.label': 'Audio channels',
     'settings.audioChannels.stereo': 'Stereo (2 ch)',
     'settings.audioChannels.surround51': '5.1 surround (6 ch)',
-    'settings.audioChannels.hint': 'Speaker layout used by the game audio renderer. 5.1 surround requires your Windows output device to be configured for 5.1.',
+    'settings.audioChannels.hint': 'Speaker layout used by the game audio renderer. 5.1 surround requires your output device to be configured for 5.1.',
     'settings.audioLatency.label': 'Audio latency (ms)',
     'settings.audioLatency.hint': 'Output latency in milliseconds. Lower is tighter, at the cost of dropouts.',
     'settings.controls.label': 'Controls file',

@@ -265,8 +265,8 @@ fn package_inputs(dir: &Path) -> (PathBuf, std::collections::BTreeMap<String, St
     (exefs, env)
 }
 
-pub fn report_inputs(dir: &Path, launcher: &Path) -> Result<String, String> {
-    let (exefs, mut env) = package_inputs(dir);
+pub fn report_inputs(dir: &Path, launcher: &Path, native: bool) -> Result<String, String> {
+    let (exefs, mut env) = if native { native_inputs(dir) } else { package_inputs(dir) };
     env.insert("NXRT_LAUNCHER_DIR".into(), launcher.to_string_lossy().into_owned());
     serde_json::to_string(&(exefs, env)).map_err(|e| e.to_string())
 }
@@ -276,25 +276,43 @@ fn unquote(v: &str) -> &str {
     ['"', '\''].iter().find_map(|q| v.strip_prefix(*q).and_then(|r| r.strip_suffix(*q))).unwrap_or(v)
 }
 
-/// Start a native Linux `xc2_boot` the way tools/run/play-linux.sh does: in the run folder, with `launch.env` and `nxrt.ini` from it, and the
-/// game's folders from that ini (the package layout's romfs/save overrides do not apply to a hand-built run folder). The exefs is
-/// `<run>/exefs`, else `XC2_EXEFS` (launch.env, then the launcher's environment).
-fn native_command(dir: &Path, exe: &Path) -> Command {
-    let logs = dir.join("work").join("logs");
-    let _ = std::fs::create_dir_all(&logs);
-    let envs: Vec<(String, String)> = read_launch_env(dir).into_iter().map(|(k, v)| (k, unquote(&v).to_string())).collect();
+/// What a native Linux `xc2_boot` is started with, by Play and by Report: `launch.env` and `nxrt.ini` from the run folder, and the game's
+/// folders from that ini (the package layout's romfs/save overrides do not apply to a hand-built run folder). The exefs is `<run>/exefs`,
+/// else `XC2_EXEFS` (launch.env, then the launcher's environment).
+fn native_inputs(dir: &Path) -> (PathBuf, std::collections::BTreeMap<String, String>) {
+    let mut env: std::collections::BTreeMap<_, _> = read_launch_env(dir).into_iter().map(|(k, v)| (k, unquote(&v).to_string())).collect();
     let exefs = if dir.join("exefs").is_dir() {
         dir.join("exefs")
     } else {
-        envs.iter().find(|(k, _)| k == "XC2_EXEFS").map(|(_, v)| PathBuf::from(v)).or_else(|| std::env::var_os("XC2_EXEFS").map(PathBuf::from)).unwrap_or_else(|| dir.join("exefs"))
+        env.get("XC2_EXEFS").map(PathBuf::from).or_else(|| std::env::var_os("XC2_EXEFS").map(PathBuf::from)).unwrap_or_else(|| dir.join("exefs"))
     };
-    let mut c = Command::new(exe);
-    c.current_dir(dir).envs(envs).env("NXRT_INI", dir.join("nxrt.ini")).arg("--exefs").arg(exefs).args(["--link", "host", "--gfx", "window", "--log"]).arg("boot.log");
+    let path = |p: PathBuf| p.to_string_lossy().into_owned();
+    env.insert("NXRT_INI".into(), path(dir.join("nxrt.ini")));
     // the environment wins over nxrt.ini in the runtime: the frame rate chosen in the launcher has to replace launch.env's
     if ini_value(dir, "xc2", "fps").is_some() {
         let (fps, hz) = fps_env_for_dir(dir);
-        c.env("NXRT_XC2_FPS", fps).env("NXRT_NVN_PRESENT_INTERVAL_HZ", hz);
+        env.insert("NXRT_XC2_FPS".into(), fps);
+        env.insert("NXRT_NVN_PRESENT_INTERVAL_HZ".into(), hz);
     }
+    // the runtime puts scene_scan/ and tex_export/ beside the save folder, where the launcher and the texture workbench look for them, but
+    // only when that folder's path is absolute
+    if let Some(save) = ini_value(dir, "fs", "save_dir") {
+        env.entry("NXRT_FS_SAVE_DIR".into()).or_insert_with(|| path(dir.join(save)));
+    }
+    // the shaders the cache lacks, for fill_missing_shaders
+    if ini_value(dir, "nvn", "dump_missing").is_none() && std::env::var_os("NXRT_NVN_DUMP_MISSING").is_none() {
+        env.entry("NXRT_NVN_DUMP_MISSING".into()).or_insert_with(|| path(dir.join("work").join("missing")));
+    }
+    (exefs, env)
+}
+
+/// Start a native Linux `xc2_boot` the way tools/run/play-linux.sh does, in the run folder.
+fn native_command(dir: &Path, exe: &Path) -> Command {
+    let logs = dir.join("work").join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    let (exefs, env) = native_inputs(dir);
+    let mut c = Command::new(exe);
+    c.current_dir(dir).envs(env).arg("--exefs").arg(exefs).args(["--link", "host", "--gfx", "window", "--log"]).arg("boot.log");
     if let Ok(f) = std::fs::File::create(logs.join("play-native.err.txt")) {
         c.stderr(f);
     }
@@ -435,7 +453,7 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
         // Every block the game asked for and the cache lacked was written into [nvn] dump_missing. Translate them now:
         // this is the only way a player's cache grows past the archive scan, because those variants are built by the
         // game and exist in no file (measured: the maintainer's cache holds 21,171, the archive yields 12,149).
-        if package {
+        if package || native {
             fill_missing_shaders(&payload, &dir);
         }
         let files = report_files(&dir, started);
@@ -548,6 +566,17 @@ fn refresh_file(shipped: &Path, live: &Path, copy_when_missing: bool) {
     }
 }
 
+/// The interpreter, build_cache.py and the shader translator under a payload: the Windows package's names, then the AppImage's.
+fn shader_tools(app: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let tools = app.join("tools");
+    let first = |c: [PathBuf; 2]| c.into_iter().find(|p| p.is_file());
+    Some((
+        crate::payload_python(app)?,
+        first([tools.join("shader-cache").join("build_cache.py"), tools.join("shader").join("cache").join("build_cache.py")])?,
+        first([tools.join("spirv_harness").join("spirv_harness.exe"), app.join("spirv_harness").join("spirv_harness")])?,
+    ))
+}
+
 fn fill_missing_shaders(app: &Path, dir: &Path) {
     let missing = dir.join("work").join("missing");
     let some = std::fs::read_dir(&missing)
@@ -561,13 +590,9 @@ fn fill_missing_shaders(app: &Path, dir: &Path) {
     if !some {
         return;
     }
-    // the tools ship in the payload root (app/tools); the cache they fill stays in the install root (dir/shader_cache)
-    let py = app.join("tools").join("python").join("python.exe");
-    let tool = app.join("tools").join("shader-cache").join("build_cache.py");
-    let harness = app.join("tools").join("spirv_harness").join("spirv_harness.exe");
-    if !(py.is_file() && tool.is_file() && harness.is_file()) {
-        return;
-    }
+    // the tools ship in the payload root (app/tools, or the tree inside the AppImage); the cache they fill stays in the install
+    // root (dir/shader_cache). A checkout carries none of them.
+    let Some((py, tool, harness)) = shader_tools(app) else { return };
     let logs = dir.join("work").join("logs");
     let _ = std::fs::create_dir_all(&logs);
     let mut c = Command::new(py);
@@ -581,6 +606,11 @@ fn fill_missing_shaders(app: &Path, dir: &Path) {
         .arg("--jobs")
         .arg("4")
         .current_dir(dir);
+    if cfg!(target_os = "linux") {
+        // as Set up does: no spirv-val, no ICU on the player's machine, and a read-only tree
+        c.arg("--no-val").env("PYTHONDONTWRITEBYTECODE", "1").env("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1").env("DOTNET_CLI_TELEMETRY_OPTOUT", "1");
+        crate::setup::host_env(&mut c);
+    }
     if let Ok(f) = std::fs::File::create(logs.join("fill-cache.log")) {
         if let Ok(f2) = f.try_clone() {
             c.stdout(f2);
@@ -780,7 +810,7 @@ mod tests {
         std::fs::write(patched.join("m3_state.json"), "{}").unwrap();
         for (fps, rate, hz) in [(0,0,30), (30,0,30), (60,60,60), (90,90,90), (120,120,120), (240,240,240)] {
             std::fs::write(dir.join("nxrt.ini"), format!("[xc2]\nfps={fps}\n[system]\nlanguage=ja")).unwrap();
-            let spec: serde_json::Value = serde_json::from_str(&report_inputs(&dir, &dir).unwrap()).unwrap();
+            let spec: serde_json::Value = serde_json::from_str(&report_inputs(&dir, &dir, false).unwrap()).unwrap();
             assert_eq!(Path::new(spec[0].as_str().unwrap()), patched);
             assert_eq!(spec[1]["NXRT_XC2_FPS"], rate.to_string());
             assert_eq!(spec[1]["NXRT_NVN_PRESENT_INTERVAL_HZ"], hz.to_string());
@@ -841,6 +871,54 @@ mod tests {
         assert_eq!(cmd.get_args().nth(1).unwrap(), "/my games/exefs");
         assert_eq!((env["A"], env["B"], env["C"]), ("x y", "it's", "\""));
         assert_eq!((env["NXRT_XC2_FPS"], env["NXRT_NVN_PRESENT_INTERVAL_HZ"]), ("0", "30"));
+        // Report starts the game with what Play starts it with
+        let spec: serde_json::Value = serde_json::from_str(&report_inputs(&root, &root, true).unwrap()).unwrap();
+        assert_eq!(spec[0], "/my games/exefs");
+        for (k, v) in env.iter() {
+            assert_eq!(spec[1][k], *v, "{k}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_native_start_names_the_save_and_missing_shader_folders_unless_the_player_did() {
+        let root = std::env::temp_dir().join(format!("xc2-native4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let at = |p: &str| root.join(p).to_string_lossy().into_owned();
+        std::fs::write(root.join("nxrt.ini"), "[fs]\nsave_dir = save\n").unwrap();
+        let (_, env) = native_inputs(&root);
+        assert_eq!((&env["NXRT_FS_SAVE_DIR"], &env["NXRT_NVN_DUMP_MISSING"]), (&at("save"), &at("work/missing")));
+        std::fs::write(root.join("nxrt.ini"), "[fs]\nsave_dir = /games/xc2\n[nvn]\ndump_missing = mine\n").unwrap();
+        let (_, env) = native_inputs(&root);
+        assert_eq!(env["NXRT_FS_SAVE_DIR"], "/games/xc2");
+        assert!(!env.contains_key("NXRT_NVN_DUMP_MISSING"));
+        std::fs::write(root.join("nxrt.ini"), "").unwrap();
+        std::fs::write(root.join("launch.env"), "NXRT_NVN_DUMP_MISSING=/tmp/m\n").unwrap();
+        let (_, env) = native_inputs(&root);
+        assert!(!env.contains_key("NXRT_FS_SAVE_DIR"));
+        assert_eq!(env["NXRT_NVN_DUMP_MISSING"], "/tmp/m");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_shader_tools_are_found_in_a_package_and_in_an_appimage() {
+        let root = std::env::temp_dir().join(format!("xc2-shader-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (dir, files) in [
+            ("win", ["tools/python/python.exe", "tools/shader-cache/build_cache.py", "tools/spirv_harness/spirv_harness.exe"]),
+            ("app", ["tools/python/bin/python3", "tools/shader/cache/build_cache.py", "spirv_harness/spirv_harness"]),
+        ] {
+            assert!(shader_tools(&root.join(dir)).is_none());
+            let want = files.map(|f| root.join(dir).join(f));
+            for f in &want {
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, "").unwrap();
+            }
+            let (py, tool, harness) = shader_tools(&root.join(dir)).unwrap();
+            assert_eq!([py, tool, harness], want);
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

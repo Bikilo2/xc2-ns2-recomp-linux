@@ -512,8 +512,15 @@ namespace SpirvHarness
                     Result x = Translate(File.ReadAllBytes(job.CodePath), File.ReadAllBytes(job.CtrlPath), out byte[] s, false, job.GlslcPath);
                     return (x, s);
                 });
-                if (t.Wait(Timeout)) (r, spv) = t.Result;
-                else r = new Result { Status = "timeout", Error = $"no result after {Timeout.TotalSeconds} s" };
+                try
+                {
+                    if (t.Wait(Timeout)) (r, spv) = t.Result;
+                    else r = new Result { Status = "timeout", Error = $"no result after {Timeout.TotalSeconds} s" };
+                }
+                catch (AggregateException e)   // a file cut short (the game stopped while dumping it) must not end the batch for the others
+                {
+                    r = new Result { Status = "exception", Error = e.GetBaseException().Message.ReplaceLineEndings(" ") };
+                }
                 r.Hash = job.Hash;
                 r.Group = job.Group;
                 r.Stages = job.Stages;

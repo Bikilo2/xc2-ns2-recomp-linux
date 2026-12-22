@@ -417,6 +417,8 @@ export const de = {
     'settings.upscaler.taau': 'Eingebaut, zeitlich (TAAU)',
     'settings.upscaler.dlss': 'NVIDIA DLSS (RTX; braucht die Streamline-Dateien)',
     'settings.upscaler.fsr3': 'AMD FSR 3 Upscaling (jede GPU; braucht die Dateien von AMD)',
+    'settings.upscaler.fsr3Linux': 'AMD FSR 3.1 (jede GPU)',
+    'settings.upscaler.hintLinux': 'Ersetzt das DLSS der Konsole. Beides ist im Paket enthalten: TAAU ist die Voreinstellung und das schnellere der beiden; FSR 3.1 hat eine eigene Schärfung (F1-Menü, Grafik).',
     'settings.upscaler.bilinear': 'Bilinear (ohne Verlauf)',
     'settings.lockRenderSize.label': 'Renderauflösung sperren',
     'settings.lockRenderSize.hint': 'Hält den 3D-Durchgang bei vollen 1280x720, statt bei steigender Last auf 1024x576 / 960x540 zu fallen. Schärfer und gleichmäßiger, in aufwendigen Szenen etwas langsamer. Bekannt: Manche Metalloberflächen können leicht flimmern.',
@@ -473,8 +475,8 @@ export const de = {
 
     // game language
     'settings.gameLang.label': 'Spielsprache',
-    'settings.gameLang.hint': 'Die Sprache der Spieltexte. Automatisch nutzt die Anzeigesprache deines Windows, wenn das Spiel sie hat, sonst Englisch. Gilt ab dem nächsten Start des Spiels.',
-    'settings.gameLang.auto': 'Automatisch (Windows-Sprache)',
+    'settings.gameLang.hint': 'Die Sprache der Spieltexte. Automatisch nutzt die Sprache deines Systems, wenn das Spiel sie hat, sonst Englisch. Gilt ab dem nächsten Start des Spiels.',
+    'settings.gameLang.auto': 'Automatisch (Systemsprache)',
     'settings.gameLang.americanEnglish': 'English (US)',
     'settings.gameLang.britishEnglish': 'English (UK)',
     'settings.gameLang.japanese': '日本語 (Japanisch)',
@@ -657,7 +659,7 @@ export const de = {
     'settings.audioChannels.label': 'Audiokanäle',
     'settings.audioChannels.stereo': 'Stereo (2 Kanäle)',
     'settings.audioChannels.surround51': '5.1-Surround (6 Kanäle)',
-    'settings.audioChannels.hint': 'Lautsprecherlayout des Audio-Renderers des Spiels. 5.1-Surround setzt voraus, dass dein Windows-Ausgabegerät für 5.1 eingerichtet ist.',
+    'settings.audioChannels.hint': 'Lautsprecherlayout des Audio-Renderers des Spiels. 5.1-Surround setzt voraus, dass dein Ausgabegerät für 5.1 eingerichtet ist.',
     'settings.audioLatency.label': 'Audio-Latenz (ms)',
     'settings.audioLatency.hint': 'Ausgabelatenz in Millisekunden. Niedriger ist direkter, auf Kosten von Aussetzern.',
     'settings.controls.label': 'Steuerungsdatei',

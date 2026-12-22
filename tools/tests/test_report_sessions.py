@@ -23,7 +23,7 @@ class Reports(unittest.TestCase):
         self.enterContext(patch.dict(os.environ))
         os.environ.pop("XC2_REPORT_INPUTS", None)
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
-        (self.root / "xc2_boot.exe").touch()
+        (self.root / report.EXE_NAME).touch()
         self.reports = self.root / "work/reports"
         self.reports.mkdir(parents=True)
         (self.reports / "frame-times.csv").write_text("stale")
@@ -77,6 +77,12 @@ class Reports(unittest.TestCase):
         self.assertEqual(self.collect()["frame-times.csv"], b"current\n")
         self.assertEqual(self.calls[0][0], Path("chosen"))
         self.assertNotIn("XC2_REPORT_INPUTS", self.calls[0][1])
+
+    def test_install_folder_of_the_launcher(self):
+        with patch.dict(os.environ, {"XC2_INSTALL_DIR": str(self.root)}):
+            self.assertEqual(report.resolve_install_root("/mount/repo/tools/report.py"), str(self.root))
+        with patch.dict(os.environ, {"XC2_INSTALL_DIR": ""}):
+            self.assertEqual(report.resolve_install_root(str(self.root / "tools" / "report.py")), str(self.root))
 
     def test_interrupted_frame_csv(self):
         path = self.root / "this-run.csv"

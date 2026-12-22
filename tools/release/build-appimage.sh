@@ -69,6 +69,8 @@ NODE_URL="https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-x64.tar.xz"
 NODE_SHA="d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2"
 # capstone must stay at 5.0.9 (docs/ENVIRONMENT.md, section 2)
 LIFTER_PIP="zbic==1.0.1.post1 lz4==4.4.5 capstone==5.0.9 unicorn==2.1.4 pyelftools==0.33 zstandard==0.26.0"
+# the texture workbench and the texture pack check (tools/pbr), at the versions of tools/build/python-lock.json
+TEXTURE_PIP="numpy==2.5.5 pillow==13.0.0"
 # Rust in the container
 RUSTUP_URL="https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init"
 RUSTUP_SHA="dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13"
@@ -91,7 +93,7 @@ nuget/Microsoft.IO.RecyclableMemoryStream.txt 7d6aa3550cf7aeb25ef542f616d8ead585
 stage="$work/stage"
 cache="$work/cache"
 payload="$stage/payload/repo"
-payload_dirs=(xc2 third_party config tools/setup tools/shader tools/mods tools/analysis tools/run docs/BUILD.md docs/WHATSNEW.txt LICENSE LICENSE.nxnative.MIT THIRD_PARTY_NOTICES.md licenses README.md)
+payload_dirs=(xc2 third_party config tools/setup tools/shader tools/mods tools/pbr tools/voice/extract_bdat_speakers.py tools/analysis tools/run tools/report.py docs/BUILD.md docs/WHATSNEW.txt LICENSE LICENSE.nxnative.MIT THIRD_PARTY_NOTICES.md licenses README.md)
 
 version="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$repo/launcher/src-tauri/tauri.conf.json" | head -1)"
 stamp="$(git -C "$repo" describe --tags --always 2>/dev/null || git -C "$repo" rev-parse --short HEAD)"
@@ -144,7 +146,7 @@ bundle_tools() {
     mkdir -p "$payload/tools/python"
     tar -xzf "$cache/python.tar.gz" -C "$payload/tools/python" --strip-components=1
     # shellcheck disable=SC2086   # one argument per package
-    "$payload/tools/python/bin/python3" -m pip install --disable-pip-version-check --no-warn-script-location --only-binary :all: -q $LIFTER_PIP
+    "$payload/tools/python/bin/python3" -m pip install --disable-pip-version-check --no-warn-script-location --only-binary :all: -q $LIFTER_PIP $TEXTURE_PIP
     "$payload/tools/python/bin/python3" -m pip freeze > "$payload/tools/python/PACKAGES.txt"
     find "$payload/tools/python" -name __pycache__ -type d -prune -exec rm -rf {} +
     # the recompiler, from the archive deps.lock.json pins
@@ -268,6 +270,7 @@ check_contents() {   # check_contents <root>
     need "the game code half (xc2/)" "$r/xc2" "$r/xc2/LICENSE"
     need "fefw-recomp" "$r/third_party/fefw-recomp" "$r/third_party/fefw-recomp/LICENSE"
     need "nxrecomp" "$r/third_party/nxrecomp" "$r/third_party/nxrecomp/LICENSE"
+    need "FSR 3.1" "$r/runtime/libxc2_rt.so" "$r/third_party/fefw-recomp/runtime/third_party/ffx_fsr3/LICENSE.txt"
     need "miniz" "$r/third_party/miniz" "$r/third_party/miniz/LICENSE"
     need "zig" "$r/tools/zig/zig" "$r/tools/zig/LICENSE"
     need "Python" "$r/tools/python/bin/python3" "$r/tools/python/lib/python3.*/LICENSE.txt"
@@ -387,6 +390,9 @@ smoke_inner() {
     echo "zig $out"
     out="$("$r/tools/python/bin/python3" -I -B -c 'import sys, capstone, lz4.block, zbic; print(sys.version)' 2>&1)" || reasons+=("Python: $(echo "$out" | tail -n 1)")
     echo "python $out"
+    for i in tools/report.py tools/pbr/pack_spec.py tools/pbr/workbench_server.py; do
+        out="$("$r/tools/python/bin/python3" -B "$r/$i" --help 2>&1)" || reasons+=("$i does not run: $(echo "$out" | tail -n 1)")
+    done
     out="$("$r/spirv_harness/spirv_harness" 2>&1 || true)"
     [[ "$out" == *"usage: spirv_harness"* ]] || reasons+=("spirv_harness does not run: $(echo "$out" | head -n 1)")
     echo "$out" | head -n 3

@@ -5,6 +5,7 @@ r"""Run the game once with every diagnostic on and pack what it said into one zi
     app\tools\python\python.exe app\tools\report.py                  run, window, diagnostics on
     app\tools\python\python.exe app\tools\report.py --headless --seconds 30
     app\tools\python\python.exe app\tools\report.py --from-log work\logs\play-....log
+    XC2_INSTALL_DIR=<run folder> python3 tools/report.py              Linux: the folder with xc2_boot and nxrt.ini
 
 A bug report about rendering is worth nothing as prose: the facts that decide a diagnosis are the validation
 layer's VUIDs, the capability lines the driver reports, whether the device was lost, and the frame times. This
@@ -30,8 +31,11 @@ def resolve_install_root(script_path):
     """Resolve the install/repo root from report.py's location.
 
     Supports both the #92 phase-2 split package layout (<install>\\app\\tools\\report.py -> <install>)
-    and the legacy flat / repo checkout layout (<install>\\tools\\report.py -> <install>).
+    and the legacy flat / repo checkout layout (<install>\\tools\\report.py -> <install>). XC2_INSTALL_DIR names a run
+    folder that is somewhere else: the launcher sets it on Linux, where the script is inside the read-only AppImage.
     """
+    if os.environ.get("XC2_INSTALL_DIR"):
+        return os.path.abspath(os.environ["XC2_INSTALL_DIR"])
     parent = os.path.dirname(os.path.dirname(os.path.abspath(script_path)))
     if os.path.basename(parent).lower() == "app" and not os.path.isfile(os.path.join(parent, "xc2_boot.exe")):
         outer = os.path.dirname(parent)
@@ -41,6 +45,7 @@ def resolve_install_root(script_path):
 
 
 ROOT = resolve_install_root(__file__)
+EXE_NAME, RUNTIME_NAME = ("xc2_boot.exe", "xc2_rt.dll") if sys.platform == "win32" else ("xc2_boot", "libxc2_rt.so")
 
 VUID_RE = re.compile(r"(VUID-[A-Za-z0-9_-]+|Undefined-Value-[A-Za-z]+)")
 
@@ -128,7 +133,7 @@ def finish_frame_csv(path):
 
 
 def run_game(args, out_dir):
-    exe = args.exe or os.path.join(ROOT, "xc2_boot.exe")
+    exe = args.exe or os.path.join(ROOT, EXE_NAME)
     if not os.path.isfile(exe):
         sys.exit("no game executable at %s (run Set up first)" % exe)
     log_dir = Path(ROOT) / "work/logs"
@@ -215,9 +220,9 @@ def collect_flags(lines):
     # 2. Runtime vs link/prefill stamp check (catches mixed builds after upgrade)
     rt_dll = ""
     for cand in (
-        os.path.join(ROOT, "xc2_rt.dll"),
-        os.path.join(ROOT, "app", "runtime", "xc2_rt.dll"),
-        os.path.join(ROOT, "runtime", "xc2_rt.dll"),
+        os.path.join(ROOT, RUNTIME_NAME),
+        os.path.join(ROOT, "app", "runtime", RUNTIME_NAME),
+        os.path.join(ROOT, "runtime", RUNTIME_NAME),
     ):
         if os.path.isfile(cand):
             rt_dll = cand
@@ -231,7 +236,7 @@ def collect_flags(lines):
                 if os.path.isfile(sp):
                     got = json.loads(open(sp, encoding="utf-8").read())
                     if got.get("size") != cur["size"] or got.get("mtime") != cur["mtime"]:
-                        flags.append("FLAG: %s mismatch vs xc2_rt.dll (mixed build?)" % label)
+                        flags.append("FLAG: %s mismatch vs %s (mixed build?)" % (label, RUNTIME_NAME))
         except Exception:
             pass
     # 3. Mods / ExeFS patches present
@@ -253,7 +258,7 @@ def main():
     ap.add_argument("--seconds", type=int, default=0, help="stop the game this many seconds after it starts")
     ap.add_argument("--stall", type=int, default=60, help="stop when the log has not grown for this many seconds (a frozen game)")
     ap.add_argument("--from-log", default="", help="package this log instead of running the game")
-    ap.add_argument("--exe", default="", help="the game executable (default: <install>\\xc2_boot.exe)")
+    ap.add_argument("--exe", default="", help="the game executable (default: xc2_boot in the install folder)")
     ap.add_argument("--no-validation", action="store_true", help="do not force NXRT_GFX_VALIDATION=1 (better for perf captures)")
     ap.add_argument("--no-zip", action="store_true")
     args = ap.parse_args()
@@ -306,7 +311,7 @@ def main():
                 env_lines.append("  " + fl)
         else:
             env_lines.append("triage flags: none")
-        exe = args.exe or os.path.join(ROOT, "xc2_boot.exe")
+        exe = args.exe or os.path.join(ROOT, EXE_NAME)
         if os.path.isfile(exe):
             st = os.stat(exe)
             env_lines.append("exe        %s  %.1f MB  %s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),

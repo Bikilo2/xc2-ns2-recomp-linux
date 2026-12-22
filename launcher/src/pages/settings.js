@@ -238,6 +238,18 @@ const SECTIONS = [
   },
 ];
 
+// The Linux build has FSR 3.1 compiled in, and nothing that comes as a Windows DLL: no DLSS, no frame generation, no D3D11VA.
+if (IS_LINUX) {
+  for (const s of SECTIONS) s.fields = s.fields.filter((f) => f.id !== 'fsr_dll' && f.id !== 'frame_gen');
+  const field = (id) => SECTIONS.flatMap((s) => s.fields).find((f) => f.id === id);
+  const upscaler = field('upscaler');
+  upscaler.options = [['taau', 'settings.upscaler.taau'], ['fsr3', 'settings.upscaler.fsr3Linux']];
+  upscaler.hint = 'settings.upscaler.hintLinux';
+  delete upscaler.status;
+  const hwdec = field('hwdec_backend');
+  hwdec.options = hwdec.options.filter(([value]) => value !== 'd3d11va');
+}
+
 const truthy = (v) => ['1', 'true', 'yes', 'on'].includes(String(v).trim().toLowerCase());
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
 const fwd = (s) => String(s).trim().replace(/\\/g, '/');
@@ -424,6 +436,7 @@ export async function render(el, ctx) {
   // The upscaler files the game will find with the folders as typed (found only when every file a feature needs is in one folder).
   let checkSeq = 0;
   async function checkFiles() {
+    if (IS_LINUX) return;
     const seq = ++checkSeq;
     const r = await api('upscaler_files', { fsrDir: fwd(model.fsr_dll || ''), dlssDir: fwd(model.dlss_dll || '') })
       .catch(() => null);

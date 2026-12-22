@@ -475,6 +475,7 @@ const Entry kTable[] = {
     {"Off (Lock 16:9)", "Aus (16:9 sperren)"},
     {"Off (SDR)", "Aus (SDR)"},
     {"Off (no DLSS / FSR)", "Aus (kein DLSS / FSR)"},
+    {"Off (no FSR)", "Aus (kein FSR)"},
     {"Off (recommended) keeps F12 screenshots clean without the FPS counter.", "Aus (empfohlen) hält F12-Screenshots ohne FPS-Zähler sauber."},
     {"Off (saves video memory)", "Aus (spart Videospeicher)"},
     {"Off Group HL", "Gruppen-Hervorhebung aus"},

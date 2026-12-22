@@ -2,6 +2,7 @@
 // AMD FSR 3.1 through the FidelityFX API (temporal.h). The Vulkan DLLs are loaded at run time: the FSR SDK v2.4.0 pair
 // amd_fidelityfx_loader_vk.dll + amd_fidelityfx_upscaler_vk.dll (MIT, signed), or the v1.1.4 amd_fidelityfx_vk.dll; [upscale] fsr_dll names
 // one explicitly, otherwise upscalers\fsr3\ (the release package) or the executable's folder is searched. The upscaler version is the newest the DLL offers for this GPU (FSR 3.1.x; FSR 4 where AMD supports it).
+// Linux: FSR 3.1.4 is part of the program (fsr3_linux.h); there is no file to look for and no other version.
 #include <windows.h>
 
 #include <atomic>
@@ -13,6 +14,9 @@
 #include <string>
 #include <vector>
 
+#ifdef NXRT_LINUX
+#include "extras/fsr3_linux.h"
+#endif
 #include "extras/temporal.h"
 #include "nxrt/config.h"
 #include "nxrt/extras.h"
@@ -35,6 +39,9 @@ std::string g_active_version;
 std::atomic<uint32_t> g_ffx_gen{0};
 
 std::string effective_want_version() {
+#ifdef NXRT_LINUX
+    return "3.1";   // the version compiled in, whatever a controls.ini from Windows asks for
+#endif
     {
         std::lock_guard<std::mutex> lk(g_ver_mu);
         if (!g_live_want_version.empty()) return g_live_want_version;
@@ -42,6 +49,7 @@ std::string effective_want_version() {
     return nxrt::config_get_str("upscale", "fsr_version", "3.1");
 }
 
+#ifndef NXRT_LINUX
 std::wstring exe_dir() {
     wchar_t buf[MAX_PATH];
     const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
@@ -109,6 +117,8 @@ std::wstring find_dll() {
     }
     return {};
 }
+
+#endif   // NXRT_LINUX
 
 void on_message(uint32_t type, const wchar_t* msg) {
     char buf[512];
@@ -356,7 +366,10 @@ void cmd_pipeline_barrier(VkCommandBuffer cb, VkPipelineStageFlags src_stage, Vk
 }
 
 PFN_vkVoidFunction fx_device_proc(VkDevice dev, const char* name) {
-    const PFN_vkVoidFunction p = vkGetDeviceProcAddr(dev, name);
+    PFN_vkVoidFunction p = vkGetDeviceProcAddr(dev, name);
+    // FFX calls vkGetBufferMemoryRequirements2KHR unchecked; without the old extension only the core name answers (as in framegen_ffx.cpp)
+    if (const size_t n = !p && name ? std::strlen(name) : 0; n > 3 && std::strcmp(name + n - 3, "KHR") == 0)
+        p = vkGetDeviceProcAddr(dev, std::string(name, n - 3).c_str());
     if (name && std::strcmp(name, "vkCmdPipelineBarrier") == 0) {
         g_barrier = reinterpret_cast<PfnCmdBarrier>(p);
         g_barrier_device = dev;
@@ -377,9 +390,22 @@ PFN_vkVoidFunction fx_device_proc(VkDevice dev, const char* name) {
 class Ffx final : public TemporalBackend {
 public:
     const char* name() const override { return version_.empty() ? "FSR 3" : version_.c_str(); }
+#ifdef NXRT_LINUX
+    ~Ffx() override { reset_contexts(); }   // temporal_ffx_shutdown
+    bool on(const gfx::Device* dev) const { return dev_ == dev; }
+#endif
 
     bool load(gfx::Device& dev) {
         dev_ = &dev;
+#ifdef NXRT_LINUX
+        const FfxEntryPoints ep = fsr3_builtin();
+        create_ = ep.create;
+        destroy_ = ep.destroy;
+        query_ = ep.query;
+        dispatch_ = ep.dispatch;
+        NXLOG_I(kTag, "FSR 3.1 is part of this build");
+        return true;
+#else
         const std::wstring path = find_dll();
         if (path.empty()) {
             NXLOG_W(kTag, "no FidelityFX DLL: put amd_fidelityfx_loader_vk.dll (39 KB) and amd_fidelityfx_upscaler_vk.dll (36 MB) from the "
@@ -410,6 +436,7 @@ public:
         WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, n, sizeof n, nullptr, nullptr);
         NXLOG_I(kTag, "FidelityFX API loaded from %s", n);
         return true;
+#endif
     }
 
     bool evaluate(VkCommandBuffer cb, const TemporalFrame& f) override {
@@ -727,18 +754,36 @@ std::string temporal_ffx_active_version() {
     return g_active_version;
 }
 
+#ifdef NXRT_LINUX
+bool temporal_ffx_available() { return true; }
+#else
 bool temporal_ffx_available() { return !find_dll().empty(); }
+#endif
+
+namespace {
+Ffx* g_inst = nullptr;
+bool g_tried = false;
+}  // namespace
 
 TemporalBackend* temporal_ffx(void* gfx_device) {
-    static Ffx* inst = nullptr;
-    static bool tried = false;
-    if (!tried && gfx_device) {
-        tried = true;
+    if (!g_tried && gfx_device) {
+        g_tried = true;
         auto* f = new Ffx();
-        if (f->load(*static_cast<gfx::Device*>(gfx_device))) inst = f;
+        if (f->load(*static_cast<gfx::Device*>(gfx_device))) g_inst = f;
         else delete f;
     }
-    return inst;
+    return g_inst;
+}
+
+void temporal_ffx_shutdown(void* gfx_device) {
+#ifdef NXRT_LINUX
+    if (!g_inst || !g_inst->on(static_cast<gfx::Device*>(gfx_device))) return;
+    delete g_inst;
+    g_inst = nullptr;
+    g_tried = false;   // the next device gets its own
+#else
+    (void)gfx_device;   // the process ends with the DLL and its contexts
+#endif
 }
 
 }  // namespace nxrt::extras

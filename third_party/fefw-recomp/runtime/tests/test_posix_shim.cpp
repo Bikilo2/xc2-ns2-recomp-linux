@@ -578,4 +578,18 @@ NXTEST_CHILD(posix_fiber_migrates) {
 }
 NXTEST(a_fiber_resumed_on_another_thread_keeps_both_threads_straight) { CHECK_EQ(run_child("posix_fiber_migrates"), 0); }
 
+NXTEST_CHILD(posix_language) {
+    unsetenv("LC_ALL"); unsetenv("LC_MESSAGES"); unsetenv("LANG");
+    if (GetUserDefaultUILanguage() != 0x0409) return 1;
+    setenv("LANG", "de_DE.UTF-8", 1);
+    if (GetUserDefaultUILanguage() != 0x0407) return 2;
+    setenv("LC_MESSAGES", "fr_FR.UTF-8", 1);
+    if (GetUserDefaultUILanguage() != 0x040c) return 3;
+    setenv("LC_ALL", "", 1);   // set but empty counts as not set
+    if (GetUserDefaultUILanguage() != 0x040c) return 4;
+    setenv("LC_ALL", "ja_JP.UTF-8", 1);
+    return GetUserDefaultUILanguage() == 0x0411 ? 0 : 5;
+}
+NXTEST(the_system_language_follows_the_locale_variables) { CHECK_EQ(run_child("posix_language"), 0); }
+
 #endif  // NXRT_LINUX

@@ -2719,6 +2719,13 @@ void tex_shutdown() {
         }
     }
     g_sh = Shared();
+    for (Untiler::Entry& e : g_untile.ring)
+        if (e.scratch) device().destroy_buffer(e.scratch);
+    vkDestroyDescriptorPool(vkdev(), g_untile.pool, nullptr);   // its sets with it; null handles are ignored
+    vkDestroyPipeline(vkdev(), g_untile.pipe, nullptr);
+    vkDestroyPipelineLayout(vkdev(), g_untile.layout, nullptr);
+    vkDestroyDescriptorSetLayout(vkdev(), g_untile.set_layout, nullptr);
+    g_untile = Untiler();
 }
 
 namespace {

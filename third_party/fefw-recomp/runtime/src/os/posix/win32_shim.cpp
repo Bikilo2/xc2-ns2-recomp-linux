@@ -739,7 +739,9 @@ DWORD GetModuleFileNameW(HMODULE m, LPWSTR buf, DWORD n) {
     wmemcpy(buf, w.c_str(), w.size() + 1); return static_cast<DWORD>(w.size());
 }
 LANGID GetUserDefaultUILanguage() {
-    const char* l = getenv("LC_ALL"); if (!l || !*l) l = getenv("LANG"); if (!l) return 0x0409;
+    const char* l = nullptr;   // the order the C library reads them in
+    for (const char* name : {"LC_ALL", "LC_MESSAGES", "LANG"}) if ((l = getenv(name)) && *l) break;
+    if (!l) return 0x0409;
     struct M { const char* p; LANGID id; };
     static const M m[] = {{"ja", 0x0411}, {"fr_CA", 0x0c0c}, {"fr", 0x040c}, {"de", 0x0407}, {"it", 0x0410}, {"es_ES", 0x0c0a}, {"es", 0x080a}, {"ko", 0x0412},
                           {"nl", 0x0413}, {"pt_BR", 0x0416}, {"pt", 0x0816}, {"ru", 0x0419}, {"zh_TW", 0x0404}, {"zh_HK", 0x0c04}, {"zh", 0x0804},

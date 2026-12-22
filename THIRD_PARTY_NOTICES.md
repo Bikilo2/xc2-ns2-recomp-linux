@@ -12,6 +12,7 @@ their path; components fetched at build time by CMake (`FetchContent`, see
 | AMD FidelityFX API headers | `third_party/fefw-recomp/runtime/third_party/amd_ffx_api` | MIT (see its `LICENSE.txt`) |
 | AMD FidelityFX API, frame generation | `third_party/fefw-recomp/runtime/third_party/amd_ffx_api_fg` | MIT (see its `LICENSE.txt`) |
 | AMD FidelityFX FSR 1 | `third_party/fefw-recomp/runtime/third_party/ffx_fsr1` | MIT (see its `LICENSE.txt`) |
+| AMD FidelityFX FSR 3.1.4 upscaler and Vulkan backend (compiled into the Linux build; three lines changed, see its `README.txt`) | `third_party/fefw-recomp/runtime/third_party/ffx_fsr3` | MIT (see its `LICENSE.txt`) |
 | NVIDIA Image Scaling | `third_party/fefw-recomp/runtime/third_party/nvidia_nis` | MIT (see its `LICENSE.txt`) |
 | NVIDIA Streamline | `third_party/fefw-recomp/runtime/third_party/nvidia_streamline` | MIT (see its `license.txt`) |
 | dav1d (movie decoding) | `third_party/fefw-recomp/runtime/third_party/dav1d` | BSD-2-Clause (see its `COPYING`) |

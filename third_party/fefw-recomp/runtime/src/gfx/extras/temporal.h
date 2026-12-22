@@ -69,6 +69,7 @@ VkImageView temporal_evaluate(void* gfx_device, VkCommandBuffer cb, VkImageView 
 // gfx_device: the gfx::Device. Null when the SDK cannot be loaded or the GPU does not support it (logged once).
 TemporalBackend* temporal_ffx(void* gfx_device);
 TemporalBackend* temporal_dlss(void* gfx_device, bool dlaa);
+void temporal_ffx_shutdown(void* gfx_device);   // before that Vulkan device is destroyed: frees what the Linux build's FSR made on it
 // True when the backend's DLLs can be found (for the F1 page; does not load anything).
 bool temporal_ffx_available();
 bool temporal_dlss_available();

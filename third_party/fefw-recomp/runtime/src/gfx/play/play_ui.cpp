@@ -153,6 +153,10 @@ constexpr const char* kModeOffEn[] = {"Native (100%)", "67%", "58%", "50%", "33%
 constexpr int kGameResCount = static_cast<int>(sizeof kModeDlssZh / sizeof kModeDlssZh[0]);
 static_assert(kGameResCount == kRenderQualityCount, "one label per render quality");
 
+#ifdef NXRT_LINUX   // FSR 3.1 is compiled in; DLSS and the other FSR versions exist as Windows DLLs only
+constexpr const char* kGame3dUpZh[] = {"FSR 3.1.4", "TAAU (内置时序)", "关闭 (不使用 FSR)"};
+constexpr const char* kGame3dUpEn[] = {"FSR 3.1.4", "TAAU (Built-in)", "Off (no FSR)"};
+#else
 constexpr const char* kGame3dUpZh[] = {
     "DLSS (NVIDIA)",
     "FSR 3.1.6 (推荐 60fps)",
@@ -169,6 +173,7 @@ constexpr const char* kGame3dUpEn[] = {
     "TAAU (Built-in)",
     "Off (no DLSS / FSR)",
 };
+#endif
 constexpr int kGame3dUpCount = static_cast<int>(sizeof kGame3dUpZh / sizeof kGame3dUpZh[0]);
 
 // DLSS models offered in F1. L / M stay ini-only (Default picks them where they apply; on DLAA they drew black lines).
@@ -192,6 +197,16 @@ constexpr extras::UpscaleMode kSpatialUpModes[] = {
 };
 constexpr int kSpatialUpCount = static_cast<int>(sizeof kSpatialUpModes / sizeof kSpatialUpModes[0]);
 
+#ifdef NXRT_LINUX
+int game3d_up_index(const Game3dSettings& g) {
+    return g.upscaler == "fsr3" || g.upscaler == "auto" ? 0 : g.upscaler == "bilinear" ? 2 : 1;   // dlss in a Windows ini: TAAU runs
+}
+
+void set_game3d_up_index(Game3dSettings& g, int idx) {
+    g.upscaler = idx == 0 ? "fsr3" : idx == 1 ? "taau" : "bilinear";
+    if (idx == 0) g.fsr_version = "3.1";
+}
+#else
 int game3d_up_index(const Game3dSettings& g) {
     if (g.upscaler == "dlss") return 0;
     if (g.upscaler == "taau") return 4;
@@ -211,6 +226,7 @@ void set_game3d_up_index(Game3dSettings& g, int idx) {
         default: g.upscaler = "bilinear"; break;
     }
 }
+#endif
 
 struct SwitchButton {
     const char* name;

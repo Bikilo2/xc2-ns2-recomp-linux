@@ -331,7 +331,7 @@ POSIX code under `third_party/fefw-recomp/runtime/src/os/posix/` (selected by `N
 `tools/release/build-appimage.sh` builds `XC2-launcher-<version>-linux-x86_64.AppImage` (plus a `.sha256`) from the committed tree (`git archive HEAD`), in a
 folder next to the checkout (`XC2_RELEASE_WORK` changes it) so nothing lands in the checkout.
 
-* It is self-contained. Besides the launcher it carries the zig compiler, a Python 3.12 with the recompiler's packages, the recompiler, the shader translator
+* It is self-contained. Besides the launcher it carries the zig compiler, a Python 3.12 with the recompiler's packages (and NumPy and Pillow for the texture workbench), the recompiler, the shader translator
   (published self-contained for linux-x64, so no .NET SDK) and the prebuilt runtime `libxc2_rt.so` with the few libraries it needs (libdav1d, libvpx, libvorbis,
   libogg). Nothing has to be installed. Windows is split the same way (`xc2_rt.dll` plus a stub); `XC2_SPLIT_RT=ON` in `xc2/release/linux` builds the shared
   object.

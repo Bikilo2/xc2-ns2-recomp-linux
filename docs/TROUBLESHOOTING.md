@@ -155,6 +155,7 @@ with `[dlss] upscaler = taau` and with a 1280x720 window — that separates rend
 After the launcher moves the payload into `app`, run
 `app\tools\python\python.exe app\tools\report.py --no-validation` from the
 install folder for a timing report. Before migration, omit both `app\` prefixes.
+On Linux, from a checkout: `XC2_INSTALL_DIR=~/.local/share/xc2-ns2-recomp/play python3 tools/report.py --no-validation`.
 The launcher passes the resolved Play settings directly to the recorder. Each
 recording gets a separate folder. `--from-log` packages only the requested log
 and information derived from it, without current settings or unrelated dumps.

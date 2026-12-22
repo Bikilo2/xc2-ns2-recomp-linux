@@ -72,6 +72,18 @@ target_link_libraries(nxrt_gfx PUBLIC nxrt nxrt_volk nxrt_vma nxrt_imgui nxrt_ti
 # links nxrt (nxrt_tests, the liftrun_* tests) links nxrt_gfx too, as the game exe does. Static libraries may depend on each other.
 target_link_libraries(nxrt INTERFACE nxrt_gfx)
 target_compile_definitions(nxrt_gfx PUBLIC VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
+if(NXRT_LINUX)   # FSR 3.1 from AMD's sources: there is no Linux counterpart of the FidelityFX DLLs (src/gfx/extras/fsr3_sdk_linux.cpp)
+    set(_fsr3 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ffx_fsr3")
+    add_library(nxrt_ffx_fsr3 STATIC
+        "${_fsr3}/src/components/fsr3upscaler/ffx_fsr3upscaler.cpp" "${_fsr3}/src/backends/vk/ffx_vk.cpp" "${_fsr3}/src/shared/ffx_assert.cpp"
+        "${_fsr3}/src/shared/ffx_breadcrumbs_list.cpp" "${_fsr3}/src/shared/ffx_message.cpp" "${_fsr3}/src/shared/ffx_object_management.cpp")
+    target_include_directories(nxrt_ffx_fsr3 SYSTEM PUBLIC "${_fsr3}/include" "${_fsr3}/include/FidelityFX/gpu" "${_fsr3}/src/shared" "${_fsr3}/src/components"
+        "${_fsr3}/src/backends/shared")
+    target_compile_definitions(nxrt_ffx_fsr3 PUBLIC FFX_GCC)
+    target_compile_options(nxrt_ffx_fsr3 PRIVATE -w -include "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/extras/fsr3_compat_linux.h")   # AMD's code: its warnings are not ours
+    target_link_libraries(nxrt_ffx_fsr3 PUBLIC nxrt_volk)
+    target_link_libraries(nxrt_gfx PUBLIC nxrt_ffx_fsr3)
+endif()
 
 add_executable(nxrt_gfx_demo apps/gfx_demo.cpp)
 target_link_libraries(nxrt_gfx_demo PRIVATE nxrt_gfx)

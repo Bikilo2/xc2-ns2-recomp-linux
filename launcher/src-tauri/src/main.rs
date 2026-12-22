@@ -97,7 +97,7 @@ const LAYOUT_MARKER: &str = ".migrating";
 /// The package's own interpreter under `tools/`, when the payload carries one: tools/python/python.exe (Windows) or
 /// tools/python/bin/python3 (Linux), the same two paths `setup::package_python` picks from. A payload without one is a
 /// checkout, or a package that is not complete.
-fn payload_python(payload: &Path) -> Option<PathBuf> {
+pub(crate) fn payload_python(payload: &Path) -> Option<PathBuf> {
     let python = payload.join("tools").join("python");
     let exe = python.join("python.exe");
     if exe.is_file() {
@@ -105,6 +105,13 @@ fn payload_python(payload: &Path) -> Option<PathBuf> {
     }
     let linux = python.join("bin").join("python3");
     linux.is_file().then_some(linux)
+}
+
+/// The interpreter for the scripts under `repo`: the one an AppImage's tree carries, else XC2_PYTHON, else the one on PATH.
+fn repo_python(repo: &Path) -> PathBuf {
+    payload_python(repo)
+        .or_else(|| std::env::var_os("XC2_PYTHON").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }))
 }
 
 /// The folder holding the package's payload (tools/python, runtime/, engine/, xc2/, third_party/): <install root>/app once
@@ -1278,10 +1285,9 @@ fn pbr_tools_env(repo: &Path, game_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
             .unwrap_or_else(|| tools.join("python").join("python.exe"));
         (py, tools.join("pbr"), game_dir.join("scene_scan"))
     } else {
-        let py = std::env::var_os("XC2_PYTHON")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("python"));
-        (py, repo.join("tools").join("pbr"), repo.join("work").join("scene_scan"))
+        // an AppImage's tree is read-only, and its game writes to the run folder
+        let scan = if appimage_payload().is_some() { game_dir.to_path_buf() } else { repo.join("work") };
+        (repo_python(repo), repo.join("tools").join("pbr"), scan.join("scene_scan"))
     }
 }
 
@@ -1388,6 +1394,9 @@ fn launch_pbr_workbench(app: AppHandle) -> Result<(), String> {
     }
     let mut c = std::process::Command::new(&py);
     c.arg(&script).current_dir(&game_dir);
+    if appimage_payload().is_some() {
+        c.env("XC2_INSTALL_DIR", &game_dir);
+    }
     setup::host_env(&mut c);
     #[cfg(windows)]
     {
@@ -1473,9 +1482,10 @@ fn start_report(app: AppHandle) -> Result<String, String> {
     let (py, script) = if let Some(tools) = package_tools() {
         (tools.join("python").join("python.exe"), tools.join("report.py"))
     } else {
-        let py = std::env::var_os("XC2_PYTHON").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("python"));
-        (py, repo.join("tools").join("report.py"))
+        (repo_python(&repo), repo.join("tools").join("report.py"))
     };
+    // a native Linux build runs in the run folder, which is not where the script is
+    let native = setup::is_native_elf(&dir.join("xc2_boot"));
     if !script.is_file() {
         return Err("tools/report.py is not in this folder.".into());
     }
@@ -1484,7 +1494,9 @@ fn start_report(app: AppHandle) -> Result<String, String> {
     let mut c = std::process::Command::new(&py);
     c.arg(&script).current_dir(&dir);
     if package_tools().is_some() {
-        c.env("XC2_REPORT_INPUTS", play::report_inputs(&dir, &exe_dir())?);
+        c.env("XC2_REPORT_INPUTS", play::report_inputs(&dir, &exe_dir(), false)?);
+    } else if native {
+        c.env("XC2_REPORT_INPUTS", play::report_inputs(&dir, &exe_dir(), true)?).env("XC2_INSTALL_DIR", &dir);
     }
     setup::host_env(&mut c);
     setup::spawn_reaped(&mut c).map_err(|e| format!("cannot start {}: {e}", py.display()))?;
