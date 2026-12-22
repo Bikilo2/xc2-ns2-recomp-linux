@@ -100,6 +100,11 @@ bundle_tools() {
 
 # the shader translator, published self-contained for linux-x64 (needs the .NET SDK here, not on the player's machine)
 bundle_harness() {
+    # XC2_RYUBING_DIR: an already staged Ryujinx source folder, for when the pinned download is unavailable
+    if [ -n "${XC2_RYUBING_DIR:-}" ]; then
+        mkdir -p "$payload/third_party/fefw-recomp/tools/shaders/third_party"
+        cp -a "$XC2_RYUBING_DIR" "$payload/third_party/fefw-recomp/tools/shaders/third_party/ryubing"
+    fi
     python3 "$payload/tools/setup/xc2_setup_linux.py" --make-harness-bundle "$payload" "$payload/spirv_harness"
     # debug symbols and the translated-resource folders (the translator runs with the invariant culture) are not needed
     find "$payload/spirv_harness" -name '*.pdb' -delete
