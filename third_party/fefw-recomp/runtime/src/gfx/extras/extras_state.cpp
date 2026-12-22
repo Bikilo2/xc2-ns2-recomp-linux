@@ -1281,4 +1281,16 @@ void pbr_note_waterfall_live_status(const PbrWaterfallLiveStatus& s) {
     g_wf_status = s;
 }
 
+namespace {
+std::atomic<bool> g_hide_hud{false};
+}  // namespace
+
+void set_hide_hud(bool on) {
+    g_hide_hud.store(on, std::memory_order_release);
+}
+
+bool hide_hud_enabled() {
+    return g_hide_hud.load(std::memory_order_acquire);
+}
+
 }  // namespace nxrt::extras

@@ -982,4 +982,8 @@ uint32_t pbr_tex_highlight_seq();
 TexHighlightState pbr_tex_highlight_state();
 uint64_t pbr_tex_highlight_hash();
 
+// Session-only HUD-less present toggle (used by Photo Mode / Free Camera and future VR HUD separation).
+void set_hide_hud(bool on);
+bool hide_hud_enabled();
+
 }  // namespace nxrt::extras

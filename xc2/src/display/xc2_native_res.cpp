@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include "display/xc2_native_res.h"
+#include "camera/xc2_freecam.h"
 
 #include <algorithm>
 #include <atomic>
@@ -876,31 +877,33 @@ void arm_301(uint64_t main_base) {
         return 0;
     });
 
-    // Always hook ScnObjCam::updateViewMatrix (0xbbb0c0) so non-16:9 camera Hor+ aspect can activate and restore to 16:9 live.
+    // Always hook ScnObjCam::updateViewMatrix (0xbbb0c0) so non-16:9 camera Hor+ aspect and 6DoF Freecam can activate live.
     nxrt::hook_add_entry(main_base + 0xbbb0c0, [](::Ctx* c, uint64_t, void*) -> int {
-        if (!g_xc2_live_res.uw_ever_active.load(std::memory_order_acquire)) return 0;
-        const float want_asp = g_xc2_live_res.uw_active.load(std::memory_order_acquire)
-                                   ? g_xc2_live_res.uw_aspect.load(std::memory_order_relaxed)
-                                   : (16.0f / 9.0f);
-        static float s_last_logged_asp = 16.0f / 9.0f;
         const uint64_t cam = c->x[0];
-        if (cam) {
-            for (const uint64_t off : {0x80ULL, 0x78ULL}) {
-                if (!nxrt::mem::is_mapped(cam + off, 8)) continue;
-                uint64_t info = 0;
-                std::memcpy(&info, reinterpret_cast<const void*>(cam + off), 8);
-                if (!info || !nxrt::mem::is_mapped(info + 0x200, 4)) continue;
-                float asp = 0.0f;
-                std::memcpy(&asp, reinterpret_cast<const void*>(info + 0x200), 4);
-                if (xc2_is_known_cam_aspect(asp) && std::fabs(asp - want_asp) > 1e-4f) {
-                    std::memcpy(reinterpret_cast<void*>(info + 0x200), &want_asp, 4);
-                    if (std::fabs(want_asp - s_last_logged_asp) > 0.005f) {
-                        s_last_logged_asp = want_asp;
-                        NXLOG_I("xc2", "ultrawide: patched ScnObjCam aspect %.4f -> %.4f", asp, want_asp);
+        if (g_xc2_live_res.uw_ever_active.load(std::memory_order_acquire)) {
+            const float want_asp = g_xc2_live_res.uw_active.load(std::memory_order_acquire)
+                                       ? g_xc2_live_res.uw_aspect.load(std::memory_order_relaxed)
+                                       : (16.0f / 9.0f);
+            static float s_last_logged_asp = 16.0f / 9.0f;
+            if (cam) {
+                for (const uint64_t off : {0x80ULL, 0x78ULL}) {
+                    if (!nxrt::mem::is_mapped(cam + off, 8)) continue;
+                    uint64_t info = 0;
+                    std::memcpy(&info, reinterpret_cast<const void*>(cam + off), 8);
+                    if (!info || !nxrt::mem::is_mapped(info + 0x200, 4)) continue;
+                    float asp = 0.0f;
+                    std::memcpy(&asp, reinterpret_cast<const void*>(info + 0x200), 4);
+                    if (xc2_is_known_cam_aspect(asp) && std::fabs(asp - want_asp) > 1e-4f) {
+                        std::memcpy(reinterpret_cast<void*>(info + 0x200), &want_asp, 4);
+                        if (std::fabs(want_asp - s_last_logged_asp) > 0.005f) {
+                            s_last_logged_asp = want_asp;
+                            NXLOG_I("xc2", "ultrawide: patched ScnObjCam aspect %.4f -> %.4f", asp, want_asp);
+                        }
                     }
                 }
             }
         }
+        xc2::freecam::on_scn_obj_cam_update(cam);
         return 0;
     });
 

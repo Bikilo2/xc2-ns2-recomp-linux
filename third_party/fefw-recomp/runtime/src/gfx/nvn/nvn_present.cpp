@@ -251,7 +251,12 @@ void present_on_render_thread(Window* w, int index, bool again) {
             pp->record(fi.cmd, to, fi.extent, from, VkExtent2D{e.width, e.height}, crop, keep_aspect());
         }
     };
-    draw_picture(src, fi.view);
+    VkImageView present_src = src;
+    if (extras::hide_hud_enabled()) {
+        VkImageView hl = (hdr_ui.scene != VK_NULL_HANDLE) ? hdr_ui.scene : hudless_view(t, f, again);
+        if (hl != VK_NULL_HANDLE) present_src = hl;
+    }
+    draw_picture(present_src, fi.view);
     fg_hudless_present(t, f, fi.extent, rend->format(), again, draw_picture);
     hudless_end_present(w, again);
     // the frame's own submissions go first: in the present's submission ([nvn] submit_batch = frame), or on their own before it

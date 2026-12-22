@@ -7,6 +7,7 @@
 #include "play_types.h"
 #include "xc2ns2/xc2ns2_game.h"
 
+#include "camera/xc2_freecam.h"
 #include "xc2_gfx_enhance.h"
 #include "xc2_wardrobe.h"
 #include "xc2_weapon_transmog.h"
@@ -297,6 +298,24 @@ const nxrt::play::GameToggle kXc2Toggles[] = {
         "Weapon Transmog off (follow Core Chips)",
         true,
         xc2::weapon_transmog::draw_f1_ui,
+    },
+    {
+        "freecam",
+        "xc2",
+        "freecam",
+        false,
+        "自由相机（6DoF 探索/摄影）",
+        "Free Camera (6DoF Photo / Debug)",
+        "开启：解锁 6DoF 自由相机与纯净摄影（隐藏 2D HUD）工具栏（按 Insert 或在下方开关实时接管/归还主相机，重启游戏默认回原版视角）。"
+        "在 ml::ScnObjCam::updateViewMatrix 入口接管，CPU 视锥剔除与阴影级联同步跟随，不破坏原版相机状态机。写入 [xc2] freecam，实时生效。",
+        "On: unlocks the 6DoF Free Camera & Clean Photo (Hide 2D HUD) toolkit (press Insert or use the toggle below to take over / restore the main camera live; always boots in Native mode). "
+        "Overrides ml::ScnObjCam::updateViewMatrix before CPU frustum culling & shadow cascades without mutating native camera state. Writes [xc2] freecam; applies live.",
+        "自由相机工具栏已开启（按 Insert 切换）",
+        "Free Camera toolkit on (press Insert to toggle)",
+        "自由相机工具栏已关闭（恢复原版相机）",
+        "Free Camera toolkit off (native camera restored)",
+        true,
+        xc2::freecam::draw_f1_ui,
     },
 };
 
