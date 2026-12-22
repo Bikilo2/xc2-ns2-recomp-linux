@@ -78,7 +78,7 @@ No Wine or Proton: the game runs as a native Linux program, and the AppImage car
 2. **Set up** — choose your own 3.0.1 dump and click **Set up**. Your game is lifted and compiled on your machine into `~/.local/share/xc2-ns2-recomp/play` (about 4–5 minutes on the first run; no game data is in the AppImage).
 3. **Play** — the launcher opens on **Play** once setup is done. `XC2_PLAY=1 ./XC2-launcher-*.AppImage` starts the game directly (handy for Steam launch options; add `XC2_SAFE_MODE=1` to skip mods).
 
-The launcher and the in-game F1 menu come in Chinese, English and German. Building from a checkout instead: [docs/BUILD.md](docs/BUILD.md), sections 7 and 7.2 (`tools/setup/install-deps-linux.sh` installs the packages on Fedora and Debian / Ubuntu).
+The launcher and the in-game F1 menu come in Chinese, English and German; the launcher also in French. Building from a checkout instead: [docs/BUILD.md](docs/BUILD.md), sections 7 and 7.2 (`tools/setup/install-deps-linux.sh` installs the packages on Fedora and Debian / Ubuntu).
 
 <details>
 <summary><strong>What you must supply, save locations, in-game hotkeys &amp; bug reports</strong></summary>

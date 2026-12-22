@@ -327,7 +327,7 @@ POSIX code under `third_party/fefw-recomp/runtime/src/os/posix/` (selected by `N
   for linux-x64 (`dotnet publish`), translates the shaders, runs the headless prefill and writes `nxrt.ini` and `launch.env`. A fresh run folder takes a few
   minutes plus the library downloads. The same steps by hand: `python3 tools/setup/xc2_setup_linux.py --repo <checkout> --install <run folder> --exefs
   <dump>/exefs --romfs <dump>/romfs`. The prefill starts the game headless for a few seconds, so close a running game first.
-* Look and languages: dark theme by default; English, German and Simplified Chinese are built in (Settings, or the corner button).
+* Look and languages: dark theme by default; English, German, French and Simplified Chinese are built in (Settings, or the corner button).
 
 ### 7.2 AppImage
 
