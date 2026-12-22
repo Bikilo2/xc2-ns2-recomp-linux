@@ -13,7 +13,8 @@
 //    one is still being built (the whole one then replaces it), or builds it itself.
 //
 // The VkPipelineCache is also written to disk here: a background thread saves it while new pipelines appear, because a window that is
-// closed ends the process without running the shutdown path. The same thread logs a summary line every 30 s.
+// closed ends the process without running the shutdown path. The same thread appends the new keys to the key file (a draw only hands them over:
+// a busy disk can hold a write for seconds, and the frame with it) and logs a summary line every 30 s.
 #include <algorithm>
 #include <array>
 
@@ -79,6 +80,8 @@ std::vector<std::shared_ptr<Job>> g_rec_jobs;                // by index in g_re
 // Programs of one stage each (Pokopia binds a vertex program and a fragment program separately): a record is found by any of its stages.
 std::unordered_multimap<uint64_t, size_t> g_by_any;          // any stage's hash -> index in g_recs
 std::unordered_set<uint64_t> g_digests;                      // recorded keys
+std::vector<Rec> g_unwritten;                                // recorded this session, not in the key file yet
+std::mutex g_file_mu;                                        // one writer of the key file at a time; taken before g_mu, never while holding it
 std::deque<std::shared_ptr<Job>> g_queue;                    // a job can sit in it twice (moved ahead): the second visit skips it
 std::unordered_map<uint64_t, std::vector<std::shared_ptr<Job>>> g_jobs;   // by digest; a job leaves when a draw takes it or takes it over
 std::vector<std::thread> g_workers;
@@ -197,13 +200,24 @@ void load_file() {
     g_stats.loaded = g_recs.size();
 }
 
-void append_record(const Rec& r) {
+// Appends the keys recorded since the last call to the key file. Never on the render thread, and the file is written outside g_mu: the disk may
+// take seconds to answer while another program writes to it, and a draw takes g_mu.
+void write_records() {
+    std::lock_guard<std::mutex> io(g_file_mu);
+    std::vector<Rec> recs;
+    std::string path;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        recs.swap(g_unwritten);
+        path = g_path;
+    }
+    if (recs.empty()) return;
     bool fresh = false;
     {
-        std::ifstream t(g_path, std::ios::binary | std::ios::ate);
+        std::ifstream t(path, std::ios::binary | std::ios::ate);
         fresh = !t || t.tellg() < 16;
     }
-    std::ofstream f(g_path, std::ios::binary | std::ios::app);
+    std::ofstream f(path, std::ios::binary | std::ios::app);
     if (!f) return;
     if (fresh) {
         const uint32_t size = static_cast<uint32_t>(kRestBytes), pad = 0;
@@ -211,7 +225,7 @@ void append_record(const Rec& r) {
         f.write(reinterpret_cast<const char*>(&size), 4);
         f.write(reinterpret_cast<const char*>(&pad), 4);
     }
-    f.write(reinterpret_cast<const char*>(&r), sizeof r);
+    f.write(reinterpret_cast<const char*>(recs.data()), static_cast<std::streamsize>(recs.size() * sizeof(Rec)));
 }
 
 void worker_main() {
@@ -283,10 +297,18 @@ void saver_main() {
     uint64_t logged = 0;
     auto next_summary = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     auto next_cache_save = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    auto next_tick = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (!g_stop) {
-        g_cv.wait_for(lk, std::chrono::seconds(2), [] { return g_stop; });
+        g_cv.wait_until(lk, next_tick, [] { return g_stop || !g_unwritten.empty(); });
+        if (!g_unwritten.empty()) {
+            lk.unlock();
+            write_records();
+            lk.lock();
+        }
         if (g_stop) break;
         const auto now_tp = std::chrono::steady_clock::now();
+        if (now_tp < next_tick) continue;          // woken for new keys only
+        next_tick = now_tp + std::chrono::seconds(2);
         const uint64_t sig = g_stats.recorded + g_stats.queued * 3 + g_stats.built * 5 + g_stats.taken * 7 + g_stats.waited * 11 + g_stats.claimed * 13 +
                              g_stats.linked_meanwhile * 17 + g_stats.promoted * 19;
         if (sig != logged) {                       // the process may end without a shutdown: say what the prewarm did while it runs
@@ -363,13 +385,16 @@ void prewarm_init() {
 void prewarm_record(const GraphicsKey& key) {
     Rec r;
     if (!rec_of(key, &r)) return;                               // the record has no room for tessellation stages
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (!g_enabled) return;
-    if (g_recs.size() >= kMaxRecords || !g_digests.insert(digest_of(r)).second) return;
-    g_recs.push_back(r);
-    g_rec_jobs.push_back(nullptr);                              // built or linked at its draw this session
-    ++g_stats.recorded;
-    append_record(r);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!g_enabled) return;
+        if (g_recs.size() >= kMaxRecords || !g_digests.insert(digest_of(r)).second) return;
+        g_recs.push_back(r);
+        g_rec_jobs.push_back(nullptr);                          // built or linked at its draw this session
+        ++g_stats.recorded;
+        g_unwritten.push_back(r);
+    }
+    g_cv.notify_all();                                          // the saver thread writes it: this is a draw
 }
 
 size_t prewarm_program(const ShaderInfo* const stages[6]) {
@@ -481,6 +506,7 @@ void prewarm_shutdown() {
     g_cv.notify_all();
     for (auto& t : workers) t.join();
     if (saver.joinable()) saver.join();
+    write_records();                                            // what a draw recorded after the saver's last look
     std::lock_guard<std::mutex> lk(g_mu);
     for (auto& [h, vec] : g_jobs)
         for (auto& j : vec)
@@ -530,7 +556,10 @@ void prewarm_program_shaders(const ShaderInfo* const stages[6]) {
     gpl_program(stages, prewarm_program(stages) != 0);
 }
 
-void flush_caches() { pipeline_cache_flush(); }
+void flush_caches() {
+    write_records();
+    pipeline_cache_flush();
+}
 
 // Gauges (nxrt/gauge.h). The callbacks take g_mu; they are removed before the containers they read are destroyed.
 namespace {

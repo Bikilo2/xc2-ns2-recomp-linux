@@ -31,7 +31,7 @@ class FrameLimiter;
 namespace nxrt::nvn::be::gpu {
 
 bool on_render_thread();
-void flush_caches();              // writes the pipeline cache to disk now (the key file is appended as pipelines are created)
+void flush_caches();              // writes the pipeline cache and the last new keys of the key file to disk now
 gfx::Device& device();
 VkDevice vkdev();
 
