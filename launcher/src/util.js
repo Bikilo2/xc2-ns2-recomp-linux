@@ -7,6 +7,7 @@ import {
   Download, RefreshCw, RotateCw, CircleArrowUp, Languages, Package,
   Plus, ChevronUp, ChevronDown, ChevronRight, GripVertical,
   Trash2, ShieldOff, Upload, ScrollText, X, Layers,
+  Eye, EyeOff, FileUp, Heart, Palette, Zap,
 } from 'lucide';
 
 const ICONS = {
@@ -16,6 +17,7 @@ const ICONS = {
   Download, RefreshCw, RotateCw, CircleArrowUp, Languages, Package,
   Plus, ChevronUp, ChevronDown, ChevronRight, GripVertical,
   Trash2, ShieldOff, Upload, ScrollText, X, Layers,
+  Eye, EyeOff, FileUp, Heart, Palette, Zap,
 };
 
 /** Calls a Rust command. */

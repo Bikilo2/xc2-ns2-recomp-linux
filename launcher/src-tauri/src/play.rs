@@ -10,7 +10,9 @@ use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 
 /// Files the launcher may open for the player, by name, inside the run folder (the runtime writes the reports next to the log).
-pub const REPORT_FILES: [&str; 4] = ["fefw_crash.txt", "fefw_freeze.txt", "fefw_fatal.txt", "fefw.log"];
+/// The names come from the exe (`<exe name>_crash.txt` and so on, runtime/src/diag and src/services/logfault.cpp).
+pub const REPORT_FILES: [&str; 5] = ["xc2_boot_crash.txt", "xc2_boot_devicelost.txt", "xc2_boot_freeze.txt", "xc2_boot_fatal.txt", RUN_LOG];
+const RUN_LOG: &str = "nxrt.log";
 
 #[derive(Serialize, Clone, Default)]
 pub struct ReportFile {
@@ -457,20 +459,20 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
             fill_missing_shaders(&payload, &dir);
         }
         let files = report_files(&dir, started);
-        let crash_file = files.iter().any(|f| f.fresh && f.name != "fefw.log");
+        let crash_file = files.iter().any(|f| f.fresh && f.name != RUN_LOG);
         let crashed = crash_file || code.map_or(true, |c| c != 0);
-        // Code 4 is both the CPU check's exit and the crash handler's: only a fresh fefw_fatal.txt means the processor (#82).
-        // fefw_fatal.txt is also written for other problems found before the game starts (the game's files cannot be read, #142):
+        // Code 4 is both the CPU check's exit and the crash handler's: only a fresh xc2_boot_fatal.txt means the processor (#82).
+        // xc2_boot_fatal.txt is also written for other problems found before the game starts (the game's files cannot be read, #142):
         // those show its explanation, after its first line
         let fatal_text = files
             .iter()
-            .any(|f| f.fresh && f.name == "fefw_fatal.txt")
-            .then(|| std::fs::read_to_string(dir.join("fefw_fatal.txt")).unwrap_or_default());
+            .any(|f| f.fresh && f.name == "xc2_boot_fatal.txt")
+            .then(|| std::fs::read_to_string(dir.join("xc2_boot_fatal.txt")).unwrap_or_default());
         let cpu_fatal = fatal_text.as_deref().is_some_and(|t| t.is_empty() || t.starts_with("fefw cannot start on this processor"));
         let mut other_fatal = fatal_text.filter(|_| !cpu_fatal).map(|t| fatal_message(&t)).filter(|m| !m.is_empty());
         // a crash report that starts with the cause the game found beforehand (an incomplete dump, #64)
-        if other_fatal.is_none() && files.iter().any(|f| f.fresh && f.name == "fefw_crash.txt") {
-            other_fatal = likely_cause(&std::fs::read_to_string(dir.join("fefw_crash.txt")).unwrap_or_default());
+        if other_fatal.is_none() && files.iter().any(|f| f.fresh && f.name == "xc2_boot_crash.txt") {
+            other_fatal = likely_cause(&std::fs::read_to_string(dir.join("xc2_boot_crash.txt")).unwrap_or_default());
         }
         let message = match (&wait_err, code) {
             (Some(e), _) => format!("Lost track of xc2_boot.exe: {e}"),
@@ -478,8 +480,8 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
             (None, Some(_)) if other_fatal.is_some() => other_fatal.unwrap_or_default(),
             (None, Some(4)) if cpu_fatal => match crate::cpu::build_variant() {
                 // xc2_boot.exe was built for another processor (the folder moved, the processor changed): Set up builds the one for this
-                Some(_) => "xc2_boot.exe stopped before the game started: it was built for a processor with features this one lacks (fefw_fatal.txt says which). Run Set up again: it builds the version of the game for this processor.".to_string(),
-                None => "xc2_boot.exe stopped before the game started: this processor lacks CMPXCHG16B, SSE4.2 or POPCNT, which the game needs (an Intel Core i3 / i5 / i7 of 2008 or an AMD FX of 2011, or newer). fefw_fatal.txt says which.".to_string(),
+                Some(_) => "xc2_boot.exe stopped before the game started: it was built for a processor with features this one lacks (xc2_boot_fatal.txt says which). Run Set up again: it builds the version of the game for this processor.".to_string(),
+                None => "xc2_boot.exe stopped before the game started: this processor lacks CMPXCHG16B, SSE4.2 or POPCNT, which the game needs (an Intel Core i3 / i5 / i7 of 2008 or an AMD FX of 2011, or newer). xc2_boot_fatal.txt says which.".to_string(),
             },
             (None, Some(c)) => format!("xc2_boot.exe exited with code {} (0x{:08X}).", c, c as u32),
             (None, None) => "xc2_boot.exe was ended by the system.".to_string(),
@@ -661,8 +663,12 @@ fn likely_cause(report: &str) -> Option<String> {
     (!cause.is_empty()).then(|| format!("The game stopped: {cause}"))
 }
 
-/// The explanation in fefw_fatal.txt: the text after its first line (a heading), on one line.
+/// The explanation in xc2_boot_fatal.txt: the text after its first line (a heading), on one line. Empty for the
+/// runtime's own report ("nxrt fatal report": a result code, registers and threads), which is to be opened, not read as a sentence.
 fn fatal_message(text: &str) -> String {
+    if text.starts_with("nxrt fatal report") {
+        return String::new();
+    }
     let body = text.split_once('\n').map_or(text, |(_, rest)| rest);
     body.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -694,8 +700,23 @@ mod tests {
         let t = "fefw cannot find the game's files.\n\nThe game's files cannot be read:\n  /x/romfs\n\nRun Set up again.\n";
         assert_eq!(fatal_message(t), "The game's files cannot be read: /x/romfs Run Set up again.");
         assert_eq!(fatal_message(""), "");
+        assert_eq!(fatal_message("nxrt fatal report\n  ResultCode: 2001-0001 (0x00000201)\nthreads:\n"), "");
         assert_eq!(likely_cause("LIKELY CAUSE: the files are incomplete.\n\nHOST EXCEPTION").as_deref(), Some("The game stopped: the files are incomplete."));
         assert_eq!(likely_cause("HOST EXCEPTION 0xC0000005\n"), None);
+    }
+
+    #[test]
+    fn the_reports_of_a_run_are_found_under_the_names_the_game_writes() {
+        let dir = std::env::temp_dir().join(format!("xc2-play-reports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["xc2_boot_crash.txt", "xc2_boot_devicelost.txt", "nxrt.log", "other.txt"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let names = |v: Vec<ReportFile>| v.into_iter().filter(|f| f.fresh).map(|f| f.name).collect::<Vec<_>>();
+        assert_eq!(names(report_files(&dir, SystemTime::now())), ["xc2_boot_crash.txt", "xc2_boot_devicelost.txt", "nxrt.log"]);
+        assert!(names(report_files(&dir, SystemTime::now() + Duration::from_secs(60))).is_empty(), "files of an earlier run are not fresh");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
