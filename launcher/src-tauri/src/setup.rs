@@ -1350,12 +1350,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let (a, b) = (root.join("a.so"), root.join("b.so"));
+        // The answer is remembered by size and time. Two writes in a row can get the same time (Windows' clock ticks every 15 ms), so each gets its own.
+        let dated = |p: &Path, secs: u64| {
+            let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + secs);
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+        };
         std::fs::write(&a, vec![1u8; 3 << 20]).unwrap();
         std::fs::write(&b, vec![1u8; 3 << 20]).unwrap();
+        dated(&b, 1);
         assert!(!runtime_differs(&a, &b), "same bytes");
         let mut other = vec![1u8; 3 << 20];
         other[(2 << 20) + 5] = 9;
         std::fs::write(&b, &other).unwrap();
+        dated(&b, 2);
         assert!(runtime_differs(&a, &b), "same size, one byte different");
         std::fs::write(&b, vec![1u8; 10]).unwrap();
         assert!(runtime_differs(&a, &b), "another size");
