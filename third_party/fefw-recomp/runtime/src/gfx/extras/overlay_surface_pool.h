@@ -20,7 +20,8 @@ namespace nxrt::extras {
 
 struct SdfCommand {
     gfx::SdfDrawParams params;
-    uint64_t tex_handle = 0;   // ImTextureID (VkDescriptorSet of SAMPLED_IMAGE), 0 = none
+    uint64_t tex_handle = 0;         // ImTextureID (VkDescriptorSet of SAMPLED_IMAGE), 0 = none
+    uint32_t after_idx_count = 0;    // ImDrawList::IdxBuffer.Size when emitted (preserves exact painter's order)
 };
 
 class OverlaySurfacePool {

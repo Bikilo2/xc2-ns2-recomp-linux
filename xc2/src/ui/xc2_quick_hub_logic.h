@@ -193,8 +193,10 @@ struct HubLayout {
 
 inline HubLayout compute_hub_layout(const Rect2D& safe_rect, float sc, float open_t) {
     HubLayout L{};
-    const float w = (std::min)(safe_rect.w - 48.f * sc, 980.f * sc);
-    const float h = (std::min)(safe_rect.h - 48.f * sc, 640.f * sc);
+    const float margin_x = 40.f * sc;
+    const float margin_y = 36.f * sc;
+    const float w = (std::min)(safe_rect.w - margin_x * 2.f, 980.f * sc);
+    const float h = (std::min)(safe_rect.h - margin_y * 2.f, 700.f * sc);
     const float slide = (1.f - open_t) * 24.f * sc;
     L.panel = {
         safe_rect.x + (safe_rect.w - w) * 0.5f,
@@ -205,10 +207,10 @@ inline HubLayout compute_hub_layout(const Rect2D& safe_rect, float sc, float ope
     const float pad = 24.f * sc;
     const float inner_x = L.panel.x + pad;
     const float inner_w = L.panel.w - 2.f * pad;
-    L.header = {inner_x, L.panel.y + 16.f * sc, inner_w, 42.f * sc};
-    L.tab_bar = {inner_x, L.header.y + L.header.h + 8.f * sc, inner_w, 36.f * sc};
-    L.footer = {inner_x, L.panel.y + L.panel.h - 38.f * sc, inner_w, 24.f * sc};
-    const float body_y = L.tab_bar.y + L.tab_bar.h + 14.f * sc;
+    L.header = {inner_x, L.panel.y + 18.f * sc, inner_w, 38.f * sc};
+    L.tab_bar = {inner_x, L.header.y + L.header.h + 8.f * sc, inner_w, 34.f * sc};
+    L.footer = {inner_x, L.panel.y + L.panel.h - 36.f * sc, inner_w, 22.f * sc};
+    const float body_y = L.tab_bar.y + L.tab_bar.h + 16.f * sc;
     const float body_h = (std::max)(80.f * sc, L.footer.y - body_y - 10.f * sc);
     L.body = {inner_x, body_y, inner_w, body_h};
     return L;

@@ -136,6 +136,7 @@ constexpr size_t kBf2OffGold = 0x000010u;
 constexpr size_t kBf2OffMapJumpId = 0x000014u;
 constexpr size_t kBf2OffLandmarkId = 0x000038u;
 constexpr size_t kBf2OffChapter = 0x000048u;
+constexpr size_t kBf2OffDriver0Blades = 0x000062u;  // 3x u16 engaged Blade IDs per Driver (0x50 + 0x12)
 constexpr size_t kBf2OffDriver0Level = 0x0000d0u;
 constexpr size_t kBf2DriverStride = 0x0005a0u;
 constexpr size_t kBf2OffPartySlots = 0x0e9894u;
@@ -162,6 +163,20 @@ inline int driver_face_cell_for(uint16_t driver_id) {
     }
 }
 
+// Verified Torna CHR_Dr (17..25, IraParam 1..9) -> /menu/image/dlc3_btl_face.wilay (8x2, 256x256 BC3) cell index:
+// 17=Lora(0), 18=Addam(1), 19=Hugo(2), 20=Jin(3), 21=Haze(4), 22=Mythra(5), 23=Minoth(6), 24=Brighid(7), 25=Aegaeon(8).
+inline int torna_face_cell_for(uint16_t char_id) {
+    if (char_id >= 17u && char_id <= 25u) {
+        return static_cast<int>(char_id - 17u);
+    }
+    return -1;
+}
+
+struct PartyGroup {
+    uint16_t driver_id = 0;               // Base: CHR_Dr 1..16; Torna: Vanguard CHR_Dr 17..25
+    std::array<uint16_t, 3> blades = {0, 0, 0};  // Base: up to 3 CHR_Bl; Torna: up to 2 Rear Guards (17..25)
+};
+
 struct SavePreview {
     bool has_base = false;
     bool has_torna = false;
@@ -175,6 +190,7 @@ struct SavePreview {
     bool ng_plus = false;
     std::array<uint16_t, 3> party_drivers = {0, 0, 0};
     std::array<uint16_t, 3> party_levels = {0, 0, 0};
+    std::array<PartyGroup, 3> party_groups{};
     uint64_t total_bytes = 0;
 };
 
@@ -221,6 +237,15 @@ inline bool parse_bf2_save_full(const uint8_t* data, size_t size, SavePreview* o
             if (did >= 1u && did <= 16u) {
                 out->party_drivers[s] = did;
                 out->party_levels[s] = read_driver_level(did);
+                out->party_groups[s].driver_id = did;
+                const size_t boff = kBf2OffDriver0Blades + static_cast<size_t>(did - 1u) * kBf2DriverStride;
+                if (boff + 6u <= size) {
+                    for (size_t b = 0; b < 3u; ++b) {
+                        uint16_t bid = 0;
+                        std::memcpy(&bid, data + boff + b * 2u, 2);
+                        if (bid >= 1001u && bid <= 1200u) out->party_groups[s].blades[b] = bid;
+                    }
+                }
             }
         }
     }
@@ -282,6 +307,14 @@ inline bool inspect_bf2_save_file(const stdfs::path& file_path, SavePreview* out
             if (did >= 1u && did <= 16u) {
                 out->party_drivers[s] = did;
                 out->party_levels[s] = read_driver_level(did);
+                out->party_groups[s].driver_id = did;
+                uint16_t bbuf[3] = {0, 0, 0};
+                const size_t boff = kBf2OffDriver0Blades + static_cast<size_t>(did - 1u) * kBf2DriverStride;
+                if (read_at(boff, bbuf, sizeof bbuf)) {
+                    for (size_t b = 0; b < 3u; ++b) {
+                        if (bbuf[b] >= 1001u && bbuf[b] <= 1200u) out->party_groups[s].blades[b] = bbuf[b];
+                    }
+                }
             }
         }
     }
@@ -520,6 +553,78 @@ struct AutoSaveScheduler {
     }
 };
 
+// Pure mouse-wheel list scrolling helper (positive wheel_dy = scroll up toward row 0, negative = scroll down).
+// Accumulates fractional precision-touchpad deltas in `*io_accum` and moves 1 row per integer notch.
+inline int apply_wheel_scroll(int current_top, float wheel_dy, int visible_rows, int total_rows,
+                              float* io_accum = nullptr) {
+    if (total_rows <= 0 || visible_rows <= 0 || total_rows <= visible_rows) {
+        if (io_accum) *io_accum = 0.f;
+        return 0;
+    }
+    const int max_top = total_rows - visible_rows;
+    int top = std::clamp(current_top, 0, max_top);
+    float acc = (io_accum ? *io_accum : 0.f) + wheel_dy;
+    const int steps = static_cast<int>(std::trunc(acc));
+    if (steps != 0) {
+        acc -= static_cast<float>(steps);
+        top = std::clamp(top - steps, 0, max_top);
+        if ((top == 0 && acc > 0.f) || (top == max_top && acc < 0.f)) acc = 0.f;
+    }
+    if (io_accum) *io_accum = acc;
+    return top;
+}
+
+// Pure scrollbar rail click/drag mapping: maps pointer Y inside [rail_y, rail_y + rail_h] to scroll_top.
+inline int scroll_top_from_rail_y(float mouse_y, float rail_y, float rail_h, int visible_rows, int total_rows) {
+    if (total_rows <= 0 || visible_rows <= 0 || total_rows <= visible_rows || rail_h <= 1.f) return 0;
+    const int max_top = total_rows - visible_rows;
+    const float frac = static_cast<float>(visible_rows) / static_cast<float>(total_rows);
+    const float thumb_h = (std::min)(rail_h * 0.9f, (std::max)(26.f, rail_h * frac));
+    const float travel = (std::max)(1.f, rail_h - thumb_h);
+    const float t = std::clamp((mouse_y - rail_y - thumb_h * 0.5f) / travel, 0.f, 1.f);
+    return std::clamp(static_cast<int>(std::lround(t * static_cast<float>(max_top))), 0, max_top);
+}
+
+// Fast exact file equality check (used to verify whether an archived irasavefile.sav matches the active disk save).
+inline bool files_byte_equal(const stdfs::path& a, const stdfs::path& b) {
+    std::error_code ec1, ec2;
+    if (!stdfs::is_regular_file(a, ec1) || !stdfs::is_regular_file(b, ec2)) return false;
+    const uint64_t sa = stdfs::file_size(a, ec1);
+    const uint64_t sb = stdfs::file_size(b, ec2);
+    if (ec1 || ec2 || sa == 0 || sa != sb || sa > 4ull * 1024ull * 1024ull) return false;
+    std::ifstream fa(a, std::ios::binary), fb(b, std::ios::binary);
+    if (!fa || !fb) return false;
+    char ba[4096], bb[4096];
+    while (fa && fb) {
+        fa.read(ba, sizeof ba);
+        fb.read(bb, sizeof bb);
+        const std::streamsize ra = fa.gcount();
+        const std::streamsize rb = fb.gcount();
+        if (ra != rb) return false;
+        if (ra > 0 && std::memcmp(ba, bb, static_cast<size_t>(ra)) != 0) return false;
+    }
+    return true;
+}
+
+// Finds the first file named `target_filename` inside a save tree (excluding transient paths).
+inline stdfs::path find_save_file_in_tree(const stdfs::path& tree_root, const std::string& target_filename) {
+    std::error_code ec;
+    if (!stdfs::is_directory(tree_root, ec)) return {};
+    for (stdfs::recursive_directory_iterator it(tree_root, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code e2;
+        const std::string name = path_to_u8(it->path().filename());
+        if (is_transient_name(name)) {
+            if (it->is_directory(e2)) it.disable_recursion_pending();
+            continue;
+        }
+        if (it->is_regular_file(e2) && name == target_filename) {
+            const std::string rel = path_to_u8(stdfs::relative(it->path(), tree_root, e2));
+            if (!e2 && is_backed_up_rel(rel)) return it->path();
+        }
+    }
+    return {};
+}
+
 // Pure double-click detector for modern save-card list interaction.
 struct DoubleClickTracker {
     static constexpr float kWindowSec = 0.42f;
@@ -634,8 +739,16 @@ inline std::string serialize_slots_index_json(const std::vector<SlotEntry>& slot
             << "\"lead_level\":" << s.preview.lead_level << ","
             << "\"ng_plus\":" << (s.preview.ng_plus ? "true" : "false") << ","
             << "\"gold\":" << s.preview.gold << ","
-            << "\"map_id\":" << s.preview.map_id
-            << "}";
+            << "\"map_id\":" << s.preview.map_id << ","
+            << "\"party\":[";
+        bool first_grp = true;
+        for (const auto& grp : s.preview.party_groups) {
+            if (grp.driver_id == 0u) continue;
+            if (!first_grp) oss << ",";
+            first_grp = false;
+            oss << "[" << grp.driver_id << "," << grp.blades[0] << "," << grp.blades[1] << "," << grp.blades[2] << "]";
+        }
+        oss << "]}";
     }
     oss << "\n  ]\n}\n";
     return oss.str();
@@ -650,6 +763,14 @@ struct ParsedSlotMeta {
     bool locked = false;
     bool is_autosave = false;
     bool is_torna = false;
+    uint32_t chapter = 0;
+    uint32_t playtime_sec = 0;
+    uint16_t lead_level = 0;
+    bool ng_plus = false;
+    uint32_t gold = 0;
+    uint32_t map_id = 0;
+    bool has_party = false;
+    std::array<PartyGroup, 3> party_groups{};
 };
 
 inline std::vector<ParsedSlotMeta> parse_slots_index_json(const std::string& json) {
@@ -703,6 +824,61 @@ inline std::vector<ParsedSlotMeta> parse_slots_index_json(const std::string& jso
             return true;
         }
         return false;
+    };
+    auto read_uint = [&](uint32_t* dst) -> bool {
+        skip_ws();
+        if (pos >= json.size() || !std::isdigit(static_cast<unsigned char>(json[pos]))) return false;
+        uint64_t v = 0;
+        while (pos < json.size() && std::isdigit(static_cast<unsigned char>(json[pos]))) {
+            v = v * 10ull + static_cast<uint64_t>(json[pos++] - '0');
+            if (v > 0xFFFFFFFFull) v = 0xFFFFFFFFull;
+        }
+        if (dst) *dst = static_cast<uint32_t>(v);
+        return true;
+    };
+    auto read_party = [&](std::array<PartyGroup, 3>* dst, bool* has_any) -> bool {
+        skip_ws();
+        if (pos >= json.size() || json[pos] != '[') return false;
+        ++pos;
+        size_t gi = 0;
+        while (pos < json.size()) {
+            skip_ws();
+            if (pos >= json.size() || json[pos] == ']') {
+                if (pos < json.size()) ++pos;
+                break;
+            }
+            if (json[pos] == ',') {
+                ++pos;
+                continue;
+            }
+            if (json[pos] != '[') return false;
+            ++pos;
+            uint32_t vals[4] = {0, 0, 0, 0};
+            size_t vi = 0;
+            while (pos < json.size()) {
+                skip_ws();
+                if (pos >= json.size() || json[pos] == ']') {
+                    if (pos < json.size()) ++pos;
+                    break;
+                }
+                if (json[pos] == ',') {
+                    ++pos;
+                    continue;
+                }
+                uint32_t v = 0;
+                if (!read_uint(&v)) return false;
+                if (vi < 4u) vals[vi++] = v;
+            }
+            if (gi < 3u && vals[0] > 0u) {
+                (*dst)[gi].driver_id = static_cast<uint16_t>(vals[0]);
+                (*dst)[gi].blades[0] = static_cast<uint16_t>(vals[1]);
+                (*dst)[gi].blades[1] = static_cast<uint16_t>(vals[2]);
+                (*dst)[gi].blades[2] = static_cast<uint16_t>(vals[3]);
+                ++gi;
+                if (has_any) *has_any = true;
+            }
+        }
+        return true;
     };
     auto skip_value = [&]() {
         skip_ws();
@@ -766,6 +942,13 @@ inline std::vector<ParsedSlotMeta> parse_slots_index_json(const std::string& jso
             else if (key == "locked") { if (!read_bool(&m.locked)) skip_value(); }
             else if (key == "is_autosave") { if (!read_bool(&m.is_autosave)) skip_value(); }
             else if (key == "is_torna") { if (!read_bool(&m.is_torna)) skip_value(); }
+            else if (key == "chapter") { if (!read_uint(&m.chapter)) skip_value(); }
+            else if (key == "playtime_sec") { if (!read_uint(&m.playtime_sec)) skip_value(); }
+            else if (key == "lead_level") { uint32_t lv = 0; if (read_uint(&lv)) m.lead_level = static_cast<uint16_t>(lv); else skip_value(); }
+            else if (key == "ng_plus") { if (!read_bool(&m.ng_plus)) skip_value(); }
+            else if (key == "gold") { if (!read_uint(&m.gold)) skip_value(); }
+            else if (key == "map_id") { if (!read_uint(&m.map_id)) skip_value(); }
+            else if (key == "party") { if (!read_party(&m.party_groups, &m.has_party)) skip_value(); }
             else skip_value();
         }
         if (is_valid_slot_id(m.id)) out.push_back(std::move(m));

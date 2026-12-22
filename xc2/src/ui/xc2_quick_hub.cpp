@@ -36,9 +36,11 @@ struct QueuedAction {
     bool action_y = false;
     bool action_l = false;
     bool mouse_click = false;
+    bool mouse_down = false;
     float mouse_nx = -1.f;
     float mouse_ny = -1.f;
     bool mouse_valid = false;
+    float mouse_wheel_y = 0.f;
 };
 
 struct HubState {
@@ -78,6 +80,7 @@ struct HubState {
     float latest_mouse_nx = -1.f;
     float latest_mouse_ny = -1.f;
     bool latest_mouse_valid = false;
+    bool latest_mouse_down = false;
 
     // HID-thread-only edge/repeat trackers.
     bool prev_f2 = false;
@@ -315,7 +318,7 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
 
     {
         nxrt::gfx::SdfDrawParams div{};
-        div.x = L.body.x; div.y = L.tab_bar.y + L.tab_bar.h + 6.f * sc; div.w = L.body.w; div.h = 1.2f * sc;
+        div.x = L.body.x; div.y = L.tab_bar.y + L.tab_bar.h + 8.f * sc; div.w = L.body.w; div.h = 1.2f * sc;
         div.alpha = open_t * 0.55f;
         div.fill_rgba0 = 0x5CE1E688u; div.fill_rgba1 = 0x5CE1E622u;
         div.mode = nxrt::gfx::SdfMode::RoundBox;
@@ -501,13 +504,16 @@ void poll_quick_hub_input(const RawHubPoll& raw) {
     const bool left_edge = s.rep_left.update(raw.left_down || sx < 0, raw.dt_sec);
     const bool right_edge = s.rep_right.update(raw.right_down || sx > 0, raw.dt_sec);
 
+    const bool wheel_evt = std::fabs(raw.mouse_wheel_y) > 0.001f;
     const bool any_event = tab_prev_edge || tab_next_edge || up_edge || down_edge || left_edge || right_edge ||
-                           enter_edge || a_edge || esc_edge || b_edge || x_edge || y_edge || l_edge || lmb_edge;
+                           enter_edge || a_edge || esc_edge || b_edge || x_edge || y_edge || l_edge || lmb_edge ||
+                           wheel_evt;
 
     std::lock_guard<std::mutex> lk(s.input_mu);
     s.latest_mouse_valid = raw.mouse_valid;
     s.latest_mouse_nx = raw.mouse_nx;
     s.latest_mouse_ny = raw.mouse_ny;
+    s.latest_mouse_down = raw.mouse_left_down;
     if (any_event) {
         QueuedAction qa{};
         qa.tab_prev = tab_prev_edge;
@@ -522,9 +528,11 @@ void poll_quick_hub_input(const RawHubPoll& raw) {
         qa.action_y = y_edge;
         qa.action_l = l_edge;
         qa.mouse_click = lmb_edge;
+        qa.mouse_down = raw.mouse_left_down;
         qa.mouse_valid = raw.mouse_valid;
         qa.mouse_nx = raw.mouse_nx;
         qa.mouse_ny = raw.mouse_ny;
+        qa.mouse_wheel_y = raw.mouse_wheel_y;
         if (s.queued.size() < 32) s.queued.push_back(qa);
     }
 }
@@ -575,12 +583,14 @@ void tick_quick_hub(float dt_sec) {
     std::vector<QueuedAction> actions;
     float hover_nx = -1.f, hover_ny = -1.f;
     bool hover_valid = false;
+    bool hover_down = false;
     {
         std::lock_guard<std::mutex> lk(s.input_mu);
         actions.swap(s.queued);
         hover_nx = s.latest_mouse_nx;
         hover_ny = s.latest_mouse_ny;
         hover_valid = s.latest_mouse_valid;
+        hover_down = s.latest_mouse_down;
     }
 
     // Lifecycle transitions (on_open / on_close) fire once clean capture completes.
@@ -640,6 +650,20 @@ void tick_quick_hub(float dt_sec) {
                     ev.mouse_in_safe = true;
                     ev.mouse_x = mx;
                     ev.mouse_y = my;
+                    ev.mouse_down = hover_down;
+                    ev.now_sec = now_t;
+                    input_cb(ev, to_gfx_rect(L.body), sc);
+                }
+            } else if (!hover_down) {
+                std::function<bool(const HubInputEvent&, const nxrt::gfx::RectF&, float)> input_cb;
+                {
+                    std::lock_guard<std::mutex> lk(s.mu);
+                    if (!s.modules.empty()) input_cb = s.modules[static_cast<size_t>(s.active_tab)].on_input;
+                }
+                if (input_cb) {
+                    HubInputEvent ev{};
+                    ev.mouse_in_safe = false;
+                    ev.mouse_down = false;
                     ev.now_sec = now_t;
                     input_cb(ev, to_gfx_rect(L.body), sc);
                 }
@@ -698,6 +722,8 @@ void tick_quick_hub(float dt_sec) {
             ev.mouse_x = mx;
             ev.mouse_y = my;
             ev.mouse_click = qa.mouse_click && in_safe;
+            ev.mouse_down = qa.mouse_down;
+            ev.mouse_wheel_y = qa.mouse_wheel_y;
             ev.now_sec = now_t;
 
             const bool consumed_cancel = input_cb ? input_cb(ev, to_gfx_rect(L.body), sc) : false;

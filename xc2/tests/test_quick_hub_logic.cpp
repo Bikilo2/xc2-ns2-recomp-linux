@@ -105,9 +105,18 @@ void test_toast_queue_and_layout() {
     EXPECT_TRUE(q.empty());
 
     const HubLayout L = compute_hub_layout({0.f, 0.f, 1920.f, 1080.f}, 1.0f, 1.0f);
-    EXPECT_TRUE(L.panel.w > 800.f && L.panel.h > 500.f);
-    EXPECT_TRUE(L.body.y > L.tab_bar.y + L.tab_bar.h);
+    EXPECT_TRUE(L.panel.w > 800.f && L.panel.h > 600.f);
+    EXPECT_TRUE(L.panel.y >= 36.f);
+    EXPECT_TRUE(L.body.y >= L.tab_bar.y + L.tab_bar.h + 14.f);
     EXPECT_TRUE(L.footer.y > L.body.y + L.body.h);
+
+    // 21:9 ultrawide (3440x1440) and short window (1280x600): panel & header stay cleanly clear of top edge.
+    const HubLayout L_uw = compute_hub_layout({440.f, 0.f, 2560.f, 1440.f}, 1440.f / 1080.f, 1.0f);
+    EXPECT_TRUE(L_uw.panel.y >= 36.f * (1440.f / 1080.f));
+    EXPECT_TRUE(L_uw.body.y > L_uw.tab_bar.y + L_uw.tab_bar.h);
+    const HubLayout L_short = compute_hub_layout({106.f, 0.f, 1066.f, 600.f}, 600.f / 1080.f, 1.0f);
+    EXPECT_TRUE(L_short.panel.y >= 16.f);
+    EXPECT_TRUE(L_short.footer.y + L_short.footer.h <= 600.f);
 }
 
 }  // namespace

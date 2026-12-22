@@ -56,13 +56,22 @@ std::vector<uint8_t> make_fake_bf2_save(uint32_t gold, uint32_t map_id, uint32_t
     if (full_size) {
         const uint32_t lm = 1042u;
         std::memcpy(d.data() + kBf2OffLandmarkId, &lm, 4);
-        // Active party: Rex(1) Lv.99, Nia(2) Lv.98, Morag(6) Lv.97
+        // Active party: Rex(1) Lv.99 [Pyra 1001, Nia 1011, KOS-MOS 1039],
+        //               Nia(2) Lv.98 [Dromarch 1004, Shulk 1106, Fiora 1107],
+        //               Morag(6) Lv.97 [Brighid 1009, Aegaeon 1014, 0]
         const uint16_t party[3] = {1u, 2u, 6u};
         const uint16_t lvs[3] = {99u, 98u, 97u};
+        const uint16_t blades[3][3] = {
+            {1001u, 1011u, 1039u},
+            {1004u, 1106u, 1107u},
+            {1009u, 1014u, 0u},
+        };
         for (size_t i = 0; i < 3; ++i) {
             std::memcpy(d.data() + kBf2OffPartySlots + i * kBf2PartySlotStride, &party[i], 2);
             const size_t loff = kBf2OffDriver0Level + static_cast<size_t>(party[i] - 1u) * kBf2DriverStride;
             std::memcpy(d.data() + loff, &lvs[i], 2);
+            const size_t boff = kBf2OffDriver0Blades + static_cast<size_t>(party[i] - 1u) * kBf2DriverStride;
+            std::memcpy(d.data() + boff, blades[i], 6);
         }
         std::memcpy(d.data() + kBf2OffPlayTimeSec, &playtime_sec, 4);
         d[kBf2OffNgPlus] = ng_plus ? 1u : 0u;
@@ -112,10 +121,24 @@ void test_full_bf2_parser_and_json_v2() {
     EXPECT_EQ(p.party_drivers[0], 1u);
     EXPECT_EQ(p.party_drivers[1], 2u);
     EXPECT_EQ(p.party_drivers[2], 6u);
+    EXPECT_EQ(p.party_groups[0].driver_id, 1u);
+    EXPECT_EQ(p.party_groups[0].blades[0], 1001u);
+    EXPECT_EQ(p.party_groups[0].blades[1], 1011u);
+    EXPECT_EQ(p.party_groups[0].blades[2], 1039u);
+    EXPECT_EQ(p.party_groups[1].driver_id, 2u);
+    EXPECT_EQ(p.party_groups[1].blades[1], 1106u);
+    EXPECT_EQ(p.party_groups[2].driver_id, 6u);
+    EXPECT_EQ(p.party_groups[2].blades[0], 1009u);
+    EXPECT_EQ(p.party_groups[2].blades[2], 0u);
     EXPECT_EQ(driver_face_cell_for(1u), 8);
     EXPECT_EQ(driver_face_cell_for(2u), 9);
     EXPECT_EQ(driver_face_cell_for(6u), 12);
     EXPECT_EQ(driver_face_cell_for(99u), -1);
+    EXPECT_EQ(torna_face_cell_for(17u), 0);   // Lora
+    EXPECT_EQ(torna_face_cell_for(20u), 3);   // Jin
+    EXPECT_EQ(torna_face_cell_for(25u), 8);   // Aegaeon
+    EXPECT_EQ(torna_face_cell_for(16u), -1);
+    EXPECT_EQ(torna_face_cell_for(26u), -1);
 
     EXPECT_TRUE(format_playtime_hm(1086868u) == "301:54");
     EXPECT_TRUE(format_chapter_zh(10u, true, false) == "第 10 章 · NG+");
@@ -139,14 +162,19 @@ void test_full_bf2_parser_and_json_v2() {
 
     slots[1].id = "autosave_01";
     slots[1].label = "自动保存 01";
-    slots[1].area_name = "英维迪亚烈王国";
+    slots[1].area_name = "伊拉王国";
     slots[1].trigger_reason = "自动 · 脱战";
     slots[1].updated_at = "2026-12-22 20:12:00";
     slots[1].locked = false;
     slots[1].is_autosave = true;
     slots[1].is_torna = true;
     slots[1].occupied = true;
-    slots[1].preview = p;
+    slots[1].preview = {};
+    slots[1].preview.playtime_sec = 5400u;
+    slots[1].preview.lead_level = 34u;
+    slots[1].preview.gold = 24680u;
+    slots[1].preview.party_groups[0] = {17u, {20u, 21u, 0u}};  // Lora + Jin + Haze
+    slots[1].preview.party_groups[1] = {18u, {22u, 23u, 0u}};  // Addam + Mythra + Minoth
 
     slots[2].id = "slot_02";
     slots[2].occupied = false;
@@ -160,11 +188,45 @@ void test_full_bf2_parser_and_json_v2() {
     EXPECT_TRUE(parsed[0].locked);
     EXPECT_TRUE(!parsed[0].is_autosave);
     EXPECT_TRUE(!parsed[0].is_torna);
+    EXPECT_TRUE(parsed[0].has_party);
+    EXPECT_EQ(parsed[0].party_groups[0].driver_id, 1u);
+    EXPECT_EQ(parsed[0].party_groups[0].blades[2], 1039u);
     EXPECT_TRUE(parsed[1].id == "autosave_01");
     EXPECT_TRUE(parsed[1].trigger_reason == "自动 · 脱战");
     EXPECT_TRUE(!parsed[1].locked);
     EXPECT_TRUE(parsed[1].is_autosave);
     EXPECT_TRUE(parsed[1].is_torna);
+    EXPECT_TRUE(parsed[1].has_party);
+    EXPECT_EQ(parsed[1].lead_level, 34u);
+    EXPECT_EQ(parsed[1].playtime_sec, 5400u);
+    EXPECT_EQ(parsed[1].gold, 24680u);
+    EXPECT_EQ(parsed[1].party_groups[0].driver_id, 17u);
+    EXPECT_EQ(parsed[1].party_groups[0].blades[0], 20u);
+    EXPECT_EQ(parsed[1].party_groups[0].blades[1], 21u);
+    EXPECT_EQ(parsed[1].party_groups[1].driver_id, 18u);
+    EXPECT_EQ(parsed[1].party_groups[1].blades[1], 23u);
+}
+
+void test_wheel_and_scrollbar_math() {
+    float acc = 0.f;
+    // 32 total slots, 4 visible -> max_top = 28.
+    EXPECT_EQ(apply_wheel_scroll(0, -1.f, 4, 32, &acc), 1);
+    EXPECT_EQ(apply_wheel_scroll(1, -3.f, 4, 32, &acc), 4);
+    EXPECT_EQ(apply_wheel_scroll(4, 2.f, 4, 32, &acc), 2);
+    EXPECT_EQ(apply_wheel_scroll(2, 10.f, 4, 32, &acc), 0);
+    EXPECT_EQ(apply_wheel_scroll(26, -10.f, 4, 32, &acc), 28);
+    // Fractional precision-touchpad accumulation.
+    acc = 0.f;
+    EXPECT_EQ(apply_wheel_scroll(5, -0.6f, 4, 32, &acc), 5);
+    EXPECT_EQ(apply_wheel_scroll(5, -0.6f, 4, 32, &acc), 6);
+    // List shorter than viewport always stays 0.
+    EXPECT_EQ(apply_wheel_scroll(0, -2.f, 4, 3, &acc), 0);
+
+    // Scrollbar rail click/drag mapping: rail [100..500], 32 rows, 4 visible -> 0 at top, 28 at bottom.
+    EXPECT_EQ(scroll_top_from_rail_y(100.f, 100.f, 400.f, 4, 32), 0);
+    EXPECT_EQ(scroll_top_from_rail_y(500.f, 100.f, 400.f, 4, 32), 28);
+    const int mid = scroll_top_from_rail_y(300.f, 100.f, 400.f, 4, 32);
+    EXPECT_TRUE(mid >= 13 && mid <= 15);
 }
 
 void test_downsample_16x9() {
@@ -329,6 +391,7 @@ void test_snapshot_restore_and_safety_backup_roundtrip() {
 int main() {
     test_path_and_id_rules();
     test_full_bf2_parser_and_json_v2();
+    test_wheel_and_scrollbar_math();
     test_downsample_16x9();
     test_gates_autosave_and_double_click();
     test_snapshot_restore_and_safety_backup_roundtrip();

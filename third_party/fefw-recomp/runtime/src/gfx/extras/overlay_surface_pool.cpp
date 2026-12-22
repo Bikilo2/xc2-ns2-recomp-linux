@@ -74,7 +74,9 @@ bool point_in_rect(float x, float y, const RectF& r) {
 void CanvasBuildCtx::emit_sdf(const SdfDrawParams& params, uint64_t opt_tex_handle) const {
     if (!sdf_sink || params.w <= 0.f || params.h <= 0.f || params.alpha <= 0.001f) return;
     auto* cmds = static_cast<std::vector<extras::SdfCommand>*>(sdf_sink);
-    cmds->push_back({params, opt_tex_handle});
+    const uint32_t after_idx =
+        draw_list ? static_cast<uint32_t>(static_cast<const ImDrawList*>(draw_list)->IdxBuffer.Size) : 0u;
+    cmds->push_back({params, opt_tex_handle, after_idx});
 }
 
 void CanvasBuildCtx::text(float x, float y, float size, uint32_t rgba, const char* str) const {
@@ -890,84 +892,133 @@ void OverlaySurfacePool::render_and_composite(VkCommandBuffer cb,
         vkCmdSetViewport(cb, 0, 1, &full_vp);
         vkCmdSetScissor(cb, 0, 1, &full_sc);
 
-        // 4a) Analytic Uber-SDF cards / diamond portraits in strict submission order.
-        if (!ls.sdf_cmds.empty()) {
-            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sdf_pipe_);
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sdf_layout_, 1, 1, &sampler_set_, 0, nullptr);
-            VkDescriptorSet last_tex = VK_NULL_HANDLE;
-            for (const auto& sc : ls.sdf_cmds) {
-                VkDescriptorSet tex = sc.tex_handle ? reinterpret_cast<VkDescriptorSet>(sc.tex_handle) : dummy_tex_set_;
-                if (tex != last_tex) {
-                    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sdf_layout_, 0, 1, &tex, 0, nullptr);
-                    last_tex = tex;
-                }
-                SdfPush pc{};
-                pc.rect[0] = sc.params.x;
-                pc.rect[1] = sc.params.y;
-                pc.rect[2] = sc.params.w;
-                pc.rect[3] = sc.params.h;
-                pc.inv_vp[0] = 2.0f / out_rect.w;
-                pc.inv_vp[1] = 2.0f / out_rect.h;
-                pc.inv_vp[2] = sc.params.bevel_px;
-                pc.inv_vp[3] = sc.params.border_px;
-                pc.style[0] = sc.params.glow_softness_px;
-                pc.style[1] = sc.params.focus_t;
-                pc.style[2] = sc.params.alpha;
-                pc.style[3] = sc.params.radius_px;
-                pc.colors[0] = sc.params.fill_rgba0;
-                pc.colors[1] = sc.params.fill_rgba1;
-                pc.colors[2] = sc.params.border_rgba;
-                pc.colors[3] = sc.params.glow_rgba;
-                pc.uv[0] = sc.params.u0;
-                pc.uv[1] = sc.params.v0;
-                pc.uv[2] = sc.params.u1;
-                pc.uv[3] = sc.params.v1;
-                pc.meta[0] = static_cast<uint32_t>(sc.params.mode);
-                vkCmdPushConstants(cb, sdf_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                   0, sizeof pc, &pc);
-                vkCmdDraw(cb, 6, 1, 0, 0);
-            }
-        }
+        // 4a/4b) Interleaved painter's-order replay: flush ImGui text indices up to each SDF batch's
+        // `after_idx_count`, then emit all consecutive SDF commands at that barrier, then remaining text.
+        // Prevents background card text from bleeding on top of modal scrims/dialogs in the same canvas layer.
+        const bool has_text_geo =
+            have_geo_bufs && ls.draw_list && !ls.draw_list->VtxBuffer.empty() && !ls.draw_list->IdxBuffer.empty();
+        const int32_t base_vtx = static_cast<int32_t>(layer_vtx_off[i]);
+        const uint32_t base_idx = static_cast<uint32_t>(layer_idx_off[i]);
+        const uint32_t total_layer_idx =
+            has_text_geo ? static_cast<uint32_t>(ls.draw_list->IdxBuffer.Size) : 0u;
 
-        // 4b) Linear Premultiplied ImGui text & vector batches on top of the cards.
-        if (have_geo_bufs && ls.draw_list && !ls.draw_list->VtxBuffer.empty() && !ls.draw_list->IdxBuffer.empty()) {
-            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, text_pipe_);
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, text_layout_, 1, 1, &sampler_set_, 0, nullptr);
-            const VkDeviceSize vb_off = 0;
-            vkCmdBindVertexBuffers(cb, 0, 1, &vbs_[sl].buffer, &vb_off);
-            vkCmdBindIndexBuffer(cb, ibs_[sl].buffer, 0,
-                                 sizeof(ImDrawIdx) == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
-            VkDescriptorSet last_tex = VK_NULL_HANDLE;
-            const int32_t base_vtx = static_cast<int32_t>(layer_vtx_off[i]);
-            const uint32_t base_idx = static_cast<uint32_t>(layer_idx_off[i]);
-            for (const ImDrawCmd& cmd : ls.draw_list->CmdBuffer) {
-                if (cmd.ElemCount == 0 || cmd.UserCallback != nullptr) continue;
+        enum class BoundPipe : uint8_t { None = 0, Sdf, Text };
+        BoundPipe bound_pipe = BoundPipe::None;
+        VkDescriptorSet last_sdf_tex = VK_NULL_HANDLE;
+        VkDescriptorSet last_text_tex = VK_NULL_HANDLE;
+        int cmd_cursor = 0;
+        uint32_t cmd_local_off = 0;
+        uint32_t emitted_idx = 0;
+
+        auto flush_text_up_to = [&](uint32_t target_idx) {
+            if (!has_text_geo || target_idx <= emitted_idx) return;
+            const uint32_t clamped_target = (std::min)(target_idx, total_layer_idx);
+            const auto& cmd_buf = ls.draw_list->CmdBuffer;
+            while (emitted_idx < clamped_target && cmd_cursor < cmd_buf.Size) {
+                const ImDrawCmd& cmd = cmd_buf[cmd_cursor];
+                if (cmd.ElemCount == 0 || cmd.UserCallback != nullptr) {
+                    ++cmd_cursor;
+                    cmd_local_off = 0;
+                    continue;
+                }
+                const uint32_t cmd_rem = cmd.ElemCount - cmd_local_off;
+                if (cmd_rem == 0) {
+                    ++cmd_cursor;
+                    cmd_local_off = 0;
+                    continue;
+                }
+                const uint32_t take = (std::min)(cmd_rem, clamped_target - emitted_idx);
                 const uint64_t tid = static_cast<uint64_t>(cmd.GetTexID());
-                if (!tid) continue;
-                VkDescriptorSet tex = reinterpret_cast<VkDescriptorSet>(tid);
-                if (tex != last_tex) {
-                    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, text_layout_, 0, 1, &tex, 0, nullptr);
-                    last_tex = tex;
-                }
-                const int32_t sx0 = std::clamp(static_cast<int32_t>(std::floor(cmd.ClipRect.x)), 0, static_cast<int32_t>(dst_extent.width));
-                const int32_t sy0 = std::clamp(static_cast<int32_t>(std::floor(cmd.ClipRect.y)), 0, static_cast<int32_t>(dst_extent.height));
-                const int32_t sx1 = std::clamp(static_cast<int32_t>(std::ceil(cmd.ClipRect.z)),  0, static_cast<int32_t>(dst_extent.width));
-                const int32_t sy1 = std::clamp(static_cast<int32_t>(std::ceil(cmd.ClipRect.w)),  0, static_cast<int32_t>(dst_extent.height));
-                if (sx1 <= sx0 || sy1 <= sy0) continue;
-                VkRect2D sc = {{sx0, sy0}, {static_cast<uint32_t>(sx1 - sx0), static_cast<uint32_t>(sy1 - sy0)}};
-                vkCmdSetScissor(cb, 0, 1, &sc);
+                if (tid) {
+                    const int32_t sx0 = std::clamp(static_cast<int32_t>(std::floor(cmd.ClipRect.x)), 0, static_cast<int32_t>(dst_extent.width));
+                    const int32_t sy0 = std::clamp(static_cast<int32_t>(std::floor(cmd.ClipRect.y)), 0, static_cast<int32_t>(dst_extent.height));
+                    const int32_t sx1 = std::clamp(static_cast<int32_t>(std::ceil(cmd.ClipRect.z)),  0, static_cast<int32_t>(dst_extent.width));
+                    const int32_t sy1 = std::clamp(static_cast<int32_t>(std::ceil(cmd.ClipRect.w)),  0, static_cast<int32_t>(dst_extent.height));
+                    if (sx1 > sx0 && sy1 > sy0) {
+                        if (bound_pipe != BoundPipe::Text) {
+                            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, text_pipe_);
+                            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, text_layout_, 1, 1, &sampler_set_, 0, nullptr);
+                            const VkDeviceSize vb_off = 0;
+                            vkCmdBindVertexBuffers(cb, 0, 1, &vbs_[sl].buffer, &vb_off);
+                            vkCmdBindIndexBuffer(cb, ibs_[sl].buffer, 0,
+                                                 sizeof(ImDrawIdx) == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+                            bound_pipe = BoundPipe::Text;
+                            last_text_tex = VK_NULL_HANDLE;
+                        }
+                        VkDescriptorSet tex = reinterpret_cast<VkDescriptorSet>(tid);
+                        if (tex != last_text_tex) {
+                            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, text_layout_, 0, 1, &tex, 0, nullptr);
+                            last_text_tex = tex;
+                        }
+                        VkRect2D sc = {{sx0, sy0}, {static_cast<uint32_t>(sx1 - sx0), static_cast<uint32_t>(sy1 - sy0)}};
+                        vkCmdSetScissor(cb, 0, 1, &sc);
 
-                TextPush tpc{};
-                tpc.scale[0] = 2.0f / out_rect.w;
-                tpc.scale[1] = 2.0f / out_rect.h;
-                tpc.translate[0] = -1.0f;
-                tpc.translate[1] = -1.0f;
-                tpc.meta[0] = (tid == font_tex_id) ? 0u : 1u;  // 0 = font alpha atlas, 1 = UNORM sRGB icon
-                vkCmdPushConstants(cb, text_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                   0, sizeof tpc, &tpc);
-                vkCmdDrawIndexed(cb, cmd.ElemCount, 1, base_idx + cmd.IdxOffset, base_vtx + static_cast<int32_t>(cmd.VtxOffset), 0);
+                        TextPush tpc{};
+                        tpc.scale[0] = 2.0f / out_rect.w;
+                        tpc.scale[1] = 2.0f / out_rect.h;
+                        tpc.translate[0] = -1.0f;
+                        tpc.translate[1] = -1.0f;
+                        tpc.meta[0] = (tid == font_tex_id) ? 0u : 1u;  // 0 = font alpha atlas, 1 = UNORM sRGB icon
+                        vkCmdPushConstants(cb, text_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                           0, sizeof tpc, &tpc);
+                        vkCmdDrawIndexed(cb, take, 1, base_idx + cmd.IdxOffset + cmd_local_off,
+                                         base_vtx + static_cast<int32_t>(cmd.VtxOffset), 0);
+                    }
+                }
+                cmd_local_off += take;
+                emitted_idx += take;
+                if (cmd_local_off >= cmd.ElemCount) {
+                    ++cmd_cursor;
+                    cmd_local_off = 0;
+                }
             }
+        };
+
+        auto emit_sdf_cmd = [&](const SdfCommand& sc) {
+            if (bound_pipe != BoundPipe::Sdf) {
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sdf_pipe_);
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sdf_layout_, 1, 1, &sampler_set_, 0, nullptr);
+                vkCmdSetScissor(cb, 0, 1, &full_sc);
+                bound_pipe = BoundPipe::Sdf;
+                last_sdf_tex = VK_NULL_HANDLE;
+            }
+            VkDescriptorSet tex = sc.tex_handle ? reinterpret_cast<VkDescriptorSet>(sc.tex_handle) : dummy_tex_set_;
+            if (tex != last_sdf_tex) {
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sdf_layout_, 0, 1, &tex, 0, nullptr);
+                last_sdf_tex = tex;
+            }
+            SdfPush pc{};
+            pc.rect[0] = sc.params.x;
+            pc.rect[1] = sc.params.y;
+            pc.rect[2] = sc.params.w;
+            pc.rect[3] = sc.params.h;
+            pc.inv_vp[0] = 2.0f / out_rect.w;
+            pc.inv_vp[1] = 2.0f / out_rect.h;
+            pc.inv_vp[2] = sc.params.bevel_px;
+            pc.inv_vp[3] = sc.params.border_px;
+            pc.style[0] = sc.params.glow_softness_px;
+            pc.style[1] = sc.params.focus_t;
+            pc.style[2] = sc.params.alpha;
+            pc.style[3] = sc.params.radius_px;
+            pc.colors[0] = sc.params.fill_rgba0;
+            pc.colors[1] = sc.params.fill_rgba1;
+            pc.colors[2] = sc.params.border_rgba;
+            pc.colors[3] = sc.params.glow_rgba;
+            pc.uv[0] = sc.params.u0;
+            pc.uv[1] = sc.params.v0;
+            pc.uv[2] = sc.params.u1;
+            pc.uv[3] = sc.params.v1;
+            pc.meta[0] = static_cast<uint32_t>(sc.params.mode);
+            vkCmdPushConstants(cb, sdf_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof pc, &pc);
+            vkCmdDraw(cb, 6, 1, 0, 0);
+        };
+
+        for (const auto& sc : ls.sdf_cmds) {
+            flush_text_up_to(sc.after_idx_count);
+            emit_sdf_cmd(sc);
         }
+        flush_text_up_to(total_layer_idx);
 
         vkCmdEndRendering(cb);
         img_barrier(cb, tgt.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,

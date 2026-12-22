@@ -29,6 +29,7 @@
 #include "ui/xc2_atlas_cache.h"
 #include "ui/xc2_quick_hub.h"
 #include "xc2_game_state.h"
+#include "xc2_party_logic.h"
 
 namespace xc2::saves {
 namespace {
@@ -49,6 +50,17 @@ constexpr uint64_t kRvaSaveBusyLockU32         = 0x11a9800ull; // u32 != 0 while
 constexpr uint64_t kRvaReturnTitleGuardU64     = 0x11a9858ull; // u64 == 0 required by f_710038b5b0
 constexpr uint64_t kRvaMapIdSingleton          = 0x1070f88ull; // ptr -> +0x0C u32 currentMapBdatId
 constexpr uint64_t kRvaGameTypeSingleton       = 0x0f26a78ull; // ptr -> +0x08 u32 == 1 when Torna (isIra() f_7100305bc0)
+constexpr uint64_t kRvaGfDataSingleton         = 0x0f2d2c0ull; // GfData::s_instance (f_7100272ca0 / f_7100272ce0)
+
+constexpr uint64_t kGfDataOffBaseSave          = 0x000020ull;  // base_save_data inside GfData
+constexpr uint64_t kGfDataOffIraSave           = 0x126e28ull;  // ira_save_data inside GfData (1204224 + 3624)
+constexpr uint64_t kBaseOffPartyVanguard       = 0x0e9884ull;  // f_7100298f10(slot, 0): active party Vanguard (u16, stride 6)
+constexpr uint64_t kBaseOffPlayTimeSec         = 0x1067d4ull;  // base_save_data playtime seconds
+constexpr uint64_t kBaseOffNgPlus              = 0x10ae81ull;  // base_save_data NG+ flag
+constexpr uint64_t kIraOffPartyRear1           = 0x010d04ull;  // f_7100298f10(slot, 1): Torna Rear Guard 1 (u16, stride 6)
+constexpr uint64_t kIraOffPartyRear2           = 0x010d40ull;  // f_7100298f10(slot, 2): Torna Rear Guard 2 (u16, stride 6)
+constexpr uint64_t kIraOffDriverStride         = 0x000dacull;  // Torna CHR_Dr (17..25) struct stride inside ira_save_data
+constexpr uint64_t kIraOffDriverLevel          = 0x000094ull;  // +148 (matches base +44 +148 = 0xC0 -> file 0xD0)
 
 constexpr uint32_t kNativeSaveTypeMain         = 0x16u;
 constexpr uint32_t kTitleActionContinue        = 2u;
@@ -88,6 +100,17 @@ enum class HotLoadPhase : int {
     Failed = 5,
 };
 
+struct LiveTornaSnapshot {
+    bool valid = false;
+    uint32_t gold = 0;
+    uint32_t map_id = 0;
+    uint32_t chapter = 0;
+    uint32_t playtime_sec = 0;
+    uint16_t lead_level = 0;
+    bool ng_plus = false;
+    std::array<logic::PartyGroup, 3> party_groups{};
+};
+
 struct GuestBridge {
     std::atomic<uint64_t> main_base{0};
     std::atomic<bool> armed{false};
@@ -104,6 +127,9 @@ struct GuestBridge {
     std::atomic<bool> save_task_busy{false};
     std::atomic<bool> is_ira{false};
     std::atomic<uint32_t> live_map_id{0};
+
+    std::mutex live_mu;
+    LiveTornaSnapshot live_torna{};
 
     // Title screen state tracked by wrap_title_main_screen_update.
     std::atomic<bool> in_title_screen{false};
@@ -127,6 +153,51 @@ bool read_is_ira(uint64_t mb) {
     const uint64_t obj = xc2::game::deref_ptr(mb + kRvaGameTypeSingleton);
     uint32_t v = 0;
     return obj && xc2::game::read_guest(obj + 8ull, v) && v == 1u;
+}
+
+bool capture_live_torna_snapshot_guest(uint64_t mb, LiveTornaSnapshot& out) {
+    out = {};
+    if (!mb) return false;
+    const uint64_t gf = xc2::game::deref_ptr(mb + kRvaGfDataSingleton);
+    if (!gf) return false;
+    const uint64_t base_sd = gf + kGfDataOffBaseSave;
+    const uint64_t ira_sd = gf + kGfDataOffIraSave;
+    if (!nxrt::mem::is_mapped(base_sd, 0x10B000u) || !nxrt::mem::is_mapped(ira_sd, 0x10D80u)) return false;
+
+    auto is_torna_hero = [](uint16_t id) { return id >= 17u && id <= 25u; };
+    bool any_member = false;
+    for (size_t s = 0; s < 3u; ++s) {
+        uint16_t v = 0, r1 = 0, r2 = 0;
+        xc2::game::read_guest(base_sd + kBaseOffPartyVanguard + s * 6ull, v);
+        xc2::game::read_guest(ira_sd + kIraOffPartyRear1 + s * 6ull, r1);
+        xc2::game::read_guest(ira_sd + kIraOffPartyRear2 + s * 6ull, r2);
+        if (!is_torna_hero(v)) continue;
+        out.party_groups[s].driver_id = v;
+        size_t bi = 0;
+        if (is_torna_hero(r1) && r1 != v) out.party_groups[s].blades[bi++] = r1;
+        if (is_torna_hero(r2) && r2 != v && r2 != r1) out.party_groups[s].blades[bi++] = r2;
+        any_member = true;
+    }
+    if (!any_member) return false;
+
+    uint32_t gold = 0, map_id = 0, ch = 0, pt = 0;
+    uint8_t ng = 0;
+    if (xc2::game::read_guest(base_sd + 0x00ull, gold) && gold <= 999999999u) out.gold = gold;
+    if (xc2::game::read_guest(base_sd + 0x04ull, map_id)) out.map_id = map_id;
+    if (xc2::game::read_guest(base_sd + 0x38ull, ch) && ch <= 20u) out.chapter = ch;
+    if (xc2::game::read_guest(base_sd + kBaseOffPlayTimeSec, pt) && pt <= 36000000u) out.playtime_sec = pt;
+    if (xc2::game::read_guest(base_sd + kBaseOffNgPlus, ng)) out.ng_plus = (ng != 0u);
+
+    const uint16_t lead_id = out.party_groups[0].driver_id;
+    if (is_torna_hero(lead_id)) {
+        uint16_t lv = 0;
+        const uint64_t lv_addr = ira_sd + static_cast<uint64_t>(lead_id - 17u) * kIraOffDriverStride + kIraOffDriverLevel;
+        if (xc2::game::read_guest(lv_addr, lv) && lv >= 1u && lv <= 99u) {
+            out.lead_level = lv;
+        }
+    }
+    out.valid = true;
+    return true;
 }
 
 bool query_save_task_busy_guest(::Ctx* c, uint64_t mb) {
@@ -165,13 +236,26 @@ void wrap_game_applet_update(::Ctx* c) {
             busy = busy || query_save_task_busy_guest(c, mb);
         }
 
+        const bool cur_ira = read_is_ira(mb);
         g.field_ready.store(fs.block == xc2::game::FieldBlock::None, std::memory_order_relaxed);
         g.in_battle.store(in_battle, std::memory_order_relaxed);
         g.in_event.store(in_event, std::memory_order_relaxed);
         g.merc_assault.store(merc, std::memory_order_relaxed);
         g.live_map_id.store(map_id, std::memory_order_relaxed);
         g.save_task_busy.store(busy, std::memory_order_relaxed);
-        g.is_ira.store(read_is_ira(mb), std::memory_order_relaxed);
+        g.is_ira.store(cur_ira, std::memory_order_relaxed);
+
+        // Snapshot live Torna party & stats when Hub is open or saving in Torna (read-only).
+        if (cur_ira && !on_title &&
+            (xc2::ui::quick_hub_open() ||
+             save_ph == static_cast<int>(NativeSavePhase::Requested) ||
+             save_ph == static_cast<int>(NativeSavePhase::WaitingGuestTask))) {
+            LiveTornaSnapshot snap{};
+            if (capture_live_torna_snapshot_guest(mb, snap)) {
+                std::lock_guard<std::mutex> llk(g.live_mu);
+                g.live_torna = snap;
+            }
+        }
 
         // 1. Native async save state machine (matches System Menu Save: f_710052f8b0 + f_710063cbc0(0x16)).
         if (save_ph == static_cast<int>(NativeSavePhase::Requested)) {
@@ -374,6 +458,7 @@ struct ModuleLayout {
     nxrt::gfx::RectF pane_btn[3]{};
     nxrt::gfx::RectF status_bar{};
     nxrt::gfx::RectF list_area{};
+    nxrt::gfx::RectF scrollbar_hit_rect{};
     nxrt::gfx::RectF card_rects[kVisibleCards]{};
     nxrt::gfx::RectF action_btn[4]{};
     nxrt::gfx::RectF dialog_box{};
@@ -387,12 +472,12 @@ ModuleLayout compute_layout(const nxrt::gfx::RectF& body, float sc) {
     const float x0 = body.x + pad;
     const float w = body.w - pad * 2.f;
 
-    // 1. Sub-pane selector pills (Manual / AutoSave / Backups).
+    // 1. Sub-pane selector pills (Manual / AutoSave / Backups) with comfortable top clearance below divider.
     const float pill_h = 34.f * sc;
     const float pill_gap = 10.f * sc;
     const float pill_w = (w - pill_gap * 2.f) / 3.f;
     for (int i = 0; i < 3; ++i) {
-        L.pane_btn[i] = {x0 + i * (pill_w + pill_gap), body.y + 4.f * sc, pill_w, pill_h};
+        L.pane_btn[i] = {x0 + i * (pill_w + pill_gap), body.y + 8.f * sc, pill_w, pill_h};
     }
 
     // 2. Full-width status & live gate bar.
@@ -407,14 +492,15 @@ ModuleLayout compute_layout(const nxrt::gfx::RectF& body, float sc) {
         L.action_btn[i] = {x0 + i * (act_w + act_gap), act_y, act_w, act_h};
     }
 
-    // 4. Scrollable list area holding 4 tall modern cards.
+    // 4. Scrollable list area holding 4 tall modern cards + right scrollbar rail.
     const float list_y = L.status_bar.y + L.status_bar.h + 8.f * sc;
     const float list_h = (std::max)(80.f * sc, act_y - list_y - 10.f * sc);
     L.list_area = {x0, list_y, w, list_h};
+    L.scrollbar_hit_rect = {x0 + w - 14.f * sc, list_y, 16.f * sc, list_h};
 
     const float gap = 8.f * sc;
     const float card_h = (list_h - gap * (kVisibleCards - 1)) / static_cast<float>(kVisibleCards);
-    const float card_w = w - 12.f * sc;  // reserve right rail for scrollbar
+    const float card_w = w - 14.f * sc;  // reserve right rail for interactive scrollbar
     for (int i = 0; i < kVisibleCards; ++i) {
         L.card_rects[i] = {x0, list_y + i * (card_h + gap), card_w, card_h};
     }
@@ -449,8 +535,12 @@ struct SaveSlotsState {
 
     int selected_idx[3] = {0, 0, 0};
     int scroll_top[3] = {0, 0, 0};
+    float wheel_accum = 0.f;
+    bool dragging_scrollbar = false;
+    bool hovered_scrollbar = false;
     int hovered_card = -1;
     int hovered_action = -1;
+    int hovered_dialog_btn = -1;
 
     ConfirmKind confirm = ConfirmKind::None;
     std::string confirm_target_id;
@@ -591,6 +681,18 @@ bool write_slots_index_locked(const SaveSlotsState& s, std::string* out_err = nu
     return true;
 }
 
+void apply_live_torna_to_preview(const LiveTornaSnapshot& snap, logic::SavePreview& dst) {
+    if (!snap.valid) return;
+    dst.party_groups = snap.party_groups;
+    for (size_t i = 0; i < 3u; ++i) dst.party_drivers[i] = snap.party_groups[i].driver_id;
+    dst.gold = snap.gold;
+    dst.playtime_sec = snap.playtime_sec;
+    dst.lead_level = snap.lead_level;
+    dst.ng_plus = snap.ng_plus;
+    if (snap.chapter > 0u) dst.chapter = snap.chapter;
+    if (snap.map_id > 0u) dst.map_id = snap.map_id;
+}
+
 void refresh_slots_locked(SaveSlotsState& s) {
     refresh_paths_locked(s);
 
@@ -604,6 +706,16 @@ void refresh_slots_locked(SaveSlotsState& s) {
             }
         }
     }
+
+    const bool cur_ira = bridge().is_ira.load(std::memory_order_relaxed);
+    LiveTornaSnapshot live_torna{};
+    if (cur_ira) {
+        std::lock_guard<std::mutex> llk(bridge().live_mu);
+        live_torna = bridge().live_torna;
+    }
+    const stdfs::path active_ira_file =
+        (cur_ira && live_torna.valid) ? logic::find_save_file_in_tree(s.save_root, "irasavefile.sav") : stdfs::path{};
+    bool index_dirty = false;
 
     auto populate_slot = [&](logic::SlotEntry& e, bool is_auto, int idx_1based) {
         std::error_code ec;
@@ -623,9 +735,41 @@ void refresh_slots_locked(SaveSlotsState& s) {
             e.trigger_reason = it->second.trigger_reason;
             e.updated_at = it->second.updated_at;
             e.locked = it->second.locked;
+
+            if (e.is_torna) {
+                // Restore cached Torna party & stats (irasavefile.sav is compressed on disk).
+                if (it->second.has_party) {
+                    e.preview.party_groups = it->second.party_groups;
+                    for (size_t k = 0; k < 3u; ++k) e.preview.party_drivers[k] = e.preview.party_groups[k].driver_id;
+                }
+                if (it->second.playtime_sec > 0u || it->second.lead_level > 0u || it->second.gold > 0u) {
+                    e.preview.playtime_sec = it->second.playtime_sec;
+                    e.preview.lead_level = it->second.lead_level;
+                    e.preview.gold = it->second.gold;
+                    e.preview.ng_plus = it->second.ng_plus;
+                    e.preview.chapter = it->second.chapter;
+                }
+                // Backfill older Torna slots created before party capture if their irasavefile.sav matches active save.
+                if (e.occupied && !it->second.has_party && cur_ira && live_torna.valid && !active_ira_file.empty()) {
+                    const stdfs::path slot_ira = logic::find_save_file_in_tree(dir, "irasavefile.sav");
+                    if (!slot_ira.empty() && logic::files_byte_equal(slot_ira, active_ira_file)) {
+                        apply_live_torna_to_preview(live_torna, e.preview);
+                        index_dirty = true;
+                    }
+                }
+            } else if (e.occupied && !cur_ira) {
+                // Persist refreshed Base Game localized mapjump area_name & full 3-group party back to slots.json.
+                if (!e.area_name.empty() && e.area_name != it->second.area_name) {
+                    index_dirty = true;
+                }
+                if (!it->second.has_party && e.preview.party_groups[0].driver_id != 0u) {
+                    index_dirty = true;
+                }
+            }
         } else {
             e.is_torna = (!e.preview.has_base && e.preview.has_torna);
             e.area_name = resolve_area_name_locked(s, e.preview.map_id, e.is_torna, "");
+            if (e.occupied) index_dirty = true;
         }
         if (e.label.empty()) {
             char buf[32];
@@ -696,6 +840,9 @@ void refresh_slots_locked(SaveSlotsState& s) {
     }
 
     for (int i = 0; i < 3; ++i) clamp_selection_locked(s, i);
+    if (index_dirty) {
+        write_slots_index_locked(s);
+    }
 }
 
 void refresh_env_locked(SaveSlotsState& s) {
@@ -786,6 +933,11 @@ bool finalize_slot_snapshot_locked(SaveSlotsState& s, const std::string& slot_id
 
     const bool cur_ira = bridge().is_ira.load(std::memory_order_relaxed);
     const uint32_t live_map = bridge().live_map_id.load(std::memory_order_relaxed);
+    LiveTornaSnapshot live_torna{};
+    if (cur_ira) {
+        std::lock_guard<std::mutex> llk(bridge().live_mu);
+        live_torna = bridge().live_torna;
+    }
     std::string live_area;
     if (live_map != 0u && s.deps.resolve_map_name) {
         live_area = s.deps.resolve_map_name(live_map);
@@ -802,6 +954,9 @@ bool finalize_slot_snapshot_locked(SaveSlotsState& s, const std::string& slot_id
             e.occupied = true;
             e.has_thumb = wrote_thumb;
             e.preview = logic::inspect_save_tree(dst);
+            if (cur_ira && live_torna.valid) {
+                apply_live_torna_to_preview(live_torna, e.preview);
+            }
             e.area_name = !live_area.empty()
                 ? live_area
                 : resolve_area_name_locked(s, e.preview.map_id, e.is_torna, "");
@@ -1087,6 +1242,10 @@ void on_open_module() {
     auto& s = mod();
     std::lock_guard<std::mutex> lk(s.mu);
     s.confirm = ConfirmKind::None;
+    s.wheel_accum = 0.f;
+    s.dragging_scrollbar = false;
+    s.hovered_scrollbar = false;
+    s.hovered_dialog_btn = -1;
     s.dbl_click.reset();
     refresh_slots_locked(s);
     refresh_env_locked(s);
@@ -1097,6 +1256,10 @@ void on_close_module() {
     auto& s = mod();
     std::lock_guard<std::mutex> lk(s.mu);
     s.confirm = ConfirmKind::None;
+    s.wheel_accum = 0.f;
+    s.dragging_scrollbar = false;
+    s.hovered_scrollbar = false;
+    s.hovered_dialog_btn = -1;
     s.dbl_click.reset();
 }
 
@@ -1220,8 +1383,19 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
 
     // 1. Confirmation dialog modal intercepts all input first.
     if (s.confirm != ConfirmKind::None) {
+        s.dragging_scrollbar = false;
+        s.hovered_scrollbar = false;
+        s.hovered_dialog_btn = -1;
+        if (ev.mouse_in_safe) {
+            if (nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.dialog_confirm_btn)) {
+                s.hovered_dialog_btn = 0;
+            } else if (nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.dialog_cancel_btn)) {
+                s.hovered_dialog_btn = 1;
+            }
+        }
         if (ev.cancel) {
             s.confirm = ConfirmKind::None;
+            s.hovered_dialog_btn = -1;
             return true;
         }
         bool do_confirm = ev.confirm;
@@ -1231,6 +1405,7 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
             } else if (nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.dialog_cancel_btn) ||
                        !nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.dialog_box)) {
                 s.confirm = ConfirmKind::None;
+                s.hovered_dialog_btn = -1;
                 return true;
             }
         }
@@ -1241,6 +1416,7 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
             const bool is_auto = (s.pane == SubPane::AutoSave);
             const bool is_bak = (s.pane == SubPane::Backups);
             s.confirm = ConfirmKind::None;
+            s.hovered_dialog_btn = -1;
             if (kind == ConfirmKind::OverwriteManual) {
                 start_save_to_slot_locked(s, tid, tlbl, false, "");
             } else if (kind == ConfirmKind::LoadSlot) {
@@ -1260,10 +1436,14 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
     // 2. Sub-pane navigation (Left / Right or mouse click on sub-pane pills).
     if (ev.left) {
         s.pane = static_cast<SubPane>((static_cast<int>(s.pane) + 2) % 3);
+        s.wheel_accum = 0.f;
+        s.dragging_scrollbar = false;
         s.dbl_click.reset();
         ensure_visible_thumbs_loaded_locked(s);
     } else if (ev.right) {
         s.pane = static_cast<SubPane>((static_cast<int>(s.pane) + 1) % 3);
+        s.wheel_accum = 0.f;
+        s.dragging_scrollbar = false;
         s.dbl_click.reset();
         ensure_visible_thumbs_loaded_locked(s);
     }
@@ -1281,14 +1461,45 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
         ensure_visible_thumbs_loaded_locked(s);
     }
 
-    // 3. Mouse hover & click hit-testing (strictly inside 16:9 safe_rect).
+    // 2b. Mouse wheel scrolling linked directly to list viewport & scrollbar thumb.
+    if (std::fabs(ev.mouse_wheel_y) > 0.001f && n > kVisibleCards) {
+        const int next_top = logic::apply_wheel_scroll(s.scroll_top[pi], ev.mouse_wheel_y, kVisibleCards, n, &s.wheel_accum);
+        if (next_top != s.scroll_top[pi]) {
+            s.scroll_top[pi] = next_top;
+            ensure_visible_thumbs_loaded_locked(s);
+        }
+    }
+
+    // 3. Mouse hover, scrollbar drag & click hit-testing (strictly inside 16:9 safe_rect).
     s.hovered_card = -1;
     s.hovered_action = -1;
+    s.hovered_scrollbar = false;
+    if (!ev.mouse_down) s.dragging_scrollbar = false;
+
     if (ev.mouse_in_safe) {
+        if (n > kVisibleCards) {
+            if (nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.scrollbar_hit_rect)) {
+                s.hovered_scrollbar = true;
+                if (ev.mouse_click) {
+                    s.dragging_scrollbar = true;
+                }
+            }
+            if (s.dragging_scrollbar && ev.mouse_down) {
+                const int next_top = logic::scroll_top_from_rail_y(
+                    ev.mouse_y, L.list_area.y, L.list_area.h, kVisibleCards, n);
+                if (next_top != s.scroll_top[pi]) {
+                    s.scroll_top[pi] = next_top;
+                    ensure_visible_thumbs_loaded_locked(s);
+                }
+                return false;
+            }
+        }
         for (int i = 0; i < 3; ++i) {
             if (nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.pane_btn[i])) {
                 if (ev.mouse_click && static_cast<int>(s.pane) != i) {
                     s.pane = static_cast<SubPane>(i);
+                    s.wheel_accum = 0.f;
+                    s.dragging_scrollbar = false;
                     s.dbl_click.reset();
                     ensure_visible_thumbs_loaded_locked(s);
                 }
@@ -1362,7 +1573,8 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
     SubPane pane;
     std::vector<logic::SlotEntry> vec;
     int manual_occ = 0, auto_occ = 0, backup_cnt = 0;
-    int sel_idx = 0, scroll_top = 0, hov_card = -1, hov_act = -1;
+    int sel_idx = 0, scroll_top = 0, hov_card = -1, hov_act = -1, hov_dlg_btn = -1;
+    bool hov_sb = false, drag_sb = false;
     ConfirmKind confirm = ConfirmKind::None;
     std::string confirm_label;
     logic::RestoreGateResult load_gate{};
@@ -1383,6 +1595,9 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
         scroll_top = s.scroll_top[pi];
         hov_card = s.hovered_card;
         hov_act = s.hovered_action;
+        hov_dlg_btn = s.hovered_dialog_btn;
+        hov_sb = s.hovered_scrollbar;
+        drag_sb = s.dragging_scrollbar;
         confirm = s.confirm;
         confirm_label = s.confirm_target_label;
         load_gate = s.load_gate;
@@ -1394,7 +1609,31 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
 
     const float sc = ctx.scale;
     const ModuleLayout L = compute_layout(body_rect, sc);
-    const xc2::ui::WilayAtlas* face_atlas = xc2::ui::acquire_wilay("/menu/image/face.wilay");
+    const xc2::ui::WilayAtlas* face_atlas = nullptr;
+    const xc2::ui::WilayAtlas* mnu_face_atlas = nullptr;
+    const xc2::ui::WilayAtlas* ira_face_atlas = nullptr;
+
+    auto resolve_portrait_uv = [&](uint16_t char_id, xc2::ui::AtlasCellUV& out_uv) -> bool {
+        if (char_id == 0u) return false;
+        const int ira_cell = logic::torna_face_cell_for(char_id);
+        if (ira_cell >= 0) {
+            if (!ira_face_atlas) ira_face_atlas = xc2::ui::acquire_wilay("/menu/image/dlc3_btl_face.wilay");
+            return xc2::ui::compute_cell_uv(ira_face_atlas, kFaceAtlasCellPx,
+                                            static_cast<uint32_t>(ira_cell), 0.03f, out_uv);
+        }
+        const xc2::party::PortraitCellRef ref = xc2::party::portrait_for_character(char_id);
+        if (ref.atlas == xc2::party::PortraitAtlasKind::FaceWilay) {
+            if (!face_atlas) face_atlas = xc2::ui::acquire_wilay("/menu/image/face.wilay");
+            return xc2::ui::compute_cell_uv(face_atlas, kFaceAtlasCellPx,
+                                            static_cast<uint32_t>(ref.cell), 0.03f, out_uv);
+        }
+        if (ref.atlas == xc2::party::PortraitAtlasKind::MenuFaceWilay) {
+            if (!mnu_face_atlas) mnu_face_atlas = xc2::ui::acquire_wilay("/menu/image/mnu_face.wilay");
+            return xc2::ui::compute_cell_uv(mnu_face_atlas, 192u,
+                                            static_cast<uint32_t>(ref.cell), 0.145f, out_uv);
+        }
+        return false;
+    };
 
     // 1. Sub-pane pills.
     char pill_txt[3][64];
@@ -1588,10 +1827,13 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                                                  : "等待脱战 / 切图 / 定时自动保存触发");
             }
 
-            // Row 3: Play time + Lead Level + Gold (Base Game) OR Torna DLC info.
+            // Row 3: Play time + Lead Level + Gold (Base Game, or Torna DLC when cached).
             const float r3_y = cr.y + cr.h - 24.f * sc;
             const bool is_torna_card = slot.is_torna || (slot.preview.has_torna && !slot.preview.has_base);
-            if (slot.occupied && !is_torna_card && slot.preview.base_header_valid) {
+            const bool has_rich_stats =
+                (!is_torna_card && slot.preview.base_header_valid) ||
+                (is_torna_card && (slot.preview.playtime_sec > 0u || slot.preview.lead_level > 0u || slot.preview.gold > 0u));
+            if (slot.occupied && has_rich_stats) {
                 char info[128];
                 const std::string pt = logic::format_playtime_hm(slot.preview.playtime_sec);
                 const std::string gd = format_gold(slot.preview.gold);
@@ -1601,47 +1843,142 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                 } else {
                     std::snprintf(info, sizeof info, "游玩 %s   %s", pt.c_str(), gd.c_str());
                 }
-                ctx.text(mid_x, r3_y, 14.f * sc, 0x9BB5CCEEu, info);
+                ctx.text(mid_x, r3_y, 14.f * sc, is_torna_card ? 0xF5D27AE8u : 0x9BB5CCEEu, info);
             } else if (slot.occupied) {
                 const std::string sz = logic::format_bytes_short(slot.preview.total_bytes);
                 const std::string sub_info = is_torna_card ? ("黄金之国伊拉 DLC 存档 · " + sz) : sz;
-                ctx.text(mid_x, r3_y, 14.f * sc, is_torna_card ? 0xF5D27ACC : 0x9BB5CCEEu, sub_info.c_str());
+                ctx.text(mid_x, r3_y, 14.f * sc, is_torna_card ? 0xF5D27ACCu : 0x9BB5CCEEu, sub_info.c_str());
             }
 
-            // Right side: Active party diamond portraits (Base Game) + timestamp (bottom).
+            // Right side: Plan A horizontal 3-group active party portraits (Base Game & Torna DLC) + timestamp.
+            // Each group renders Leader/Vanguard (32x32 gold chamfered frame) + up to 3 Blades / 2 Rear Guards
+            // (24x24 cyan chamfered frames), right-aligned with subtle vertical dividers between groups.
             if (slot.occupied) {
-                if (!is_torna_card && face_atlas && face_atlas->tex_handle != 0) {
-                    const float dia = 36.f * sc;
-                    const float gap_d = 6.f * sc;
-                    int valid_cnt = 0;
-                    for (uint16_t did : slot.preview.party_drivers) {
-                        if (logic::driver_face_cell_for(did) >= 0) ++valid_cnt;
+                struct ResolvedGroup {
+                    bool has_leader = false;
+                    xc2::ui::AtlasCellUV leader_uv{};
+                    xc2::ui::AtlasCellUV blade_uvs[3]{};
+                    int blade_cnt = 0;
+                };
+                ResolvedGroup groups[3]{};
+                int grp_cnt = 0;
+
+                for (size_t gi = 0; gi < 3u; ++gi) {
+                    const auto& pg = slot.preview.party_groups[gi];
+                    const uint16_t leader_id = pg.driver_id ? pg.driver_id : slot.preview.party_drivers[gi];
+                    if (leader_id == 0u) continue;
+                    ResolvedGroup rg{};
+                    rg.has_leader = resolve_portrait_uv(leader_id, rg.leader_uv);
+                    for (size_t bi = 0; bi < 3u; ++bi) {
+                        if (pg.blades[bi] == 0u) continue;
+                        xc2::ui::AtlasCellUV buv{};
+                        if (resolve_portrait_uv(pg.blades[bi], buv)) {
+                            rg.blade_uvs[rg.blade_cnt++] = buv;
+                        }
                     }
-                    float px = right_edge - (valid_cnt > 0 ? (valid_cnt * dia + (valid_cnt - 1) * gap_d) : 0.f);
+                    if (rg.has_leader || rg.blade_cnt > 0) {
+                        groups[grp_cnt++] = rg;
+                    }
+                }
+
+                if (grp_cnt > 0) {
+                    constexpr float kBaseDrv = 32.f;
+                    constexpr float kBaseBld = 24.f;
+                    constexpr float kBaseInGap = 3.f;
+                    constexpr float kBaseBldGap = 2.f;
+                    constexpr float kBaseGrpGap = 10.f;
+
+                    float raw_w = 0.f;
+                    for (int g = 0; g < grp_cnt; ++g) {
+                        if (g > 0) raw_w += kBaseGrpGap;
+                        if (groups[g].has_leader) raw_w += kBaseDrv;
+                        if (groups[g].blade_cnt > 0) {
+                            if (groups[g].has_leader) raw_w += kBaseInGap;
+                            raw_w += static_cast<float>(groups[g].blade_cnt) * kBaseBld +
+                                     static_cast<float>(groups[g].blade_cnt - 1) * kBaseBldGap;
+                        }
+                    }
+                    const float max_avail_w = (std::max)(120.f * sc, right_edge - (mid_x + 250.f * sc));
+                    const float fit_k = (raw_w * sc > max_avail_w && raw_w > 0.f)
+                                            ? std::clamp(max_avail_w / (raw_w * sc), 0.72f, 1.0f)
+                                            : 1.0f;
+                    const float ps = sc * fit_k;
+                    const float drv_sz = kBaseDrv * ps;
+                    const float bld_sz = kBaseBld * ps;
+                    const float in_gap = kBaseInGap * ps;
+                    const float bld_gap = kBaseBldGap * ps;
+                    const float grp_gap = kBaseGrpGap * ps;
+                    const float total_w = raw_w * ps;
+
+                    float px = right_edge - total_w;
                     const float py = cr.y + 10.f * sc;
-                    for (uint16_t did : slot.preview.party_drivers) {
-                        const int cell = logic::driver_face_cell_for(did);
-                        if (cell < 0) continue;
-                        xc2::ui::AtlasCellUV uv{};
-                        if (xc2::ui::compute_cell_uv(face_atlas, kFaceAtlasCellPx,
-                                                     static_cast<uint32_t>(cell), 0.03f, uv)) {
+                    const float bld_y = py + (drv_sz - bld_sz) * 0.5f + 2.f * ps;
+                    const uint32_t drv_border = selected ? 0xFFE082FFu : (is_torna_card ? 0xF5B942EEu : 0xF5C862DDu);
+                    const uint32_t bld_border = selected ? 0x6BE7F8FFu : (is_torna_card ? 0xD9A955CCu : 0x4EAAC8CCu);
+
+                    for (int g = 0; g < grp_cnt; ++g) {
+                        if (g > 0) {
+                            // Subtle vertical group separator centered inside grp_gap.
+                            nxrt::gfx::SdfDrawParams sep{};
+                            sep.x = px + grp_gap * 0.5f - 0.6f * sc;
+                            sep.y = py + 5.f * ps;
+                            sep.w = 1.2f * sc;
+                            sep.h = drv_sz - 10.f * ps;
+                            sep.radius_px = 0.5f * sc;
+                            sep.border_px = 0.f;
+                            sep.alpha = alpha * 0.65f;
+                            sep.fill_rgba0 = is_torna_card ? 0xF5B94277u : 0x5CE1E677u;
+                            sep.fill_rgba1 = is_torna_card ? 0xF5B94222u : 0x5CE1E622u;
+                            sep.mode = nxrt::gfx::SdfMode::RoundBox;
+                            ctx.emit_sdf(sep);
+                            px += grp_gap;
+                        }
+                        if (groups[g].has_leader) {
                             nxrt::gfx::SdfDrawParams dp{};
                             dp.x = px;
                             dp.y = py;
-                            dp.w = dia;
-                            dp.h = dia;
-                            dp.border_px = 1.5f * sc;
-                            dp.glow_softness_px = 0.f;
+                            dp.w = drv_sz;
+                            dp.h = drv_sz;
+                            dp.bevel_px = 5.f * ps;
+                            dp.border_px = 1.6f * sc;
+                            dp.glow_softness_px = selected ? 3.f * sc : 0.f;
                             dp.fill_rgba0 = 0xFFFFFFFFu;
                             dp.fill_rgba1 = 0xFFFFFFFFu;
-                            dp.border_rgba = selected ? 0xF5D27AFFu : 0x62E2F5CCu;
-                            dp.glow_rgba = 0u;
+                            dp.border_rgba = drv_border;
+                            dp.glow_rgba = selected ? 0xF5D27A44u : 0u;
                             dp.alpha = alpha;
-                            dp.mode = nxrt::gfx::SdfMode::DiamondTex;
-                            dp.u0 = uv.u0; dp.v0 = uv.v0; dp.u1 = uv.u1; dp.v1 = uv.v1;
-                            ctx.emit_sdf(dp, uv.tex_handle);
+                            dp.mode = nxrt::gfx::SdfMode::ChamferTex;
+                            dp.u0 = groups[g].leader_uv.u0;
+                            dp.v0 = groups[g].leader_uv.v0;
+                            dp.u1 = groups[g].leader_uv.u1;
+                            dp.v1 = groups[g].leader_uv.v1;
+                            ctx.emit_sdf(dp, groups[g].leader_uv.tex_handle);
+                            px += drv_sz;
+                            if (groups[g].blade_cnt > 0) px += in_gap;
                         }
-                        px += dia + gap_d;
+                        for (int b = 0; b < groups[g].blade_cnt; ++b) {
+                            nxrt::gfx::SdfDrawParams bp{};
+                            bp.x = px;
+                            bp.y = bld_y;
+                            bp.w = bld_sz;
+                            bp.h = bld_sz;
+                            bp.bevel_px = 4.f * ps;
+                            bp.border_px = 1.2f * sc;
+                            bp.glow_softness_px = 0.f;
+                            bp.fill_rgba0 = 0xFFFFFFFFu;
+                            bp.fill_rgba1 = 0xFFFFFFFFu;
+                            bp.border_rgba = bld_border;
+                            bp.glow_rgba = 0u;
+                            bp.alpha = alpha;
+                            bp.mode = nxrt::gfx::SdfMode::ChamferTex;
+                            bp.u0 = groups[g].blade_uvs[b].u0;
+                            bp.v0 = groups[g].blade_uvs[b].v0;
+                            bp.u1 = groups[g].blade_uvs[b].u1;
+                            bp.v1 = groups[g].blade_uvs[b].v1;
+                            ctx.emit_sdf(bp, groups[g].blade_uvs[b].tex_handle);
+                            px += bld_sz;
+                            if (b + 1 < groups[g].blade_cnt) px += bld_gap;
+                        }
                     }
                 }
 
@@ -1654,30 +1991,32 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
             }
         }
 
-        // Scrollbar rail on right when list exceeds visible cards.
+        // Interactive scrollbar rail on right when list exceeds visible cards (linked with mouse wheel & drag).
         if (total > kVisibleCards) {
-            const float rail_x = L.list_area.x + L.list_area.w - 6.f * sc;
+            const bool sb_active = hov_sb || drag_sb;
+            const float rail_w = sb_active ? 7.f * sc : 5.5f * sc;
+            const float rail_x = L.list_area.x + L.list_area.w - rail_w - 1.f * sc;
             nxrt::gfx::SdfDrawParams rail{};
             rail.x = rail_x;
             rail.y = L.list_area.y;
-            rail.w = 5.f * sc;
+            rail.w = rail_w;
             rail.h = L.list_area.h;
-            rail.radius_px = 2.5f * sc;
+            rail.radius_px = rail_w * 0.5f;
             rail.border_px = 0.f;
             rail.mode = nxrt::gfx::SdfMode::RoundBox;
             rail.alpha = alpha;
-            rail.fill_rgba0 = 0x16263899u;
-            rail.fill_rgba1 = 0x16263899u;
+            rail.fill_rgba0 = sb_active ? 0x1D334ABBu : 0x16263899u;
+            rail.fill_rgba1 = sb_active ? 0x1D334ABBu : 0x16263899u;
             ctx.emit_sdf(rail);
 
             const float frac = static_cast<float>(kVisibleCards) / static_cast<float>(total);
-            const float thumb_h = (std::max)(26.f * sc, L.list_area.h * frac);
+            const float thumb_h = (std::min)(L.list_area.h * 0.9f, (std::max)(26.f * sc, L.list_area.h * frac));
             const float t_pos = static_cast<float>(scroll_top) / static_cast<float>(total - kVisibleCards);
             nxrt::gfx::SdfDrawParams bar = rail;
             bar.y = L.list_area.y + t_pos * (L.list_area.h - thumb_h);
             bar.h = thumb_h;
-            bar.fill_rgba0 = 0x62E2F5DDu;
-            bar.fill_rgba1 = 0x38BDF8DDu;
+            bar.fill_rgba0 = drag_sb ? 0xA8F6FFFFu : (hov_sb ? 0x8AEFFFFFu : 0x62E2F5DDu);
+            bar.fill_rgba1 = drag_sb ? 0x5CE1E6FFu : (hov_sb ? 0x4CD4F5FFu : 0x38BDF8DDu);
             ctx.emit_sdf(bar);
         }
     }
@@ -1731,34 +2070,53 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                  fsz, a.enabled ? 0xEFF8FFFFu : 0x5A6F8588u, a.label);
     }
 
-    // 5. Confirmation Modal Dialog.
+    // 5. Confirmation Modal Dialog (strictly layered over background cards & text via painter's-order replay).
     if (confirm != ConfirmKind::None) {
         nxrt::gfx::SdfDrawParams scrim{};
         scrim.x = body_rect.x;
         scrim.y = body_rect.y;
         scrim.w = body_rect.w;
         scrim.h = body_rect.h;
-        scrim.bevel_px = 0.f;
+        scrim.radius_px = 10.f * sc;
         scrim.border_px = 0.f;
+        scrim.mode = nxrt::gfx::SdfMode::RoundBox;
         scrim.alpha = alpha;
-        scrim.fill_rgba0 = 0x02060ECCu;
-        scrim.fill_rgba1 = 0x02060ECCu;
+        scrim.fill_rgba0 = 0x030812D2u;
+        scrim.fill_rgba1 = 0x02050CDCu;
         ctx.emit_sdf(scrim);
+
+        const uint32_t modal_accent = (confirm == ConfirmKind::DeleteSlot) ? 0xF87171FFu : 0x62E2F5FFu;
+        const uint32_t modal_glow = (confirm == ConfirmKind::DeleteSlot) ? 0xF8717155u : 0x38BDF855u;
 
         nxrt::gfx::SdfDrawParams dlg{};
         dlg.x = L.dialog_box.x;
         dlg.y = L.dialog_box.y;
         dlg.w = L.dialog_box.w;
         dlg.h = L.dialog_box.h;
-        dlg.bevel_px = 12.f * sc;
+        dlg.bevel_px = 14.f * sc;
         dlg.border_px = 2.0f * sc;
-        dlg.glow_softness_px = 10.f * sc;
+        dlg.glow_softness_px = 14.f * sc;
+        dlg.focus_t = 0.40f;
         dlg.alpha = alpha;
-        dlg.fill_rgba0 = 0x0F253CF5u;
-        dlg.fill_rgba1 = 0x071322F5u;
-        dlg.border_rgba = (confirm == ConfirmKind::DeleteSlot) ? 0xF87171FFu : 0x62E2F5FFu;
-        dlg.glow_rgba = (confirm == ConfirmKind::DeleteSlot) ? 0xF8717144u : 0x38BDF844u;
+        dlg.fill_rgba0 = 0x0D2238F7u;
+        dlg.fill_rgba1 = 0x06111FF9u;
+        dlg.border_rgba = modal_accent;
+        dlg.glow_rgba = modal_glow;
         ctx.emit_sdf(dlg);
+
+        // Subtle ConduitRT top accent bar inside modal dialog.
+        nxrt::gfx::SdfDrawParams accent_bar{};
+        accent_bar.x = dlg.x + 22.f * sc;
+        accent_bar.y = dlg.y + 49.f * sc;
+        accent_bar.w = dlg.w - 44.f * sc;
+        accent_bar.h = 1.4f * sc;
+        accent_bar.radius_px = 0.7f * sc;
+        accent_bar.border_px = 0.f;
+        accent_bar.alpha = alpha * 0.65f;
+        accent_bar.fill_rgba0 = modal_accent;
+        accent_bar.fill_rgba1 = (modal_accent & 0xFFFFFF00u) | 0x22u;
+        accent_bar.mode = nxrt::gfx::SdfMode::RoundBox;
+        ctx.emit_sdf(accent_bar);
 
         const char* heading = (confirm == ConfirmKind::OverwriteManual) ? "确认覆盖存档？"
                             : (confirm == ConfirmKind::LoadSlot)        ? "确认载入此存档？"
@@ -1769,26 +2127,31 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
             ? ("将自动备份当前进度，然后无缝载入：「" + confirm_label + "」")
             : ("将永久删除槽位快照及缩略图：「" + confirm_label + "」");
 
-        ctx.text_outlined(dlg.x + 22.f * sc, dlg.y + 20.f * sc, 21.f * sc, 0xF0FBFFFFu, 0x020610CCu, heading);
-        ctx.text(dlg.x + 22.f * sc, dlg.y + 62.f * sc, 16.f * sc, 0xCBD5E1EEu, detail.c_str());
+        ctx.text_outlined(dlg.x + 22.f * sc, dlg.y + 18.f * sc, 21.f * sc, 0xF2FBFFFFu, 0x020610DDu, heading);
+        ctx.text(dlg.x + 22.f * sc, dlg.y + 66.f * sc, 16.f * sc, 0xDCEAF5F5u, detail.c_str());
 
-        auto draw_dbtn = [&](const nxrt::gfx::RectF& r, const char* txt, uint32_t border) {
+        auto draw_dbtn = [&](const nxrt::gfx::RectF& r, const char* txt, uint32_t border, bool hovered) {
             nxrt::gfx::SdfDrawParams b{};
             b.x = r.x; b.y = r.y; b.w = r.w; b.h = r.h;
             b.bevel_px = 7.f * sc;
-            b.border_px = 1.6f * sc;
+            b.border_px = hovered ? 2.0f * sc : 1.5f * sc;
+            b.glow_softness_px = hovered ? 6.f * sc : 0.f;
+            b.focus_t = hovered ? 0.35f : 0.f;
             b.alpha = alpha;
-            b.fill_rgba0 = 0x13304AEBu;
-            b.fill_rgba1 = 0x091A2AEBu;
+            b.fill_rgba0 = hovered ? 0x1A4264F5u : 0x112C45F0u;
+            b.fill_rgba1 = hovered ? 0x0E2840F5u : 0x081828F0u;
             b.border_rgba = border;
+            b.glow_rgba = hovered ? ((border & 0xFFFFFF00u) | 0x55u) : 0u;
             ctx.emit_sdf(b);
             float tw = 0.f, th = 0.f;
             ctx.measure_text(16.f * sc, txt, &tw, &th);
-            ctx.text(r.x + (r.w - tw) * 0.5f, r.y + (r.h - th) * 0.5f, 16.f * sc, 0xF8FAFCFFu, txt);
+            ctx.text_outlined(r.x + (r.w - tw) * 0.5f, r.y + (r.h - th) * 0.5f,
+                              16.f * sc, 0xF8FAFCFFu, 0x020610CCu, txt);
         };
         draw_dbtn(L.dialog_confirm_btn, "[A / Enter] 确认",
-                  (confirm == ConfirmKind::DeleteSlot) ? 0xF87171FFu : 0x34D399FFu);
-        draw_dbtn(L.dialog_cancel_btn, "[B / Esc] 取消", 0x64748BCCu);
+                  (confirm == ConfirmKind::DeleteSlot) ? 0xF87171FFu : 0x34D399FFu, hov_dlg_btn == 0);
+        draw_dbtn(L.dialog_cancel_btn, "[B / Esc] 取消",
+                  hov_dlg_btn == 1 ? 0x94A3B8FFu : 0x64748BDDu, hov_dlg_btn == 1);
     }
 }
 

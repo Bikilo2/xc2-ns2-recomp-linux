@@ -692,6 +692,9 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         hp.focused = focused;
         hp.dt_sec = hub_dt;
         hp.f2_down = focused && (down(VK_F2) || tapped(VK_F2));
+        // Always drain accumulated mouse wheel notches while QuickHub is enabled so stale gameplay scrolls
+        // never jump the list when F2 opens; forward only while QuickHub is open and F1 debug menu is closed.
+        const nxrt::input::MouseWheelDelta wheel = nxrt::input::mouse_wheel_take();
         if (xc2::ui::quick_hub_open() && focused) {
             hp.esc_down = down(VK_ESCAPE) || tapped(VK_ESCAPE);
             hp.enter_down = down(VK_RETURN) || down(VK_SPACE);
@@ -722,6 +725,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
                 }
             }
             hp.mouse_left_down = down(VK_LBUTTON);
+            hp.mouse_wheel_y = static_cast<float>(wheel.dy);
         }
         xc2::ui::poll_quick_hub_input(hp);
     }

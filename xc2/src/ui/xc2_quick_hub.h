@@ -31,6 +31,8 @@ struct HubInputEvent {
     float mouse_x = -1.f;   // canvas pixels inside safe_rect (valid iff mouse_in_safe)
     float mouse_y = -1.f;
     bool mouse_click = false;
+    bool mouse_down = false;
+    float mouse_wheel_y = 0.f;  // positive = scroll up, negative = scroll down
     float now_sec = 0.f;    // monotonic UI clock for double-click detection
 };
 
@@ -73,6 +75,7 @@ struct RawHubPoll {
     float mouse_nx = -1.f;
     float mouse_ny = -1.f;
     bool mouse_left_down = false;
+    float mouse_wheel_y = 0.f;
     float dt_sec = 0.005f;
 };
 
