@@ -1,67 +1,71 @@
-XC2 NS2 Recomp v0.5.0 — May Light and Flame Always Stay by Your Side
-愿光与焰始终围绕你身边 · v0.5.0 更新速览
+XC2 NS2 Recomp v0.5.1 — A Closer Look at Alrest
+换个角度，再看一眼幽界 · v0.5.1 更新速览
 ============================================================
 
-1. 光焰同屏 —— 焰与光，终于并肩同行（F1 -> 玩法，PR #255/#256）
-   游戏内随时打开 F1 -> 玩法 勾选「光焰同屏（焰与光同行）」（默认关闭），
-   无需重启即可让焰与光一左一右同时陪伴莱克斯漫步幽界，自然错峰跟随、
-   不挤镜头，并平滑兼容切刃、传送与 party_switch 领队切换。
+按惯例，每个大版本之后都会有一个用来快速修复的小版本——不过这一版
+也许并没有那么「小」：除了社区贡献与集中修稳反馈问题，还把本地分支
+打磨许久的 6DoF 自由相机与隐藏 HUD 纯净摄影、以及延迟 PBR R0-R5-A
+大步演进一并带进了主线。
 
-2. 实时发丝与布料物理（F1 -> 玩法，PR #256）
-   开启「XPBD 发丝与布料物理」（默认关闭），长发、丝带与披风随风与惯性
-   自然摆动，且真实参与阴影、PBR 高光与超分运动矢量，带防穿肩碰撞与过场
-   平滑淡出。
+1. 社区贡献：掌机模式 16:10 / 原生分辨率根因修复（PR #257，感谢 @ItsPoofy）
+   修复 #250：掌机模式下跳过底座超宽与分辨率覆写，与引擎原生 1920x1080
+   裁剪严格对齐，消除 16:10 掌机画面畸变。
 
-3. 延迟 PBR 走向成熟 & 语义材质 ID 默认开启
-   - 统一单通延迟着色（真实世界物理光照 + 原版双 LUT 二次元角色），恢复
-     英维迪亚发光蓝草与曝光空间柔光，并明显改善金属边缘颗粒闪烁。
-   - 逐像素语义材质 ID（[pbr] semantic_id）现已默认开启，安装与升级阶段
-     自动在本地生成 semantic_mat.bin（无需手工脚本，0 游戏字节随包）。
+2. 6DoF 自由相机 & 隐藏 2D HUD 纯净摄影（F1 -> 玩法，#219）
+   在 F1 -> 玩法 开启「自由相机」（默认关闭），随时按 Insert 切出全自由度
+   镜头、按 H 隐藏 2D HUD（兼容 SDR/HDR），支持 Shift+Insert 固定机位走
+   角色、3 组机位预设、滚转/FOV/速度实时调节。
 
-4. 架构解耦：为未来的 Conduit（门 / 导引器）基座铺路
-   拆分核心启动代码、解耦渲染钩子与模块化 PBR 着色器，让新特性以自包含
-   模块独立落位，为未来的 Conduit 扩展基座打下结构基础。
+3. 延迟 PBR 管线演进（R0-R5-A）与 Hi-Z 位掩码 SSGI 转正默认开
+   - R5-A Hi-Z 位掩码 SSGI 正式转正为默认 SSGI 路径，几乎零额外耗时。
+   - 新一代物理延迟水面（R3-A）+ 全游戏 61 变体自动识别前向瀑布（R3-B）。
+   - 远景屏幕空间阴影 + 局部光防漏光阴影 + 默认真太阳角与 PCSS（R4-A）。
+   - 曝光空间保色 ToneMap（R2-A）、前景安全全分辨率景深（R2-B）及
+     画风保真融合材质工作流与启动器规范审计回退（R4-B）。
 
-5. 更快的启动与 ThinLTO + PGO，以及社区 PR（@ItsPoofy）
-   - 常态保留着色器预热包（预热 7.8s -> 0.6s），集成 8 项社区性能与编译
-     优化（感谢 @metrist38、@oakos、@Puddz、@KazimeirzOdnowiciel、
-     @eyeshield117、@leitoga、@Cybermoon14 等开源重编译社区开发者）。
-   - 社区 PR：AMD 超大显存池修复（#251）、启动器 Vulkan 显卡选择（#252）、
-     夜间点光源角色阴影（#253）、Deep Pick 解除 16 层上限（#254）。
-   - 新增可选原生 5.1 环绕声（[audio] channels = 6）与高密草地防拉伸修复（#184）。
+4. 稳定性与社区反馈集中修复
+   - 4K AV1 过场播片 OOM 崩溃根治（#264/#265/#261）：GPU 动态池从 114 MiB
+     扩至 178 MiB（+64 MiB）。
+   - 延迟前 G-Buffer 贴花丢失修复（#262）：屋顶/墙面青苔与地面标识完整恢复。
+   - 光焰同屏动态槽位保护：适配剧情/佣兵团离队与 NG+ 编队变化。
+   - 衣柜 Mod F1 选项实时同步（#246）、AMD RADV 六角盾牌 NaN 安全 MinMax
+     修复（#249）、XeGTAO 草地 AO 权重守恒（#266）、非 NTFS 盘安装诊断（#263）。
 
-* 完整说明、性能引用详情、致谢与已知问题请查看同目录下的 RELEASE-NOTES.md
+* 完整说明、升级提示、致谢与已知问题请查看同目录下的 RELEASE-NOTES.md
 
 ------------------------------------------------------------
-What's New in v0.5.0 (Quick Overview)
+What's New in v0.5.1 (Quick Overview)
 ------------------------------------------------------------
 
-1. Dual Aegis — Flame and Light, Together at Last (F1 -> Gameplay, PR #255/#256)
-   Toggle "Dual Aegis (Pyra & Mythra)" live in F1 -> Gameplay (off by default)
-   so both Pyra and Mythra walk beside Rex across Alrest—with natural lagged
-   following and seamless Blade-switch, fast-travel, and party_switch support.
+Every major release is followed by a quick fix-up point release—except v0.5.1
+turned out not quite so small, pairing a full sweep of community fixes with
+a locally polished 6DoF Free Camera & Hide HUD photo mode plus a major
+R0-R5-A leap for the Deferred PBR pipeline.
 
-2. Real-Time Hair & Cloth Physics (F1 -> Gameplay, PR #256)
-   Toggle "XPBD Hair & Cloth Physics" (off by default) for live wind-reactive
-   hair, ribbons, and capes that carry natively into shadows, PBR highlights,
-   and TAAU/FSR/DLSS motion vectors, with shoulder colliders and cutscene fade.
+1. Community PR: Handheld 16:10 / Native Res Fix (PR #257, thanks @ItsPoofy)
+   Fixes #250: skips docked ultrawide/native_res overrides in handheld mode so
+   output aligns cleanly with the engine's 1920x1080 crop without distortion.
 
-3. Deferred PBR Reaches Maturity & Semantic Material ID (Default-On)
-   - Single-pass deferred shading (physical world + authentic dual-LUT anime
-     characters), Uraya glowing flora + exposure-adapted Soft Bloom, and SpecAA.
-   - [pbr] semantic_id is now enabled by default, with automatic local
-     semantic_mat.bin generation during setup & upgrade (0 game bytes shipped).
+2. 6DoF Free Camera & Hide 2D HUD Photo Mode (F1 -> Gameplay, #219)
+   Enable "Free Camera" in F1 -> Gameplay (off by default), then press Insert
+   for full 6DoF flight, H to hide the 2D HUD (SDR & HDR compatible),
+   Shift+Insert to park the camera while moving characters, plus 3 pose presets.
 
-4. Architectural Decoupling for the Future Conduit Foundation
-   Split core boot code, decoupled replay hooks, and modularized PBR shaders
-   to pave the way for an extensible Conduit module gateway in future releases.
+3. Deferred PBR Evolution (R0-R5-A) & Default-On Hi-Z Bitmask SSGI
+   - R5-A Hi-Z Visibility Bitmask SSGI promoted to the default SSGI path.
+   - Next-gen physical deferred water (R3-A) & auto-detected forward waterfalls
+     across all 61 variants (R3-B).
+   - Far screen-space shadows, Top-2 local-light anti-leak shadows, default PCSS
+     and true sun angle (R4-A).
+   - Exposure-space hue-preserving ToneMap (R2-A), foreground-safe full-res DoF
+     (R2-B), and Painterly Style Fusion with launcher spec audit/rollback (R4-B).
 
-5. Faster Loads, ThinLTO + PGO & Community PRs (@ItsPoofy)
-   - Persistent shader preload pack (7.8 s -> 0.6 s) plus 8 optimizations from
-     the wider Switch recompilation community (thanks to @metrist38, @oakos,
-     @Puddz, @KazimeirzOdnowiciel, @eyeshield117, @leitoga, @Cybermoon14, etc.).
-   - Community PRs: AMD oversized pool fix (#251), Vulkan GPU selector (#252),
-     night point-light character shadows (#253), unlimited Deep Pick (#254).
-   - Opt-in native 5.1 surround ([audio] channels = 6) & dense grass fix (#184).
+4. Stability & Community Issue Fixes
+   - 4K AV1 cutscene OOM crash fix (#264/#265/#261): expanded GPU dynamic pool
+     from 114 MiB to 178 MiB (+64 MiB).
+   - Pre-deferred G-Buffer decals restored (#262: roof/wall moss & markings).
+   - Dual Aegis live party/slot guard for story/Merc absences & NG+ layouts.
+   - Wardrobe F1 live sync (#246), AMD RADV NaN-safe SPIR-V minmax (#249),
+     XeGTAO foliage AO conservation (#266), and non-NTFS setup diagnostics (#263).
 
-* Full release notes, perf citations, credits & known issues: see RELEASE-NOTES.md
+* Full release notes, upgrade steps, credits & known issues: see RELEASE-NOTES.md
