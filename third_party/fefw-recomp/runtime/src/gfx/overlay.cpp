@@ -33,15 +33,18 @@
 
 #include "nxrt/config.h"
 #include "nxrt/gauge.h"
+#include "nxrt/input_arbiter.h"
 #include "nxrt/input_source.h"
 #include "nxrt/log.h"
 #include "nxrt/nvn.h"
 #include "nxrt/nvn_backend.h"
+#include "nxrt/overlay_canvas.h"
 #include "nxrt/platform.h"
 #include "nxrt/services_api.h"
 #include "extras/framegen.h"
 #include "extras/nav_ribbon.h"
 #include "extras/overlay_composite.h"
+#include "extras/overlay_surface_pool.h"
 #include "extras/pbr_overlay.h"
 #include "fps_stats.h"
 
@@ -396,6 +399,8 @@ struct Overlay::Impl {
     VkFormat color_format = VK_FORMAT_UNDEFINED;
     bool hdr = false;                 // HDR swapchain: the overlay is drawn into an RGBA8 target and composited (draw)
     extras::OverlayComposite composite;
+    extras::OverlaySurfacePool surface_pool;
+    bool surface_pool_ok = false;
     extras::NavRibbonPass nav_ribbon;
     bool nav_ribbon_ok = false;
     RibbonSink ribbon_sink;
@@ -661,6 +666,7 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
             NXLOG_W(kTag, "HDR overlay composite failed to initialise: the overlay is drawn straight into the HDR swapchain (colours will look wrong)");
         }
     }
+    s.surface_pool_ok = s.surface_pool.init(*ctx.device);
     s.nav_ribbon_ok = s.nav_ribbon.init(*ctx.device);
     const std::string key = config_get_str("gfx", "overlay_key", "F1");
     if (const SDL_Scancode sc = SDL_GetScancodeFromName(key.c_str()); sc != SDL_SCANCODE_UNKNOWN) s.toggle_sc = sc;
@@ -903,7 +909,11 @@ Overlay::~Overlay() {
             impl_->hud_tex_sampler = VK_NULL_HANDLE;
         }
     }
+    input::global_arbiter().set_layer_active(input::InputLayerId::DebugMenu, false);
+    input::global_arbiter().set_layer_active(input::InputLayerId::ModalOverlay, false);
+    input::global_arbiter().set_layer_active(input::InputLayerId::SoftKeyboard, false);
     impl_->nav_ribbon.shutdown();
+    impl_->surface_pool.shutdown();
     impl_->composite.shutdown();
     if (impl_->backend_ready) ImGui_ImplVulkan_Shutdown();
     if (impl_->imgui) ImGui::DestroyContext(impl_->imgui);
@@ -914,6 +924,7 @@ void Overlay::set_visible(bool v) {
     Impl& s = *impl_;
     if (s.visible == v) return;
     s.visible = v;
+    input::global_arbiter().set_layer_active(input::InputLayerId::DebugMenu, v, input::LayerPolicy::modal_all());
     if (v) {
         s.restore_relative = platform::has_window() && platform::relative_mouse();
         if (s.restore_relative) platform::set_relative_mouse(false);
@@ -1230,8 +1241,17 @@ void Overlay::Impl::draw_keyboard(double now_s) {
     if (closed) clear_imgui_input(imgui);
 }
 
-bool Overlay::keyboard_open() const { return impl_->kb_poll(); }
-bool Overlay::blocks_game() const { return impl_->visible || impl_->picker_open.load(std::memory_order_relaxed) || impl_->kb_poll(); }
+bool Overlay::keyboard_open() const {
+    const bool open = impl_->kb_poll();
+    input::global_arbiter().set_layer_active(input::InputLayerId::SoftKeyboard, open, input::LayerPolicy::modal_all());
+    return open;
+}
+bool Overlay::blocks_game() const {
+    const bool kb = impl_->kb_poll();
+    input::global_arbiter().set_layer_active(input::InputLayerId::SoftKeyboard, kb, input::LayerPolicy::modal_all());
+    return impl_->visible || impl_->picker_open.load(std::memory_order_relaxed) || kb
+        || input::global_arbiter().is_layer_active(input::InputLayerId::ModalOverlay);
+}
 void Overlay::set_keyboard_abxy(bool by_label) { impl_->kb_by_label.store(by_label, std::memory_order_relaxed); }
 
 uint64_t Overlay::set_keyboard_pad(uint64_t buttons, int lx, int ly) {
@@ -1413,7 +1433,10 @@ bool Overlay::handle_event(const input::Event& e) {
             io.AddMouseWheelEvent(e.u.wheel.dx, e.u.wheel.dy);
             consumed = io.WantCaptureMouse;
             break;
-        case EventType::WindowFocusLost: io.AddFocusEvent(false); break;
+        case EventType::WindowFocusLost:
+            io.AddFocusEvent(false);
+            input::global_arbiter().on_focus_lost_or_device_reset();
+            break;
         case EventType::WindowFocusGained: io.AddFocusEvent(true); break;
         default: break;
     }
@@ -2062,7 +2085,8 @@ void Overlay::draw(const FrameInfo& f) {
     const bool ptr_on = s.ptr_show.load(std::memory_order_relaxed) && (s.ptr_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
     const bool kb_on = s.kb_poll();
     const bool hud_on = s.has_hud_cb.load(std::memory_order_relaxed);
-    if (!s.visible && !p_open && !pbr_on && !counter_on && !note_on && !ptr_on && !kb_on && !hud_on) {
+    const bool conduit_on = s.surface_pool_ok && !kb_on && has_registered_canvases();
+    if (!s.visible && !p_open && !pbr_on && !counter_on && !note_on && !ptr_on && !kb_on && !hud_on && !conduit_on) {
         s.last_frame = now;
         s.counter_was_on = false;
         return;
@@ -2090,7 +2114,7 @@ void Overlay::draw(const FrameInfo& f) {
     }
     // a screenshot leaves the counter out unless asked for; with the menu hidden there is then nothing to draw
     const bool show_counter = counter_on && (s.counter_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
-    if (!s.visible && !p_open && !pbr_on && !show_counter && !note_on && !ptr_on && !kb_on && !hud_on) {
+    if (!s.visible && !p_open && !pbr_on && !show_counter && !note_on && !ptr_on && !kb_on && !hud_on && !conduit_on) {
         s.last_frame = now;
         return;
     }
@@ -2275,6 +2299,17 @@ void Overlay::draw(const FrameInfo& f) {
     }
     ImGui::Render();
 
+    // ConduitRT Multi-Canvas RTT (RGBA16F Linear Premultiplied + Uber-SDF): rendered & composited AFTER
+    // HUDLessColor capture (FSR 3 FG safe) and BEFORE F1 debug/settings ImGui so F1 always stays on top.
+    if (conduit_on) {
+        const extras::HdrState hs = extras::hdr_state();
+        const extras::OutputKind okind = f.hdr_output ? s.ctx.renderer->output_kind() : extras::OutputKind::Sdr8;
+        const uint64_t font_tid = static_cast<uint64_t>(ImGui::GetIO().Fonts->TexRef.GetTexID());
+        s.surface_pool.render_and_composite(
+            f.cmd, f.image, f.view, f.format, f.extent, f.slot, f.frame_number,
+            okind, hs.paper_white_nits, hs.peak_nits, ImGui::GetFont(), font_tid);
+    }
+
     // one dynamic-rendering pass that draws the 3D nav ribbon (with scene depth occlusion) and ImGui draw data into view
     auto render_into = [&](VkImageView view, VkFormat target_fmt, VkAttachmentLoadOp load) {
         VkRenderingAttachmentInfo att = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -2336,15 +2371,23 @@ void Overlay::set_picker(PickerCallbacks cb) {
 void Overlay::toggle_picker() {
     if (!impl_) return;
     Impl& s = *impl_;
-    const bool now_open = !s.picker_open.load(std::memory_order_relaxed);
+    const bool was_open = s.picker_open.load(std::memory_order_relaxed);
+    const bool now_open = !was_open;
+    if (now_open && input::global_arbiter().has_higher_active_layer(input::InputLayerId::ModalOverlay)) {
+        return;  // never open Picker concurrently under F1 DebugMenu or SoftKeyboard
+    }
     s.picker_open.store(now_open, std::memory_order_relaxed);
+    input::global_arbiter().set_layer_active(input::InputLayerId::ModalOverlay, now_open, input::LayerPolicy::modal_all());
     if (now_open) {
         s.picker_needs_refresh.store(true, std::memory_order_relaxed);
         s.picker_last_refresh_s = -1e9;
         s.picker_restore_relative = platform::has_window() && platform::relative_mouse();
         if (s.picker_restore_relative) platform::set_relative_mouse(false);
     } else {
-        if (s.picker_restore_relative && platform::has_window()) platform::set_relative_mouse(true);
+        s.hold_on_hide.store(true);  // prevent A/B/Esc close press from leaking to the game
+        if (s.restore_relative || s.picker_restore_relative) {
+            if (s.picker_restore_relative && platform::has_window()) platform::set_relative_mouse(true);
+        }
         s.picker_restore_relative = false;
         std::lock_guard<std::mutex> lk(s.mu);
         clear_imgui_input(s.imgui);

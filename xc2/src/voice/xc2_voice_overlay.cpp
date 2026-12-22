@@ -327,13 +327,27 @@ void toggle_mock_combat_mode() {
     else                set_toast("语音模式：Mock 战斗战术条 (F8)");
 }
 
-void draw(const nxrt::gfx::HudCanvas& c) {
+void tick() {
     auto& r = rt();
     const uint64_t t = now_ms();
     const float dt = (r.last_frame_ms > 0 && t >= r.last_frame_ms)
                          ? static_cast<float>(t - r.last_frame_ms) * 0.001f
                          : 0.016f;
     r.last_frame_ms = t;
+
+    if (!r.enabled.load(std::memory_order_relaxed)) return;
+
+    const uint64_t mb = r.main_base.load(std::memory_order_relaxed);
+    const GameStateSnapshot gs = read_game_state(mb);
+    r.poller.poll(mb, t, gs.in_combat, [&](const VoiceTriggerEvent& ev) {
+        r.director.push_event(ev);
+    });
+    r.director.update(dt, gs);
+}
+
+void draw(const nxrt::gfx::HudCanvas& c) {
+    auto& r = rt();
+    const uint64_t t = now_ms();
 
     // Brief status toast (top-center)
     const uint64_t toast_end = r.toast_until_ms.load(std::memory_order_relaxed);
@@ -351,12 +365,6 @@ void draw(const nxrt::gfx::HudCanvas& c) {
 
     if (!r.enabled.load(std::memory_order_relaxed)) return;
 
-    const uint64_t mb = r.main_base.load(std::memory_order_relaxed);
-    const GameStateSnapshot gs = read_game_state(mb);
-    r.poller.poll(mb, t, gs.in_combat, [&](const VoiceTriggerEvent& ev) {
-        r.director.push_event(ev);
-    });
-    r.director.update(dt, gs);
     r.renderer.render(c, r.director.render_state());
     if (r.log_open.load(std::memory_order_relaxed)) {
         r.renderer.render_voice_log(c, r.director.history(), r.ui_lang);

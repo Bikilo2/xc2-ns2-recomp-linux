@@ -77,6 +77,7 @@ struct Xc2PgoFlushArm {
 #include "aegis/xc2_dual_aegis.h"
 #include "boot/xc2_shader_prepare.h"
 #include "camera/xc2_freecam.h"
+#include "ui/xc2_ui_sample.h"
 #include "diag/xc2_probes.h"
 #include "display/xc2_native_res.h"
 #include "env/xc2_world_env_debug.h"
@@ -390,11 +391,20 @@ int main(int argc, char **argv) {
             xc2::nav::init(kMainBase);
             xc2::prompts::set_main_base(kMainBase);
             xc2::voice::init(kMainBase);
+            xc2::ui::init_conduit_sample();
             nxrt::play::set_hud_callback([](const nxrt::gfx::HudCanvas& c) {
+                static auto s_prev_t = std::chrono::steady_clock::now();
+                const auto now_t = std::chrono::steady_clock::now();
+                const float dt = std::chrono::duration<float>(now_t - s_prev_t).count();
+                s_prev_t = now_t;
+                // Per-frame state ticks separated from pure read-only draw callbacks.
+                xc2::voice::tick();
+                xc2::ui::tick_conduit_sample(dt);
+                xc2::prompts::tick();
+
                 xc2::nav::draw(c);
                 xc2::voice::draw(c);
                 xc2::party::draw_overlay(c);
-                xc2::prompts::tick();
             });
             nxrt::play::set_picker(xc2::nav::make_picker_callbacks());
             nxrt::play::set_live_resolution_query(xc2::display::live_res_query);

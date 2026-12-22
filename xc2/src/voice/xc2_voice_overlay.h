@@ -23,7 +23,10 @@ bool debug_enabled();
 void trigger_mock(int scenario);
 void toggle_mock_combat_mode();
 
-// Per-frame HUD draw callback invoked alongside xc2::nav::draw().
+// Per-frame state update (polls SoundManager and advances VoiceDirector once per frame; separated from draw()).
+void tick();
+
+// Pure read-only HUD draw callback invoked alongside xc2::nav::draw() (safe for multi-canvas / stereo).
 void draw(const nxrt::gfx::HudCanvas& c);
 
 }  // namespace xc2::voice
