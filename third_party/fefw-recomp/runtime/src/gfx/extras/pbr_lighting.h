@@ -36,6 +36,12 @@ bool pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
                          VkImage vel = VK_NULL_HANDLE, VkFormat vel_fmt = VK_FORMAT_UNDEFINED,
                          VkImage sem_id = VK_NULL_HANDLE);
 
+// Re-copies post-decal G-Buffer color MRTs (COL/ETC/NOM) into the active TargetEntry after deferred decals write
+// into them following an earlier G-Buffer capture (e.g. before_shadow_mask), leaving depth/shadow/sem/vel untouched (issue #262).
+bool pbr_refresh_gbuffer_mrts(void* gfx_device, VkCommandBuffer cb,
+                              VkImage col, VkImage etc, VkImage nom,
+                              VkExtent2D extent);
+
 bool pbr_shadow_pcss_wanted();
 
 bool pbr_capture_shadow_mask(void* gfx_device, VkCommandBuffer cb,

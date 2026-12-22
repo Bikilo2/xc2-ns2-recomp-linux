@@ -136,4 +136,10 @@ bool spirv_scale_frag_image_atomic(const std::vector<uint32_t>& in, std::vector<
 bool spirv_add_sem_id_output(const std::vector<uint32_t>& in, std::vector<uint32_t>& out,
                              uint32_t location = 7, uint32_t pc_offset = 32);
 
+// spirv_nan_safe_minmax (issue #249): the console's FMNMX returns the non-NaN operand and .SAT turns NaN into 0.
+// Translated SPIR-V emits GLSL.std.450 FMin / FMax / FClamp, whose result is undefined for a NaN operand, so Mesa
+// RADV may drop the guard in max(0, sqrt(1 - x*x - y*y)) and leak NaN into colour targets (black shield panels).
+// Rewrites FMin/FMax/FClamp (37/40/43) to NMin/NMax/NClamp (79/80/81), keeping identical operands and module size.
+bool spirv_nan_safe_minmax(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+
 }  // namespace nxrt::nvn::be::gpu

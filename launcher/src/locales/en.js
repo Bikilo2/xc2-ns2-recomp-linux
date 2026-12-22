@@ -48,7 +48,7 @@ export const en = {
     'play.title': 'Play',
     'play.intro': 'A native PC build of the game, recompiled on this PC from your own dump.',
     'play.ready': 'Ready',
-    'play.whatsNew': "What's new in 0.5.0",
+    'play.whatsNew': "What's new in 0.5.1",
     'play.running': 'Running',
     'play.exited': 'Exited, {code}',
     'play.crashed': 'Stopped abnormally, {code}',

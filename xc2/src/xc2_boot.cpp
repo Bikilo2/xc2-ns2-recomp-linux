@@ -76,6 +76,7 @@ struct Xc2PgoFlushArm {
 
 #include "aegis/xc2_dual_aegis.h"
 #include "boot/xc2_shader_prepare.h"
+#include "camera/xc2_freecam.h"
 #include "diag/xc2_probes.h"
 #include "display/xc2_native_res.h"
 #include "env/xc2_world_env_debug.h"
@@ -506,6 +507,7 @@ int main(int argc, char **argv) {
     }
     xc2::wardrobe::arm_301(main_base);
     xc2::weapon_transmog::arm_301(main_base);
+    xc2::freecam::arm_301(main_base);
     xc2::env_debug::arm_301(main_base);
     xc2::gfx_enhance::arm_301(main_base);
     xc2::qte_ring::arm_301(main_base);

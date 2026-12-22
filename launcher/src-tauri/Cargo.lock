@@ -4554,7 +4554,7 @@ dependencies = [
 
 [[package]]
 name = "xc2-launcher"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "ash",
  "flate2",

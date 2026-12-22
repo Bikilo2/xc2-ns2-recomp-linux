@@ -666,6 +666,30 @@ struct F1Rows {
 // The publish from discovery is deferred to the GameApplet tick (see g_f1_publish_pending): mutating the rows
 // while the play overlay boots alongside the modules is what stopped the F1 menu from opening on 2026-12-03.
 F1Rows* g_f1_rows = nullptr;
+nxrt::play::GameChoice* g_bound_f1_choices = nullptr;
+unsigned g_bound_f1_count = 0;
+
+void sync_bound_f1_choices() {
+    if (!g_f1_rows || !g_bound_f1_choices) return;
+    const size_t n = std::min<size_t>(g_bound_f1_count, g_f1_rows->rows.size());
+    for (size_t i = 0; i < n; ++i) {
+        const nxrt::play::GameChoice& src = g_f1_rows->rows[i];
+        nxrt::play::GameChoice& dst = g_bound_f1_choices[i];
+        // Populate metadata and options pointer before option_count so play_ui on the render thread never observes a
+        // half-initialized dynamic row.
+        dst.id = src.id;
+        dst.section = src.section;
+        dst.key = src.key;
+        dst.parent_key = src.parent_key;
+        dst.label_zh = src.label_zh;
+        dst.label_en = src.label_en;
+        dst.desc_zh = src.desc_zh;
+        dst.desc_en = src.desc_en;
+        dst.options = src.options;
+        std::atomic_thread_fence(std::memory_order_release);
+        dst.option_count = src.option_count;
+    }
+}
 
 void publish_mod_options() {
     if (!g_f1_rows || g_f1_rows->mods_published || !g_mods_ready.load(std::memory_order_acquire)) return;
@@ -710,6 +734,7 @@ void publish_mod_options() {
         row.options = opts.data();
         row.option_count = static_cast<unsigned>(opts.size());
     }
+    sync_bound_f1_choices();
     if (added || dyn_count) {
         NXLOG_I("wardrobe", "published %u mod option(s) into the F1 rows (%zu dynamic character row(s))",
                 added, dyn_count);
@@ -766,6 +791,12 @@ const nxrt::play::GameChoice* f1_choices(unsigned* count) {
     const F1Rows& r = f1_rows();
     if (count) *count = static_cast<unsigned>(r.rows.size());
     return r.rows.data();
+}
+
+void bind_f1_choices(nxrt::play::GameChoice* dst, unsigned count) {
+    g_bound_f1_choices = dst;
+    g_bound_f1_count = count;
+    sync_bound_f1_choices();
 }
 
 void arm_301(uint64_t main_base) {

@@ -674,3 +674,34 @@ NXTEST(uint_samplers_rewrites_opimage_fetch_pattern) {
     }
 }
 
+// FMin / FMax / FClamp of GLSL.std.450 become their NaN-dropping NMin / NMax / NClamp forms; other ops/sets stay untouched (issue #249).
+NXTEST(nvn_spirv_nan_safe_minmax) {
+    auto module = [](const char* set, uint32_t inst, uint32_t operands) {
+        std::vector<uint32_t> w = {0x07230203u, 0x00010300u, 0u, 100u, 0u};
+        std::vector<uint32_t> name(std::strlen(set) / 4 + 1, 0u);
+        std::memcpy(name.data(), set, std::strlen(set));
+        w.push_back((static_cast<uint32_t>(2 + name.size()) << 16) | 11u);   // OpExtInstImport
+        w.push_back(1u);
+        w.insert(w.end(), name.begin(), name.end());
+        w.insert(w.end(), {((5u + operands) << 16) | 12u, 2u, 10u, 1u, inst});   // OpExtInst
+        for (uint32_t i = 0; i < operands; ++i) w.push_back(37u + i);   // operand ids that look like opcodes must not change
+        return w;
+    };
+    const uint32_t cases[][3] = {{37u, 79u, 2u}, {40u, 80u, 2u}, {43u, 81u, 3u}};
+    for (const auto& c : cases) {
+        const std::vector<uint32_t> in = module("GLSL.std.450", c[0], c[2]);
+        std::vector<uint32_t> out, again;
+        REQUIRE(gpu::spirv_nan_safe_minmax(in, out));
+        CHECK(out == module("GLSL.std.450", c[1], c[2]));
+        CHECK(!gpu::spirv_nan_safe_minmax(out, again));   // idempotent
+        CHECK(again.empty());
+    }
+    std::vector<uint32_t> none;
+    CHECK(!gpu::spirv_nan_safe_minmax(module("GLSL.std.450", 31u, 1u), none));   // Sqrt
+    CHECK(!gpu::spirv_nan_safe_minmax(module("OpenCL.std.100", 37u, 2u), none));  // another instruction set
+    std::vector<uint32_t> cut = module("GLSL.std.450", 40u, 2u);
+    cut.pop_back();
+    CHECK(!gpu::spirv_nan_safe_minmax(cut, none));   // truncated
+    CHECK(none.empty());
+}
+

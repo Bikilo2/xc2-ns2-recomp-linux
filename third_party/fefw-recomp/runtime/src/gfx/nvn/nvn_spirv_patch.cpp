@@ -7,6 +7,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 
 namespace nxrt::nvn::be::gpu {
 namespace {
@@ -1920,6 +1921,33 @@ bool spirv_add_sem_id_output(const std::vector<uint32_t>& in, std::vector<uint32
                    in.begin() + static_cast<std::ptrdiff_t>(n.at + n.len));
     }
     out[3] = bound;
+    return true;
+}
+
+bool spirv_nan_safe_minmax(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    enum : uint32_t { OpExtInstImportOp = 11, OpExtInstOp = 12 };
+    if (in.size() < 5 || in[0] != 0x07230203u) return false;
+    static const char kGlsl[] = "GLSL.std.450";  // 12 characters + NUL terminator = 4 words (padded with 0)
+    uint32_t glsl = 0;
+    std::vector<std::pair<size_t, uint32_t>> edits;
+    for (size_t at = 5; at < in.size();) {
+        const uint32_t len = in[at] >> 16, op = in[at] & 0xffffu;
+        if (!len || at + len > in.size()) return false;
+        if (op == OpExtInstImportOp && len >= 6 && std::memcmp(&in[at + 2], kGlsl, sizeof(kGlsl)) == 0) {
+            glsl = in[at + 1];
+        } else if (op == OpExtInstOp && len >= 5 && glsl && in[at + 3] == glsl) {
+            switch (in[at + 4]) {
+                case 37u: edits.emplace_back(at + 4, 79u); break;  // FMin -> NMin
+                case 40u: edits.emplace_back(at + 4, 80u); break;  // FMax -> NMax
+                case 43u: edits.emplace_back(at + 4, 81u); break;  // FClamp -> NClamp
+                default: break;
+            }
+        }
+        at += len;
+    }
+    if (edits.empty()) return false;
+    out = in;
+    for (const auto& [at, value] : edits) out[at] = value;
     return true;
 }
 

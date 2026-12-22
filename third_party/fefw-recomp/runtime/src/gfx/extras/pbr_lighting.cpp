@@ -1850,6 +1850,44 @@ bool pbr_capture_gbuffer(void* gfx_device, VkCommandBuffer cb,
     return true;
 }
 
+bool pbr_refresh_gbuffer_mrts(void* gfx_device, VkCommandBuffer cb,
+                              VkImage col, VkImage etc, VkImage nom,
+                              VkExtent2D extent) {
+    State& s = st();
+    TargetEntry* e = s.last_captured;
+    if (!gfx_device || !cb || !e || !col || !etc || !nom) return false;
+    if (e->w != extent.width || e->h != extent.height) return false;
+
+    transition_tex(cb, e->gbuf_col, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    transition_tex(cb, e->gbuf_etc, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    transition_tex(cb, e->gbuf_nom, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+    VkImageCopy region = {};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.extent = {extent.width, extent.height, 1};
+    vkCmdCopyImage(cb, col, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, e->gbuf_col.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    vkCmdCopyImage(cb, etc, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, e->gbuf_etc.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    vkCmdCopyImage(cb, nom, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, e->gbuf_nom.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+    transition_tex(cb, e->gbuf_col, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    transition_tex(cb, e->gbuf_etc, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    transition_tex(cb, e->gbuf_nom, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    return true;
+}
+
 bool pbr_note_shadow_mask_ubo(const float* fp_c3, size_t n_floats) {
     if (!fp_c3 || n_floats < 120) return false;  // need at least vec4[0..29] (120 floats = 480 B)
     // SunShadowMask fp_c3 layout (verified in 292faa92cb07ee59.frag / a299a459f92d0361.frag):
@@ -3586,8 +3624,7 @@ void dispatch_screen_space_passes(gfx::Device& dev, VkCommandBuffer cb, State& s
                                   const TrackedTex& sky_probe_tex,
                                   VkBuffer cluster_ssbo, bool has_cluster,
                                   M4& out_c2p, bool& out_reset_history,
-                                  float& out_prev_mul_x, float& out_prev_mul_y,
-                                  bool r5_ssgi_on = false) {
+                                  float& out_prev_mul_x, float& out_prev_mul_y) {
     const bool need_ssgi_pass = (dbg.debug_view == 0 && (cfg.gtao_enable || cfg.ssgi_enable)) ||
                                 dbg.debug_view == 6 || dbg.debug_view == 9;
     const bool do_ssgi_bounce = (dbg.debug_view == 0 && cfg.ssgi_enable) || dbg.debug_view == 9;
@@ -3620,7 +3657,8 @@ void dispatch_screen_space_passes(gfx::Device& dev, VkCommandBuffer cb, State& s
         pc.params1[2] = 0.0f;
         pc.params1[3] = (do_ssgi_bounce && wd_on) ? std::clamp(cfg.ssgi_emissive_boost, 0.0f, 2.5f) : 0.0f;
 
-        if (r5_ssgi_on) {
+        // Promoted R5-A Hi-Z Mip + 32-bit Visibility Bitmask SSGI (default production path when gtao/ssgi is active).
+        {
             VkDescriptorSet set = s.p_ssgi_r5.sets[s.p_ssgi_r5.next];
             s.p_ssgi_r5.next = (s.p_ssgi_r5.next + 1) % PipeObj::kRing;
             write_desc_compute(dev.device(), set, {
@@ -3637,20 +3675,6 @@ void dispatch_screen_space_passes(gfx::Device& dev, VkCommandBuffer cb, State& s
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_ssgi_r5.pipe);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_ssgi_r5.pl, 0, 1, &set, 0, nullptr);
             vkCmdPushConstants(cb, s.p_ssgi_r5.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-            vkCmdDispatch(cb, (hw + 7) / 8, (hh + 7) / 8, 1);
-        } else {
-            VkDescriptorSet set = s.p_ssgi.sets[s.p_ssgi.next];
-            s.p_ssgi.next = (s.p_ssgi.next + 1) % PipeObj::kRing;
-            write_desc_compute(dev.device(), set, {
-                {s.nearest, {e->lin_depth.img.view, e->lin_depth.layout}},
-                {s.nearest, {e->gbuf_nom.img.view, e->gbuf_nom.layout}},
-                {s.nearest, {e->gbuf_etc.img.view, e->gbuf_etc.layout}},
-                {s.linear,  {e->radiance_half.img.view, e->radiance_half.layout}},
-            }, {e->gi_raw.img.view});
-
-            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_ssgi.pipe);
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s.p_ssgi.pl, 0, 1, &set, 0, nullptr);
-            vkCmdPushConstants(cb, s.p_ssgi.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
             vkCmdDispatch(cb, (hw + 7) / 8, (hh + 7) / 8, 1);
         }
 
@@ -3993,9 +4017,10 @@ bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
         }
     }
 
-    const bool r5_ssgi_on = world_live.enabled && world_live.r5_ssgi_enable;
+    const bool need_ssgi_mips = (dbg.debug_view == 0 && (cfg.gtao_enable || cfg.ssgi_enable)) ||
+                                dbg.debug_view == 6 || dbg.debug_view == 9;
     dispatch_prep_half(*dev, cb, s, e, curr_idx, hw, hh, oe->orig_hdr.img.view, oe->orig_hdr.layout,
-                       e->sky_probe[prev_idx], true, mul_x, mul_y, cam, ubo.inv_v_row1, r5_ssgi_on);
+                       e->sky_probe[prev_idx], true, mul_x, mul_y, cam, ubo.inv_v_row1, need_ssgi_mips);
 
     M4 c2p;
     bool reset_history = true;
@@ -4004,7 +4029,7 @@ bool pbr_evaluate_surface(void* gfx_device, VkCommandBuffer cb,
                                  curr_idx, prev_idx, hw, hh, mul_x, mul_y, moon_eff,
                                  frame_index, cslot, e->sky_probe[prev_idx],
                                  s.cluster_ssbos[dslot].buffer, has_cluster_cap,
-                                 c2p, reset_history, prev_mul_x, prev_mul_y, r5_ssgi_on);
+                                 c2p, reset_history, prev_mul_x, prev_mul_y);
 
     e->surface_done = true;
     e->surface_capture_gen = s.capture_gen;
@@ -4299,8 +4324,11 @@ VkImageView pbr_evaluate(void* gfx_device, VkCommandBuffer cb,
     if (e->sky_probe[prev_idx].layout == VK_IMAGE_LAYOUT_UNDEFINED) {
         clear_tex_ro(cb, e->sky_probe[prev_idx], 0.25f, 0.45f, 0.85f, 0.0f);
     }
+    const bool fallback_ssgi_mips = !stage1_ran &&
+                                    ((dbg.debug_view == 0 && (cfg.gtao_enable || cfg.ssgi_enable)) ||
+                                     dbg.debug_view == 6 || dbg.debug_view == 9);
     dispatch_prep_half(*dev, cb, s, e, curr_idx, hw, hh, scene_color, scene_layout,
-                       e->sky_probe[prev_idx], false, mul_x, mul_y, cam, ubo.inv_v_row1);
+                       e->sky_probe[prev_idx], false, mul_x, mul_y, cam, ubo.inv_v_row1, fallback_ssgi_mips);
 
     // Pass 1b: Dynamic GPU Sky & Sun Auto-Probe (256-sample temporal hemisphere average on live post-sky HDR)
     {

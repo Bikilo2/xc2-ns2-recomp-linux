@@ -17,4 +17,8 @@ void arm_301(uint64_t main_base);
 // The per-character rows for F1 > Gameplay, shown under the [xc2] wardrobe toggle.
 const nxrt::play::GameChoice* f1_choices(unsigned* count);
 
+// Bind the live destination slice inside play_defaults' combined_choices array so deferred mod discovery
+// (publish_mod_options) updates the rows play_ui actually reads (issue #246).
+void bind_f1_choices(nxrt::play::GameChoice* dst, unsigned count);
+
 }  // namespace xc2::wardrobe

@@ -47,7 +47,7 @@ export const zh = {
     'play.title': '游玩',
     'play.intro': '本机原生 PC 版本，由你自己的 dump 在这台电脑上重新编译而成。',
     'play.ready': '就绪',
-    'play.whatsNew': 'v0.5.0 速览',
+    'play.whatsNew': 'v0.5.1 速览',
     'play.running': '运行中',
     'play.exited': '已退出，{code}',
     'play.crashed': '异常退出，{code}',

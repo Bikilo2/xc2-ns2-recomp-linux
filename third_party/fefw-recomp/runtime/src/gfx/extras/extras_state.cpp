@@ -602,11 +602,6 @@ void apply_gen2_recommended_defaults(PbrGen2MaterialLive& mat, PbrGen2LightingLi
         const std::string v = lower(wf_env);
         wd.waterfall_pbr_enable = !(v == "0" || v == "false" || v == "off");
     }
-    wd.r5_ssgi_enable = config_get_bool("pbr", "r5_ssgi", false);
-    if (const char* r5s_env = std::getenv("NXRT_PBR_R5_SSGI"); r5s_env && r5s_env[0]) {
-        const std::string v = lower(r5s_env);
-        wd.r5_ssgi_enable = !(v == "0" || v == "false" || v == "off");
-    }
 }
 
 void init_pbr_live_once() {
@@ -1279,6 +1274,18 @@ PbrWaterfallLiveStatus pbr_waterfall_live_status() {
 void pbr_note_waterfall_live_status(const PbrWaterfallLiveStatus& s) {
     std::lock_guard lock(g_wf_status_mu);
     g_wf_status = s;
+}
+
+namespace {
+std::atomic<bool> g_hide_hud{false};
+}  // namespace
+
+void set_hide_hud(bool on) {
+    g_hide_hud.store(on, std::memory_order_release);
+}
+
+bool hide_hud_enabled() {
+    return g_hide_hud.load(std::memory_order_acquire);
 }
 
 }  // namespace nxrt::extras

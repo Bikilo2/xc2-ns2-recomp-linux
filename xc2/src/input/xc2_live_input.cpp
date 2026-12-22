@@ -36,6 +36,7 @@
 #include "nxrt/play.h"
 #include "play_types.h"
 
+#include "camera/xc2_freecam.h"
 #include "voice/xc2_voice_overlay.h"
 #include "xc2_gfx_enhance.h"
 #include "xc2_nav_overlay.h"
@@ -178,7 +179,10 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     static const bool mouse_invert_y = nxrt::config_get_bool("xc2", "mouse_invert_y", false);
     static bool mouse_held = false;
     const bool cursor_wanted = nxrt::play::overlay_wants_cursor();
-    const bool want_mouse = mouse_cam && own != nullptr && focused && !menu_blocked && !cursor_wanted;
+    xc2::freecam::sync_config();
+    xc2::freecam::poll_input(focused, menu_blocked, cursor_wanted);
+    const bool freecam_mouse = xc2::freecam::wants_mouse_capture();
+    const bool want_mouse = (mouse_cam || freecam_mouse) && own != nullptr && focused && !menu_blocked && !cursor_wanted;
     if (want_mouse != mouse_held) {
         mouse_held = want_mouse;
         nxrt::play::set_external_mouse_capture(mouse_held);
@@ -194,23 +198,32 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
                 focused ? "keys go to the game" : "the game does not have the focus: keys are ignored");
     }
     if (focused && !menu_blocked) {
+        const bool freecam_block = xc2::freecam::blocks_game_input();
         // The keyboard and mouse buttons are not read here: play mode's binding engine owns them (kXc2SettingsText at the
         // top of this file, rebindable in the F1 page). PlaySource would merge the engine's output itself, but this source
         // replaces PlaySource on purpose (see the set_input_source call below), so ask the engine directly.
-        uint64_t eb = 0;
-        float blx = 0, bly = 0, brx = 0, bry = 0;
-        if (nxrt::play::binding_output(nxrt::FrameLimiter::now_ns(), &eb, &blx, &bly, &brx, &bry)) {
-            kb |= eb;
-            if (blx != 0.0f || bly != 0.0f) {
-                kx += static_cast<int>(std::lround(blx * 32767.0f));
-                ky += static_cast<int>(std::lround(bly * 32767.0f));
-            }
-            if (brx != 0.0f || bry != 0.0f) {
-                klx += static_cast<int>(std::lround(brx * 32767.0f));
-                kly += static_cast<int>(std::lround(bry * 32767.0f));
+        if (!freecam_block) {
+            uint64_t eb = 0;
+            float blx = 0, bly = 0, brx = 0, bry = 0;
+            if (nxrt::play::binding_output(nxrt::FrameLimiter::now_ns(), &eb, &blx, &bly, &brx, &bry)) {
+                kb |= eb;
+                if (blx != 0.0f || bly != 0.0f) {
+                    kx += static_cast<int>(std::lround(blx * 32767.0f));
+                    ky += static_cast<int>(std::lround(bly * 32767.0f));
+                }
+                if (brx != 0.0f || bry != 0.0f) {
+                    klx += static_cast<int>(std::lround(brx * 32767.0f));
+                    kly += static_cast<int>(std::lround(bry * 32767.0f));
+                }
             }
         }
-        if (mouse_held) {
+        if (mouse_held && freecam_mouse) {
+            const nxrt::input::MouseDelta d = nxrt::input::mouse_delta_take();
+            if (d.dx != 0.0 || d.dy != 0.0) {
+                mouse_moved = true;
+                xc2::freecam::on_mouse_delta(d.dx, d.dy);
+            }
+        } else if (mouse_held && !freecam_block) {
             // This source is polled every 5 ms but the game samples the pad once a frame (~16.7 ms), so the counts have to
             // outlive the tick that read them: summing them into a decaying accumulator keeps roughly a frame of motion
             // instead of handing the game only the last 5 ms of it (which is what made the camera crawl).
