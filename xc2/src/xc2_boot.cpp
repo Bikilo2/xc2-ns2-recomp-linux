@@ -77,7 +77,8 @@ struct Xc2PgoFlushArm {
 #include "aegis/xc2_dual_aegis.h"
 #include "boot/xc2_shader_prepare.h"
 #include "camera/xc2_freecam.h"
-#include "ui/xc2_ui_sample.h"
+#include "saves/xc2_save_slots.h"
+#include "ui/xc2_quick_hub.h"
 #include "diag/xc2_probes.h"
 #include "display/xc2_native_res.h"
 #include "env/xc2_world_env_debug.h"
@@ -391,7 +392,27 @@ int main(int argc, char **argv) {
             xc2::nav::init(kMainBase);
             xc2::prompts::set_main_base(kMainBase);
             xc2::voice::init(kMainBase);
-            xc2::ui::init_conduit_sample();
+            xc2::ui::init_quick_hub(gfx_renderer.get());
+            if (xc2::ui::quick_hub_enabled()) {
+                xc2::saves::SaveInitDeps sdeps{};
+                sdeps.main_base = kMainBase;
+                sdeps.resolve_map_name = [](uint32_t map_id) -> std::string {
+                    char name[128] = {};
+                    char res[32] = {};
+                    if (xc2::nav::resolve_map_label(map_id, name, sizeof name, res, sizeof res) && name[0]) {
+                        return std::string(name);
+                    }
+                    return {};
+                };
+                sdeps.resolve_mapjump_name = [](uint32_t mapjump_id) -> std::string {
+                    char name[128] = {};
+                    if (xc2::nav::resolve_mapjump_label(mapjump_id, name, sizeof name) && name[0]) {
+                        return std::string(name);
+                    }
+                    return {};
+                };
+                xc2::saves::init(std::move(sdeps));
+            }
             nxrt::play::set_hud_callback([](const nxrt::gfx::HudCanvas& c) {
                 static auto s_prev_t = std::chrono::steady_clock::now();
                 const auto now_t = std::chrono::steady_clock::now();
@@ -399,7 +420,7 @@ int main(int argc, char **argv) {
                 s_prev_t = now_t;
                 // Per-frame state ticks separated from pure read-only draw callbacks.
                 xc2::voice::tick();
-                xc2::ui::tick_conduit_sample(dt);
+                xc2::ui::tick_quick_hub(dt);
                 xc2::prompts::tick();
 
                 xc2::nav::draw(c);
@@ -506,6 +527,7 @@ int main(int argc, char **argv) {
     if (retail_301) {
         xc2::aegis::arm_301(main_base);
         xc2::physics::arm_301(main_base);
+        xc2::saves::arm_301(main_base);
     }
     xc2::wardrobe::arm_301(main_base);
     xc2::weapon_transmog::arm_301(main_base);
@@ -662,6 +684,8 @@ int main(int argc, char **argv) {
     nxrt::dispatch_call(ctx, entry);
     NXLOG_I("boot", "the entry function returned (x0 = 0x%llx)", static_cast<unsigned long long>(ctx->x[0]));
     nxrt::kernel::main_thread_release();
+    xc2::saves::shutdown();
+    xc2::ui::shutdown_quick_hub();
     xc2::prompts::shutdown();
     nxrt::shutdown();
     return static_cast<int>(ctx->x[0] & 0xff);

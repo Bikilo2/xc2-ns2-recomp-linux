@@ -40,6 +40,8 @@ constexpr uint64_t kBattleSingleton       = 0x10708e8; // ptr -> +0x148 u8 bit 1
 constexpr uint64_t kEventSingleton        = 0x11a8db8; // ptr -> +0x78  u32 bit 1 = GfGameEvent::isEvent() (cutscenes/events)
 constexpr uint64_t kDataBdatSingleton     = 0x0f2d290; // ptr -> +0x10 + idx*8 decrypted BDAT table pointers (526 entries)
 constexpr uint32_t kBdatIdxFldMapList     = 93u;       // [93]  (0x05d) FLD_maplist ("resource" -> "ma05a", etc.)
+constexpr uint32_t kBdatIdxSysMapJumpList = 189u;      // [189] (0x0bd) SYS_MapJumpList ("MapList" -> FLD_maplist row ID)
+constexpr uint32_t kBdatIdxSysMapJumpEv   = 190u;      // [190] (0x0be) SYS_MapJumpEvList ("MapList" -> FLD_maplist row ID)
 constexpr uint32_t kBdatIdxFldLandmarkMsg = 443u;      // [443] (0x1bb) fld_landmark (active language landmark names)
 constexpr uint32_t kBdatIdxFldMapInfoMsg  = 444u;      // [444] (0x1bc) fld_mapinfo  (active language map/Titan names)
 constexpr uint32_t kBdatIdxFldNpcNameMsg  = 445u;      // [445] (0x1bd) fld_npcname  (active language NPC names)
@@ -2550,6 +2552,25 @@ bool resolve_map_label(uint32_t map_id, char* out_name, size_t name_n, char* out
         }
     }
     return got;
+}
+
+bool resolve_mapjump_label(uint32_t mapjump_id, char* out_name, size_t name_n) {
+    if (out_name && name_n > 0) out_name[0] = '\0';
+    const uint64_t mb = g_main_base.load(std::memory_order_relaxed);
+    if (!mb || mapjump_id == 0 || !out_name || name_n <= 1) return false;
+    uint64_t bdat_mgr = 0;
+    if (!safe_read(mb + off301::kDataBdatSingleton, bdat_mgr) || !bdat_mgr) return false;
+
+    const uint32_t tbl_indices[2] = {off301::kBdatIdxSysMapJumpList, off301::kBdatIdxSysMapJumpEv};
+    for (uint32_t idx : tbl_indices) {
+        uint64_t tbl = 0;
+        if (!safe_read(bdat_mgr + 0x10ull + static_cast<uint64_t>(idx) * 8ull, tbl) || !tbl) continue;
+        uint32_t map_list_id = 0;
+        if (bdat_read_uint(tbl, mapjump_id, "MapList", map_list_id) && map_list_id > 0) {
+            return resolve_map_label(map_list_id, out_name, name_n, nullptr, 0);
+        }
+    }
+    return false;
 }
 
 }  // namespace xc2::nav

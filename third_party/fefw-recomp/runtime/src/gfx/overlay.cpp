@@ -2491,4 +2491,103 @@ uint64_t Overlay::create_hud_texture_bc7(uint32_t w, uint32_t h, const void* bc7
     return create_hud_texture_bc(w, h, bc7_linear, bytes, static_cast<uint32_t>(VK_FORMAT_BC7_UNORM_BLOCK), "BC7");
 }
 
+uint64_t Overlay::create_hud_texture_rgba8(uint32_t w, uint32_t h, const void* rgba8, size_t bytes) {
+    if (!impl_ || !impl_->backend_ready || !impl_->ctx.device || !rgba8 || w == 0 || h == 0) return 0;
+    const size_t expected = static_cast<size_t>(w) * static_cast<size_t>(h) * 4ull;
+    if (bytes < expected) return 0;
+
+    Impl& s = *impl_;
+    Device& dev = *s.ctx.device;
+    std::lock_guard<std::mutex> tlk(s.hud_tex_mu);
+
+    if (!s.hud_tex_sampler) {
+        VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.maxLod = 0.0f;
+        if (vkCreateSampler(dev.device(), &sci, nullptr, &s.hud_tex_sampler) != VK_SUCCESS) {
+            return 0;
+        }
+    }
+
+    gfx::ImageDesc id;
+    id.format = VK_FORMAT_R8G8B8A8_UNORM;
+    id.width = w;
+    id.height = h;
+    id.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    id.name = "hud_rgba8";
+    gfx::Image img;
+    if (dev.create_image(id, &img) != VK_SUCCESS) return 0;
+
+    gfx::Buffer staging;
+    if (dev.create_buffer(expected, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload, &staging, "hud_rgba8_stage") != VK_SUCCESS) {
+        dev.destroy_image(img);
+        return 0;
+    }
+    if (!staging.mapped) {
+        dev.destroy_buffer(staging);
+        dev.destroy_image(img);
+        return 0;
+    }
+    std::memcpy(staging.mapped, rgba8, expected);
+    dev.flush_buffer(staging);
+
+    dev.submit_once([&](VkCommandBuffer cb) {
+        VkImageMemoryBarrier2 b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+        b.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        b.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = img.image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.imageMemoryBarrierCount = 1;
+        di.pImageMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(cb, &di);
+
+        VkBufferImageCopy reg = {};
+        reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg.imageExtent = {w, h, 1};
+        vkCmdCopyBufferToImage(cb, staging.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+
+        b.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        b.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        b.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        vkCmdPipelineBarrier2(cb, &di);
+    });
+    dev.destroy_buffer(staging);
+
+    VkDescriptorSet ds = ImGui_ImplVulkan_AddTexture(s.hud_tex_sampler, img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!ds) {
+        dev.destroy_image(img);
+        return 0;
+    }
+    s.hud_textures.push_back({img, ds});
+    return reinterpret_cast<uint64_t>(ds);
+}
+
+void Overlay::destroy_hud_texture(uint64_t handle) {
+    if (!handle || !impl_ || !impl_->ctx.device) return;
+    Impl& s = *impl_;
+    Device& dev = *s.ctx.device;
+    std::lock_guard<std::mutex> tlk(s.hud_tex_mu);
+    const VkDescriptorSet target = reinterpret_cast<VkDescriptorSet>(handle);
+    for (auto it = s.hud_textures.begin(); it != s.hud_textures.end(); ++it) {
+        if (it->ds == target) {
+            dev.wait_idle();
+            ImGui_ImplVulkan_RemoveTexture(it->ds);
+            dev.destroy_image(it->img);
+            s.hud_textures.erase(it);
+            return;
+        }
+    }
+}
+
 }  // namespace nxrt::gfx

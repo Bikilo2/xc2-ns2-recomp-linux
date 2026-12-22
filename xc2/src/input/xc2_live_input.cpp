@@ -38,7 +38,7 @@
 #include "play_types.h"
 
 #include "camera/xc2_freecam.h"
-#include "ui/xc2_ui_sample.h"
+#include "ui/xc2_quick_hub.h"
 #include "voice/xc2_voice_overlay.h"
 #include "xc2_gfx_enhance.h"
 #include "xc2_nav_overlay.h"
@@ -326,7 +326,8 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         f3_was_down = f3;
         static bool f4_was_down = false;
         const bool f4 = down(VK_F4) || tapped(VK_F4);
-        if (f4 && !f4_was_down && !nxrt::input::global_arbiter().has_higher_active_layer(nxrt::input::InputLayerId::ModalOverlay)) {
+        if (f4 && !f4_was_down && !xc2::ui::quick_hub_open() &&
+            !nxrt::input::global_arbiter().has_higher_active_layer(nxrt::input::InputLayerId::ModalOverlay)) {
             nxrt::play::toggle_picker();
         }
         f4_was_down = f4;
@@ -648,7 +649,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             xc2::nav::toggle();
             nav_pad_mask |= chord_f3;
         }
-        if ((pb & chord_f4) == chord_f4 && (fresh_pb & chord_f4) &&
+        if ((pb & chord_f4) == chord_f4 && (fresh_pb & chord_f4) && !xc2::ui::quick_hub_open() &&
             !nxrt::input::global_arbiter().has_higher_active_layer(nxrt::input::InputLayerId::ModalOverlay)) {
             nxrt::play::toggle_picker();
             nav_pad_mask |= chord_f4;
@@ -680,16 +681,49 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         }
     }
     const uint64_t menu_mask = nxrt::play::note_external_pad(b_all, sx, sy, rx, ry) | nav_pad_mask | leader_chord.pad_mask;
-    // ConduitRT Step 1 QuickHub sample hotkey (F2 toggle, Esc / gamepad B close; strictly gated by [xc2] ui_conduit).
-    {
-        static bool f2_prev = false, esc_prev = false, pad_b_prev = false;
-        const bool f2_now = focused && (down(VK_F2) || tapped(VK_F2));
-        const bool esc_now = focused && (down(VK_ESCAPE) || tapped(VK_ESCAPE));
-        const bool pad_b_now = (pb & btn(kBtnB)) != 0;
-        xc2::ui::poll_conduit_sample_input(focused, f2_now && !f2_prev, esc_now && !esc_prev, pad_b_now && !pad_b_prev);
-        f2_prev = f2_now;
-        esc_prev = esc_now;
-        pad_b_prev = pad_b_now;
+    // ConduitRT QuickHub input polling (F2 toggle, D-Pad/Stick/KBM/Mouse thin mapping; strictly gated by [xc2] ui_conduit).
+    if (xc2::ui::quick_hub_enabled()) {
+        static auto s_hub_prev_t = std::chrono::steady_clock::now();
+        const auto hub_now_t = std::chrono::steady_clock::now();
+        const float hub_dt = std::clamp(std::chrono::duration<float>(hub_now_t - s_hub_prev_t).count(), 0.001f, 0.05f);
+        s_hub_prev_t = hub_now_t;
+
+        xc2::ui::RawHubPoll hp{};
+        hp.focused = focused;
+        hp.dt_sec = hub_dt;
+        hp.f2_down = focused && (down(VK_F2) || tapped(VK_F2));
+        if (xc2::ui::quick_hub_open() && focused) {
+            hp.esc_down = down(VK_ESCAPE) || tapped(VK_ESCAPE);
+            hp.enter_down = down(VK_RETURN) || down(VK_SPACE);
+            hp.up_down = down(VK_UP) || down('W') || ((pb & btn(kBtnUp)) != 0);
+            hp.down_down = down(VK_DOWN) || down('S') || ((pb & btn(kBtnDown)) != 0);
+            hp.left_down = down(VK_LEFT) || down('A') || ((pb & btn(kBtnLeft)) != 0);
+            hp.right_down = down(VK_RIGHT) || down('D') || ((pb & btn(kBtnRight)) != 0);
+            hp.tab_prev_down = down('Q') || ((pb & btn(kBtnL)) != 0);
+            hp.tab_next_down = down('E') || down(VK_TAB) || ((pb & btn(kBtnR)) != 0);
+            hp.action_x_down = down('N') || ((pb & btn(kBtnX)) != 0);
+            hp.action_y_down = down(VK_DELETE) || ((pb & btn(kBtnY)) != 0);
+            hp.action_l_down = down('L') || ((pb & btn(kBtnMinus)) != 0);
+            hp.pad_a_down = (pb & btn(kBtnA)) != 0;
+            hp.pad_b_down = (pb & btn(kBtnB)) != 0;
+            hp.stick_lx = static_cast<int16_t>(std::clamp(px, -32767, 32767));
+            hp.stick_ly = static_cast<int16_t>(std::clamp(py, -32767, 32767));
+            if (own) {
+                POINT pt{};
+                RECT rc{};
+                if (::GetCursorPos(&pt) && ::ScreenToClient(own, &pt) && ::GetClientRect(own, &rc)) {
+                    const int cw = rc.right - rc.left;
+                    const int ch = rc.bottom - rc.top;
+                    if (cw > 0 && ch > 0 && pt.x >= 0 && pt.y >= 0 && pt.x < cw && pt.y < ch) {
+                        hp.mouse_valid = true;
+                        hp.mouse_nx = static_cast<float>(pt.x) / static_cast<float>(cw);
+                        hp.mouse_ny = static_cast<float>(pt.y) / static_cast<float>(ch);
+                    }
+                }
+            }
+            hp.mouse_left_down = down(VK_LBUTTON);
+        }
+        xc2::ui::poll_quick_hub_input(hp);
     }
     // Synchronous lock-free InputArbiter routing before writing Guest Npad slots 0 & 9:
     // eliminates main-thread <-> 5 ms HID-thread 1-tick race, handles cross-device closes (e.g. Esc while holding A),

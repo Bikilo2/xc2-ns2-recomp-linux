@@ -57,6 +57,8 @@ void barrier(VkCommandBuffer cmd, VkImage img, const ImageState& from, const Ima
 const ImageState kAcquireUndefined = {VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0};
 const ImageState kColorAtt = {VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                               VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT};
+const ImageState kUndef = {VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_NONE, 0};
+const ImageState kTransferDst = {VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT};
 const ImageState kTransferSrc = {VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT};
 const ImageState kPresent = {VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_NONE, 0};
 
@@ -203,6 +205,8 @@ struct Renderer::Impl {
     std::vector<uint8_t>* cap_out = nullptr;
     uint32_t* cap_w = nullptr;
     uint32_t* cap_h = nullptr;
+    uint32_t cap_target_w = 0;
+    uint32_t cap_target_h = 0;
 
     RendererStats st;
 
@@ -813,21 +817,79 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
 
     const bool capturing = s.cap_pending.load(std::memory_order_acquire) && (s.headless || s.capture_supported);
     Buffer cap;
-    const uint32_t w = s.extent.width, h = s.extent.height;
+    Image cap_scaled_img;
+    const uint32_t full_w = s.extent.width, full_h = s.extent.height;
+    uint32_t w = full_w, h = full_h;
     const uint32_t bpp = s.format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8u : 4u;
+    bool use_gpu_scale = false;
+    if (capturing && s.cap_target_w > 0 && s.cap_target_h > 0 &&
+        s.cap_target_w <= full_w && s.cap_target_h <= full_h) {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(s.dev->physical(), s.format, &fp);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        if ((fp.optimalTilingFeatures & need) == need) {
+            ImageDesc sid{};
+            sid.format = s.format;
+            sid.width = s.cap_target_w;
+            sid.height = s.cap_target_h;
+            sid.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            sid.name = "screenshot_scaled";
+            if (s.dev->create_image(sid, &cap_scaled_img) == VK_SUCCESS) {
+                w = s.cap_target_w;
+                h = s.cap_target_h;
+                use_gpu_scale = true;
+            }
+        }
+    }
     if (capturing) {
         if (s.dev->create_buffer(static_cast<VkDeviceSize>(w) * h * bpp, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryUse::Readback, &cap, "screenshot") != VK_SUCCESS) {
             NXLOG_E(kTag, "screenshot buffer allocation failed");
+            if (cap_scaled_img) { s.dev->destroy_image(cap_scaled_img); cap_scaled_img = {}; }
             if (!s.cap_path.empty()) g_png_writes.fetch_sub(1);
         }
     }
     if (cap) {
         barrier(slot.cmd, t.image, kColorAtt, kTransferSrc);
+        VkImage copy_src = t.image;
+        if (use_gpu_scale) {
+            // Centered aspect-matched crop + single GPU linear blit to tiny target (e.g. 320x180).
+            int32_t sx0 = 0, sy0 = 0, sx1 = static_cast<int32_t>(full_w), sy1 = static_cast<int32_t>(full_h);
+            const double src_ar = static_cast<double>(full_w) / static_cast<double>(full_h);
+            const double dst_ar = static_cast<double>(w) / static_cast<double>(h);
+            if (src_ar > dst_ar + 0.01) {
+                const int32_t cw = std::max<int32_t>(1, static_cast<int32_t>(std::lround(static_cast<double>(full_h) * dst_ar)));
+                sx0 = (static_cast<int32_t>(full_w) - cw) / 2;
+                sx1 = sx0 + cw;
+            } else if (src_ar < dst_ar - 0.01) {
+                const int32_t ch = std::max<int32_t>(1, static_cast<int32_t>(std::lround(static_cast<double>(full_w) / dst_ar)));
+                sy0 = (static_cast<int32_t>(full_h) - ch) / 2;
+                sy1 = sy0 + ch;
+            }
+            barrier(slot.cmd, cap_scaled_img.image, kUndef, kTransferDst);
+            VkImageBlit2 blit = {VK_STRUCTURE_TYPE_IMAGE_BLIT_2};
+            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            blit.srcOffsets[0] = {sx0, sy0, 0};
+            blit.srcOffsets[1] = {sx1, sy1, 1};
+            blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            blit.dstOffsets[0] = {0, 0, 0};
+            blit.dstOffsets[1] = {static_cast<int32_t>(w), static_cast<int32_t>(h), 1};
+            VkBlitImageInfo2 bi = {VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2};
+            bi.srcImage = t.image;
+            bi.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            bi.dstImage = cap_scaled_img.image;
+            bi.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            bi.regionCount = 1;
+            bi.pRegions = &blit;
+            bi.filter = VK_FILTER_LINEAR;
+            vkCmdBlitImage2(slot.cmd, &bi);
+            barrier(slot.cmd, cap_scaled_img.image, kTransferDst, kTransferSrc);
+            copy_src = cap_scaled_img.image;
+        }
         VkBufferImageCopy2 region = {VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.imageExtent = {w, h, 1};
         VkCopyImageToBufferInfo2 ci = {VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
-        ci.srcImage = t.image;
+        ci.srcImage = copy_src;
         ci.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         ci.dstBuffer = cap.buffer;
         ci.regionCount = 1;
@@ -1010,14 +1072,17 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
         }
         if (!cap_ok) {
             s.dev->destroy_buffer(cap);
+            if (cap_scaled_img) s.dev->destroy_image(cap_scaled_img);
             if (!s.cap_path.empty()) g_png_writes.fetch_sub(1);
             s.cap_pending.store(false, std::memory_order_relaxed);
+            s.cap_target_w = s.cap_target_h = 0;
             return;
         }
         std::vector<uint8_t> raw(static_cast<size_t>(w) * h * bpp);
         s.dev->invalidate_buffer(cap);
         std::memcpy(raw.data(), cap.mapped, raw.size());
         s.dev->destroy_buffer(cap);
+        if (cap_scaled_img) s.dev->destroy_image(cap_scaled_img);
         std::vector<uint8_t> px;
         if (s.kind != extras::OutputKind::Sdr8) {
             // HDR: the PNG is the picture clipped to SDR (paper white = 1.0); next to it a false-colour map of the brightness above paper white and a
@@ -1059,6 +1124,7 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
         s.cap_path.clear();
         s.cap_out = nullptr;
         s.cap_w = s.cap_h = nullptr;
+        s.cap_target_w = s.cap_target_h = 0;
         s.st.screenshots++;
     }
 }
@@ -1131,6 +1197,18 @@ void Renderer::capture_next_frame(std::vector<uint8_t>* rgba, uint32_t* width, u
     impl_->cap_out = rgba;
     impl_->cap_w = width;
     impl_->cap_h = height;
+    impl_->cap_target_w = 0;
+    impl_->cap_target_h = 0;
+    impl_->cap_pending.store(true, std::memory_order_release);
+}
+
+void Renderer::capture_next_frame_scaled(std::vector<uint8_t>* rgba, uint32_t target_w, uint32_t target_h,
+                                         uint32_t* out_width, uint32_t* out_height) {
+    impl_->cap_out = rgba;
+    impl_->cap_w = out_width;
+    impl_->cap_h = out_height;
+    impl_->cap_target_w = target_w;
+    impl_->cap_target_h = target_h;
     impl_->cap_pending.store(true, std::memory_order_release);
 }
 

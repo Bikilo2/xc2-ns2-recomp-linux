@@ -1,0 +1,723 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "ui/xc2_quick_hub.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <mutex>
+#include <utility>
+#include <vector>
+
+#include "nxrt/config.h"
+#include "nxrt/gfx.h"
+#include "nxrt/input_arbiter.h"
+#include "nxrt/log.h"
+#include "nxrt/overlay_canvas.h"
+#include "nxrt/play.h"
+#include "ui/xc2_atlas_cache.h"
+#include "ui/xc2_quick_hub_logic.h"
+
+namespace xc2::ui {
+namespace {
+
+constexpr const char* kTag = "xc2.ui";
+
+struct QueuedAction {
+    bool tab_prev = false;
+    bool tab_next = false;
+    bool up = false;
+    bool down = false;
+    bool left = false;
+    bool right = false;
+    bool confirm = false;
+    bool cancel = false;
+    bool action_x = false;
+    bool action_y = false;
+    bool action_l = false;
+    bool mouse_click = false;
+    float mouse_nx = -1.f;
+    float mouse_ny = -1.f;
+    bool mouse_valid = false;
+};
+
+struct HubState {
+    std::atomic<bool> enabled{false};
+    std::atomic<bool> hub_open{false};
+    std::atomic<bool> pending_open_after_cap{false};
+    std::atomic<float> anim_time{0.f};
+    std::atomic<float> hub_open_t{0.f};
+    std::atomic<uint32_t> last_vp_w{1920};
+    std::atomic<uint32_t> last_vp_h{1080};
+
+    nxrt::gfx::Renderer* renderer = nullptr;
+    uint32_t toast_token = 0;
+    uint32_t hub_token = 0;
+
+    // Clean (overlay-free) frame capture buffer for save thumbnails (SDR / HDR10 / scRGB tonemapped RGBA8).
+    std::mutex cap_mu;
+    bool cap_in_flight = false;
+    bool cap_requested = false;
+    std::vector<uint8_t> cap_staging;
+    uint32_t cap_staging_w = 0;
+    uint32_t cap_staging_h = 0;
+    std::vector<uint8_t> clean_rgba;
+    uint32_t clean_w = 0;
+    uint32_t clean_h = 0;
+    uint64_t clean_gen = 0;
+
+    std::mutex mu;
+    std::vector<HubModuleDesc> modules;
+    int active_tab = 0;
+    bool open_notified = false;
+    logic::ToastQueue toasts;
+    std::vector<logic::ToastItem> draw_toasts;
+
+    std::mutex input_mu;
+    std::vector<QueuedAction> queued;
+    float latest_mouse_nx = -1.f;
+    float latest_mouse_ny = -1.f;
+    bool latest_mouse_valid = false;
+
+    // HID-thread-only edge/repeat trackers.
+    bool prev_f2 = false;
+    bool prev_esc = false;
+    bool prev_enter = false;
+    bool prev_tab_prev = false;
+    bool prev_tab_next = false;
+    bool prev_x = false;
+    bool prev_y = false;
+    bool prev_l = false;
+    bool prev_a = false;
+    bool prev_b = false;
+    bool prev_lmb = false;
+    logic::StickAxisGate stick_x_gate;
+    logic::StickAxisGate stick_y_gate;
+    logic::DirectionalRepeater rep_up;
+    logic::DirectionalRepeater rep_down;
+    logic::DirectionalRepeater rep_left;
+    logic::DirectionalRepeater rep_right;
+};
+
+HubState& st() {
+    static HubState s;
+    return s;
+}
+
+nxrt::gfx::RectF to_gfx_rect(const logic::Rect2D& r) { return {r.x, r.y, r.w, r.h}; }
+logic::Rect2D to_logic_rect(const nxrt::gfx::RectF& r) { return {r.x, r.y, r.w, r.h}; }
+
+void set_hub_open(bool want) {
+    auto& s = st();
+    if (want) {
+        if (nxrt::input::global_arbiter().has_higher_active_layer(nxrt::input::InputLayerId::ModalOverlay)) {
+            return;
+        }
+        if (!s.hub_open.load(std::memory_order_acquire) && nxrt::play::overlay_blocks_game()) {
+            return;
+        }
+        // Defer visual open by 1 frame so we can grab an overlay-free scene thumbnail first!
+        if (s.renderer && !s.hub_open.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(s.cap_mu);
+            s.cap_requested = true;
+            s.pending_open_after_cap.store(true, std::memory_order_release);
+            // Still claim ModalOverlay immediately so input is locked from frame 0.
+            s.hub_open.store(true, std::memory_order_release);
+            nxrt::input::global_arbiter().set_layer_active(
+                nxrt::input::InputLayerId::ModalOverlay, true, nxrt::input::LayerPolicy::modal_all());
+            NXLOG_I(kTag, "ConduitRT QuickHub opened (capturing clean scene thumbnail)");
+            return;
+        }
+    } else {
+        s.pending_open_after_cap.store(false, std::memory_order_release);
+    }
+
+    const bool prev = s.hub_open.exchange(want, std::memory_order_acq_rel);
+    if (prev == want) return;
+    nxrt::input::global_arbiter().set_layer_active(
+        nxrt::input::InputLayerId::ModalOverlay, want, nxrt::input::LayerPolicy::modal_all());
+    NXLOG_I(kTag, "ConduitRT QuickHub %s", want ? "opened" : "closed");
+}
+
+void draw_toast(const nxrt::gfx::CanvasBuildCtx& c) {
+    auto& s = st();
+    if (!s.enabled.load(std::memory_order_relaxed)) return;
+    // Keep clean thumbnail capture completely free of Toast overlay too.
+    if (s.pending_open_after_cap.load(std::memory_order_acquire)) return;
+
+    std::vector<logic::ToastItem> items;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (s.draw_toasts.empty()) return;
+        items = s.draw_toasts;
+    }
+
+    const float sc = c.scale;
+    const float card_w = 432.f * sc;
+    const float card_h = 74.f * sc;
+    const float gap = 10.f * sc;
+    float cur_y = c.safe_rect.y + 24.f * sc;
+
+    const WilayAtlas* face = nullptr;
+    for (const auto& it : items) {
+        const float a = it.alpha();
+        if (a <= 0.005f) continue;
+        const float slide = (1.f - it.slide_t()) * 22.f * sc;
+        const float x = c.safe_rect.x + 26.f * sc - slide;
+
+        nxrt::gfx::SdfDrawParams card{};
+        card.x = x; card.y = cur_y; card.w = card_w; card.h = card_h;
+        card.bevel_px = 12.f * sc;
+        card.border_px = 1.6f * sc;
+        card.glow_softness_px = 7.f * sc;
+        card.focus_t = 0.35f;
+        card.alpha = a * 0.96f;
+        card.fill_rgba0 = 0x0A182AE8u;
+        card.fill_rgba1 = 0x050C17F0u;
+        card.border_rgba = it.accent_rgba;
+        card.glow_rgba = (it.accent_rgba & 0xFFFFFF00u) | 0x4Cu;
+        card.mode = nxrt::gfx::SdfMode::ChamferBox;
+        c.emit_sdf(card);
+
+        float tx = x + 18.f * sc;
+        if (it.face_cell >= 0) {
+            if (!face) face = acquire_wilay("/menu/image/face.wilay");
+            AtlasCellUV uv{};
+            if (compute_cell_uv(face, 256u, static_cast<uint32_t>(it.face_cell), 0.03f, uv)) {
+                const float dia = 54.f * sc;
+                nxrt::gfx::SdfDrawParams p{};
+                p.x = x + 12.f * sc; p.y = cur_y + (card_h - dia) * 0.5f; p.w = dia; p.h = dia;
+                p.border_px = 1.6f * sc; p.glow_softness_px = 4.f * sc; p.alpha = a;
+                p.fill_rgba0 = 0xFFFFFFFFu; p.fill_rgba1 = 0xFFFFFFFFu;
+                p.border_rgba = 0xF5D27AFFu; p.glow_rgba = 0x5CE1E655u;
+                p.mode = nxrt::gfx::SdfMode::DiamondTex;
+                p.u0 = uv.u0; p.v0 = uv.v0; p.u1 = uv.u1; p.v1 = uv.v1;
+                c.emit_sdf(p, uv.tex_handle);
+                tx = x + 78.f * sc;
+            }
+        } else {
+            nxrt::gfx::SdfDrawParams bar{};
+            bar.x = x + 10.f * sc; bar.y = cur_y + 14.f * sc; bar.w = 3.5f * sc; bar.h = card_h - 28.f * sc;
+            bar.radius_px = 1.5f * sc; bar.border_px = 0.f; bar.glow_softness_px = 3.f * sc; bar.alpha = a;
+            bar.fill_rgba0 = it.accent_rgba; bar.fill_rgba1 = it.accent_rgba;
+            bar.border_rgba = 0u; bar.glow_rgba = (it.accent_rgba & 0xFFFFFF00u) | 0x66u;
+            bar.mode = nxrt::gfx::SdfMode::RoundBox;
+            c.emit_sdf(bar);
+            tx = x + 24.f * sc;
+        }
+
+        const uint32_t alpha_byte = static_cast<uint32_t>(std::clamp(a * 255.f, 0.f, 255.f));
+        const uint32_t title_col = 0xF0FAFF00u | alpha_byte;
+        const uint32_t out_col = 0x03091200u | static_cast<uint32_t>(std::clamp(a * 224.f, 0.f, 224.f));
+        const uint32_t sub_col = 0x9BD4E800u | static_cast<uint32_t>(std::clamp(a * 235.f, 0.f, 235.f));
+        c.text_outlined(tx, cur_y + 13.f * sc, 16.5f * sc, title_col, out_col, it.title.c_str());
+        if (!it.subtitle.empty()) {
+            c.text(tx, cur_y + 39.f * sc, 13.5f * sc, sub_col, it.subtitle.c_str());
+        }
+        cur_y += card_h + gap;
+    }
+}
+
+void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
+    auto& s = st();
+    if (!s.enabled.load(std::memory_order_relaxed)) return;
+    s.last_vp_w.store(c.width, std::memory_order_relaxed);
+    s.last_vp_h.store(c.height, std::memory_order_relaxed);
+
+    // Wait 1 frame while capturing the clean (overlay-free) scene thumbnail.
+    if (s.pending_open_after_cap.load(std::memory_order_acquire)) return;
+
+    const float open_t = s.hub_open_t.load(std::memory_order_relaxed);
+    if (open_t <= 0.005f) return;
+
+    const float sc = c.scale;
+    const logic::HubLayout L = logic::compute_hub_layout(to_logic_rect(c.safe_rect), sc, open_t);
+
+    // Subtle dark scrim inside safe_rect.
+    {
+        nxrt::gfx::SdfDrawParams scrim{};
+        scrim.x = c.safe_rect.x; scrim.y = c.safe_rect.y; scrim.w = c.safe_rect.w; scrim.h = c.safe_rect.h;
+        scrim.alpha = open_t * 0.48f;
+        scrim.fill_rgba0 = 0x020710D8u; scrim.fill_rgba1 = 0x020710D8u;
+        scrim.mode = nxrt::gfx::SdfMode::RoundBox;
+        c.emit_sdf(scrim);
+    }
+
+    // Main chamfered panel.
+    {
+        nxrt::gfx::SdfDrawParams panel{};
+        panel.x = L.panel.x; panel.y = L.panel.y; panel.w = L.panel.w; panel.h = L.panel.h;
+        panel.bevel_px = 20.f * sc; panel.border_px = 2.0f * sc; panel.glow_softness_px = 14.f * sc;
+        panel.focus_t = 0.38f + 0.12f * std::sin(s.anim_time.load(std::memory_order_relaxed) * 1.4f);
+        panel.alpha = open_t;
+        panel.fill_rgba0 = 0x0A172AF2u; panel.fill_rgba1 = 0x040B16F8u;
+        panel.border_rgba = 0x6BE7F8FFu; panel.glow_rgba = 0x2AB8E05Cu;
+        panel.mode = nxrt::gfx::SdfMode::ChamferBox;
+        c.emit_sdf(panel);
+    }
+
+    struct TabHeader {
+        const char* title;
+        const char* subtitle;
+        const char* footer_hint;
+    };
+    std::vector<TabHeader> tabs;
+    int active = 0;
+    std::function<void(const nxrt::gfx::CanvasBuildCtx&, const nxrt::gfx::RectF&, float)> active_draw;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        active = s.modules.empty() ? 0 : std::clamp(s.active_tab, 0, static_cast<int>(s.modules.size()) - 1);
+        tabs.reserve(s.modules.size());
+        for (const auto& m : s.modules) {
+            tabs.push_back({m.title ? m.title : "Module", m.subtitle ? m.subtitle : "", m.footer_hint});
+        }
+        if (!s.modules.empty()) active_draw = s.modules[static_cast<size_t>(active)].on_draw;
+    }
+
+    const uint32_t a_byte = static_cast<uint32_t>(std::clamp(open_t * 255.f, 0.f, 255.f));
+    const uint32_t out_col = 0x03091200u | static_cast<uint32_t>(std::clamp(open_t * 232.f, 0.f, 232.f));
+
+    c.text_outlined(L.header.x + 4.f * sc, L.header.y + 2.f * sc, 22.f * sc,
+                    0xF2FBFF00u | a_byte, out_col, "◆  QUICK HUB");
+    if (!tabs.empty() && tabs[static_cast<size_t>(active)].subtitle[0] != '\0') {
+        c.text(L.header.x + 178.f * sc, L.header.y + 8.f * sc, 14.f * sc,
+               0x9BD4E800u | static_cast<uint32_t>(std::clamp(open_t * 230.f, 0.f, 230.f)),
+               tabs[static_cast<size_t>(active)].subtitle);
+    }
+    const char* top_hint = "[LB/RB · Q/E] 切换页签   [F2 / Esc / B] 关闭";
+    float hw = 0.f, hh = 0.f;
+    c.measure_text(13.5f * sc, top_hint, &hw, &hh);
+    c.text(L.header.x + L.header.w - hw, L.header.y + 9.f * sc, 13.5f * sc,
+           0x87AFC400u | static_cast<uint32_t>(std::clamp(open_t * 224.f, 0.f, 224.f)), top_hint);
+
+    const int ntabs = static_cast<int>(tabs.size());
+    for (int i = 0; i < ntabs; ++i) {
+        const logic::Rect2D tr = logic::compute_tab_rect(L.tab_bar, i, ntabs, sc);
+        const bool sel = (i == active);
+        nxrt::gfx::SdfDrawParams tab{};
+        tab.x = tr.x; tab.y = tr.y; tab.w = tr.w; tab.h = tr.h;
+        tab.bevel_px = 8.f * sc; tab.border_px = sel ? 1.6f * sc : 1.0f * sc;
+        tab.glow_softness_px = sel ? 6.f * sc : 0.f; tab.focus_t = sel ? 0.55f : 0.f;
+        tab.alpha = open_t;
+        tab.fill_rgba0 = sel ? 0x163354E8u : 0x0B192CCCu;
+        tab.fill_rgba1 = sel ? 0x0F2540E8u : 0x071220CCu;
+        tab.border_rgba = sel ? 0xF5D27AFFu : 0x4A85A388u;
+        tab.glow_rgba = 0xF5D27A48u;
+        tab.mode = nxrt::gfx::SdfMode::ChamferBox;
+        c.emit_sdf(tab);
+
+        float tw = 0.f, th = 0.f;
+        c.measure_text(15.f * sc, tabs[static_cast<size_t>(i)].title, &tw, &th);
+        c.text(tr.x + (tr.w - tw) * 0.5f, tr.y + (tr.h - th) * 0.5f, 15.f * sc,
+               sel ? (0xFFF6DC00u | a_byte) : (0xA8C8DA00u | static_cast<uint32_t>(std::clamp(open_t * 224.f, 0.f, 224.f))),
+               tabs[static_cast<size_t>(i)].title);
+    }
+
+    {
+        nxrt::gfx::SdfDrawParams div{};
+        div.x = L.body.x; div.y = L.tab_bar.y + L.tab_bar.h + 6.f * sc; div.w = L.body.w; div.h = 1.2f * sc;
+        div.alpha = open_t * 0.55f;
+        div.fill_rgba0 = 0x5CE1E688u; div.fill_rgba1 = 0x5CE1E622u;
+        div.mode = nxrt::gfx::SdfMode::RoundBox;
+        c.emit_sdf(div);
+    }
+
+    if (active_draw) {
+        active_draw(c, to_gfx_rect(L.body), open_t);
+    } else {
+        c.text(L.body.x + 16.f * sc, L.body.y + 18.f * sc, 16.f * sc,
+               0xA8C8DA00u | a_byte, "暂无已注册模块");
+    }
+
+    const char* foot = (!tabs.empty() && tabs[static_cast<size_t>(active)].footer_hint)
+                           ? tabs[static_cast<size_t>(active)].footer_hint
+                           : "[↑/↓] 选择   [A / Enter / 双击] 确认   [B / Esc] 返回或关闭";
+    c.text(L.footer.x + 2.f * sc, L.footer.y + 4.f * sc, 13.f * sc,
+           0x8BA8BC00u | static_cast<uint32_t>(std::clamp(open_t * 230.f, 0.f, 230.f)), foot);
+}
+
+}  // namespace
+
+void register_hub_module(HubModuleDesc desc) {
+    if (!desc.id || !desc.title) return;
+    auto& s = st();
+    std::lock_guard<std::mutex> lk(s.mu);
+    for (auto& m : s.modules) {
+        if (m.id && std::string(m.id) == desc.id) {
+            m = std::move(desc);
+            return;
+        }
+    }
+    s.modules.push_back(std::move(desc));
+    std::stable_sort(s.modules.begin(), s.modules.end(),
+                     [](const HubModuleDesc& a, const HubModuleDesc& b) { return a.order < b.order; });
+}
+
+void push_toast(std::string title, std::string subtitle, uint32_t accent_rgba,
+                float duration_sec, int32_t opt_face_cell) {
+    auto& s = st();
+    if (!s.enabled.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.toasts.push(std::move(title), std::move(subtitle), accent_rgba, duration_sec, opt_face_cell);
+}
+
+bool copy_latest_clean_frame(std::vector<uint8_t>* out_rgba, uint32_t* out_w, uint32_t* out_h,
+                             uint64_t* out_gen) {
+    auto& s = st();
+    std::lock_guard<std::mutex> lk(s.cap_mu);
+    if (s.clean_rgba.empty() || s.clean_w == 0 || s.clean_h == 0) return false;
+    if (out_rgba) *out_rgba = s.clean_rgba;
+    if (out_w) *out_w = s.clean_w;
+    if (out_h) *out_h = s.clean_h;
+    if (out_gen) *out_gen = s.clean_gen;
+    return true;
+}
+
+uint64_t request_clean_frame_capture() {
+    auto& s = st();
+    if (!s.renderer || s.hub_open.load(std::memory_order_acquire)) return 0;
+    std::lock_guard<std::mutex> lk(s.cap_mu);
+    s.cap_requested = true;
+    return s.clean_gen + 1u;
+}
+
+void init_quick_hub(nxrt::gfx::Renderer* renderer) {
+    auto& s = st();
+    s.renderer = renderer;
+    const bool en = nxrt::config_get_bool("xc2", "ui_conduit", false);
+    s.enabled.store(en, std::memory_order_relaxed);
+    if (!en) return;
+
+    nxrt::gfx::CanvasDesc toast_desc{};
+    toast_desc.anchor_safe_16x9 = true;
+    toast_desc.allow_sbs_mirror = true;
+    s.toast_token = nxrt::gfx::register_canvas(nxrt::gfx::CanvasLayerId::Toast, toast_desc, draw_toast);
+
+    nxrt::gfx::CanvasDesc hub_desc{};
+    hub_desc.anchor_safe_16x9 = true;
+    hub_desc.allow_sbs_mirror = true;
+    s.hub_token = nxrt::gfx::register_canvas(nxrt::gfx::CanvasLayerId::ModalHub, hub_desc, draw_quick_hub);
+
+    push_toast("ConduitRT Quick Hub 就绪", "按 [F2] 打开现代存档管理与玩家中枢", 0x62E2F5FFu, 4.0f, 8);
+    NXLOG_I(kTag, "ConduitRT QuickHub armed ([xc2] ui_conduit = true, press F2 to toggle)");
+}
+
+void shutdown_quick_hub() {
+    auto& s = st();
+    s.pending_open_after_cap.store(false, std::memory_order_release);
+    if (s.hub_open.exchange(false, std::memory_order_acq_rel)) {
+        nxrt::input::global_arbiter().set_layer_active(nxrt::input::InputLayerId::ModalOverlay, false);
+    }
+    if (s.toast_token) {
+        nxrt::gfx::unregister_canvas(s.toast_token);
+        s.toast_token = 0;
+    }
+    if (s.hub_token) {
+        nxrt::gfx::unregister_canvas(s.hub_token);
+        s.hub_token = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        s.toasts.clear();
+        s.draw_toasts.clear();
+        s.open_notified = false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(s.cap_mu);
+        s.clean_rgba.clear();
+        s.cap_staging.clear();
+        s.cap_in_flight = false;
+        s.cap_requested = false;
+    }
+    s.renderer = nullptr;
+    s.enabled.store(false, std::memory_order_relaxed);
+}
+
+bool quick_hub_enabled() { return st().enabled.load(std::memory_order_relaxed); }
+bool quick_hub_open() { return st().hub_open.load(std::memory_order_acquire); }
+void close_quick_hub() { set_hub_open(false); }
+
+void poll_quick_hub_input(const RawHubPoll& raw) {
+    auto& s = st();
+    if (!s.enabled.load(std::memory_order_relaxed)) return;
+
+    if (!raw.focused) {
+        s.prev_f2 = s.prev_esc = s.prev_enter = s.prev_tab_prev = s.prev_tab_next = false;
+        s.prev_x = s.prev_y = s.prev_l = s.prev_a = s.prev_b = s.prev_lmb = false;
+        s.stick_x_gate.reset(); s.stick_y_gate.reset();
+        s.rep_up.reset(); s.rep_down.reset(); s.rep_left.reset(); s.rep_right.reset();
+        return;
+    }
+
+    const bool f2_edge = raw.f2_down && !s.prev_f2;
+    const bool esc_edge = raw.esc_down && !s.prev_esc;
+    const bool enter_edge = raw.enter_down && !s.prev_enter;
+    const bool tab_prev_edge = raw.tab_prev_down && !s.prev_tab_prev;
+    const bool tab_next_edge = raw.tab_next_down && !s.prev_tab_next;
+    const bool x_edge = raw.action_x_down && !s.prev_x;
+    const bool y_edge = raw.action_y_down && !s.prev_y;
+    const bool l_edge = raw.action_l_down && !s.prev_l;
+    const bool a_edge = raw.pad_a_down && !s.prev_a;
+    const bool b_edge = raw.pad_b_down && !s.prev_b;
+    const bool lmb_edge = raw.mouse_left_down && !s.prev_lmb;
+
+    s.prev_f2 = raw.f2_down;
+    s.prev_esc = raw.esc_down;
+    s.prev_enter = raw.enter_down;
+    s.prev_tab_prev = raw.tab_prev_down;
+    s.prev_tab_next = raw.tab_next_down;
+    s.prev_x = raw.action_x_down;
+    s.prev_y = raw.action_y_down;
+    s.prev_l = raw.action_l_down;
+    s.prev_a = raw.pad_a_down;
+    s.prev_b = raw.pad_b_down;
+    s.prev_lmb = raw.mouse_left_down;
+
+    const bool open = s.hub_open.load(std::memory_order_acquire);
+    const bool higher_active =
+        nxrt::input::global_arbiter().has_higher_active_layer(nxrt::input::InputLayerId::ModalOverlay);
+
+    if (higher_active) {
+        s.rep_up.reset(); s.rep_down.reset(); s.rep_left.reset(); s.rep_right.reset();
+        return;
+    }
+
+    if (f2_edge) {
+        set_hub_open(!open);
+        s.rep_up.reset(); s.rep_down.reset(); s.rep_left.reset(); s.rep_right.reset();
+        return;
+    }
+
+    if (!open) {
+        s.stick_x_gate.reset(); s.stick_y_gate.reset();
+        s.rep_up.reset(); s.rep_down.reset(); s.rep_left.reset(); s.rep_right.reset();
+        return;
+    }
+
+    const int sx = s.stick_x_gate.update(raw.stick_lx);
+    const int sy = s.stick_y_gate.update(raw.stick_ly);
+    const bool up_edge = s.rep_up.update(raw.up_down || sy > 0, raw.dt_sec);
+    const bool down_edge = s.rep_down.update(raw.down_down || sy < 0, raw.dt_sec);
+    const bool left_edge = s.rep_left.update(raw.left_down || sx < 0, raw.dt_sec);
+    const bool right_edge = s.rep_right.update(raw.right_down || sx > 0, raw.dt_sec);
+
+    const bool any_event = tab_prev_edge || tab_next_edge || up_edge || down_edge || left_edge || right_edge ||
+                           enter_edge || a_edge || esc_edge || b_edge || x_edge || y_edge || l_edge || lmb_edge;
+
+    std::lock_guard<std::mutex> lk(s.input_mu);
+    s.latest_mouse_valid = raw.mouse_valid;
+    s.latest_mouse_nx = raw.mouse_nx;
+    s.latest_mouse_ny = raw.mouse_ny;
+    if (any_event) {
+        QueuedAction qa{};
+        qa.tab_prev = tab_prev_edge;
+        qa.tab_next = tab_next_edge;
+        qa.up = up_edge;
+        qa.down = down_edge;
+        qa.left = left_edge;
+        qa.right = right_edge;
+        qa.confirm = enter_edge || a_edge;
+        qa.cancel = esc_edge || b_edge;
+        qa.action_x = x_edge;
+        qa.action_y = y_edge;
+        qa.action_l = l_edge;
+        qa.mouse_click = lmb_edge;
+        qa.mouse_valid = raw.mouse_valid;
+        qa.mouse_nx = raw.mouse_nx;
+        qa.mouse_ny = raw.mouse_ny;
+        if (s.queued.size() < 32) s.queued.push_back(qa);
+    }
+}
+
+void tick_quick_hub(float dt_sec) {
+    auto& s = st();
+    if (!s.enabled.load(std::memory_order_relaxed)) return;
+
+    const float dt = std::clamp(dt_sec, 0.0f, 0.1f);
+    const float now_t = s.anim_time.load(std::memory_order_relaxed) + dt;
+    s.anim_time.store(now_t, std::memory_order_relaxed);
+
+    // Step 0: drive clean (overlay-free) frame capture state machine on the present thread.
+    if (s.renderer) {
+        std::lock_guard<std::mutex> lk(s.cap_mu);
+        if (s.cap_in_flight && !s.renderer->capture_pending()) {
+            s.cap_in_flight = false;
+            if (!s.cap_staging.empty() && s.cap_staging_w > 0 && s.cap_staging_h > 0) {
+                s.clean_rgba.swap(s.cap_staging);
+                s.clean_w = s.cap_staging_w;
+                s.clean_h = s.cap_staging_h;
+                ++s.clean_gen;
+            }
+            s.cap_staging.clear();
+            s.pending_open_after_cap.store(false, std::memory_order_release);
+        }
+        if (s.cap_requested && !s.cap_in_flight && !s.renderer->capture_pending()) {
+            s.cap_requested = false;
+            s.cap_staging.clear();
+            s.cap_staging_w = 0;
+            s.cap_staging_h = 0;
+            s.cap_in_flight = true;
+            s.renderer->capture_next_frame_scaled(&s.cap_staging, 320u, 180u, &s.cap_staging_w, &s.cap_staging_h);
+        }
+    } else if (s.pending_open_after_cap.load(std::memory_order_acquire)) {
+        s.pending_open_after_cap.store(false, std::memory_order_release);
+    }
+
+    const bool open = s.hub_open.load(std::memory_order_acquire);
+    const bool visually_open = open && !s.pending_open_after_cap.load(std::memory_order_acquire);
+    const float target = visually_open ? 1.0f : 0.0f;
+    const float cur = s.hub_open_t.load(std::memory_order_relaxed);
+    const float alpha = 1.0f - std::exp(-18.0f * dt);
+    float next = cur + (target - cur) * alpha;
+    if (std::fabs(next - target) < 0.002f) next = target;
+    s.hub_open_t.store(next, std::memory_order_relaxed);
+
+    std::vector<QueuedAction> actions;
+    float hover_nx = -1.f, hover_ny = -1.f;
+    bool hover_valid = false;
+    {
+        std::lock_guard<std::mutex> lk(s.input_mu);
+        actions.swap(s.queued);
+        hover_nx = s.latest_mouse_nx;
+        hover_ny = s.latest_mouse_ny;
+        hover_valid = s.latest_mouse_valid;
+    }
+
+    // Lifecycle transitions (on_open / on_close) fire once clean capture completes.
+    std::function<void()> lifecycle_cb;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (visually_open && !s.open_notified) {
+            s.open_notified = true;
+            if (!s.modules.empty()) {
+                s.active_tab = std::clamp(s.active_tab, 0, static_cast<int>(s.modules.size()) - 1);
+                lifecycle_cb = s.modules[static_cast<size_t>(s.active_tab)].on_open;
+            }
+        } else if (!open && s.open_notified) {
+            s.open_notified = false;
+            if (!s.modules.empty()) {
+                s.active_tab = std::clamp(s.active_tab, 0, static_cast<int>(s.modules.size()) - 1);
+                lifecycle_cb = s.modules[static_cast<size_t>(s.active_tab)].on_close;
+            }
+        }
+    }
+    if (lifecycle_cb) lifecycle_cb();
+
+    const uint32_t vp_w = s.last_vp_w.load(std::memory_order_relaxed);
+    const uint32_t vp_h = s.last_vp_h.load(std::memory_order_relaxed);
+    const nxrt::gfx::RectF safe_gfx = nxrt::gfx::compute_safe_rect_16x9(vp_w, vp_h);
+    const logic::Rect2D safe_rect = to_logic_rect(safe_gfx);
+    const float sc = (safe_rect.h > 0.f) ? (safe_rect.h / 1080.0f) : 1.0f;
+    const logic::HubLayout L = logic::compute_hub_layout(safe_rect, sc, next);
+
+    if (visually_open) {
+        auto switch_tab = [&](int new_idx) {
+            std::function<void()> close_cb, open_cb;
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                if (s.modules.empty()) return;
+                const int clamped = logic::wrap_index(new_idx, static_cast<int>(s.modules.size()));
+                if (clamped == s.active_tab) return;
+                close_cb = s.modules[static_cast<size_t>(s.active_tab)].on_close;
+                s.active_tab = clamped;
+                open_cb = s.modules[static_cast<size_t>(s.active_tab)].on_open;
+            }
+            if (close_cb) close_cb();
+            if (open_cb) open_cb();
+        };
+
+        if (actions.empty() && hover_valid) {
+            float mx = -1.f, my = -1.f;
+            if (logic::map_mouse_in_safe_rect(hover_nx, hover_ny, static_cast<float>(vp_w),
+                                              static_cast<float>(vp_h), safe_rect, &mx, &my)) {
+                std::function<bool(const HubInputEvent&, const nxrt::gfx::RectF&, float)> input_cb;
+                {
+                    std::lock_guard<std::mutex> lk(s.mu);
+                    if (!s.modules.empty()) input_cb = s.modules[static_cast<size_t>(s.active_tab)].on_input;
+                }
+                if (input_cb) {
+                    HubInputEvent ev{};
+                    ev.mouse_in_safe = true;
+                    ev.mouse_x = mx;
+                    ev.mouse_y = my;
+                    ev.now_sec = now_t;
+                    input_cb(ev, to_gfx_rect(L.body), sc);
+                }
+            }
+        }
+
+        for (const auto& qa : actions) {
+            if (!s.hub_open.load(std::memory_order_acquire)) break;
+
+            int ntabs = 0, cur_tab = 0;
+            std::function<bool(const HubInputEvent&, const nxrt::gfx::RectF&, float)> input_cb;
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                ntabs = static_cast<int>(s.modules.size());
+                cur_tab = s.active_tab;
+                if (ntabs > 0) input_cb = s.modules[static_cast<size_t>(cur_tab)].on_input;
+            }
+
+            if (qa.tab_prev && ntabs > 1) {
+                switch_tab(cur_tab - 1);
+                continue;
+            }
+            if (qa.tab_next && ntabs > 1) {
+                switch_tab(cur_tab + 1);
+                continue;
+            }
+
+            float mx = -1.f, my = -1.f;
+            const bool in_safe = qa.mouse_valid &&
+                                 logic::map_mouse_in_safe_rect(qa.mouse_nx, qa.mouse_ny, static_cast<float>(vp_w),
+                                                               static_cast<float>(vp_h), safe_rect, &mx, &my);
+            if (qa.mouse_click) {
+                if (!in_safe) continue;
+                bool hit_tab = false;
+                for (int i = 0; i < ntabs; ++i) {
+                    if (logic::point_in_rect(mx, my, logic::compute_tab_rect(L.tab_bar, i, ntabs, sc))) {
+                        switch_tab(i);
+                        hit_tab = true;
+                        break;
+                    }
+                }
+                if (hit_tab) continue;
+            }
+
+            HubInputEvent ev{};
+            ev.up = qa.up;
+            ev.down = qa.down;
+            ev.left = qa.left;
+            ev.right = qa.right;
+            ev.confirm = qa.confirm;
+            ev.cancel = qa.cancel;
+            ev.action_x = qa.action_x;
+            ev.action_y = qa.action_y;
+            ev.action_l = qa.action_l;
+            ev.mouse_in_safe = in_safe;
+            ev.mouse_x = mx;
+            ev.mouse_y = my;
+            ev.mouse_click = qa.mouse_click && in_safe;
+            ev.now_sec = now_t;
+
+            const bool consumed_cancel = input_cb ? input_cb(ev, to_gfx_rect(L.body), sc) : false;
+            if (ev.cancel && !consumed_cancel) {
+                set_hub_open(false);
+            }
+        }
+    }
+
+    // Tick ALL registered modules (so background features like Auto-Save run while closed) + toast queue.
+    std::vector<std::function<void(float, bool)>> tick_cbs;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        for (const auto& m : s.modules) {
+            if (m.on_tick) tick_cbs.push_back(m.on_tick);
+        }
+        s.toasts.tick(dt);
+        s.draw_toasts = s.toasts.items();
+    }
+    for (const auto& cb : tick_cbs) cb(dt, visually_open);
+}
+
+}  // namespace xc2::ui

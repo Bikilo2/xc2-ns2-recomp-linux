@@ -29,4 +29,7 @@ nxrt::gfx::PickerCallbacks make_picker_callbacks();
 // Resolve localized Titan/Map name (from FLD_maplist -> fld_mapinfo) and resource ID (e.g. "ma05a") for a map_id.
 bool resolve_map_label(uint32_t map_id, char* out_name, size_t name_n, char* out_res, size_t res_n);
 
+// Resolve localized Titan/Map name from a SYS_MapJumpList / SYS_MapJumpEvList row ID (as stored at bf2savefile.sav + 0x14).
+bool resolve_mapjump_label(uint32_t mapjump_id, char* out_name, size_t name_n);
+
 }  // namespace xc2::nav
