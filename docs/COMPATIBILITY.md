@@ -39,7 +39,7 @@ Ryzen 7 5800X + Radeon RX 6800 XT, Adrenalin 26.10.1, 1440p window:
   at run time (`[dlss] upscaler = fsr3` + `[upscale] fsr_version`), and FSR 4.1.2 measured no slower than TAAU here;
   on Linux the choice is TAAU or **FSR 3.1.4**, which is part of the program (tested on synthetic pictures, not in the game yet)
 - dynamic resolution is handled: one FidelityFX context per input size (6 in a long session, 0 crashes)
-- 1080p / 1440p / 4K window sizes; **HDR10 output**, verified on an HDR display
+- 1080p / 1440p / 4K window sizes; **HDR10 output**, verified on an HDR display (Linux: KDE on Wayland, HDR10 and scRGB, with a test picture; not yet with the game)
 - **VRR opt-in**: `[gfx] present_mode = fifo_relaxed` — a late frame is presented at once instead of being
   quantised to the next vblank, which turns 43–52 fps into even pacing. Needs VRR on the display and in the
   driver; the default stays `fifo` because most players have no VRR.

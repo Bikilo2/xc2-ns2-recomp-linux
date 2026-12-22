@@ -296,6 +296,9 @@ POSIX code under `third_party/fefw-recomp/runtime/src/os/posix/` (selected by `N
   LGPL; needs `make` and `pkg-config`). `-DNXRT_LINUX_FFMPEG=OFF` leaves it out; without a capable driver the CPU decodes with dav1d. `[media] hwdec_backend`
   = `auto` tries `vulkan`, then `cuda` on NVIDIA.
 * HDR: `[hdr] mode = auto` follows the desktop's HDR switch on Wayland. X11 has no such query; `mode = on` forces HDR where the driver offers it.
+  Highlights get the room between the desktop's SDR brightness and the monitor's peak. When KDE's SDR brightness is set close to the peak there is
+  none, and HDR looks like SDR: lower it (Display settings, or `kscreen-doctor output.<name>.sdr-brightness.<nits>`). `nxrt_gfx_demo` draws its scene
+  without the HDR conversion, so its colours are wrong on an HDR output; the game's picture goes through `extras/output_pass.cpp`.
 * Not available on Linux: Media Foundation, DLSS/Streamline. Audio goes through SDL3. Folder names in a dump are matched case-insensitively.
 * Amiibo: put `.bin` dumps (532, 540 or 572 bytes) in an `amiibo` folder next to the working directory (`[amiibo] dir = <folder>` changes it);
   series sub-folders are fine. When the game scans for a figure, a browser appears over the game: folders (`>`), `..` to go up, and the
