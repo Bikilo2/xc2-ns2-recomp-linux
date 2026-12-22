@@ -43,7 +43,7 @@ void write_bytes(const stdfs::path& p, const std::vector<uint8_t>& data) {
     out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
 }
 
-std::vector<uint8_t> make_fake_bf2_save(uint32_t gold, uint32_t map_id, uint32_t chapter = 0,
+std::vector<uint8_t> make_fake_bf2_save(uint32_t gold, uint32_t map_id, uint16_t scenario_flag = 0,
                                         uint32_t playtime_sec = 0, bool ng_plus = false,
                                         bool full_size = false) {
     const size_t sz = full_size ? 0x126d90u : 0x80u;
@@ -52,10 +52,10 @@ std::vector<uint8_t> make_fake_bf2_save(uint32_t gold, uint32_t map_id, uint32_t
     std::memcpy(d.data() + 0x00, &magic, 4);
     std::memcpy(d.data() + kBf2OffGold, &gold, 4);
     std::memcpy(d.data() + kBf2OffMapJumpId, &map_id, 4);
-    std::memcpy(d.data() + kBf2OffChapter, &chapter, 4);
     if (full_size) {
         const uint32_t lm = 1042u;
         std::memcpy(d.data() + kBf2OffLandmarkId, &lm, 4);
+        std::memcpy(d.data() + kBf2OffScenarioFlag, &scenario_flag, 2);
         // Active party: Rex(1) Lv.99 [Pyra 1001, Nia 1011, KOS-MOS 1039],
         //               Nia(2) Lv.98 [Dromarch 1004, Shulk 1106, Fiora 1107],
         //               Morag(6) Lv.97 [Brighid 1009, Aegaeon 1014, 0]
@@ -107,7 +107,8 @@ void test_path_and_id_rules() {
 }
 
 void test_full_bf2_parser_and_json_v2() {
-    const auto d = make_fake_bf2_save(123456u, 46u, 10u, 1086868u, true, true);
+    // 10032 = Chapter 10 (Final Chapter), 1006 = Chapter 1 (Prologue/Argentum), 11003 = Torna DLC (11).
+    const auto d = make_fake_bf2_save(123456u, 46u, 10032u, 1086868u, true, true);
     SavePreview p{};
     EXPECT_TRUE(parse_bf2_save_full(d.data(), d.size(), &p));
     EXPECT_TRUE(p.base_header_valid);
@@ -115,6 +116,10 @@ void test_full_bf2_parser_and_json_v2() {
     EXPECT_EQ(p.map_id, 46u);
     EXPECT_EQ(p.landmark_id, 1042u);
     EXPECT_EQ(p.chapter, 10u);
+    EXPECT_EQ(chapter_from_scenario_flag(0u), 1u);
+    EXPECT_EQ(chapter_from_scenario_flag(1006u), 1u);
+    EXPECT_EQ(chapter_from_scenario_flag(10032u), 10u);
+    EXPECT_EQ(chapter_from_scenario_flag(11003u), 11u);
     EXPECT_EQ(p.playtime_sec, 1086868u);
     EXPECT_TRUE(p.ng_plus);
     EXPECT_EQ(p.lead_level, 99u);
@@ -141,9 +146,12 @@ void test_full_bf2_parser_and_json_v2() {
     EXPECT_EQ(torna_face_cell_for(26u), -1);
 
     EXPECT_TRUE(format_playtime_hm(1086868u) == "301:54");
-    EXPECT_TRUE(format_chapter_zh(10u, true, false) == "第 10 章 · NG+");
-    EXPECT_TRUE(format_chapter_zh(3u, false, false) == "第 3 章");
-    EXPECT_TRUE(format_chapter_zh(0u, false, true) == "黄金之国");
+    EXPECT_TRUE(format_chapter_zh(1u, false, false) == "第 1 章 · 相遇");
+    EXPECT_TRUE(format_chapter_zh(3u, false, false) == "第 3 章 · 战争");
+    EXPECT_TRUE(format_chapter_zh(10u, false, false) == "最终章 · 于是少年遇到了少女");
+    EXPECT_TRUE(format_chapter_zh(10u, true, false) == "最终章 · 于是少年遇到了少女 · 二周目");
+    EXPECT_TRUE(format_chapter_zh(11u, false, true) == "黄金之国伊拉");
+    EXPECT_TRUE(format_chapter_zh(11u, true, true) == "黄金之国伊拉 · 二周目");
 
     std::vector<uint8_t> bad(0x80, 0xFFu);
     uint32_t g = 0, m = 0;
@@ -331,7 +339,7 @@ void test_snapshot_restore_and_safety_backup_roundtrip() {
     const stdfs::path backups_root = backups_root_for(save_root);
 
     const stdfs::path acc = save_root / "account" / "0100000000000000635232534e324358";
-    write_bytes(acc / "bf2savefile.sav", make_fake_bf2_save(100u, 29u, 4u, 7200u, false, true));
+    write_bytes(acc / "bf2savefile.sav", make_fake_bf2_save(100u, 29u, 4012u, 7200u, false, true));
     write_bytes(acc / "irasavefile.sav", {1, 2, 3, 4});
     write_bytes(save_root / "account" / "0100000000000000635232534e324358.meta", {'m', 'e', 't', 'a'});
     stdfs::create_directories(save_root / "account" / "0100000000000000635232534e324358.work.9999");
@@ -356,7 +364,7 @@ void test_snapshot_restore_and_safety_backup_roundtrip() {
     EXPECT_EQ(p1.playtime_sec, 7200u);
     EXPECT_EQ(p1.lead_level, 99u);
 
-    write_bytes(acc / "bf2savefile.sav", make_fake_bf2_save(5000u, 46u, 8u, 36000u, true, true));
+    write_bytes(acc / "bf2savefile.sav", make_fake_bf2_save(5000u, 46u, 8025u, 36000u, true, true));
 
     // Dirty .work file MUST block restore!
     const stdfs::path dirty_file = save_root / "account" / "0100000000000000635232534e324358.work.9999" / "bf2savefile.sav";

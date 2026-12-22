@@ -55,6 +55,7 @@ constexpr uint64_t kRvaGfDataSingleton         = 0x0f2d2c0ull; // GfData::s_inst
 constexpr uint64_t kGfDataOffBaseSave          = 0x000020ull;  // base_save_data inside GfData
 constexpr uint64_t kGfDataOffIraSave           = 0x126e28ull;  // ira_save_data inside GfData (1204224 + 3624)
 constexpr uint64_t kBaseOffPartyVanguard       = 0x0e9884ull;  // f_7100298f10(slot, 0): active party Vanguard (u16, stride 6)
+constexpr uint64_t kBaseOffScenarioFlag        = 0x104bc6ull;  // f_7100278020 / f_71003504e0: u16 scenario flag (file +0x104bd6)
 constexpr uint64_t kBaseOffPlayTimeSec         = 0x1067d4ull;  // base_save_data playtime seconds
 constexpr uint64_t kBaseOffNgPlus              = 0x10ae81ull;  // base_save_data NG+ flag
 constexpr uint64_t kIraOffPartyRear1           = 0x010d04ull;  // f_7100298f10(slot, 1): Torna Rear Guard 1 (u16, stride 6)
@@ -180,11 +181,14 @@ bool capture_live_torna_snapshot_guest(uint64_t mb, LiveTornaSnapshot& out) {
     }
     if (!any_member) return false;
 
-    uint32_t gold = 0, map_id = 0, ch = 0, pt = 0;
+    uint32_t gold = 0, map_id = 0, pt = 0;
+    uint16_t scen = 0;
     uint8_t ng = 0;
     if (xc2::game::read_guest(base_sd + 0x00ull, gold) && gold <= 999999999u) out.gold = gold;
     if (xc2::game::read_guest(base_sd + 0x04ull, map_id)) out.map_id = map_id;
-    if (xc2::game::read_guest(base_sd + 0x38ull, ch) && ch <= 20u) out.chapter = ch;
+    if (xc2::game::read_guest(base_sd + kBaseOffScenarioFlag, scen)) {
+        out.chapter = logic::chapter_from_scenario_flag(scen);
+    }
     if (xc2::game::read_guest(base_sd + kBaseOffPlayTimeSec, pt) && pt <= 36000000u) out.playtime_sec = pt;
     if (xc2::game::read_guest(base_sd + kBaseOffNgPlus, ng)) out.ng_plus = (ng != 0u);
 
@@ -749,8 +753,9 @@ void refresh_slots_locked(SaveSlotsState& s) {
                     e.preview.ng_plus = it->second.ng_plus;
                     e.preview.chapter = it->second.chapter;
                 }
-                // Backfill older Torna slots created before party capture if their irasavefile.sav matches active save.
-                if (e.occupied && !it->second.has_party && cur_ira && live_torna.valid && !active_ira_file.empty()) {
+                // Backfill older Torna slots created before party/chapter capture if their irasavefile.sav matches active save.
+                if (e.occupied && (!it->second.has_party || it->second.chapter < 11u) &&
+                    cur_ira && live_torna.valid && !active_ira_file.empty()) {
                     const stdfs::path slot_ira = logic::find_save_file_in_tree(dir, "irasavefile.sav");
                     if (!slot_ira.empty() && logic::files_byte_equal(slot_ira, active_ira_file)) {
                         apply_live_torna_to_preview(live_torna, e.preview);
@@ -758,8 +763,11 @@ void refresh_slots_locked(SaveSlotsState& s) {
                     }
                 }
             } else if (e.occupied && !cur_ira) {
-                // Persist refreshed Base Game localized mapjump area_name & full 3-group party back to slots.json.
+                // Persist refreshed Base Game localized mapjump area_name, verified chapter & 3-group party back to slots.json.
                 if (!e.area_name.empty() && e.area_name != it->second.area_name) {
+                    index_dirty = true;
+                }
+                if (e.preview.chapter != it->second.chapter) {
                     index_dirty = true;
                 }
                 if (!it->second.has_party && e.preview.party_groups[0].driver_id != 0u) {
@@ -1619,13 +1627,13 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
         if (ira_cell >= 0) {
             if (!ira_face_atlas) ira_face_atlas = xc2::ui::acquire_wilay("/menu/image/dlc3_btl_face.wilay");
             return xc2::ui::compute_cell_uv(ira_face_atlas, kFaceAtlasCellPx,
-                                            static_cast<uint32_t>(ira_cell), 0.03f, out_uv);
+                                            static_cast<uint32_t>(ira_cell), 0.055f, out_uv);
         }
         const xc2::party::PortraitCellRef ref = xc2::party::portrait_for_character(char_id);
         if (ref.atlas == xc2::party::PortraitAtlasKind::FaceWilay) {
             if (!face_atlas) face_atlas = xc2::ui::acquire_wilay("/menu/image/face.wilay");
             return xc2::ui::compute_cell_uv(face_atlas, kFaceAtlasCellPx,
-                                            static_cast<uint32_t>(ref.cell), 0.03f, out_uv);
+                                            static_cast<uint32_t>(ref.cell), 0.055f, out_uv);
         }
         if (ref.atlas == xc2::party::PortraitAtlasKind::MenuFaceWilay) {
             if (!mnu_face_atlas) mnu_face_atlas = xc2::ui::acquire_wilay("/menu/image/mnu_face.wilay");
@@ -1803,24 +1811,32 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                 const bool torna_slot = slot.is_torna || (slot.preview.has_torna && !slot.preview.has_base);
                 const std::string ch_str = logic::format_chapter_zh(slot.preview.chapter,
                                                                     slot.preview.ng_plus, torna_slot);
-                ctx.text(badge_x, r1_y + 2.f * sc, 15.f * sc,
+                ctx.text(badge_x, r1_y + 2.5f * sc, 14.5f * sc,
                          torna_slot ? 0xF5B942FFu : 0x62E2F5FFu, ch_str.c_str());
                 float bw = 0.f, bh = 0.f;
-                ctx.measure_text(15.f * sc, ch_str.c_str(), &bw, &bh);
+                ctx.measure_text(14.5f * sc, ch_str.c_str(), &bw, &bh);
                 badge_x += bw + 10.f * sc;
                 if (!slot.trigger_reason.empty()) {
-                    ctx.text(badge_x, r1_y + 2.f * sc, 14.f * sc, 0x38BDF8EEu, slot.trigger_reason.c_str());
+                    ctx.text(badge_x, r1_y + 2.5f * sc, 14.f * sc, 0x38BDF8EEu, slot.trigger_reason.c_str());
+                    float tw = 0.f, th = 0.f;
+                    ctx.measure_text(14.f * sc, slot.trigger_reason.c_str(), &tw, &th);
+                    badge_x += tw + 10.f * sc;
                 }
             }
+            const float r1_end_x = badge_x;
 
             // Row 2: Localized scene / area name.
             const float r2_y = cr.y + cr.h * 0.40f;
+            float r2_end_x = mid_x;
             if (slot.occupied) {
                 const bool torna_slot = slot.is_torna || (slot.preview.has_torna && !slot.preview.has_base);
                 const std::string scene = !slot.area_name.empty()
                     ? slot.area_name
                     : (torna_slot ? "黄金之国伊拉" : "阿伐利缇亚 / 探索区域");
                 ctx.text(mid_x, r2_y, 17.f * sc, 0xD7EEFCFFu, scene.c_str());
+                float sw = 0.f, sh = 0.f;
+                ctx.measure_text(17.f * sc, scene.c_str(), &sw, &sh);
+                r2_end_x = mid_x + sw;
             } else {
                 ctx.text(mid_x, r2_y, 15.f * sc, 0x647B94CCu,
                          pane == SubPane::Manual ? "双击或按 [N / X] 直接触发原生保存并写入此槽位"
@@ -1882,10 +1898,11 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                 }
 
                 if (grp_cnt > 0) {
-                    constexpr float kBaseDrv = 32.f;
-                    constexpr float kBaseBld = 24.f;
-                    constexpr float kBaseInGap = 3.f;
-                    constexpr float kBaseBldGap = 2.f;
+                    // Enlarged Plan A portrait sizes (96x96 / 76x76 px at 2K) with measured anti-overlap fit.
+                    constexpr float kBaseDrv = 48.f;
+                    constexpr float kBaseBld = 38.f;
+                    constexpr float kBaseInGap = 3.5f;
+                    constexpr float kBaseBldGap = 2.5f;
                     constexpr float kBaseGrpGap = 10.f;
 
                     float raw_w = 0.f;
@@ -1898,9 +1915,10 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                                      static_cast<float>(groups[g].blade_cnt - 1) * kBaseBldGap;
                         }
                     }
-                    const float max_avail_w = (std::max)(120.f * sc, right_edge - (mid_x + 250.f * sc));
+                    const float text_left_bound = (std::max)(r1_end_x, r2_end_x) + 12.f * sc;
+                    const float max_avail_w = (std::max)(160.f * sc, right_edge - text_left_bound);
                     const float fit_k = (raw_w * sc > max_avail_w && raw_w > 0.f)
-                                            ? std::clamp(max_avail_w / (raw_w * sc), 0.72f, 1.0f)
+                                            ? std::clamp(max_avail_w / (raw_w * sc), 0.68f, 1.0f)
                                             : 1.0f;
                     const float ps = sc * fit_k;
                     const float drv_sz = kBaseDrv * ps;
@@ -1911,8 +1929,10 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                     const float total_w = raw_w * ps;
 
                     float px = right_edge - total_w;
-                    const float py = cr.y + 10.f * sc;
-                    const float bld_y = py + (drv_sz - bld_sz) * 0.5f + 2.f * ps;
+                    const float band_top = cr.y + 7.f * sc;
+                    const float band_bot = r3_y - 5.f * sc;
+                    const float py = band_top + (std::max)(0.f, (band_bot - band_top - drv_sz) * 0.5f);
+                    const float bld_y = py + (drv_sz - bld_sz);  // crisp shared bottom baseline above timestamp
                     const uint32_t drv_border = selected ? 0xFFE082FFu : (is_torna_card ? 0xF5B942EEu : 0xF5C862DDu);
                     const uint32_t bld_border = selected ? 0x6BE7F8FFu : (is_torna_card ? 0xD9A955CCu : 0x4EAAC8CCu);
 
@@ -1921,9 +1941,9 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                             // Subtle vertical group separator centered inside grp_gap.
                             nxrt::gfx::SdfDrawParams sep{};
                             sep.x = px + grp_gap * 0.5f - 0.6f * sc;
-                            sep.y = py + 5.f * ps;
+                            sep.y = py + 6.f * ps;
                             sep.w = 1.2f * sc;
-                            sep.h = drv_sz - 10.f * ps;
+                            sep.h = drv_sz - 12.f * ps;
                             sep.radius_px = 0.5f * sc;
                             sep.border_px = 0.f;
                             sep.alpha = alpha * 0.65f;
@@ -1939,9 +1959,9 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                             dp.y = py;
                             dp.w = drv_sz;
                             dp.h = drv_sz;
-                            dp.bevel_px = 5.f * ps;
-                            dp.border_px = 1.6f * sc;
-                            dp.glow_softness_px = selected ? 3.f * sc : 0.f;
+                            dp.bevel_px = 6.f * ps;
+                            dp.border_px = 1.8f * sc;
+                            dp.glow_softness_px = selected ? 3.5f * sc : 0.f;
                             dp.fill_rgba0 = 0xFFFFFFFFu;
                             dp.fill_rgba1 = 0xFFFFFFFFu;
                             dp.border_rgba = drv_border;
@@ -1962,8 +1982,8 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                             bp.y = bld_y;
                             bp.w = bld_sz;
                             bp.h = bld_sz;
-                            bp.bevel_px = 4.f * ps;
-                            bp.border_px = 1.2f * sc;
+                            bp.bevel_px = 5.f * ps;
+                            bp.border_px = 1.4f * sc;
                             bp.glow_softness_px = 0.f;
                             bp.fill_rgba0 = 0xFFFFFFFFu;
                             bp.fill_rgba1 = 0xFFFFFFFFu;

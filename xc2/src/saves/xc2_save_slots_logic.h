@@ -135,14 +135,22 @@ constexpr uint32_t kBf2SaveMagic = 0x0003a15bu;
 constexpr size_t kBf2OffGold = 0x000010u;
 constexpr size_t kBf2OffMapJumpId = 0x000014u;
 constexpr size_t kBf2OffLandmarkId = 0x000038u;
-constexpr size_t kBf2OffChapter = 0x000048u;
 constexpr size_t kBf2OffDriver0Blades = 0x000062u;  // 3x u16 engaged Blade IDs per Driver (0x50 + 0x12)
 constexpr size_t kBf2OffDriver0Level = 0x0000d0u;
 constexpr size_t kBf2DriverStride = 0x0005a0u;
 constexpr size_t kBf2OffPartySlots = 0x0e9894u;
 constexpr size_t kBf2PartySlotStride = 6u;
+constexpr size_t kBf2OffScenarioFlag = 0x104bd6u;  // u16 scenario flag (base_save_data + 0x104bc6, f_71003504e0)
 constexpr size_t kBf2OffPlayTimeSec = 0x1067e4u;
 constexpr size_t kBf2OffNgPlus = 0x10ae91u;
+
+// Exact retail 3.0.1 f_71003504e0 formula: chapter = (scenario == 0) ? 1 : (scenario / 1000).
+// Base Game uses 1001..10048 (Chapters 1..10); Torna DLC uses 11001..11130 (11 = single episode).
+inline uint32_t chapter_from_scenario_flag(uint16_t scenario_flag) {
+    if (scenario_flag == 0u) return 1u;
+    const uint32_t ch = static_cast<uint32_t>(scenario_flag) / 1000u;
+    return (ch >= 1u && ch <= 20u) ? ch : 0u;
+}
 
 // Verified CHR_Dr -> /menu/image/face.wilay (8x26, 256x256 BC3) cell index.
 inline int driver_face_cell_for(uint16_t driver_id) {
@@ -214,11 +222,13 @@ inline bool parse_bf2_save_full(const uint8_t* data, size_t size, SavePreview* o
     if (!parse_bf2_save_header(data, size, &out->gold, &out->map_id)) return false;
     out->base_header_valid = true;
 
-    if (size >= kBf2OffChapter + 4u) {
+    if (size >= kBf2OffLandmarkId + 4u) {
         std::memcpy(&out->landmark_id, data + kBf2OffLandmarkId, 4);
-        uint32_t ch = 0;
-        std::memcpy(&ch, data + kBf2OffChapter, 4);
-        if (ch <= 20u) out->chapter = ch;
+    }
+    if (size >= kBf2OffScenarioFlag + 2u) {
+        uint16_t sc = 0;
+        std::memcpy(&sc, data + kBf2OffScenarioFlag, 2);
+        out->chapter = chapter_from_scenario_flag(sc);
     }
 
     auto read_driver_level = [&](uint16_t did) -> uint16_t {
@@ -287,9 +297,10 @@ inline bool inspect_bf2_save_file(const stdfs::path& file_path, SavePreview* out
     out->base_header_valid = true;
 
     std::memcpy(&out->landmark_id, head + kBf2OffLandmarkId, 4);
-    uint32_t ch = 0;
-    std::memcpy(&ch, head + kBf2OffChapter, 4);
-    if (ch <= 20u) out->chapter = ch;
+    uint16_t sc = 0;
+    if (read_at(kBf2OffScenarioFlag, &sc, 2)) {
+        out->chapter = chapter_from_scenario_flag(sc);
+    }
 
     auto read_driver_level = [&](uint16_t did) -> uint16_t {
         if (did == 0u || did > 16u) return 0u;
@@ -1163,17 +1174,35 @@ inline std::string format_playtime_hm(uint32_t seconds) {
     return buf;
 }
 
+// Official CN chapter titles verified from bf2.arh /bdat/cn/common_ms.bdat (menu_ev_theater_ms[518..527, 540]).
+// Torna DLC (黄金之国伊拉) uses scenario flags 11001..11130 as a single continuous story with no numbered chapters.
 inline std::string format_chapter_zh(uint32_t chapter, bool ng_plus, bool torna_only) {
-    if (torna_only) return "黄金之国";
-    char buf[48];
-    if (chapter >= 1u && chapter <= 10u) {
-        std::snprintf(buf, sizeof buf, ng_plus ? "第 %u 章 · NG+" : "第 %u 章", chapter);
-    } else if (chapter > 10u) {
-        std::snprintf(buf, sizeof buf, ng_plus ? "通关后 · NG+" : "通关后");
-    } else {
-        std::snprintf(buf, sizeof buf, ng_plus ? "本篇 · NG+" : "本篇");
+    if (torna_only) {
+        return ng_plus ? "黄金之国伊拉 · 二周目" : "黄金之国伊拉";
     }
-    return buf;
+    static constexpr const char* kChapterNames[11] = {
+        nullptr,
+        "第 1 章 · 相遇",
+        "第 2 章 · 机械人偶",
+        "第 3 章 · 战争",
+        "第 4 章 · 天之圣杯",
+        "第 5 章 · 枷锁",
+        "第 6 章 · 伤痕",
+        "第 7 章 · 崭新的利剑",
+        "第 8 章 · 世界树",
+        "第 9 章 · 雨",
+        "最终章 · 于是少年遇到了少女",
+    };
+    std::string out;
+    if (chapter >= 1u && chapter <= 10u) {
+        out = kChapterNames[chapter];
+    } else if (chapter > 10u) {
+        out = "通关后";
+    } else {
+        out = "本篇";
+    }
+    if (ng_plus) out += " · 二周目";
+    return out;
 }
 
 inline std::string format_bytes_short(uint64_t bytes) {
