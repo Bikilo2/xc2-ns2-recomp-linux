@@ -459,7 +459,7 @@ fn find_latest_log_path(game_dir: &Path) -> Option<PathBuf> {
             }
         }
     }
-    for name in ["nxrt.log", "fefw.log"] {
+    for name in crate::play::RUN_LOGS.into_iter().chain(["fefw.log"]) {
         let p = game_dir.join(name);
         if p.is_file() {
             let mtime = fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);

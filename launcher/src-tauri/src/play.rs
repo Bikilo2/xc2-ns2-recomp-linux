@@ -11,14 +11,18 @@ use tauri::{AppHandle, Emitter, Manager};
 
 /// Files the launcher may open for the player, by name, inside the run folder (the runtime writes the reports next to the log).
 /// The names come from the exe (`<exe name>_crash.txt` and so on, runtime/src/diag and src/services/logfault.cpp).
-pub const REPORT_FILES: [&str; 5] = ["xc2_boot_crash.txt", "xc2_boot_devicelost.txt", "xc2_boot_freeze.txt", "xc2_boot_fatal.txt", RUN_LOG];
-const RUN_LOG: &str = "nxrt.log";
+pub const REPORT_FILES: [&str; 6] = ["xc2_boot_crash.txt", "xc2_boot_devicelost.txt", "xc2_boot_freeze.txt", "xc2_boot_fatal.txt", RUN_LOGS[0], RUN_LOGS[1]];
+/// The logs a run may leave in the run folder: `boot.log` is the one `native_command` asks for, `nxrt.log` the runtime's default name ([log] path
+/// may say it too). A native run writes a line to nxrt.log before it opens boot.log, so both can be there: the log is the one written last.
+pub const RUN_LOGS: [&str; 2] = ["boot.log", "nxrt.log"];
 
 #[derive(Serialize, Clone, Default)]
 pub struct ReportFile {
     pub name: String,
     /// written since this run started
     pub fresh: bool,
+    /// the log of the run, not a report about a crash
+    pub log: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -46,12 +50,15 @@ fn set_status(app: &AppHandle, s: Status) {
 }
 
 fn report_files(dir: &Path, started: SystemTime) -> Vec<ReportFile> {
+    let written = |n: &str| std::fs::metadata(dir.join(n)).and_then(|m| m.modified()).ok();
+    let run_log = RUN_LOGS.iter().filter_map(|n| written(n).map(|t| (t, *n))).max_by_key(|(t, _)| *t).map(|(_, n)| n);
     REPORT_FILES
         .iter()
+        .filter(|n| !RUN_LOGS.contains(n) || run_log == Some(**n))
         .filter_map(|n| {
             let md = std::fs::metadata(dir.join(n)).ok()?;
             let fresh = md.modified().map(|m| m + Duration::from_secs(2) >= started).unwrap_or(false);
-            Some(ReportFile { name: n.to_string(), fresh })
+            Some(ReportFile { name: n.to_string(), fresh, log: RUN_LOGS.contains(n) })
         })
         .collect()
 }
@@ -459,7 +466,7 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
             fill_missing_shaders(&payload, &dir);
         }
         let files = report_files(&dir, started);
-        let crash_file = files.iter().any(|f| f.fresh && f.name != RUN_LOG);
+        let crash_file = files.iter().any(|f| f.fresh && !f.log);
         let crashed = crash_file || code.map_or(true, |c| c != 0);
         // Code 4 is both the CPU check's exit and the crash handler's: only a fresh xc2_boot_fatal.txt means the processor (#82).
         // xc2_boot_fatal.txt is also written for other problems found before the game starts (the game's files cannot be read, #142):
@@ -716,6 +723,27 @@ mod tests {
         let names = |v: Vec<ReportFile>| v.into_iter().filter(|f| f.fresh).map(|f| f.name).collect::<Vec<_>>();
         assert_eq!(names(report_files(&dir, SystemTime::now())), ["xc2_boot_crash.txt", "xc2_boot_devicelost.txt", "nxrt.log"]);
         assert!(names(report_files(&dir, SystemTime::now() + Duration::from_secs(60))).is_empty(), "files of an earlier run are not fresh");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_log_of_a_run_is_the_one_written_last() {
+        let dir = std::env::temp_dir().join(format!("xc2-play-log-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = SystemTime::now();
+        let write = |n: &str, secs: u64| {
+            std::fs::write(dir.join(n), b"x").unwrap();
+            std::fs::File::options().write(true).open(dir.join(n)).unwrap().set_modified(start + Duration::from_secs(secs)).unwrap();
+        };
+        let logs = || report_files(&dir, start).into_iter().filter(|f| f.log).map(|f| f.name).collect::<Vec<_>>();
+        assert!(logs().is_empty());
+        write("nxrt.log", 1); // a native run's first line
+        assert_eq!(logs(), ["nxrt.log"]);
+        write("boot.log", 500); // the rest of the session
+        assert_eq!(logs(), ["boot.log"]);
+        write("nxrt.log", 900); // [log] path = nxrt.log: the whole of a later session
+        assert_eq!(logs(), ["nxrt.log"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

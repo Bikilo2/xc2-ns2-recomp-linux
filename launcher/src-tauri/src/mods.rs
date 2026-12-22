@@ -1065,7 +1065,7 @@ fn find_latest_log_path(game_dir: &Path) -> Option<PathBuf> {
             candidates.push((mtime, p));
         }
     }
-    for name in ["nxrt.log", "fefw.log"] {
+    for name in crate::play::RUN_LOGS.into_iter().chain(["fefw.log"]) {
         let p = game_dir.join(name);
         if p.is_file() {
             let mtime = fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
@@ -1576,7 +1576,7 @@ pub fn delete_mod(
     Ok(DeleteModResult { deleted: name.to_string(), had_code_mods, snapshot })
 }
 
-/// Reads the latest launch log (`work/logs/play-*.log`, `nxrt.log`, or `fefw.log`) and filters mod & cheat lines.
+/// Reads the latest launch log (`work/logs/play-*.log`, `boot.log`, `nxrt.log`, or `fefw.log`) and filters mod & cheat lines.
 pub fn read_last_mod_log(game_dir: &Path) -> Result<ModLogView, String> {
     let log_path = find_latest_log_path(game_dir)
         .ok_or_else(|| "No game launch log found yet. Start the game once first.".to_string())?;
