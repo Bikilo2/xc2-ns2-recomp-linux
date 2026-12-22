@@ -271,13 +271,18 @@ pub fn report_inputs(dir: &Path, launcher: &Path) -> Result<String, String> {
     serde_json::to_string(&(exefs, env)).map_err(|e| e.to_string())
 }
 
+/// A value as the shell that sources launch.env in play-linux.sh reads it, for the one form a hand edit uses: in matching quotes.
+fn unquote(v: &str) -> &str {
+    ['"', '\''].iter().find_map(|q| v.strip_prefix(*q).and_then(|r| r.strip_suffix(*q))).unwrap_or(v)
+}
+
 /// Start a native Linux `xc2_boot` the way tools/run/play-linux.sh does: in the run folder, with `launch.env` and `nxrt.ini` from it, and the
 /// game's folders from that ini (the package layout's romfs/save overrides do not apply to a hand-built run folder). The exefs is
 /// `<run>/exefs`, else `XC2_EXEFS` (launch.env, then the launcher's environment).
 fn native_command(dir: &Path, exe: &Path) -> Command {
     let logs = dir.join("work").join("logs");
     let _ = std::fs::create_dir_all(&logs);
-    let envs = read_launch_env(dir);
+    let envs: Vec<(String, String)> = read_launch_env(dir).into_iter().map(|(k, v)| (k, unquote(&v).to_string())).collect();
     let exefs = if dir.join("exefs").is_dir() {
         dir.join("exefs")
     } else {
@@ -285,6 +290,11 @@ fn native_command(dir: &Path, exe: &Path) -> Command {
     };
     let mut c = Command::new(exe);
     c.current_dir(dir).envs(envs).env("NXRT_INI", dir.join("nxrt.ini")).arg("--exefs").arg(exefs).args(["--link", "host", "--gfx", "window", "--log"]).arg("boot.log");
+    // the environment wins over nxrt.ini in the runtime: the frame rate chosen in the launcher has to replace launch.env's
+    if ini_value(dir, "xc2", "fps").is_some() {
+        let (fps, hz) = fps_env_for_dir(dir);
+        c.env("NXRT_XC2_FPS", fps).env("NXRT_NVN_PRESENT_INTERVAL_HZ", hz);
+    }
     if let Ok(f) = std::fs::File::create(logs.join("play-native.err.txt")) {
         c.stderr(f);
     }
@@ -642,7 +652,7 @@ pub fn open_with_shell(path: &Path) -> Result<(), String> {
     {
         c.arg(path);
     }
-    c.spawn().map(|_| ()).map_err(|e| format!("Could not open {}: {}", path.display(), e))
+    crate::setup::spawn_reaped(&mut c).map(|_| ()).map_err(|e| format!("Could not open {}: {}", path.display(), e))
 }
 
 #[cfg(test)]
@@ -815,6 +825,22 @@ mod tests {
         assert!(env.iter().any(|(k, _)| k == "NXRT_INI") && !env.iter().any(|(k, _)| k == "NXRT_FS_ROMFS"));
         std::fs::remove_file(root.join("xc2_boot")).unwrap();
         assert_eq!(crate::setup::resolve_exe(&root, default.clone()), default);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_native_start_reads_launch_env_like_the_script_and_keeps_the_chosen_frame_rate() {
+        let root = std::env::temp_dir().join(format!("xc2-native3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("launch.env"), "NXRT_XC2_FPS=60\nXC2_EXEFS=\"/my games/exefs\"\nA='x y'\nB=it's\nC=\"\n").unwrap();
+        std::fs::write(root.join("nxrt.ini"), "[xc2]\nfps = 30\n").unwrap();
+        let cmd = native_command(&root, &root.join("xc2_boot"));
+        let env: std::collections::HashMap<_, _> = cmd.get_envs().filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?))).collect();
+        assert_eq!(cmd.get_args().nth(1).unwrap(), "/my games/exefs");
+        assert_eq!((env["A"], env["B"], env["C"]), ("x y", "it's", "\""));
+        assert_eq!((env["NXRT_XC2_FPS"], env["NXRT_NVN_PRESENT_INTERVAL_HZ"]), ("0", "30"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

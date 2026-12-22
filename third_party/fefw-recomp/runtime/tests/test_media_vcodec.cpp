@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -89,6 +90,12 @@ void check_i420_case(uint32_t src_w, uint32_t src_h, ptrdiff_t sy, ptrdiff_t su,
 }  // namespace
 
 NXTEST(hwdec_ladder_keeps_the_known_good_path_first) {
+#ifdef NXRT_LINUX
+    // Vulkan Video on every vendor (there is no D3D11VA to fall back to), then FFmpeg's NVDEC on NVIDIA
+    using Ladder = std::vector<media::HwDecBackend>;
+    CHECK(media::hwdec_ladder(0x10DEu) == (Ladder{media::HwDecBackend::Vulkan, media::HwDecBackend::Cuda}));
+    for (uint32_t vendor : {0x1002u, 0x8086u, 0x0u, 0x13B5u}) CHECK(media::hwdec_ladder(vendor) == Ladder{media::HwDecBackend::Vulkan});
+#else
     // NVIDIA keeps Vulkan Video first: that is what ships, and it decoded 4K AV1 on the RTX 4060 laptop we could test
     // (3da072e). CUDA follows as the rescue for the cards where the second Vulkan device takes the process down
     // (#142/#152/#160, all NVIDIA), and D3D11VA is the long-standing last resort.
@@ -106,6 +113,7 @@ NXTEST(hwdec_ladder_keeps_the_known_good_path_first) {
     CHECK(media::hwdec_ladder(0x8086u) == std::vector<media::HwDecBackend>{media::HwDecBackend::D3D11VA});
     CHECK(media::hwdec_ladder(0x0u) == std::vector<media::HwDecBackend>{media::HwDecBackend::D3D11VA});
     CHECK(media::hwdec_ladder(0x13B5u) == std::vector<media::HwDecBackend>{media::HwDecBackend::D3D11VA});
+#endif
 }
 
 NXTEST(i420_to_nv12_matches_scalar_even_and_odd) {
@@ -242,6 +250,58 @@ NXTEST(adec_resignals_so_the_end_frame_is_not_stranded) {
 
     call_hle("_ZN5movie12AudioDecoder8FinalizeEv", {reinterpret_cast<uint64_t>(adec_obj)});
     game::set_current(saved_info);
+}
+
+// A hardware decoder has to give the exact pictures of the AV1 specification, so the reference is a checksum per picture (made with dav1d).
+// The clip is a synthetic test pattern (ffmpeg's testsrc2 through SVT-AV1): 12 temporal units, 320x192, 4:2:0, 8 bits.
+// NXRT_MEDIA_HWDEC_BACKEND = vulkan | cuda picks the backend under test; without a GPU that decodes AV1 the test is skipped.
+NXTEST(hardware_av1_matches_the_reference_pictures) {
+    FILE* f = std::fopen(NXRT_TEST_DATA_DIR "/media/av1_testsrc_320x192.pkts", "rb");
+    REQUIRE(f != nullptr);
+    uint32_t count = 0;
+    REQUIRE(std::fread(&count, 4, 1, f) == 1);
+    REQUIRE(count == 12);
+    std::vector<std::vector<uint8_t>> pkts(count);
+    for (auto& p : pkts) {
+        uint32_t size = 0;
+        REQUIRE(std::fread(&size, 4, 1, f) == 1);
+        REQUIRE(size > 0 && size < 65536);
+        p.resize(size);
+        REQUIRE(std::fread(p.data(), 1, size, f) == size);
+    }
+    std::fclose(f);
+    std::string why;
+    media::FfDec* dec = media::ffdec_available(&why) ? media::ffdec_create(10, &why) : nullptr;
+    if (!dec) {
+        nxtest::skip(("no hardware AV1 decoder here: " + why).c_str());
+        return;
+    }
+    std::vector<media::FfDecPicture> pics;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (media::ffdec_decode(dec, pkts[i].data(), pkts[i].size(), static_cast<int64_t>(i) * 1000, &pics)) continue;
+        media::ffdec_destroy(dec);
+        if (i == 0) {
+            nxtest::skip("the GPU's driver does not decode AV1");   // the film path falls back to dav1d on this same first packet
+            return;
+        }
+        REQUIRE(!"a later packet failed");
+    }
+    media::ffdec_destroy(dec);
+    std::printf("    %s: %zu pictures\n", media::ffdec_hw_name(), pics.size());
+    const uint32_t want[12] = {0xFD6560D5u, 0xA7270429u, 0x8C25F57Fu, 0xDE5175B4u, 0x577372B2u, 0x5F3C78ACu,
+                               0x12CF1C92u, 0x1534EF99u, 0xCC79DA56u, 0xFCE2B12Eu, 0x4D9E7C39u, 0xC41AAFCAu};   // CRC-32 of the NV12 bytes
+    REQUIRE(pics.size() == 12);
+    for (size_t i = 0; i < 12; ++i) {
+        CHECK_EQ(pics[i].w, 320);
+        CHECK_EQ(pics[i].h, 192);
+        CHECK_EQ(pics[i].pts, static_cast<int64_t>(i) * 1000);
+        uint32_t crc = 0xFFFFFFFFu;
+        for (uint8_t b : pics[i].nv12) {
+            crc ^= b;
+            for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        }
+        CHECK_EQ(~crc, want[i]);
+    }
 }
 
 NXTEST(av1_delayed_frames_drain_on_eos) {

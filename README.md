@@ -74,7 +74,7 @@ No Visual Studio, Python, .NET, or Zig installation is required.
 
 No Wine or Proton: the game runs as a native Linux program, and the AppImage carries everything it needs (compiler, Python, shader translator, prebuilt runtime).
 
-1. **Download** `XC2-launcher-<version>-linux-x86_64.AppImage` from the [releases of this fork](https://github.com/Bikilo2/xc2-ns2-recomp-linux/releases), then `chmod +x` it and run it. Needs a 64-bit desktop with **glibc 2.36 or newer** (Debian 12+, Ubuntu 24.04+, Fedora 38+) and **FUSE 2**; without FUSE start it as `./XC2-launcher-*.AppImage --appimage-extract-and-run`. On start it adds itself to your application menu (`XC2_NO_DESKTOP_ENTRY=1` turns that off).
+1. **Download** `XC2-launcher-<version>-linux-x86_64.AppImage` from the [releases of this fork](https://github.com/shikosu/xc2-ns2-recomp-linux/releases), then `chmod +x` it and run it. Needs a 64-bit desktop with **glibc 2.36 or newer** (Debian 12+, Ubuntu 24.04+, Fedora 38+) and **FUSE 2**; without FUSE start it as `./XC2-launcher-*.AppImage --appimage-extract-and-run`. On start it adds itself to your application menu (`XC2_NO_DESKTOP_ENTRY=1` turns that off).
 2. **Set up** — choose your own 3.0.1 dump and click **Set up**. Your game is lifted and compiled on your machine into `~/.local/share/xc2-ns2-recomp/play` (about 4–5 minutes on the first run; no game data is in the AppImage).
 3. **Play** — the launcher opens on **Play** once setup is done. `XC2_PLAY=1 ./XC2-launcher-*.AppImage` starts the game directly (handy for Steam launch options; add `XC2_SAFE_MODE=1` to skip mods).
 
@@ -90,7 +90,7 @@ The launcher and the in-game F1 menu come in Chinese, English and German. Buildi
 | **Saves & Config** | Saved next to the launcher in `save/`, `nxrt.ini` (runtime), and `controls.ini` (in-game F1 overlay settings); on Linux inside the play folder, `~/.local/share/xc2-ns2-recomp/play` for the AppImage |
 
 * **In-game hotkeys**: `F1` — Settings overlay · `F10` — FPS counter · `F11` / `Alt+Enter` — Fullscreen toggle
-* **Discord Rich Presence** *(on by default)*: while the game runs, the launcher shows "Xenoblade Chronicles 2" and the elapsed time in Discord (Windows and Linux; nothing else is sent, and nothing happens when Discord is not running). Switch it off with `"discord_app_id": "off"` in the launcher's `launcher.json`; a Discord application id of your own in the same field (or in `XC2_DISCORD_APP_ID`) replaces the project's.
+* **Discord Rich Presence** *(off by default)*: to switch it on, put the id of a Discord application of your own in `discord_app_id` in the launcher's `launcher.json` (or in the environment variable `XC2_DISCORD_APP_ID`). While the game runs, the launcher then shows "Xenoblade Chronicles 2" and the elapsed time in Discord (Windows and Linux; nothing else is sent, and nothing happens when Discord is not running). No application id is built in.
 * **Reporting a bug**: Always check you are on the [latest release](https://github.com/weile10000/xc2-ns2-recomp/releases/latest) first, then use **Launcher → Play → Record a report** (or **About → Record a report**) to capture `work\reports\report-<stamp>.zip` (`work/reports/` on Linux; contains logs, settings, and GPU capabilities — no game data) and attach it to a [GitHub Issue](https://github.com/weile10000/xc2-ns2-recomp/issues).
 
 </details>
@@ -254,7 +254,7 @@ The launcher (`launcher/`, Tauri) does the same Set up and Play from its window:
 
 无需 Wine 或 Proton：游戏作为原生 Linux 程序运行，AppImage 自带全部所需组件（编译器、Python、着色器翻译器、预编译运行时）。
 
-1. **下载** [本 Fork 的 Releases](https://github.com/Bikilo2/xc2-ns2-recomp-linux/releases) 中的 `XC2-launcher-<版本>-linux-x86_64.AppImage`，执行 `chmod +x` 后运行。需要 64 位桌面系统，**glibc 2.36 及以上**（Debian 12+、Ubuntu 24.04+、Fedora 38+）并安装 **FUSE 2**；没有 FUSE 时用 `./XC2-launcher-*.AppImage --appimage-extract-and-run` 启动。启动时会自动在应用程序菜单中添加入口（设置 `XC2_NO_DESKTOP_ENTRY=1` 可关闭）。
+1. **下载** [本 Fork 的 Releases](https://github.com/shikosu/xc2-ns2-recomp-linux/releases) 中的 `XC2-launcher-<版本>-linux-x86_64.AppImage`，执行 `chmod +x` 后运行。需要 64 位桌面系统，**glibc 2.36 及以上**（Debian 12+、Ubuntu 24.04+、Fedora 38+）并安装 **FUSE 2**；没有 FUSE 时用 `./XC2-launcher-*.AppImage --appimage-extract-and-run` 启动。启动时会自动在应用程序菜单中添加入口（设置 `XC2_NO_DESKTOP_ENTRY=1` 可关闭）。
 2. **Set up**：选择你自己的 3.0.1 游戏副本并点击 **Set up**。游戏会在你的机器上举升并编译，输出到 `~/.local/share/xc2-ns2-recomp/play`（首次约 4–5 分钟；AppImage 内不含任何游戏数据）。
 3. **Play**：初始化完成后启动器直接打开 **Play** 页。`XC2_PLAY=1 ./XC2-launcher-*.AppImage` 可直接启动游戏（适合 Steam 启动选项，加 `XC2_SAFE_MODE=1` 可跳过模组）。
 
@@ -270,7 +270,7 @@ The launcher (`launcher/`, Tauri) does the same Set up and Play from its window:
 | **存档与配置位置** | 均保存在启动器同级的 `save/`、`nxrt.ini`（运行时配置）与 `controls.ini`（游戏内 F1 设置与键位）中；Linux 下位于 play 目录（AppImage 为 `~/.local/share/xc2-ns2-recomp/play`） |
 
 * **游戏内快捷键**：`F1` —— 打开设置浮层 · `F10` —— 帧率监控 · `F11` / `Alt+Enter` —— 切换全屏
-* **Discord Rich Presence**（默认开启）：游戏运行期间，启动器会在 Discord 中显示「Xenoblade Chronicles 2」与已游玩时间（Windows 与 Linux；不发送其他任何信息，未运行 Discord 时无任何动作）。在启动器的 `launcher.json` 中设置 `"discord_app_id": "off"` 即可关闭；在同一字段（或环境变量 `XC2_DISCORD_APP_ID`）填入你自己的 Discord 应用 ID 可替换项目默认的应用。
+* **Discord Rich Presence**（默认关闭）：在启动器的 `launcher.json` 的 `discord_app_id` 字段（或环境变量 `XC2_DISCORD_APP_ID`）中填入你自己的 Discord 应用 ID 即可开启。开启后，游戏运行期间启动器会在 Discord 中显示「Xenoblade Chronicles 2」与已游玩时间（Windows 与 Linux；不发送其他任何信息，未运行 Discord 时无任何动作）。启动器不内置任何应用 ID。
 * **反馈问题**：请先确认使用的是 [最新发行版](https://github.com/weile10000/xc2-ns2-recomp/releases/latest)，然后通过 **启动器 → Play → 录一份报告**（或 **About → 录一份报告**）复现后关闭窗口，把生成的 `work\reports\report-<时间戳>.zip`（Linux 为 `work/reports/`）附到 [GitHub Issues](https://github.com/weile10000/xc2-ns2-recomp/issues)（内含日志、配置与显卡参数，不含任何游戏文件）。
 
 </details>

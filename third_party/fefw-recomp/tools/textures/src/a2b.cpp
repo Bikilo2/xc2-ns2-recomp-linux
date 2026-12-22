@@ -4,6 +4,7 @@
 // astcenc decoder linked into the program instead of loading the DLLs (cmake/a2b_cpp.cmake sets both).
 #include "astc2bc7.h"
 
+#ifndef A2B_ASTC_STATIC   // only the DLL loader below needs the Windows API
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -12,6 +13,7 @@
 #endif
 #include <windows.h>
 #include <intrin.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -35,7 +37,9 @@ namespace {
 
 // ---------------------------------------------------------------- astcenc DLL dispatch
 struct AstcApi {
+#ifndef A2B_ASTC_STATIC
     HMODULE module = nullptr;
+#endif
     const char* isa = nullptr;
     decltype(&astcenc_config_init) config_init = nullptr;
     decltype(&astcenc_context_alloc) context_alloc = nullptr;

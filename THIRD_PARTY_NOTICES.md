@@ -76,7 +76,9 @@ The tools under `third_party/fefw-recomp/tools/` keep their licence copies next 
 | Dear ImGui | idem | MIT |
 | zstd | idem | BSD-3-Clause |
 | astc-encoder / bc7enc_rdo | texture transcoder step | Apache-2.0 / MIT |
-| Ryujinx packages | `third_party/fefw-recomp/tools/shaders/scripts/setup_ryujinx.ps1` | MIT |
+| Ryujinx packages | `third_party/fefw-recomp/tools/shaders/scripts/setup_ryujinx.ps1`; on Linux `tools/setup/xc2_setup_linux.py` | MIT |
+| FFmpeg 9.0.3 (Linux; only the AV1, VP9 and VP8 hardware decoders, built from the unmodified release and linked statically into `libxc2_rt.so`) | `runtime/cmake/media_deps.cmake`, from <https://ffmpeg.org/releases/> | LGPL-2.1-or-later (`licenses/LGPL-2.1.txt`) |
+| nv-codec-headers n13.0.19.1 (Linux; declarations of the NVIDIA driver's decoder, used by FFmpeg) | idem | MIT |
 
 ## External tools the build expects on the machine
 

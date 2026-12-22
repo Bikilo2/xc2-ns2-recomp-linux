@@ -267,6 +267,7 @@ pub(crate) fn extract_7z_via_tar(archive: &Path, dst: &Path) -> Result<(), Strin
     fs::create_dir_all(dst).map_err(|e| format!("cannot create staging dir: {e}"))?;
     let mut cmd = Command::new("tar");
     cmd.arg("-xf").arg(archive).arg("-C").arg(dst);
+    crate::setup::host_env(&mut cmd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

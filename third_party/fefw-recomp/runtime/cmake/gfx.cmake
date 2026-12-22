@@ -51,7 +51,7 @@ set(NXRT_A2B_DLLS "${NXRT_A2B_DLLS}" CACHE INTERNAL "astcdec DLLs of the prebuil
 file(GLOB_RECURSE NXRT_GFX_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/*.cpp")
 list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "nvn_gpu_stub[.]cpp$")   # unit-test stand-in of the GPU boundary (scripts/nvn_unit.ps1)
 list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "nvn_a2b_off[.]cpp$")    # the transcoder's stand-in (NXRT_ASTC2BC7=OFF above)
-if(NXRT_LINUX)   # DXGI HDR query: src/os/posix/win_display_posix.cpp stands in; Streamline/DLSS has Windows DLLs only (temporal_dlss_linux.cpp answers "none")
+if(NXRT_LINUX)   # DXGI HDR query: win_display_linux.cpp asks SDL instead; Streamline/DLSS has Windows DLLs only (temporal_dlss_linux.cpp answers "none")
     list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "win_display[.]cpp$|temporal_dlss[.]cpp$")
 else()
     list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "_linux[.]cpp$")

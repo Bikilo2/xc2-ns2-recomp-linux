@@ -747,6 +747,8 @@ BOOL CreateProcessA(LPCSTR app, LPSTR cmdline, LPSECURITY_ATTRIBUTES, LPSECURITY
 #define VK_DOWN 0x28
 #define VK_INSERT 0x2D
 #define VK_DELETE 0x2E
+#define VK_ADD 0x6B
+#define VK_SUBTRACT 0x6D
 #define VK_F1 0x70
 #define VK_F2 0x71
 #define VK_F3 0x72
@@ -765,6 +767,10 @@ BOOL CreateProcessA(LPCSTR app, LPSTR cmdline, LPSECURITY_ATTRIBUTES, LPSECURITY
 #define VK_RCONTROL 0xA3
 #define VK_LMENU 0xA4
 #define VK_RMENU 0xA5
+#define VK_OEM_PLUS 0xBB
+#define VK_OEM_MINUS 0xBD
+#define VK_OEM_4 0xDB   // [
+#define VK_OEM_6 0xDD   // ]
 typedef char* LPCH;
 extern "C" {
 LPCH GetEnvironmentStringsA();

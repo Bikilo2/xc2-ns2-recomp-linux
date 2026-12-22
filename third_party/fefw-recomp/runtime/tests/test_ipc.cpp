@@ -3,12 +3,16 @@
 #include "test_framework.h"
 
 #include <malloc.h>
+#ifdef NXRT_LINUX
+#include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -48,6 +52,23 @@ struct Buf {
     Buf(const Buf&) = delete;
     Buf& operator=(const Buf&) = delete;
     uint64_t addr() const { return reinterpret_cast<uint64_t>(p); }
+};
+
+// 4 KiB that a message can describe (below 39 bits). A Linux heap lies above them when the program is position independent.
+struct LowBuffer {
+#ifdef NXRT_LINUX
+    LowBuffer() {
+        void* m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+        p = m == MAP_FAILED ? nullptr : static_cast<char*>(m);
+    }
+    ~LowBuffer() { if (p) munmap(p, 4096); }
+#else
+    LowBuffer() : p(static_cast<char*>(_aligned_malloc(4096, 16))) {}
+    ~LowBuffer() { _aligned_free(p); }
+#endif
+    LowBuffer(const LowBuffer&) = delete;
+    LowBuffer& operator=(const LowBuffer&) = delete;
+    char* p = nullptr;
 };
 
 template <class T>
@@ -293,8 +314,11 @@ NXTEST(buffers_round_trip_through_a_and_b) {
     fresh();
     const uint32_t h = get_service(connect("sm:"), "test:svc");
     REQUIRE(h != 0);
-    std::vector<char> src = {'h', 'e', 'l', 'l', 'o', ',', ' ', 'n', 'x', 'r', 't'};
-    std::vector<char> dst(src.size(), 0);
+    const std::string text = "hello, nxrt";
+    LowBuffer low;
+    REQUIRE(low.p != nullptr);
+    std::span<char> src(low.p, text.size()), dst(low.p + 2048, text.size());
+    std::copy(text.begin(), text.end(), src.begin());
     CHECK_MSG(reinterpret_cast<uint64_t>(src.data()) < kAddr39 && reinterpret_cast<uint64_t>(dst.data()) < kAddr39,
               "host buffers above 39 bits cannot be described in a message");
     Message m = cmif(6);

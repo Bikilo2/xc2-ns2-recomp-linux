@@ -291,6 +291,7 @@ pub fn run_pack_spec_audit(
     if sem.is_file() {
         cmd.arg("--semantic").arg(&sem);
     }
+    crate::setup::host_env(&mut cmd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

@@ -7,13 +7,18 @@
 #endif
 #include "bc7e_cpp.h"
 
+#ifdef _WIN32
 #include <intrin.h>
+#endif
 #include <stdlib.h>
 
 namespace bc7e_cpp {
 namespace {
 
 bool cpu_has_avx2_fma() {
+#ifndef _WIN32
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");   // the compiler's runtime checks the OS's YMM state too
+#else
     int r[4];
     __cpuid(r, 0);
     if (r[0] < 7) return false;
@@ -22,6 +27,7 @@ bool cpu_has_avx2_fma() {
     if (!(fma && osxsave && avx) || (_xgetbv(0) & 6) != 6) return false;   // the OS saves the YMM state
     __cpuidex(r, 7, 0);
     return (r[1] >> 5) & 1;
+#endif
 }
 
 bool use_avx2() {

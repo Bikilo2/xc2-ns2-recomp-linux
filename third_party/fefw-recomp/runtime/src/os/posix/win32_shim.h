@@ -35,6 +35,9 @@ struct Section {
     ~Section();
 };
 std::shared_ptr<Section> mapping_section(void* handle);
+// Thread snapshots (win32_shim2.cpp) are handles like any other, so CloseHandle frees them: the list of thread ids and the read position.
+void* make_snapshot(std::vector<uint32_t> ids);
+bool snapshot_next(void* handle, bool first, uint32_t* id);
 void set_last_error_errno();
 
 // Software write watch (MEM_WRITE_WATCH): called by the signal dispatcher before any vectored handler. True when the fault was a first write to
@@ -42,6 +45,12 @@ void set_last_error_errno();
 bool vm_write_watch_fault(uintptr_t addr, bool is_write);
 // An operating-system write or device pin over [addr, addr + n): every watched page in it becomes dirty and writable (as a Windows kernel write would).
 void vm_make_dirty(uintptr_t addr, size_t n);
+// The same for as long as a write runs: between the two calls a write-watch reset leaves the range writable.
+void vm_pin_write(uintptr_t addr, size_t n);
+void vm_unpin_write(uintptr_t addr, size_t n);
+// Whether new MEM_WRITE_WATCH allocations let the kernel record the written pages (the default where it can). Returns whether they will; the tests
+// use it to cover both ways. Allocations that exist keep the way they were made with.
+bool vm_use_kernel_watch(bool on);
 // A mapping the registry does not manage appeared (a thread stack): VirtualQuery refreshes its view of foreign mappings.
 void vm_note_foreign_mapping();
 

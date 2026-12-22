@@ -1,7 +1,8 @@
 //! Discord Rich Presence while the game runs: "Playing Xenoblade Chronicles 2" with the elapsed time.
 //!
-//! On when an application id is known: the project's own (DEFAULT_APP_ID), or the player's (`discord_app_id` in launcher.json, or the
-//! environment variable XC2_DISCORD_APP_ID); `"discord_app_id": "off"` switches it off. Nothing but a fixed
+//! Off by default, and no application id is built in. It runs only when the player sets an application id of their own
+//! (`discord_app_id` in launcher.json, or the environment variable XC2_DISCORD_APP_ID); `"discord_app_id": "off"` keeps it off
+//! even with the variable set. Nothing but a fixed
 //! text and the start time is sent, no game data, no paths, no account details. A Discord that is not running is not an
 //! error: the connection is retried while the game runs.
 use std::io::{Read, Write};
@@ -26,19 +27,19 @@ impl Drop for Presence {
     }
 }
 
-/// The project's Discord application (digits): the presence is on by default.
-const DEFAULT_APP_ID: &str = "1583218821227872389";
-
-/// The id to use: `discord_app_id` from launcher.json ("off" switches the presence off), else XC2_DISCORD_APP_ID, else the project's own.
+/// The id to use: `discord_app_id` from launcher.json ("off" switches the presence off), else XC2_DISCORD_APP_ID. Neither: off.
 /// Only digits are an id: anything else (a stray word, a path) means "off".
 pub fn app_id(configured: &str) -> Option<String> {
+    pick_app_id(configured, &std::env::var("XC2_DISCORD_APP_ID").unwrap_or_default())
+}
+
+fn pick_app_id(configured: &str, env: &str) -> Option<String> {
     let configured = configured.trim();
     if configured.eq_ignore_ascii_case("off") {
         return None;
     }
-    let env = std::env::var("XC2_DISCORD_APP_ID").unwrap_or_default();
-    let id = [configured, env.trim(), DEFAULT_APP_ID].into_iter().find(|v| !v.is_empty()).unwrap_or("").to_string();
-    (!id.is_empty() && id.len() <= 24 && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+    let id = if configured.is_empty() { env.trim() } else { configured };
+    (!id.is_empty() && id.len() <= 24 && id.bytes().all(|b| b.is_ascii_digit())).then(|| id.to_string())
 }
 
 pub fn start(app_id: &str) -> Presence {
@@ -167,11 +168,21 @@ mod tests {
 
     #[test]
     fn app_id_accepts_digits_only() {
-        assert_eq!(app_id("1234567890123456789").as_deref(), Some("1234567890123456789"));
-        assert_eq!(app_id(" 42 ").as_deref(), Some("42"));
-        assert_eq!(app_id("abc"), None);
-        assert_eq!(app_id("12 34"), None);
-        assert_eq!(app_id("off"), None);
+        assert_eq!(pick_app_id("1234567890123456789", "").as_deref(), Some("1234567890123456789"));
+        assert_eq!(pick_app_id(" 42 ", "").as_deref(), Some("42"));
+        assert_eq!(pick_app_id("abc", ""), None);
+        assert_eq!(pick_app_id("12 34", ""), None);
+        assert_eq!(pick_app_id("off", ""), None);
+    }
+
+    #[test]
+    fn the_presence_is_off_unless_the_player_sets_an_id() {
+        assert_eq!(pick_app_id("", ""), None, "no built-in application id");
+        assert_eq!(pick_app_id("  ", "  "), None);
+        assert_eq!(pick_app_id("", " 77 ").as_deref(), Some("77"), "XC2_DISCORD_APP_ID switches it on");
+        assert_eq!(pick_app_id("42", "77").as_deref(), Some("42"), "launcher.json wins over the variable");
+        assert_eq!(pick_app_id("off", "77"), None, "\"off\" wins over the variable");
+        assert_eq!(pick_app_id("", "1234567890123456789012345"), None, "too long to be an id");
     }
 
     #[test]

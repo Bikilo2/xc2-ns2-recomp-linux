@@ -84,19 +84,18 @@ BOOL GetModuleHandleExA(DWORD flags, LPCSTR p, HMODULE* out) {
 }
 
 // Thread snapshot: the handle carries the list of task ids read when it was made.
-namespace { struct Snap { std::vector<DWORD> ids; size_t next = 0; }; }
 HANDLE CreateToolhelp32Snapshot(DWORD, DWORD) {
-    auto* s = new Snap;
-    if (DIR* d = opendir("/proc/self/task")) { while (dirent* e = readdir(d)) if (e->d_name[0] != '.') s->ids.push_back(static_cast<DWORD>(atoi(e->d_name))); closedir(d); }
-    return s;
+    std::vector<uint32_t> ids;
+    if (DIR* d = opendir("/proc/self/task")) { while (dirent* e = readdir(d)) if (e->d_name[0] != '.') ids.push_back(static_cast<uint32_t>(atoi(e->d_name))); closedir(d); }
+    return make_snapshot(std::move(ids));
 }
-static BOOL snap_next(HANDLE h, THREADENTRY32* te) {
-    auto* s = static_cast<Snap*>(h);
-    if (!s || s->next >= s->ids.size()) return FALSE;
-    te->th32ThreadID = s->ids[s->next++]; te->th32OwnerProcessID = GetCurrentProcessId(); return TRUE;
+static BOOL snap_next(HANDLE h, bool first, THREADENTRY32* te) {
+    uint32_t id = 0;
+    if (!snapshot_next(h, first, &id)) return FALSE;
+    te->th32ThreadID = id; te->th32OwnerProcessID = GetCurrentProcessId(); return TRUE;
 }
-BOOL Thread32First(HANDLE h, THREADENTRY32* te) { static_cast<Snap*>(h)->next = 0; return snap_next(h, te); }
-BOOL Thread32Next(HANDLE h, THREADENTRY32* te) { return snap_next(h, te); }
+BOOL Thread32First(HANDLE h, THREADENTRY32* te) { return snap_next(h, true, te); }
+BOOL Thread32Next(HANDLE h, THREADENTRY32* te) { return snap_next(h, false, te); }
 
 HINSTANCE ShellExecuteW(HWND, LPCWSTR, LPCWSTR file, LPCWSTR, LPCWSTR, int) {
     const std::string url = to_utf8(file);
@@ -107,8 +106,9 @@ HINSTANCE ShellExecuteW(HWND, LPCWSTR, LPCWSTR file, LPCWSTR, LPCWSTR, int) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// fibers on ucontext. A fiber never migrates between threads (the runtime keeps each guest thread's fibers on that thread), so the
-// "current fiber" is a thread-local pointer that SwitchToFiber moves.
+// fibers on ucontext. The "current fiber" is a thread-local pointer that SwitchToFiber moves. A fiber may resume on another thread, so
+// that pointer is only reached through calls that are not inlined: a thread-local address kept across swapcontext would be the old
+// thread's.
 // ---------------------------------------------------------------------------------------------------------------------
 #include <sys/mman.h>
 #include <ucontext.h>
@@ -122,7 +122,12 @@ struct Fiber {
     bool thread_fiber = false;
 };
 thread_local Fiber* t_cur_fiber = nullptr;
-constexpr size_t kFiberStack = 1u << 20;   // the Windows default reserve
+__attribute__((noinline)) void set_current_fiber(Fiber* f) {
+    asm volatile("" ::: "memory");
+    t_cur_fiber = f;
+}
+// What a size of 0 reserves on Windows: the executable's stack reserve, which the game is linked with as /STACK:0x800000.
+constexpr size_t kFiberStack = 8u << 20;
 
 void fiber_trampoline(unsigned lo, unsigned hi) {
     auto* f = reinterpret_cast<Fiber*>((static_cast<uintptr_t>(hi) << 32) | lo);
@@ -170,9 +175,9 @@ void SwitchToFiber(LPVOID p) {
     auto* to = static_cast<Fiber*>(p);
     Fiber* from = t_cur_fiber;
     if (!from || !to || from == to) return;
-    t_cur_fiber = to;
+    set_current_fiber(to);
     swapcontext(&from->uc, &to->uc);
-    t_cur_fiber = from;   // resumed: this fiber is current again
+    set_current_fiber(from);   // resumed, perhaps on another thread: this fiber is current there
 }
 LPVOID GetCurrentFiber() { return t_cur_fiber; }
 

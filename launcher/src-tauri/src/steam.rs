@@ -395,7 +395,7 @@ pub fn add(exe: &Path, start_dir: &Path, launcher_dir: Option<&str>, reads: &[Pa
             use std::os::unix::process::CommandExt;
             c.process_group(0); // outlives the launcher
         }
-        let _ = c.spawn();
+        let _ = crate::setup::spawn_reaped(&mut c);
     }
     if !failed.is_empty() {
         let done = updated + added;

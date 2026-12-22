@@ -43,6 +43,8 @@ SDL_Scancode scancode_of(int vk) {
     case VK_DOWN: return SDL_SCANCODE_DOWN;
     case VK_INSERT: return SDL_SCANCODE_INSERT;
     case VK_DELETE: return SDL_SCANCODE_DELETE;
+    case VK_ADD: return SDL_SCANCODE_KP_PLUS;
+    case VK_SUBTRACT: return SDL_SCANCODE_KP_MINUS;
     case VK_LSHIFT: return SDL_SCANCODE_LSHIFT;
     case VK_RSHIFT: return SDL_SCANCODE_RSHIFT;
     case VK_LCONTROL: return SDL_SCANCODE_LCTRL;

@@ -179,7 +179,7 @@ FILE* nxrt_posix_wfopen(const wchar_t* path, const wchar_t* mode) {
 // short (timers, events, thread joins), never the hot guest synchronisation path (that is os/sync.cpp on SRW locks).
 // ---------------------------------------------------------------------------------------------------------------------
 namespace {
-enum class Kind { Event, Semaphore, Mutex, Timer, Thread, File, Find, Mapping, Process };
+enum class Kind { Event, Semaphore, Mutex, Timer, Thread, File, Find, Mapping, Process, Snapshot };
 struct Obj {
     Kind kind;
     std::atomic<int> refs{1};
@@ -190,13 +190,15 @@ struct Obj {
     int64_t due_ns = 0; LONG period_ms = 0; bool armed = false;
     // Thread
     pthread_t th{}; pid_t tid = 0; bool done = false; DWORD exit_code = STILL_ACTIVE; bool detached_self = false;
-    LPTHREAD_START_ROUTINE entry = nullptr; LPVOID arg = nullptr; bool suspended = false, tid_ready = false; int prio = 0;
+    LPTHREAD_START_ROUTINE entry = nullptr; LPVOID arg = nullptr; std::atomic<bool> suspended{false}; bool tid_ready = false; int prio = 0;
     // Process (a child started by CreateProcessA)
     pid_t pid = 0; bool reaped = false;
     // File / Mapping
     int fd = -1; bool owns_fd = true; std::shared_ptr<nxrt::posix::Section> sec;
     // Find
     std::vector<WIN32_FIND_DATAA> found; size_t next = 0;
+    // Snapshot (next is its read position too)
+    std::vector<uint32_t> ids;
     explicit Obj(Kind k) : kind(k) {}
 };
 std::mutex g_wait_mu;
@@ -276,6 +278,20 @@ DWORD wait_many(DWORD n, const HANDLE* hs, BOOL all, DWORD ms) {
 }
 } // namespace
 
+void* nxrt::posix::make_snapshot(std::vector<uint32_t> ids) {
+    auto* o = new Obj(Kind::Snapshot);
+    o->ids = std::move(ids);
+    return o;
+}
+bool nxrt::posix::snapshot_next(void* h, bool first, uint32_t* id) {
+    Obj* o = O(h);
+    if (!o || o->kind != Kind::Snapshot) return false;
+    if (first) o->next = 0;
+    if (o->next >= o->ids.size()) return false;
+    *id = o->ids[o->next++];
+    return true;
+}
+
 DWORD WaitForSingleObject(HANDLE h, DWORD ms) { return wait_many(1, &h, FALSE, ms); }
 DWORD WaitForMultipleObjects(DWORD n, const HANDLE* h, BOOL all, DWORD ms) { return wait_many(n, h, all, ms); }
 
@@ -288,10 +304,27 @@ BOOL CloseHandle(HANDLE h) {
     }
     return TRUE;
 }
+// The object of the calling thread, the one that is signalled when it ends. A thread CreateThread made has it already; any other thread
+// (the main thread, a std::thread) gets one on first use, finished by a thread-local destructor.
+static void thread_finish(Obj* o, DWORD rc);
+static thread_local Obj* t_thread_obj = nullptr;
+static Obj* current_thread_obj() {
+    if (t_thread_obj) return t_thread_obj;
+    struct Adopted {
+        Obj* o = nullptr;
+        ~Adopted() { if (o) thread_finish(o, 0); }
+    };
+    static thread_local Adopted adopted;
+    if (!adopted.o) {
+        adopted.o = new Obj(Kind::Thread);
+        adopted.o->th = pthread_self(); adopted.o->tid = gettid_();
+    }
+    return adopted.o;
+}
 BOOL DuplicateHandle(HANDLE, HANDLE src, HANDLE, HANDLE* dst, DWORD, BOOL, DWORD) {
     if ((intptr_t)src == kPseudoThread) {          // a real handle to the calling thread
-        auto* o = new Obj(Kind::Thread);
-        o->th = pthread_self(); o->tid = gettid_();
+        Obj* o = current_thread_obj();
+        o->refs.fetch_add(1);
         *dst = o;
         return TRUE;
     }
@@ -303,11 +336,11 @@ BOOL DuplicateHandle(HANDLE, HANDLE src, HANDLE, HANDLE* dst, DWORD, BOOL, DWORD
     return TRUE;
 }
 
-HANDLE CreateEventA(LPSECURITY_ATTRIBUTES, BOOL manual, BOOL initial, LPCSTR) { auto* o = new Obj(Kind::Event); o->manual = manual; o->signaled = initial; return o; }
+HANDLE CreateEventA(LPSECURITY_ATTRIBUTES, BOOL manual, BOOL initial, LPCSTR) { SetLastError(ERROR_SUCCESS); auto* o = new Obj(Kind::Event); o->manual = manual; o->signaled = initial; return o; }
 HANDLE CreateEventW(LPSECURITY_ATTRIBUTES a, BOOL m, BOOL i, LPCWSTR) { return CreateEventA(a, m, i, nullptr); }
-HANDLE CreateSemaphoreA(LPSECURITY_ATTRIBUTES, LONG initial, LONG max, LPCSTR) { auto* o = new Obj(Kind::Semaphore); o->count = initial; o->max = max; return o; }
+HANDLE CreateSemaphoreA(LPSECURITY_ATTRIBUTES, LONG initial, LONG max, LPCSTR) { SetLastError(ERROR_SUCCESS); auto* o = new Obj(Kind::Semaphore); o->count = initial; o->max = max; return o; }
 HANDLE CreateSemaphoreW(LPSECURITY_ATTRIBUTES a, LONG i, LONG m, LPCWSTR) { return CreateSemaphoreA(a, i, m, nullptr); }
-HANDLE CreateMutexA(LPSECURITY_ATTRIBUTES, BOOL owned, LPCSTR) { auto* o = new Obj(Kind::Mutex); if (owned) { o->owner = gettid_(); o->depth = 1; } return o; }
+HANDLE CreateMutexA(LPSECURITY_ATTRIBUTES, BOOL owned, LPCSTR) { SetLastError(ERROR_SUCCESS); auto* o = new Obj(Kind::Mutex); if (owned) { o->owner = gettid_(); o->depth = 1; } return o; }
 HANDLE CreateMutexW(LPSECURITY_ATTRIBUTES a, BOOL b, LPCWSTR) { return CreateMutexA(a, b, nullptr); }
 BOOL SetEvent(HANDLE h) { Obj* o = O(h); if (!o) return FALSE; { std::lock_guard<std::mutex> lk(g_wait_mu); o->signaled = true; } g_wait_cv.notify_all(); return TRUE; }
 BOOL ResetEvent(HANDLE h) { Obj* o = O(h); if (!o) return FALSE; std::lock_guard<std::mutex> lk(g_wait_mu); o->signaled = false; return TRUE; }
@@ -323,7 +356,7 @@ BOOL ReleaseMutex(HANDLE h) {
     g_wait_cv.notify_all();
     return TRUE;
 }
-HANDLE CreateWaitableTimerExW(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD flags, DWORD) { auto* o = new Obj(Kind::Timer); o->manual = (flags & CREATE_WAITABLE_TIMER_MANUAL_RESET) != 0; return o; }
+HANDLE CreateWaitableTimerExW(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD flags, DWORD) { SetLastError(ERROR_SUCCESS); auto* o = new Obj(Kind::Timer); o->manual = (flags & CREATE_WAITABLE_TIMER_MANUAL_RESET) != 0; return o; }
 BOOL SetWaitableTimer(HANDLE h, const LARGE_INTEGER* due, LONG period, void*, LPVOID, BOOL) {
     Obj* o = O(h); if (!o || o->kind != Kind::Timer) return FALSE;
     { std::lock_guard<std::mutex> lk(g_wait_mu);
@@ -394,19 +427,24 @@ static long futex(volatile uint32_t* a, int op, uint32_t v, const timespec* to =
     return syscall(SYS_futex, a, op | FUTEX_PRIVATE_FLAG, v, to, nullptr, 0);
 }
 static constexpr uint32_t kWriter = 0x80000000u;
+// A writer is asleep: new readers wait, or overlapping ones would keep it out for good (Windows holds them back the same way). Like the
+// Windows lock, a shared acquisition must therefore not be repeated by a thread that already holds one.
+static constexpr uint32_t kPending = 0x40000000u;
 void InitializeSRWLock(SRWLOCK* l) { l->state = 0; l->waiters = 0; }
 void AcquireSRWLockExclusive(SRWLOCK* l) {
     for (int spin = 0;; ++spin) {
-        uint32_t s = 0;
-        if (__atomic_compare_exchange_n(&l->state, &s, kWriter, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        if (TryAcquireSRWLockExclusive(l)) return;
         if (spin < 64) { _mm_pause(); continue; }
         __atomic_add_fetch(&l->waiters, 1, __ATOMIC_SEQ_CST);
-        s = __atomic_load_n(&l->state, __ATOMIC_SEQ_CST);
-        if (s != 0) futex(&l->state, FUTEX_WAIT, s);
+        const uint32_t s = __atomic_or_fetch(&l->state, kPending, __ATOMIC_SEQ_CST);
+        if (s != kPending) futex(&l->state, FUTEX_WAIT, s);
         __atomic_sub_fetch(&l->waiters, 1, __ATOMIC_SEQ_CST);
     }
 }
-BOOLEAN TryAcquireSRWLockExclusive(SRWLOCK* l) { uint32_t s = 0; return __atomic_compare_exchange_n(&l->state, &s, kWriter, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED); }
+BOOLEAN TryAcquireSRWLockExclusive(SRWLOCK* l) {
+    uint32_t s = __atomic_load_n(&l->state, __ATOMIC_RELAXED);
+    return !(s & ~kPending) && __atomic_compare_exchange_n(&l->state, &s, kWriter, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
 void ReleaseSRWLockExclusive(SRWLOCK* l) {
     __atomic_store_n(&l->state, 0, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&l->waiters, __ATOMIC_SEQ_CST)) futex(&l->state, FUTEX_WAKE, INT_MAX);
@@ -414,17 +452,17 @@ void ReleaseSRWLockExclusive(SRWLOCK* l) {
 void AcquireSRWLockShared(SRWLOCK* l) {
     for (int spin = 0;; ++spin) {
         uint32_t s = __atomic_load_n(&l->state, __ATOMIC_RELAXED);
-        if (!(s & kWriter) && __atomic_compare_exchange_n(&l->state, &s, s + 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        if (!(s & (kWriter | kPending)) && __atomic_compare_exchange_n(&l->state, &s, s + 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
         if (spin < 64) { _mm_pause(); continue; }
         __atomic_add_fetch(&l->waiters, 1, __ATOMIC_SEQ_CST);
         s = __atomic_load_n(&l->state, __ATOMIC_SEQ_CST);
-        if (s & kWriter) futex(&l->state, FUTEX_WAIT, s);
+        if (s & (kWriter | kPending)) futex(&l->state, FUTEX_WAIT, s);
         __atomic_sub_fetch(&l->waiters, 1, __ATOMIC_SEQ_CST);
     }
 }
-BOOLEAN TryAcquireSRWLockShared(SRWLOCK* l) { uint32_t s = __atomic_load_n(&l->state, __ATOMIC_RELAXED); return !(s & kWriter) && __atomic_compare_exchange_n(&l->state, &s, s + 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED); }
+BOOLEAN TryAcquireSRWLockShared(SRWLOCK* l) { uint32_t s = __atomic_load_n(&l->state, __ATOMIC_RELAXED); return !(s & (kWriter | kPending)) && __atomic_compare_exchange_n(&l->state, &s, s + 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED); }
 void ReleaseSRWLockShared(SRWLOCK* l) {
-    if (__atomic_sub_fetch(&l->state, 1, __ATOMIC_SEQ_CST) == 0 && __atomic_load_n(&l->waiters, __ATOMIC_SEQ_CST)) futex(&l->state, FUTEX_WAKE, INT_MAX);
+    if (!(__atomic_sub_fetch(&l->state, 1, __ATOMIC_SEQ_CST) & ~kPending) && __atomic_load_n(&l->waiters, __ATOMIC_SEQ_CST)) futex(&l->state, FUTEX_WAKE, INT_MAX);
 }
 void InitializeConditionVariable(CONDITION_VARIABLE* c) { c->seq = 0; }
 BOOL SleepConditionVariableSRW(CONDITION_VARIABLE* c, SRWLOCK* l, DWORD ms, ULONG flags) {
@@ -447,7 +485,6 @@ void WakeAllConditionVariable(CONDITION_VARIABLE* c) { __atomic_add_fetch(&c->se
 // ---------------------------------------------------------------------------------------------------------------------
 // threads and process
 // ---------------------------------------------------------------------------------------------------------------------
-thread_local Obj* t_thread_obj = nullptr;
 static void thread_finish(Obj* o, DWORD rc) {
     { std::lock_guard<std::mutex> lk(g_wait_mu); o->exit_code = rc; o->done = true; }
     g_wait_cv.notify_all();
@@ -768,10 +805,14 @@ HANDLE CreateFileW(LPCWSTR n, DWORD a, DWORD s, LPSECURITY_ATTRIBUTES sa, DWORD 
 BOOL ReadFile(HANDLE h, LPVOID buf, DWORD n, DWORD* got, LPOVERLAPPED ov) {
     Obj* o = O(h); if (!o || o->fd < 0) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
     // A Windows kernel write into write-watched memory succeeds and marks the pages dirty; Linux's read() would stop at a clean (read-only) page.
-    nxrt::posix::vm_make_dirty(reinterpret_cast<uintptr_t>(buf), n);
+    // Pinned for the length of the call: another thread's write-watch reset must not protect the buffer again under the kernel.
+    nxrt::posix::vm_pin_write(reinterpret_cast<uintptr_t>(buf), n);
     ssize_t r;
     if (ov) { r = pread(o->fd, buf, n, static_cast<off_t>((uint64_t(ov->OffsetHigh) << 32) | ov->Offset)); }
     else r = read(o->fd, buf, n);
+    const int read_errno = errno;
+    nxrt::posix::vm_unpin_write(reinterpret_cast<uintptr_t>(buf), n);
+    errno = read_errno;
     if (r < 0) { if (got) *got = 0; return fail_errno(); }
     if (got) *got = static_cast<DWORD>(r);
     if (ov) { ov->InternalHigh = static_cast<ULONG_PTR>(r); if (r == 0 && n) { SetLastError(ERROR_HANDLE_EOF); return FALSE; } }
@@ -947,7 +988,8 @@ std::vector<Veh*> g_veh;
 LPTOP_LEVEL_EXCEPTION_FILTER g_unhandled = nullptr;
 std::atomic<bool> g_dispatch_installed{false};
 struct sigaction g_old[NSIG];
-constexpr size_t kAltStack = 64 * 1024;
+// Handlers run here: a crash report, or a guard handler that waits for the GPU. Only the touched pages cost memory.
+constexpr size_t kAltStack = 1u << 20;
 
 void ctx_from(const ucontext_t* uc, CONTEXT* c) {
     const auto& g = uc->uc_mcontext.gregs;
@@ -966,7 +1008,7 @@ thread_local nxrt::posix::GuardFrame* t_guard_top = nullptr;
 thread_local EXCEPTION_RECORD t_guard_rec;
 thread_local CONTEXT t_guard_ctx;
 thread_local EXCEPTION_POINTERS t_guard_ep{&t_guard_rec, &t_guard_ctx};
-void dispatch(int sig, siginfo_t* si, void* uctx) {
+void dispatch_fault(int sig, siginfo_t* si, void* uctx) {
     auto* uc = static_cast<ucontext_t*>(uctx);
     if ((sig == SIGSEGV || sig == SIGBUS) && nxrt::posix::vm_write_watch_fault(reinterpret_cast<uintptr_t>(si->si_addr), (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0)) return;
     EXCEPTION_RECORD rec{}; CONTEXT ctx;
@@ -974,7 +1016,8 @@ void dispatch(int sig, siginfo_t* si, void* uctx) {
     switch (sig) {
     case SIGSEGV: case SIGBUS:
         rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION; rec.NumberParameters = 2;
-        rec.ExceptionInformation[0] = (uc->uc_mcontext.gregs[REG_ERR] & 2) ? 1 : 0;   // x86 page-fault error code bit 1: write
+        // x86 page-fault error code: bit 4 an instruction fetch (8 to Windows), bit 1 a write
+        rec.ExceptionInformation[0] = (uc->uc_mcontext.gregs[REG_ERR] & 16) ? 8 : (uc->uc_mcontext.gregs[REG_ERR] & 2) ? 1 : 0;
         rec.ExceptionInformation[1] = reinterpret_cast<ULONG_PTR>(si->si_addr);
         {   // a fault just below the stack pointer is the thread running off its stack (the guard page)
             const uintptr_t fa = reinterpret_cast<uintptr_t>(si->si_addr), sp = static_cast<uintptr_t>(uc->uc_mcontext.gregs[REG_RSP]);
@@ -1007,6 +1050,13 @@ void dispatch(int sig, siginfo_t* si, void* uctx) {
     if ((old.sa_flags & SA_SIGINFO) && old.sa_sigaction) { old.sa_sigaction(sig, si, uctx); return; }
     if (!(old.sa_flags & SA_SIGINFO) && old.sa_handler && old.sa_handler != SIG_DFL && old.sa_handler != SIG_IGN) { old.sa_handler(sig); return; }
     signal(sig, SIG_DFL);   // re-executing the faulting instruction raises it again with the default action
+    if (si->si_code <= 0) raise(sig);   // sent by kill or raise: there is no instruction that would raise it again
+}
+// The interrupted code resumes with the errno it had, whatever the handlers called.
+void dispatch(int sig, siginfo_t* si, void* uctx) {
+    const int saved_errno = errno;
+    dispatch_fault(sig, si, uctx);
+    errno = saved_errno;
 }
 } // namespace
 
@@ -1035,12 +1085,26 @@ void nxrt::posix::GuardFrame::push() { nxrt::posix::install_signal_dispatch(); i
 void nxrt::posix::GuardFrame::pop() { if (pushed) { t_guard_top = prev; pushed = false; } }
 EXCEPTION_POINTERS* nxrt::posix::guard_info() { return &t_guard_ep; }
 void nxrt::posix::install_thread_altstack() {
-    static thread_local bool done = false;
-    if (done) return;
-    done = true;
-    void* mem = mmap(nullptr, kAltStack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    // Freed when the thread ends. One inaccessible page below turns an overflow into a fault.
+    struct AltStack {
+        char* mem = nullptr;
+        ~AltStack() {
+            if (!mem) return;
+            stack_t cur{};
+            if (sigaltstack(nullptr, &cur) == 0 && cur.ss_sp == mem + 4096) {
+                stack_t off{}; off.ss_flags = SS_DISABLE;
+                if (sigaltstack(&off, nullptr) != 0) return;   // exit() from a handler: still standing on it
+            }
+            munmap(mem, kAltStack + 4096);
+        }
+    };
+    static thread_local AltStack alt;
+    if (alt.mem) return;
+    void* mem = mmap(nullptr, kAltStack + 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (mem == MAP_FAILED) return;
-    stack_t ss{}; ss.ss_sp = mem; ss.ss_size = kAltStack; ss.ss_flags = 0;
+    mprotect(mem, 4096, PROT_NONE);
+    alt.mem = static_cast<char*>(mem);
+    stack_t ss{}; ss.ss_sp = alt.mem + 4096; ss.ss_size = kAltStack; ss.ss_flags = 0;
     sigaltstack(&ss, nullptr);
 }
 void nxrt::posix::install_signal_dispatch() {
@@ -1133,7 +1197,8 @@ DWORD SuspendThread(HANDLE h) {
 }
 DWORD ResumeThread(HANDLE h) {
     Obj* o = O(h); if (!o || o->kind != Kind::Thread) return (DWORD)-1;
-    {   // CREATE_SUSPENDED
+    // CREATE_SUSPENDED. g_wait_mu only then: a thread stopped by SuspendThread may hold it.
+    if (o->suspended.load()) {
         std::lock_guard<std::mutex> lk(g_wait_mu);
         if (o->suspended) { o->suspended = false; g_wait_cv.notify_all(); return 1; }
     }

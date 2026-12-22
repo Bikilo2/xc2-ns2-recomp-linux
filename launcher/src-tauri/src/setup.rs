@@ -626,7 +626,9 @@ pub(crate) fn appimage_fixes(vars: &[(String, String)]) -> Vec<(String, Option<S
     };
     let mut out = vec![];
     for (k, v) in vars {
-        if matches!(k.as_str(), "APPDIR" | "APPIMAGE" | "ARGV0" | "OWD" | "PYTHONHOME" | "PYTHONPATH" | "PYTHONDONTWRITEBYTECODE" | "PERLLIB") {
+        // the AppImage's GTK hook also forces a theme, a value that does not name the mount
+        let forced_theme = k == "GTK_THEME" && (v == "Adwaita:light" || v == "Adwaita:dark" || vars.iter().any(|(n, t)| n == "APPIMAGE_GTK_THEME" && t == v));
+        if forced_theme || matches!(k.as_str(), "APPDIR" | "APPIMAGE" | "ARGV0" | "OWD" | "PYTHONHOME" | "PYTHONPATH" | "PYTHONDONTWRITEBYTECODE" | "PERLLIB") {
             out.push((k.clone(), None));
         } else if v.contains(&appdir) {
             let kept: Vec<&str> = v.split(':').filter(|p| !p.is_empty() && !p.contains(&appdir)).collect();
@@ -634,6 +636,17 @@ pub(crate) fn appimage_fixes(vars: &[(String, String)]) -> Vec<(String, Option<S
         }
     }
     out
+}
+
+/// Starts a program the launcher does not follow (a file manager, a browser tool, Steam) and collects it when it exits: a child
+/// nobody waits for stays a zombie on Unix for as long as the launcher runs. Returns its process id.
+pub(crate) fn spawn_reaped(cmd: &mut Command) -> std::io::Result<u32> {
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
 }
 
 pub(crate) fn quiet(cmd: &mut Command) {
@@ -1350,6 +1363,42 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_appimages_libraries_and_theme_stay_out_of_child_programs() {
+        let v = |k: &str, x: &str| (k.to_string(), x.to_string());
+        let env = [
+            v("APPDIR", "/tmp/.mount_x"),
+            v("APPIMAGE", "/opt/XC2.AppImage"),
+            v("LD_LIBRARY_PATH", "/tmp/.mount_x/usr/lib/:/tmp/.mount_x/usr/lib64/:/opt/cuda/lib:"),
+            v("GDK_PIXBUF_MODULE_FILE", "/tmp/.mount_x//usr/lib/gdk-pixbuf-2.0/loaders.cache"),
+            v("GTK_THEME", "Adwaita:dark"),
+            v("GDK_BACKEND", "wayland"),
+        ];
+        let f = appimage_fixes(&env);
+        let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, x)| x.clone());
+        assert_eq!(get("LD_LIBRARY_PATH"), Some(Some("/opt/cuda/lib".into())), "the player's own entry stays");
+        assert_eq!(get("GDK_PIXBUF_MODULE_FILE"), Some(None));
+        assert_eq!(get("GTK_THEME"), Some(None), "forced by the AppImage's GTK hook");
+        assert_eq!(get("GDK_BACKEND"), None, "the player's choice: the hook does not set it");
+        // outside an AppImage a theme is the player's own
+        assert!(appimage_fixes(&[v("GTK_THEME", "Adwaita:dark")]).is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_program_that_is_not_followed_leaves_no_zombie() {
+        let pid = spawn_reaped(&mut Command::new("true")).unwrap();
+        let proc = PathBuf::from(format!("/proc/{pid}"));
+        for _ in 0..500 {
+            if !proc.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("process {pid} is still there: {}", fs::read_to_string(proc.join("stat")).unwrap_or_default());
+    }
 
     #[test]
     fn progress_lines() {

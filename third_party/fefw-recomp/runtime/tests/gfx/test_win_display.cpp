@@ -3,6 +3,9 @@
 // when it is valid, and repeated calls leak no handles. Does not assert hdr_enabled either way, since the monitor's setting decides it.
 // The full result is printed so the run output shows what the query found.
 #include <windows.h>
+#ifdef NXRT_LINUX
+#include <SDL3/SDL.h>
+#endif
 
 #include <cstdio>
 
@@ -56,3 +59,25 @@ NXTEST(repeated_queries_leak_no_handles) {
                 static_cast<unsigned long>(after), grown);
     CHECK_MSG(grown < 20, "handle count grew by 20 or more over 50 queries");
 }
+
+#ifdef NXRT_LINUX
+// With a window the answer comes from SDL: it names the monitor and gives a peak only while HDR is on.
+NXTEST(a_window_gets_its_monitors_answer) {
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+        ::nxtest::skip("no desktop session");
+        return;
+    }
+    SDL_Window* w = SDL_CreateWindow("win_display test", 320, 180, SDL_WINDOW_HIDDEN);
+    REQUIRE(w != nullptr);
+    SDL_PumpEvents();
+    extras::DisplayHdrInfo i;
+    CHECK(extras::query_display_hdr(w, &i));
+    print_info(i);
+    CHECK(i.valid);
+    CHECK_EQ(i.sdr_white_nits, 203.0f);
+    if (i.hdr_enabled) CHECK(i.max_nits == 0.0f || i.max_nits > i.sdr_white_nits);
+    else CHECK_EQ(i.max_nits, 0.0f);
+    SDL_DestroyWindow(w);
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+}
+#endif
