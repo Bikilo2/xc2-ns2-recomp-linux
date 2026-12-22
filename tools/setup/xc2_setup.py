@@ -2215,8 +2215,16 @@ def junction(link, target, r):
     if r.dry:
         return 0
     link.parent.mkdir(parents=True, exist_ok=True)
-    return subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    proc = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                          capture_output=True, text=True, errors="replace")
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        if detail:
+            r.log("  mklink /J failed: %s" % detail)
+        drive = os.path.splitdrive(str(link))[0]
+        if drive:
+            r.log("  note: NTFS junctions require an NTFS drive (exFAT/FAT32 drives do not support mklink /J); check %s format and folder permissions" % drive)
+    return proc.returncode
 
 
 def link_boot_romfs(r, repo, install):

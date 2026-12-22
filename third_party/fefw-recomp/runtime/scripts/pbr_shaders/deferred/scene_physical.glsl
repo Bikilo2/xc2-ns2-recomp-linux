@@ -302,19 +302,23 @@
         float NdotV = clamp(dot(N, V_cam), 0.0, 1.0);
 
         // 3) Single-Source Physical Occlusion: Multi-Bounce XeGTAO cleanly replaces t447 TSSAO (ZERO delight needed!)
-        float tssao_f = 1.0;
-        if ((flags & 0x80u) == 0u && ((tex_mask & kTexTssao) != 0u) && dubo.params.y > 0.001) {
-            float raw_ao = textureLod(u_def_tssao, half_uv, 0.0).x;
-            float ao_w = ((flags & 0x20u) != 0u) ? dubo.c3[6].z : dubo.c3[6].x;
-            tssao_f = 1.0 - (1.0 - raw_ao) * ao_w * dubo.c3[6].w * dubo.params.y;
-        }
-        // §1122 Phase 3: attenuate screen-space XeGTAO & Contact Shadows on thin grass/foliage cards
-        // (adjacent blades look like deep walls in 2.5D depth, previously darkening meadows by ~44%).
+        // §1122 Phase 3 & issue #266: attenuate screen-space XeGTAO & Contact Shadows on thin grass/foliage cards
+        // (adjacent blades look like deep walls in 2.5D depth, previously darkening meadows by ~44%), and restore the
+        // matching native TSSAO weight (1 - eff_gtao_w) on foliage so grass keeps 100% conserved AO and blends naturally
+        // with the terrain instead of losing ~55% AO when XeGTAO is enabled.
         float fol_ao_scale = m4_is_foliage ? 0.35 : 1.0;
         float fol_cs_scale = m4_is_foliage ? 0.50 : 1.0;
-        float eff_xegtao = (ubo.cfg1.y > 0.5 && ubo.cfg0.x > 0.001)
-            ? mix(1.0, ao, clamp(ubo.cfg0.x * fol_ao_scale, 0.0, 1.0))
-            : 1.0;
+        float eff_gtao_w = (ubo.cfg1.y > 0.5 && ubo.cfg0.x > 0.001)
+            ? clamp(ubo.cfg0.x * fol_ao_scale, 0.0, 1.0)
+            : 0.0;
+        float eff_tssao_w = m4_is_foliage ? clamp(1.0 - eff_gtao_w, 0.0, 1.0) : dubo.params.y;
+        float tssao_f = 1.0;
+        if ((flags & 0x80u) == 0u && ((tex_mask & kTexTssao) != 0u) && eff_tssao_w > 0.001) {
+            float raw_ao = textureLod(u_def_tssao, half_uv, 0.0).x;
+            float ao_w = ((flags & 0x20u) != 0u) ? dubo.c3[6].z : dubo.c3[6].x;
+            tssao_f = 1.0 - (1.0 - raw_ao) * ao_w * dubo.c3[6].w * eff_tssao_w;
+        }
+        float eff_xegtao = (eff_gtao_w > 0.001) ? mix(1.0, ao, eff_gtao_w) : 1.0;
         vec3 diff_ao_rgb = gbuf_ao * tssao_f * multi_bounce_ao(gcol.rgb, eff_xegtao);
         float scalar_ao = gbuf_ao * tssao_f * eff_xegtao;
         float spec_ao = clamp(scalar_ao + safe_pow(scalar_ao + NdotV, eff_rough) - 1.0, 0.0, 1.0);

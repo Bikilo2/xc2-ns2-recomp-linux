@@ -357,6 +357,11 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
     static const bool init_outputs = config_get_bool("nvn", "init_outputs", true);
     std::vector<uint32_t> initialised;
     if (init_outputs && spirv_init_outputs(*code, initialised)) code = &initialised;
+    // [nvn] nan_safe_minmax (default true, issue #249): rewrite GLSL.std.450 FMin/FMax/FClamp to NMin/NMax/NClamp so
+    // NaN operands are dropped like console FMNMX/.SAT (fixes black hex shield panels on AMD RADV).
+    static const bool nan_safe = config_get_bool("nvn", "nan_safe_minmax", true);
+    std::vector<uint32_t> with_nan_safe;
+    if (nan_safe && spirv_nan_safe_minmax(*code, with_nan_safe)) code = &with_nan_safe;
     // [nvn] spirv_salt (measurement only): an OpSourceExtension with the salt in every module gives the driver a new shader hash, so a run
     // compiles every shader from scratch without touching the driver's own cache on disk.
     static const std::string salt = config_get_str("nvn", "spirv_salt", "");

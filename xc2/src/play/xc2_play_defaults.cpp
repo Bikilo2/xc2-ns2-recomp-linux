@@ -339,6 +339,7 @@ const nxrt::play::GameDefaults& xc2_play_defaults() {
         combined_choices.reserve(wardrobe_count + draw_count);
         if (wardrobe_choices) combined_choices.insert(combined_choices.end(), wardrobe_choices, wardrobe_choices + wardrobe_count);
         if (draw_choices) combined_choices.insert(combined_choices.end(), draw_choices, draw_choices + draw_count);
+        if (wardrobe_choices && wardrobe_count > 0) xc2::wardrobe::bind_f1_choices(combined_choices.data(), wardrobe_count);
         g.choices = combined_choices.empty() ? nullptr : combined_choices.data();
         g.choice_count = static_cast<unsigned>(combined_choices.size());
         return g;

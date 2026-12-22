@@ -917,6 +917,20 @@ class MovedInstallTest(unittest.TestCase):
         self.assertEqual(self.setup.junction(real, install / "dump", self.reporter), 0)
         self.assertEqual((real / "main").read_bytes(), b"hand-placed")
 
+    def test_junction_failure_logs_mklink_detail_and_ntfs_note(self):
+        from unittest import mock
+        logs = []
+        self.reporter.log = logs.append
+        install = self.make_dump(self.dir / "install")
+        fake = mock.Mock(returncode=1, stdout="", stderr="Local NTFS volumes are required to complete the operation.\n")
+        with mock.patch.object(self.setup.subprocess, "run", return_value=fake):
+            rc = self.setup.junction(install / "exefs", install / "dump", self.reporter)
+        self.assertEqual(rc, 1)
+        joined = "\n".join(logs)
+        self.assertIn("mklink /J failed:", joined)
+        self.assertIn("Local NTFS volumes", joined)
+        self.assertIn("NTFS junctions require an NTFS drive", joined)
+
 
 if __name__ == "__main__":
     unittest.main()
