@@ -3027,9 +3027,10 @@ def step_done_package(r, repo, install, py=None):
         gone = sweep_leftovers(install)
         if gone:
             r.log("  removed after the build: " + ", ".join(sorted(gone)))
+        had = (install / "nxrt.ini").is_file()
         made = write_ini(install, repo)
         if made:
-            r.log("  wrote nxrt.ini")
+            r.log("  nxrt.ini: added " + ", ".join(made) if had else "  wrote nxrt.ini")
         unshadowed = unshadow_ini(install)
         if unshadowed:
             r.log("  nxrt.ini: dropped " + ", ".join(unshadowed) + " (the F1 page owns those; see #57 / #73)")
@@ -3107,16 +3108,55 @@ def ini_path_value(value, install):
     return rel.as_posix() or "."
 
 
+def _ini_keys(lines):
+    """(section, key) -> value of every setting in the lines of an ini file, names in lower case."""
+    out = {}
+    section = ""
+    for line in lines:
+        body = line.strip()
+        if body.startswith("[") and body.endswith("]"):
+            section = body[1:-1].strip().lower()
+        elif "=" in body and body[0] not in ";#":
+            name, _, value = body.partition("=")
+            out[(section, name.strip().lower())] = value.strip()
+    return out
+
+
+def complete_ini(ini, template_text):
+    """Add the template's [fs], [aoc] and [nvn] settings that an existing nxrt.ini has no line for; returns what was added.
+
+    The launcher's Settings page creates the file when the player saves before setup got here, and it knows no paths. The game then
+    looked for game/romfs and stopped before its first picture. A line that is there stays, empty or not.
+    """
+    lines = ini.read_text(encoding="utf-8", errors="replace").splitlines()
+    have = _ini_keys(lines)
+    add = [(s, k, v) for (s, k), v in _ini_keys(template_text.splitlines()).items() if s in ("fs", "aoc", "nvn") and (s, k) not in have]
+    if ("fs", "romfs") in have:
+        add = [a for a in add if a[:2] != ("fs", "save_dir")]   # this file has started the game: its saves are where they are
+    for section, key, value in add:
+        heads = [i for i, line in enumerate(lines) if line.strip().lower() == "[%s]" % section]
+        if not heads:
+            lines += ["", "[%s]" % section]
+            heads = [len(lines) - 1]
+        at = heads[0] + 1
+        while at < len(lines) and lines[at].strip() and not lines[at].strip().startswith("["):
+            at += 1
+        lines.insert(at, "%s = %s" % (key, value))
+    if add:
+        ini.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    return ["%s/%s" % a[:2] for a in add]
+
+
 def write_ini(install, repo):
     """Give a fresh install its nxrt.ini before anything runs: the launcher edits this file, it does not invent it.
+
+    A file that is already there only gets the paths it lacks (complete_ini). Returns the settings written, or None.
 
     The template lives in the checkout (config/nxrt.ini.in) and in a package (engine/nxrt.ini.in), and every key
     in it is checked against config/keys.tsv by tools/ci/config_table.py --check. Paths are written relative to
     the install folder (see ini_path_value) so the whole tree can be moved or renamed (issue #95).
     """
     ini = install / "nxrt.ini"
-    if ini.is_file():
-        return None
     template = None
     for cand in (repo / "engine" / "nxrt.ini.in", repo / "config" / "nxrt.ini.in"):
         if cand.is_file():
@@ -3140,8 +3180,10 @@ def write_ini(install, repo):
     text = template.read_text(encoding="utf-8")
     for key, value in values.items():
         text = text.replace("{%s}" % key, ini_path_value(value, install))
+    if ini.is_file():
+        return complete_ini(ini, text) or None
     ini.write_text(text, encoding="utf-8", newline="\n")
-    return ini
+    return ["%s/%s" % k for k in _ini_keys(text.splitlines())]
 
 
 def sweep_leftovers(install):
