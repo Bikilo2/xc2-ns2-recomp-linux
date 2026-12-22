@@ -930,6 +930,23 @@ void arm_301(uint64_t main_base) {
         NXLOG_I("xc2-lod", "hooked DrMdoCtlSeamAll::update (0x821b40) + seam streaming (0x82a928/0x892790) + gated 48MB grass pool/2MB vis_list (0x832528/0x832578) + sub-tile pool/box (0x892408/0x89263c/0x893d1c/0x893f10) + pos-cache evict (0x7fedc0) + multi-ring inner (0x8029f8/0x802aa4/0x803014) + ScnObjMap foliage fade (0x82e6fc) + blade radius (0x801e18) + vanilla grass color blend");
     }
 
+    // #264/#265: f_71008d5a00(cfg) creates the main GPU dynamic dlmalloc pool (stock cfg[2] = 0x7200000 = 114 MiB,
+    // automatically summed into the parent region before allocation). Because #184 expands DrMdo staging/VB from
+    // this same pool by +37 MiB unconditionally, 4K (3840x2160) pre-rendered AV1 movies (3 x 11.87 MiB = 35.6 MiB
+    // triple-buffered NV12 in f_710091eec0 -> f_71008d6120) ran out of pool space, returned NULL, and crashed in
+    // memset(0, 0, 0x7e9000) at 0x7100719a5c. Expand the 114 MiB pool by +64 MiB -> 178 MiB (0xB200000).
+    nxrt::hook_add_entry(main_base + 0x8d5a00ull, [](::Ctx* c, uint64_t, void*) -> int {
+        if (!c || c->x[0] < 0x10000ull || !nxrt::mem::is_mapped(c->x[0], 16)) return 0;
+        uint32_t pool_sz = 0;
+        std::memcpy(&pool_sz, reinterpret_cast<const void*>(c->x[0] + 8ull), sizeof(pool_sz));
+        if (pool_sz == 0x7200000u) {
+            const uint32_t expanded = 0xB200000u;  // 178 MiB (+64 MiB over stock 114 MiB)
+            std::memcpy(reinterpret_cast<void*>(c->x[0] + 8ull), &expanded, sizeof(expanded));
+            NXLOG_I("xc2-lod", "GPU dynamic pool expanded: 114 MiB -> 178 MiB (+64 MiB headroom for #184 DrMdo + 4K AV1 movies, #264/#265)");
+        }
+        return 0;
+    });
+
     // #184: DrMdo dynamic per-frame GPU staging buffer (f_7100873130, called once at renderer init
     // 0x71007d2a88 with x2=0x200 slots, x3=0x80000 (512 KiB/frame -> 1 MiB double-buffered), x4=0x200).
     // f_71008732a0 allocates from this ring buffer without bounds checks, so high grass_distance (>= 1.7x)
