@@ -19,6 +19,7 @@
 #include <malloc.h>
 #include <spawn.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -37,7 +38,15 @@ int run_child(const char* name, int timeout_ms = 8000) {
     std::vector<char> n(name, name + strlen(name) + 1);
     char* argv[] = {exe, flag, n.data(), nullptr};
     pid_t pid = 0;
-    if (posix_spawn(&pid, exe, nullptr, nullptr, argv, environ) != 0) return -2;
+    // A core limit of 1 byte tells the kernel to start no crash handler either (0 does not, where core_pattern is a pipe): Fedora's abrt took
+    // 22 GB over the endless stack of a child that crashed inside its signal handler.
+    rlimit had = {};
+    getrlimit(RLIMIT_CORE, &had);
+    const rlimit none = {had.rlim_max < 1 ? had.rlim_max : 1, had.rlim_max};
+    setrlimit(RLIMIT_CORE, &none);
+    const int spawned = posix_spawn(&pid, exe, nullptr, nullptr, argv, environ);
+    setrlimit(RLIMIT_CORE, &had);
+    if (spawned != 0) return -2;
     const auto limit = Clock::now() + std::chrono::milliseconds(timeout_ms);
     for (;;) {
         int st = 0;

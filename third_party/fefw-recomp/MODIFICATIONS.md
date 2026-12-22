@@ -21,6 +21,7 @@ This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original Gi
 
 | `file` | date | change |
 |---|---|---|
+| `runtime/tests/test_posix_shim.cpp` | 2026-12-22 | the children that crash on purpose leave no core dump and start no crash handler (abrt, systemd-coredump) |
 | `runtime/src/os/posix/win32_shim.cpp` + `runtime/tests/test_posix_shim.cpp` | 2026-12-22 | the system language also comes from `LC_MESSAGES`, before `LANG`; a test for it |
 | `tools/shaders/harness/Program.cs` | 2026-12-22 | a block that cannot be read is reported as an error and no longer ends the batch |
 | `runtime/tests/gfx/test_nvn_shaderint.cpp` | 2026-12-22 | the draws wait for their pipelines: on a busy machine `[nvn] gpl_async` skipped them and two tests failed now and then |
