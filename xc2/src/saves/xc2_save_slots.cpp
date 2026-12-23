@@ -136,6 +136,13 @@ struct GuestBridge {
     std::atomic<bool> save_task_busy{false};
     std::atomic<bool> is_ira{false};
     std::atomic<uint32_t> live_map_id{0};
+    std::atomic<uint64_t> codex_visit{0};
+    void publish_field(uint32_t id, bool torna) {
+        const auto previous = codex_visit.load();
+        const uint64_t key = id | (uint64_t(id && torna) << 32);
+        if ((previous & 0x1ffffffffull) != key)
+            codex_visit.store((((previous >> 33) + 1) << 33) | key);
+    }
 
     std::mutex live_mu;
     LiveTornaSnapshot live_torna{};
@@ -282,6 +289,7 @@ void wrap_game_applet_update(::Ctx* c) {
         g.in_event.store(in_event, std::memory_order_relaxed);
         g.merc_assault.store(merc, std::memory_order_relaxed);
         g.live_map_id.store(map_id, std::memory_order_relaxed);
+        g.publish_field(raw_on_title || load_ph != static_cast<int>(HotLoadPhase::Idle) ? 0 : map_id, cur_ira);
         g.save_task_busy.store(busy, std::memory_order_relaxed);
         g.is_ira.store(cur_ira, std::memory_order_relaxed);
 
@@ -457,6 +465,7 @@ void wrap_title_main_screen_update(::Ctx* c) {
     }
 
     g.title_ctx.store(tctx, std::memory_order_release);
+    g.publish_field(0, false);
     g.in_title_screen.store(true, std::memory_order_release);
     if (g.orig_title_update) g.orig_title_update(c);
     g.in_title_screen.store(false, std::memory_order_release);
@@ -2890,15 +2899,16 @@ void init(SaveInitDeps deps) {
 }
 
 uint32_t guide_field_map() {
-    return bridge().is_ira.load() ? 0 : codex_field_map();
+    const auto field = codex_field();
+    return field.torna() ? 0 : field.map();
 }
 
-uint32_t codex_field_map() {
+CodexField codex_field() {
     auto& g = bridge();
     // Browsing a host-side book neither saves nor changes the party. Paused
     // gameplay and a locked party manager are valid while Quick Hub is open.
-    if (g.in_title_screen.load() || g.hotload_phase.load() != static_cast<int>(HotLoadPhase::Idle)) return 0;
-    return g.live_map_id.load();
+    if (g.in_title_screen.load() || g.hotload_phase.load() != static_cast<int>(HotLoadPhase::Idle)) return {};
+    return {g.codex_visit.load()};
 }
 
 void arm_301(uint64_t main_base) {

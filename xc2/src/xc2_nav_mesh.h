@@ -46,6 +46,11 @@ void mesh_shutdown();
 // and copies the latest completed PathResult snapshot for the render thread.
 void mesh_update_and_get(const std::string& map_res, NavVec3 player, NavVec3 goal, PathResult& out);
 
+// Separate, latest-only request on the mesh worker. Does not replace the HUD path.
+// Goals are in preference order. A negative result means no connected sample.
+uint64_t request_patrol(const std::string& map, NavVec3 player, std::vector<NavVec3> goals);
+bool poll_patrol(uint64_t ticket, int& choice);
+
 // Cached lightweight lookup of /gmk/<map_res>_landmark.lvb from bf2.arh/bf2.ard.
 bool mesh_get_map_landmarks(const std::string& map_res, std::vector<LvbLandmark>& out);
 

@@ -70,9 +70,42 @@ static void test_world() {
     unverified.route.assign(13, start);
     unverified.tomb = end;
     for (auto type : {world::Target::Spawn, world::Target::Patrol, world::Target::Grave}) {
-        assert(!world::destination(unverified, type, 6));
-        assert(!world::destination(unverified, type, 7));
+        assert(!world::destination(unverified, type, 6, false));
+        assert(!world::destination(unverified, type, 7, false));
     }
+    using namespace world;
+    auto e = unverified;
+    e.spawn = start;
+    e.route.clear();
+    record_links(e);
+    assert(destination(e, Target::Spawn, 6, false));
+    assert(destination(e, Target::Grave, 6, false));
+    assert(!destination(e, Target::Spawn, 6, true));
+    assert(!destination(e, Target::Patrol, 6, false, RoutePick{}));
+    e.tomb->y += 1;
+    assert(!destination(e, Target::Grave, 6, false));
+    assert(destination(e, Target::Spawn, 6, false));
+    e.pop++;
+    assert(!destination(e, Target::Spawn, 6, false));
+
+    e.patrol = true;
+    e.torna = true;
+    e.route = {start, {51,2,3}, {51,2,53}, {51,30,53}};
+    record_links(e);
+    auto picks = choices(e.route, {52,2,40});
+    assert(!picks.empty() && picks.front().segment == 1);
+    auto point = destination(e, Target::Patrol, 6, true, picks.front());
+    assert(point && std::abs(point->z - 40) < .01f);
+    assert(!destination(e, Target::Spawn, 6, true));
+    assert(!destination(e, Target::Patrol, 6, false, picks.front()));
+    assert(!destination(e, Target::Patrol, 6, true));
+    assert(!destination(e, Target::Patrol, 6, true, RoutePick{3,0}));
+    assert(!destination(e, Target::Patrol, 6, true, RoutePick{0,1.5f}));
+    assert(!destination(e, Target::Patrol, 6, true, RoutePick{0,std::numeric_limits<float>::quiet_NaN()}));
+    e.route[2].x = std::numeric_limits<float>::infinity();
+    assert(!destination(e, Target::Patrol, 6, true, picks.front()));
+    assert(choices(e.route, start).empty());
+    assert(destination(e, Target::Grave, 6, true));
 }
 
 int main() {

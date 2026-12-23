@@ -18,10 +18,10 @@ void shutdown();
 // Cycle display mode live (F3 hotkey): 2 = Beacons + Ground Guide Line, 1 = Beacons Only, 0 = Off.
 void toggle();
 bool field_position(uint32_t expected_map, float& x, float& y, float& z);
-bool pin_collection(uint32_t expected_map, float x, float y, float z, const std::string& name);
-bool pin_world(uint32_t expected_map, const std::string& resource, float x, float y, float z,
+bool pin_collection(uint64_t visit, float x, float y, float z, const std::string& name);
+bool pin_world(uint64_t visit, const std::string& resource, float x, float y, float z,
                const std::string& cn, const std::string& en);
-void expire_world_pin(uint32_t live_map);
+void expire_world_pin(uint64_t visit);
 bool clear_collection_pin();
 std::string collection_pin_name();
 // Cycle ribbon color scheme live (Shift+F3 hotkey): crimson (XC3) -> auto -> cyan.

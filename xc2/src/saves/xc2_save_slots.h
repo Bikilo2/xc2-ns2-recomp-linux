@@ -28,6 +28,12 @@ void arm_301(uint64_t main_base);
 void shutdown();
 // Main-story map for browsing, independent of save/party mutation gates.
 uint32_t guide_field_map();
-uint32_t codex_field_map();
+// One atomic snapshot. A new visit to the same map has a different token.
+struct CodexField {
+    uint64_t token{};
+    uint32_t map() const { return static_cast<uint32_t>(token); }
+    bool torna() const { return (token >> 32) & 1; }
+};
+CodexField codex_field();
 
 }  // namespace xc2::saves

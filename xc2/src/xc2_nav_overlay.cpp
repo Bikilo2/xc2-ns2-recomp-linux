@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "xc2_nav_overlay.h"
 #include "xc2_nav_mesh.h"
+#include "saves/xc2_save_slots.h"
 #include "ui/xc2_hub_language.h"
 
 #include <algorithm>
@@ -302,14 +303,17 @@ std::atomic<bool> g_debug{false};
 std::atomic<int64_t> g_toast_until_ms{0};
 std::atomic<int64_t> g_reveal_start_ms{0};
 
+constexpr uint8_t kCollectionGroup = 3;
 constexpr uint8_t kWorldGroup = 4;
 struct CustomPinState {
     std::mutex mu;
     bool active = false;
     uint32_t map_id = 0;
     Vec3 pos{};
+    uint64_t visit = 0;
     std::string name, english_name;
     uint8_t group = 0;
+    bool from_codex() const { return group == kWorldGroup || group == kCollectionGroup; }
     const std::string& label() const {
         return group == kWorldGroup && ui::hub_english() ? english_name : name;
     }
@@ -2194,7 +2198,8 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     {
         std::lock_guard<std::mutex> lk(custom_pin().mu);
         if (custom_pin().active) {
-            if (custom_pin().map_id != map_id) {
+            if (custom_pin().map_id != map_id ||
+                (custom_pin().from_codex() && custom_pin().visit != saves::codex_field().token)) {
                 custom_pin().active = false;  // auto-clear on map change
             } else {
                 const float dx = custom_pin().pos.x - player.x;
@@ -2401,9 +2406,10 @@ bool field_position(uint32_t expected_map, float& x, float& y, float& z) {
     return true;
 }
 
-static constexpr uint8_t kCollectionGroup = 3;
-
-bool pin_collection(uint32_t expected_map, float x, float y, float z, const std::string& name) {
+bool pin_collection(uint64_t visit, float x, float y, float z, const std::string& name) {
+    const auto field = saves::CodexField{visit};
+    const auto expected_map = field.map();
+    if (!expected_map || field.torna()) return false;
     // A pin needs a live matching map and a destination, not a player transform.
     // The HUD resolves the origin independently each frame, as for F4.
     const uint64_t mb = g_main_base.load();
@@ -2412,6 +2418,8 @@ bool pin_collection(uint32_t expected_map, float x, float y, float z, const std:
         !read_current_map_id(mb, map) || map != expected_map) return false;
     auto& p = custom_pin();
     std::lock_guard<std::mutex> lk(p.mu);
+    if (saves::codex_field().token != visit) return false;
+    p.visit = visit;
     p.active = true;
     p.map_id = expected_map;
     p.pos = {x, y, z};
@@ -2422,10 +2430,11 @@ bool pin_collection(uint32_t expected_map, float x, float y, float z, const std:
     return true;
 }
 
-bool pin_world(uint32_t expected_map, const std::string& resource, float x, float y, float z,
+bool pin_world(uint64_t visit, const std::string& resource, float x, float y, float z,
                const std::string& cn, const std::string& en) {
     const auto mb = g_main_base.load();
     uint32_t map = 0;
+    const uint32_t expected_map = saves::CodexField{visit}.map();
     char actual[64]{}, selected[64]{};
     if (!mb || !expected_map || resource.empty() || cn.empty() || en.empty() || !is_finite3({x,y,z}) ||
         !read_current_map_id(mb, map) || map != expected_map ||
@@ -2434,7 +2443,8 @@ bool pin_world(uint32_t expected_map, const std::string& resource, float x, floa
         return false;
     auto& p = custom_pin();
     std::lock_guard<std::mutex> lk(p.mu);
-    if (!read_current_map_id(mb, map) || map != expected_map) return false;
+    if (!read_current_map_id(mb, map) || map != expected_map || saves::codex_field().token != visit) return false;
+    p.visit = visit;
     p.map_id = map;
     p.pos = {x, y, z};
     p.name = cn;
@@ -2446,16 +2456,16 @@ bool pin_world(uint32_t expected_map, const std::string& resource, float x, floa
     return true;
 }
 
-void expire_world_pin(uint32_t live_map) {
+void expire_world_pin(uint64_t visit) {
     auto& p = custom_pin();
     std::lock_guard<std::mutex> lk(p.mu);
-    if (p.active && p.group == kWorldGroup && p.map_id != live_map) p.active = false;
+    if (p.active && p.from_codex() && p.visit != visit) p.active = false;
 }
 
 bool clear_collection_pin() {
     auto& p = custom_pin();
     std::lock_guard<std::mutex> lk(p.mu);
-    if (!p.active || (p.group != kCollectionGroup && p.group != kWorldGroup)) return false;
+    if (!p.active || !p.from_codex()) return false;
     p.active = false;
     p.name.clear();
     return true;
@@ -2464,7 +2474,7 @@ bool clear_collection_pin() {
 std::string collection_pin_name() {
     auto& p = custom_pin();
     std::lock_guard<std::mutex> lk(p.mu);
-    return p.active && (p.group == kCollectionGroup || p.group == kWorldGroup) ? p.label() : std::string{};
+    return p.active && p.from_codex() ? p.label() : std::string{};
 }
 
 nxrt::gfx::PickerCallbacks make_picker_callbacks() {

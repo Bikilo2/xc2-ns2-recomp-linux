@@ -164,6 +164,7 @@ struct Panel {
     explicit Panel(bool collect) : collection(collect) {}
     const bool collection;
     std::mutex mu;
+    uint64_t visit = 0;
     bool active = false, reveal = false, ready = false, resort = false;
     std::string key, pending, map_name, res, tracking;
     uint32_t map = 0;
@@ -201,7 +202,12 @@ struct Panel {
         ready = false;
         if (collection) {
             tracking = nav::collection_pin_name();
-            const auto id = saves::guide_field_map();
+            const auto field = saves::codex_field();
+            const auto id = field.torna() ? 0u : field.map();
+            if (field.token != visit) {
+                visit = field.token;
+                map = 0;
+            }
             if (!id) {
                 map = 0;
                 located = false;
@@ -366,11 +372,13 @@ struct Panel {
             nav::resolve_map_label(map, nullptr, 0, resource, sizeof resource);
             if (map && saves::guide_field_map() == map && !book.resource.empty() &&
                 (!resource[0] || book.resource == resource) &&
-                nav::pin_collection(map, p.x, p.y, p.z, item.name)) {
-                ui::push_toast("已设为采集目标", item.name + "   ·   F4 可取消追踪");
+                nav::pin_collection(visit, p.x, p.y, p.z, item.name)) {
+                ui::push_toast(ui::tr("已设为采集目标", "Collection pin set"),
+                               item.name + ui::tr("   ·   F4 可取消追踪", "   ·   F4 to clear"));
                 ui::close_quick_hub();
             } else
-                ui::push_toast("暂时无法导航", "请回到当前地图的探索状态");
+                ui::push_toast(ui::tr("暂时无法导航", "Cannot pin here"),
+                               ui::tr("请回到当前地图的探索状态", "Return to the current field map."));
         }
         return false;
     }
@@ -483,7 +491,8 @@ using world::Target;
 
 struct WorldLayout {
     Rect monsters, gathering, body, clear;
-    std::array<Rect, 3> scope, target;
+    std::array<Rect, 3> scope;
+    std::array<Rect, 2> target;
     WorldLayout(Rect r, float s) {
         auto tab = [&](float x, float w) { return Rect{r.x + x * s, r.y, w * s, 34 * s}; };
         monsters = tab(0, 168);
@@ -492,8 +501,8 @@ struct WorldLayout {
         scope = {tab(338, 138), tab(484, 136), tab(628, 116)};
         clear = tab(762, 166);
         Layout l(body, s);
-        float w = (l.detail.w - 60 * s) / 3;
-        for (int i = 0; i < 3; i++)
+        float w = (l.detail.w - 52 * s) / 2;
+        for (int i = 0; i < 2; i++)
             target[i] = {l.detail.x + 22 * s + i * (w + 8 * s), body.y + 112 * s, w, 37 * s};
     }
 };
@@ -507,6 +516,16 @@ struct WorldPanel {
     Point player{};
     int scope = 0, selected = 0;
     Target target = Target::Spawn;
+    saves::CodexField field{};
+    // 0 = automatic, 1..N = manual segment midpoint.
+    int segment = 0;
+    struct Patrol {
+        Point origin{};
+        uint64_t ticket{};
+        std::vector<world::RoutePick> choices;
+        bool pending{}, connected{};
+        std::optional<world::RoutePick> pick;
+    } patrol;
     std::future<world::Index> job;
     world::Index index;
     std::vector<size_t> visible;
@@ -519,14 +538,72 @@ struct WorldPanel {
     }
     void choose(int i) {
         selected = i;
+        patrol = {};
+        segment = 0;
         target = Target::Spawn;
         if (count()) {
             const auto &e = entry(i);
-            if (world::destination(e, Target::Grave, map))
-                target = Target::Grave;
-            else if (!e.route.empty())
+            if (e.patrol)
                 target = Target::Patrol;
+            if (e.fieldEvidence < world::Evidence::Static && e.tomb)
+                target = Target::Grave;
         }
+    }
+    bool local(const world::Entry &e) const { return map && e.map == map && e.torna == field.torna(); }
+    void update_patrol() {
+        if (!count() || !located || target != Target::Patrol || segment)
+            return;
+        const auto &e = entry(selected);
+        if (!local(e) || e.route.size() < 2)
+            return;
+        if (patrol.choices.empty() || distance(patrol.origin, player) > 4.f) {
+            patrol = {};
+            patrol.origin = player;
+            patrol.choices = world::choices(e.route, player);
+            std::vector<Point> goals;
+            for (auto p : patrol.choices)
+                goals.push_back(world::along(e.route[p.segment], e.route[p.segment + 1], p.fraction));
+            if (goals.empty())
+                return;
+            patrol.ticket = nav::request_patrol(e.resource, player, std::move(goals));
+            patrol.pending = true;
+        }
+        int choice = -1;
+        if (patrol.pending && nav::poll_patrol(patrol.ticket, choice)) {
+            patrol.pending = false;
+            patrol.connected = choice >= 0 && size_t(choice) < patrol.choices.size();
+            patrol.pick = patrol.choices[patrol.connected ? choice : 0];
+        }
+    }
+    std::optional<world::RoutePick> route_pick() const {
+        if (segment)
+            return world::RoutePick{size_t(segment - 1), .5f};
+        return located ? patrol.pick : std::nullopt;
+    }
+    std::optional<Point> current() const {
+        return world::destination(entry(selected), target, map, field.torna(), route_pick());
+    }
+    const world::Landmark *nearby(const world::Entry &e, std::optional<Point> pos) const {
+        auto it = index.landmarks.find(e.map);
+        if (it == index.landmarks.end())
+            return nullptr;
+        const world::Landmark *best = nullptr;
+        float score = 1e9f;
+        for (const auto &lm : it->second) {
+            auto consider = [&](Point p) {
+                const auto cost = distance(p, lm.pos) + std::abs(p.y - lm.pos.y);
+                if (cost < score) {
+                    score = cost;
+                    best = &lm;
+                }
+            };
+            if (pos)
+                consider(*pos);
+            else if (target == Target::Patrol)
+                for (auto p : e.route)
+                    consider(p);
+        }
+        return best;
     }
     void filter(int next) {
         const auto keep = count() ? entry(selected).config : 0u;
@@ -535,7 +612,7 @@ struct WorldPanel {
         int match = 0;
         for (size_t i = 0; i < index.entries.size(); ++i) {
             const auto &e = index.entries[i];
-            if (!scope ? (!map || e.map != map || e.story) : (!spoilers || e.torna != (scope == 2)))
+            if (!scope ? (!local(e) || e.story) : (!spoilers || e.torna != (scope == 2)))
                 continue;
             if (e.config == keep)
                 match = count();
@@ -550,6 +627,7 @@ struct WorldPanel {
             gathering.opened(false);
         gather = false;
         spoilers = false;
+        field = {};
         map = 0;
         located = false;
         tracking.clear();
@@ -567,12 +645,15 @@ struct WorldPanel {
     }
     void tick() {
         std::lock_guard guard(mu);
-        const auto live = saves::codex_field_map();
-        nav::expire_world_pin(live);
+        const auto live = saves::codex_field();
+        nav::expire_world_pin(live.token);
         if (!active)
             return;
-        if (map != live) {
-            map = live;
+        if (field.token != live.token) {
+            field = live;
+            map = live.map();
+            located = false;
+            visible.clear();
             spoilers = false;
             filter(0);
         }
@@ -592,18 +673,28 @@ struct WorldPanel {
             return;
         }
         tracking = nav::collection_pin_name();
-        located = map && nav::field_position(map, player.x, player.y, player.z);
+        located = map && nav::field_position(map, player.x, player.y, player.z) && world::valid(player);
+        if (!located)
+            patrol = {};
+        update_patrol();
     }
     void pin() {
         const auto &e = entry(selected);
-        const auto pos = world::destination(e, target, map);
-        if (!pos)
+        const auto pos = current();
+        if (!pos) {
+            if (!local(e))
+                ui::push_toast(tr("请先前往目标区域", "Travel to the area first"),
+                               e.area.get(ui::hub_english()));
+            else if (target == Target::Patrol && !segment)
+                ui::push_toast(tr("正在选择路段", "Finding a segment"),
+                               tr("也可手动切换路段", "You can also select a segment manually."));
             return;
-        const bool grave = target == Target::Grave;
-        const auto cn = e.name.cn + (grave ? " · 墓碑" : " · 巡逻路段");
-        const auto en = e.name.en + (grave ? " · Grave" : " · Patrol");
-        if (saves::guide_field_map() != map ||
-            !nav::pin_world(map, e.resource, pos->x, pos->y, pos->z, cn, en)) {
+        }
+        const bool grave = target == Target::Grave, moving = target == Target::Patrol;
+        const auto cn = e.name.cn + (grave ? " · 再战墓碑" : moving ? " · 巡逻路段" : " · 刷新区域");
+        const auto en = e.name.en + (grave ? " · Grave" : moving ? " · Patrol" : " · Spawn");
+        if (saves::codex_field().token != field.token ||
+            !nav::pin_world(field.token, e.resource, pos->x, pos->y, pos->z, cn, en)) {
             ui::push_toast(tr("暂时无法导航", "Cannot pin here"),
                            tr("请先确认所在地图", "Check the current area."));
             return;
@@ -626,10 +717,10 @@ struct WorldPanel {
             gathering.opened(gather);
             return false;
         }
+        if (saves::codex_field().token != field.token)
+            return false;
         if (gather)
             return gathering.input(e, w.body, s);
-        if (saves::codex_field_map() != map)
-            return false;
         if (e.action_x || (!tracking.empty() && clicked(w.clear))) {
             if (nav::clear_collection_pin())
                 ui::push_toast(tr("已取消图鉴导航", "Codex pin cleared"),
@@ -669,12 +760,26 @@ struct WorldPanel {
             choose(i);
             return false;
         }
+        const auto &row = entry(selected);
+        const int segments = row.patrol && !row.route.empty() ? int(row.route.size()) - 1 : 0;
+        const auto natural = row.patrol ? Target::Patrol : Target::Spawn;
+        // Left/right cycles auto, grave and the individual segments. Mouse
+        // arrows skip the grave so browsing long routes takes a single click.
         const int delta = int(e.right) - int(e.left) + (detail ? wheel : 0);
-        if (delta)
-            target = static_cast<Target>((int(target) + delta + 3) % 3);
-        for (int j = 0; j < 3; ++j)
-            if (clicked(w.target[j]))
-                target = static_cast<Target>(j);
+        if (delta) {
+            const int n = segments + 2;
+            const int at = target == Target::Grave ? 1 : segment ? segment + 1 : 0;
+            const int next = (at + delta + n) % n;
+            target = next == 1 ? Target::Grave : natural;
+            segment = next > 1 ? next - 1 : 0;
+        }
+        if (clicked(w.target[0]) || clicked(w.target[1])) {
+            target = clicked(w.target[0]) ? natural : Target::Grave;
+            segment = 0;
+        }
+        if (target == Target::Patrol && segments > 0 && (clicked(l.prev) || clicked(l.next)))
+            segment = (segment + (clicked(l.next) ? 1 : -1) + segments + 1) % (segments + 1);
+        update_patrol();
         if (e.confirm || clicked(l.action))
             pin();
         return false;
@@ -693,6 +798,13 @@ struct WorldPanel {
         };
         button(w.monsters, tr("冠名怪", "Unique Monsters"), !gather);
         button(w.gathering, tr("采集物", "Collectibles"), gather);
+        if (gather && field.torna()) {
+            box(c, w.body, false, alpha);
+            label(c, r.x + 32 * s, w.body.y + 56 * s, 20, white,
+                  tr("采集物图鉴目前支持本篇地图。", "Collectibles are available on main story maps."),
+                  r.w - 64 * s);
+            return;
+        }
         if (gather) {
             label(c, r.x + 348 * s, r.y + 7 * s, 16, dim,
                   tr("当前地图  /  选择物品后切换采集点", "Local area  /  Pick an item, then choose a spot."),
@@ -710,7 +822,8 @@ struct WorldPanel {
             std::string title, hint;
             if (failed) {
                 title = tr("未能读取冠名名单", "Roster unavailable");
-                hint = tr("请检查本机游戏资源，重新打开图鉴。", "Check local game files and reopen the codex.");
+                hint =
+                    tr("请检查本机游戏资源，重新打开图鉴。", "Check local game files and reopen the codex.");
             } else if (!loaded) {
                 title = tr("正在整理世界图鉴…", "Loading world codex…");
                 hint = tr("可先浏览采集物。", "You can browse collectibles while this loads.");
@@ -752,53 +865,89 @@ struct WorldPanel {
              std::string(e.torna ? tr("伊拉", "Torna") : tr("本篇", "Main story")) + "   /   " +
                  e.area.get(en) + "     ·     Lv " + std::to_string(e.level));
         line(54, 25, gold, e.name.get(en));
-        button(w.target[0], tr("自然刷新", "Spawn"), target == Target::Spawn);
-        button(w.target[1], tr("巡逻路线", "Patrol"), target == Target::Patrol);
-        button(w.target[2], tr("再战墓碑", "Grave"), target == Target::Grave);
-        const auto pos = world::destination(e, target, map);
-        const auto known = world::destination(e, target, e.map);
-        const bool grave = target == Target::Grave, patrol = target == Target::Patrol;
-        if (grave) {
-            line(177, 20, white,
-                 e.tomb ? tr("再战地点", "Rematch location") : tr("墓碑位置未知", "Grave location unknown"));
-            line(215, 16, dim,
-                 tr("击败后可调查墓碑。本存档的讨伐状态未知。",
-                    "Inspect after defeat. Defeat status is unknown for this save."));
-        } else if (patrol) {
-            line(177, 20, white,
-                 e.route.empty() ? tr("未找到巡逻路线", "No patrol route recorded")
-                                 : std::to_string(e.route.size()) + tr(" 个路径点", " route points"));
-            line(215, 16, dim,
-                 known ? tr("仅引导至再战时目击的路段，不追踪实时位置。",
-                            "Guides you to a rematch sighting, not a live position.")
-                       : tr("路径只描述活动范围，当前位置未知。",
-                            "The route describes a roaming area. Current position unknown."));
+        button(w.target[0], e.patrol ? tr("巡逻路线", "Patrol route") : tr("自然刷新", "Natural spawn"),
+               target != Target::Grave);
+        button(w.target[1], tr("再战墓碑", "Rematch grave"), target == Target::Grave);
+        const bool grave = target == Target::Grave, moving = target == Target::Patrol;
+        const auto pick = route_pick();
+        const auto pos = current();
+        const auto reference = world::destination(e, target, e.map, e.torna, pick);
+        const auto evidence = grave ? e.graveEvidence : e.fieldEvidence;
+        if (evidence < world::Evidence::Static) {
+            line(
+                176, 18, dim,
+                evidence == world::Evidence::Ambiguous
+                    ? tr("存在多个匹配地点，无法确定目标。", "Multiple locations match this target.")
+                    : tr("缺少有效位置，请选择另一目的地。", "Location missing. Try the other destination."));
         } else {
-            line(177, 20, white, tr("自然刷新位置尚未实测", "Natural spawn not verified"));
-            line(215, 16, dim,
-                 e.conditional ? tr("出现可能受时间、天气、任务或剧情限制。",
-                                    "Time, weather, quests or story progress may affect appearance.")
-                               : tr("当前是否在场未知。墓碑和路线不能证明出生位置。",
-                                    "A grave or patrol route does not establish a spawn location."));
+            if (auto lm = nearby(e, reference))
+                line(171, 19, white, tr("附近地标    ", "Landmark    ") + lm->name.get(en));
+            std::string note;
+            if (grave)
+                note =
+                    tr("击败后可在此调查墓碑，发起再战。", "After defeat, inspect the grave for a rematch.");
+            else if (e.conditional) {
+                auto add = [&](const char *value) {
+                    if (!note.empty())
+                        note += " / ";
+                    note += value;
+                };
+                if (e.time != 256)
+                    add(tr("时段", "Time"));
+                if (e.weather != 255)
+                    add(tr("天气", "Weather"));
+                if (e.scenarioMin || e.scenarioMax)
+                    add(tr("剧情", "Story"));
+                if (e.quest)
+                    add(tr("任务", "Quest"));
+                if (e.condition)
+                    add(tr("其他条件", "Other"));
+                note = tr("出现条件    ", "Conditions    ") + note;
+            } else
+                note = moving
+                           ? tr("沿路线寻找，怪物会移动。", "Search along the route for the roaming monster.")
+                           : tr("到达后请在刷新点周围寻找。", "Search around the spawn area on arrival.");
+            line(208, 16, dim, note);
+            if (moving) {
+                std::string route =
+                    segment          ? tr("手动", "Manual")
+                    : !local(e)      ? tr("巡逻范围", "Patrol area")
+                    : patrol.pending ? tr("正在比对可达路段…", "Checking access…")
+                    : !located ? tr("等待定位，可手选路段", "Locating player. Manual selection available.")
+                    : patrol.connected ? tr("自动 · 优先连通路段", "Auto · Connected terrain")
+                                       : tr("自动 · 按距离和高差", "Auto · Distance and height");
+                if (pick)
+                    route += "    " + std::to_string(pick->segment + 1) + " / " +
+                             std::to_string(e.route.size() - 1);
+                line(242, 16, cyan, route);
+                button(l.prev, tr("‹ 上段", "‹ Prev"));
+                button(l.next, tr("下段 ›", "Next ›"));
+                label(c, l.next.x + 86 * s, l.next.y + 6 * s, 15, dim, tr("← → 切换", "← → Cycle"),
+                      dw - 365 * s);
+            }
+            if (!local(e)) {
+                line(280, 17, cyan,
+                     map && field.torna() != e.torna
+                         ? (e.torna ? tr("请进入伊拉篇后导航。", "Switch to Torna to navigate.")
+                                    : tr("请进入本篇后导航。", "Switch to the main story to navigate."))
+                         : tr("抵达上方区域后即可钉选。", "Travel to this area to pin the location."));
+            } else if (pos) {
+                char buf[128]{};
+                if (located)
+                    std::snprintf(buf, sizeof buf,
+                                  tr("直线距离 %.1f m    高差 %+.1f m", "Distance %.1f m    Height %+.1f m"),
+                                  distance(player, *pos), pos->y - player.y);
+                line(280, 18, cyan, located ? buf : tr("等待玩家定位", "Locating player"));
+                button(l.action,
+                       tracking.empty() ? tr("钉选并导航  ›", "Pin and navigate  ›")
+                                        : tr("替换当前导航  ›", "Replace pin  ›"),
+                       true);
+            }
         }
-        if (pos) {
-            char buf[128]{};
-            std::snprintf(buf, sizeof buf,
-                          tr("直线距离 %.1f m    高差 %+.1f m", "Distance %.1f m    Height %+.1f m"),
-                          distance(player, *pos), pos->y - player.y);
-            line(266, 18, cyan,
-                 located ? buf : tr("已核地点 · 等待玩家定位", "Verified location · Locating player"));
-            button(l.action, tr("钉选并导航  ›", "Pin and navigate  ›"), true);
-        } else {
-            line(266, 17, dim,
-                 known ? tr("请先前往目标区域。", "Travel to this area to pin a destination.")
-                       : tr("此项仅供浏览，暂不开放导航。", "Browse only · Navigation unavailable"));
-        }
-        line(315, 15, dim,
-             scope ? tr("全览 · 未读取发现或讨伐进度", "Full list · Discovery and defeat status unknown")
-                   : tr("本区 · 已隐藏可能涉及剧情的条目", "Local list · Story-sensitive entries hidden"));
+        if (!scope)
+            line(323, 15, dim, tr("本区 · 已隐藏可能涉及剧情的条目", "Local list · Story-sensitive entries hidden"));
         if (!tracking.empty())
-            line(354, 15, gold, tr("追踪中   ", "Tracking   ") + tracking);
+            line(356, 15, gold, tr("追踪中   ", "Tracking   ") + tracking);
     }
 };
 

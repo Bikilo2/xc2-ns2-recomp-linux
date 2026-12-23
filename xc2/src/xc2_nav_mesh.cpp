@@ -1464,6 +1464,12 @@ struct WorkerState {
     NavVec3 req_goal{};
     uint64_t req_gen = 0;
 
+    uint64_t patrol_ticket = 0, patrol_done = 0;
+    int patrol_choice = -1;
+    std::string patrol_map;
+    NavVec3 patrol_start{};
+    std::vector<NavVec3> patrol_goals;
+
     // Last submitted coords for throttling
     std::string last_sub_map;
     NavVec3 last_sub_start{};
@@ -1497,14 +1503,25 @@ void worker_loop() {
         std::string map_res;
         NavVec3 start_p{}, goal_p{};
         std::filesystem::path romfs;
+        uint64_t patrol = 0;
+        std::vector<NavVec3> goals;
         {
             std::unique_lock<std::mutex> lk(ws().mu);
-            ws().cv.wait(lk, [&] { return ws().stop_req || ws().req_gen != done_gen; });
+            ws().cv.wait(lk, [&] {
+                return ws().stop_req || ws().req_gen != done_gen || !ws().patrol_goals.empty();
+            });
             if (ws().stop_req) break;
-            done_gen = ws().req_gen;
-            map_res = ws().req_map;
-            start_p = ws().req_start;
-            goal_p = ws().req_goal;
+            if (!ws().patrol_goals.empty()) {
+                patrol = ws().patrol_ticket;
+                goals.swap(ws().patrol_goals);
+                map_res = ws().patrol_map;
+                start_p = ws().patrol_start;
+            } else {
+                done_gen = ws().req_gen;
+                map_res = ws().req_map;
+                start_p = ws().req_start;
+                goal_p = ws().req_goal;
+            }
             romfs = ws().romfs_dir;
         }
 
@@ -1518,16 +1535,39 @@ void worker_loop() {
             if (!build_map_navmesh(arh, map_res, mesh)) {
                 failed_map = map_res;
                 mesh = MapNavMesh{};
-                std::lock_guard<std::mutex> lk(ws().mu);
-                ws().result = PathResult{};
-                ws().result.map_res = map_res;
-                ws().result.loaded = true;
-                ws().result.reachable = false;
-                continue;
+                if (!patrol) {
+                    std::lock_guard<std::mutex> lk(ws().mu);
+                    ws().result = PathResult{};
+                    ws().result.map_res = map_res;
+                    ws().result.loaded = true;
+                    continue;
+                }
+            } else {
+                failed_map.clear();
             }
-            failed_map.clear();
         }
 
+        if (patrol) {
+            int choice = -1;
+            if (mesh.map_res == map_res && !mesh.comp_id.empty()) {
+                auto start = mesh.find_nearest(start_p, 8u, UINT32_MAX, 10.f, 4.5f);
+                if (start < 0) start = mesh.find_nearest(start_p, 1u, UINT32_MAX, 16.f, 8.f);
+                if (start >= 0) {
+                    const auto component = mesh.comp_id[start];
+                    for (size_t i = 0; i < goals.size(); ++i) {
+                        const auto goal = mesh.find_nearest(goals[i], 1u, component, 6.f, 3.5f);
+                        if (goal >= 0 && mesh.comp_id[goal] == component) {
+                            choice = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                }
+            }
+            std::lock_guard<std::mutex> lk(ws().mu);
+            ws().patrol_done = patrol;
+            ws().patrol_choice = choice;
+            continue;
+        }
         if (mesh.map_res != map_res || mesh.polys.empty()) continue;
 
         PathResult pr;
@@ -1599,6 +1639,23 @@ void mesh_shutdown() {
     }
     ws().cv.notify_all();
     if (to_join.joinable()) to_join.join();
+}
+
+uint64_t request_patrol(const std::string& map, NavVec3 player, std::vector<NavVec3> goals) {
+    std::lock_guard<std::mutex> lk(ws().mu);
+    if (!ws().running || map.empty() || goals.empty()) return 0;
+    ws().patrol_map = map;
+    ws().patrol_start = player;
+    ws().patrol_goals = std::move(goals);
+    ws().cv.notify_one();
+    return ++ws().patrol_ticket;
+}
+
+bool poll_patrol(uint64_t ticket, int& choice) {
+    std::lock_guard<std::mutex> lk(ws().mu);
+    if (ticket && ws().running && ticket == ws().patrol_ticket && ticket != ws().patrol_done) return false;
+    choice = ticket && ticket == ws().patrol_done && ticket == ws().patrol_ticket ? ws().patrol_choice : -1;
+    return true;
 }
 
 void mesh_update_and_get(const std::string& map_res, NavVec3 player, NavVec3 goal, PathResult& out) {
