@@ -1,71 +1,23 @@
-XC2 NS2 Recomp v0.5.1 — A Closer Look at Alrest
-换个角度，再看一眼幽界 · v0.5.1 更新速览
+XC2 NS2 Recomp v0.5.2 — Linux 合并版
 ============================================================
 
-按惯例，每个大版本之后都会有一个用来快速修复的小版本——不过这一版
-也许并没有那么「小」：除了社区贡献与集中修稳反馈问题，还把本地分支
-打磨许久的 6DoF 自由相机与隐藏 HUD 纯净摄影、以及延迟 PBR R0-R5-A
-大步演进一并带进了主线。
+本版本基于上游 v0.5.1，合入 Linux 分支的全部改动，并改为由 CI 自动构建发布。
+两个启动器都从本仓库检查更新。
 
-1. 社区贡献：掌机模式 16:10 / 原生分辨率根因修复（PR #257，感谢 @ItsPoofy）
-   修复 #250：掌机模式下跳过底座超宽与分辨率覆写，与引擎原生 1920x1080
-   裁剪严格对齐，消除 16:10 掌机画面畸变。
+1. Linux
+   - 修复 0.5.1 的 Linux 版无法启动游戏（libxc2_rt.so 缺少自由相机函数）；
+     Set up 现在会检查运行时是否完整，发布前也会在干净容器中试运行 AppImage。
+   - 4K AV1 影片通过 Vulkan Video / NVDEC 硬件解码（dav1d 软解兜底）。
+   - 内建 FSR 3.1，无需另外下载；新增 HDR 检测。
+   - 隐藏窗口不再拖慢游戏；绘制不再等待磁盘记录新管线。
+   - 启动器工具可在 AppImage 内使用：日志按钮打开当前会话日志，
+     能找到游戏写出的报告。
 
-2. 6DoF 自由相机 & 隐藏 2D HUD 纯净摄影（F1 -> 玩法，#219）
-   在 F1 -> 玩法 开启「自由相机」（默认关闭），随时按 Insert 切出全自由度
-   镜头、按 H 隐藏 2D HUD（兼容 SDR/HDR），支持 Shift+Insert 固定机位走
-   角色、3 组机位预设、滚转/FOV/速度实时调节。
+2. 启动器
+   - 新增法语翻译（中文、英文、德文、法文）。
+   - Play 与 Set up 页面按名称列出 dump 中检测到的追加内容（DLC）。
+   - Discord Rich Presence 默认关闭，需要填写你自己的 Discord 应用 ID。
 
-3. 延迟 PBR 管线演进（R0-R5-A）与 Hi-Z 位掩码 SSGI 转正默认开
-   - R5-A Hi-Z 位掩码 SSGI 正式转正为默认 SSGI 路径，几乎零额外耗时。
-   - 新一代物理延迟水面（R3-A）+ 全游戏 61 变体自动识别前向瀑布（R3-B）。
-   - 远景屏幕空间阴影 + 局部光防漏光阴影 + 默认真太阳角与 PCSS（R4-A）。
-   - 曝光空间保色 ToneMap（R2-A）、前景安全全分辨率景深（R2-B）及
-     画风保真融合材质工作流与启动器规范审计回退（R4-B）。
-
-4. 稳定性与社区反馈集中修复
-   - 4K AV1 过场播片 OOM 崩溃根治（#264/#265/#261）：GPU 动态池从 114 MiB
-     扩至 178 MiB（+64 MiB）。
-   - 延迟前 G-Buffer 贴花丢失修复（#262）：屋顶/墙面青苔与地面标识完整恢复。
-   - 光焰同屏动态槽位保护：适配剧情/佣兵团离队与 NG+ 编队变化。
-   - 衣柜 Mod F1 选项实时同步（#246）、AMD RADV 六角盾牌 NaN 安全 MinMax
-     修复（#249）、XeGTAO 草地 AO 权重守恒（#266）、非 NTFS 盘安装诊断（#263）。
-
-* 完整说明、升级提示、致谢与已知问题请查看同目录下的 RELEASE-NOTES.md
-
-------------------------------------------------------------
-What's New in v0.5.1 (Quick Overview)
-------------------------------------------------------------
-
-Every major release is followed by a quick fix-up point release—except v0.5.1
-turned out not quite so small, pairing a full sweep of community fixes with
-a locally polished 6DoF Free Camera & Hide HUD photo mode plus a major
-R0-R5-A leap for the Deferred PBR pipeline.
-
-1. Community PR: Handheld 16:10 / Native Res Fix (PR #257, thanks @ItsPoofy)
-   Fixes #250: skips docked ultrawide/native_res overrides in handheld mode so
-   output aligns cleanly with the engine's 1920x1080 crop without distortion.
-
-2. 6DoF Free Camera & Hide 2D HUD Photo Mode (F1 -> Gameplay, #219)
-   Enable "Free Camera" in F1 -> Gameplay (off by default), then press Insert
-   for full 6DoF flight, H to hide the 2D HUD (SDR & HDR compatible),
-   Shift+Insert to park the camera while moving characters, plus 3 pose presets.
-
-3. Deferred PBR Evolution (R0-R5-A) & Default-On Hi-Z Bitmask SSGI
-   - R5-A Hi-Z Visibility Bitmask SSGI promoted to the default SSGI path.
-   - Next-gen physical deferred water (R3-A) & auto-detected forward waterfalls
-     across all 61 variants (R3-B).
-   - Far screen-space shadows, Top-2 local-light anti-leak shadows, default PCSS
-     and true sun angle (R4-A).
-   - Exposure-space hue-preserving ToneMap (R2-A), foreground-safe full-res DoF
-     (R2-B), and Painterly Style Fusion with launcher spec audit/rollback (R4-B).
-
-4. Stability & Community Issue Fixes
-   - 4K AV1 cutscene OOM crash fix (#264/#265/#261): expanded GPU dynamic pool
-     from 114 MiB to 178 MiB (+64 MiB).
-   - Pre-deferred G-Buffer decals restored (#262: roof/wall moss & markings).
-   - Dual Aegis live party/slot guard for story/Merc absences & NG+ layouts.
-   - Wardrobe F1 live sync (#246), AMD RADV NaN-safe SPIR-V minmax (#249),
-     XeGTAO foliage AO conservation (#266), and non-NTFS setup diagnostics (#263).
-
-* Full release notes, upgrade steps, credits & known issues: see RELEASE-NOTES.md
+3. 发布
+   - 推送 v* 标签即由 CI 构建并发布 AppImage 与 Windows 包。
+   - Windows 启动器同样从本仓库检查更新。

@@ -43,6 +43,14 @@ jobs:
           set -eu
           tools/release/build-appimage.sh --container --out "$PWD/dist" \
             --update-repo "${{ github.repository }}" --tag "${{ github.ref_name }}"
+      # Starts the finished AppImage in clean containers (no home folder, no network once the test packages are in) and checks
+      # its contents and `ldd -r libxc2_rt.so`. 0.5.1 went out with a runtime that was missing a function and stopped at its
+      # start; a failure here stops the release, because the release job waits for this one.
+      - name: Smoke test the AppImage
+        run: |
+          set -eu
+          image="$(ls "$PWD"/dist/*.AppImage)"
+          tools/release/build-appimage.sh --smoke "$image" debian:12 ubuntu:24.04
       - uses: actions/upload-artifact@v4
         with:
           name: appimage

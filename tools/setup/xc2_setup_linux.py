@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tarfile
@@ -353,9 +354,29 @@ def step_link_bundled(r, repo, install, jobs):
                                                               "-Wl,-rpath,$ORIGIN", "-Wl,--no-allow-shlib-undefined", "-s"]
     if r.run(cmd, cwd=install, env=env) != 0:
         return r.end_step("link", started, False, "linking the game failed; see the log")
+    missing = unresolved_symbols(tmp)
+    if missing:
+        tmp.unlink(missing_ok=True)
+        r.log("  the runtime (libxc2_rt.so) leaves %d symbol(s) undefined, first: %s" % (len(missing), ", ".join(missing[:5])))
+        return r.end_step("link", started, False,
+                          "the game runtime is incomplete (undefined: %s); the launcher's runtime is broken, update it" % missing[0])
     os.replace(tmp, exe)
     S.finalize_m3_state(r, install)
     return r.end_step("link", started, True)
+
+
+
+def unresolved_symbols(path):
+    """The symbols the dynamic loader cannot resolve for <path>: `ldd -r` relocates everything and names what is missing.
+
+    The linker cannot be trusted with this. A runtime built without one of its sources links as a shared object with the
+    function undefined, `--no-allow-shlib-undefined` did not object (0.5.1, bundled zig), Set up reported success and the
+    game then stopped at its start with `symbol lookup error`. Empty when ldd is not there."""
+    ldd = shutil.which("ldd")
+    if not ldd:
+        return []
+    p = S.subprocess.run([ldd, "-r", str(path)], capture_output=True, text=True, timeout=120)
+    return sorted(set(re.findall(r"undefined symbol: (\S+)", (p.stdout or "") + (p.stderr or ""))))
 
 
 def publish_harness(r, repo, install):

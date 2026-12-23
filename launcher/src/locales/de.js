@@ -48,7 +48,7 @@ export const de = {
     'play.title': 'Spielen',
     'play.intro': 'Eine native PC-Version des Spiels, auf diesem PC aus deinem eigenen Dump neu kompiliert.',
     'play.ready': 'Bereit',
-    'play.whatsNew': 'Neu in 0.5.1',
+    'play.whatsNew': 'Neu in 0.5.2',
     'play.running': 'Läuft',
     'play.exited': 'Beendet, {code}',
     'play.crashed': 'Abnormal beendet, {code}',

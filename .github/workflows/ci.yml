@@ -284,6 +284,10 @@ jobs:
     env:
       LC_ALL: C.UTF-8
       DEBIAN_FRONTEND: noninteractive
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 600M
     steps:
       - uses: actions/checkout@v4
 
@@ -292,7 +296,7 @@ jobs:
           set -eu
           apt-get update
           bash tools/setup/install-deps-linux.sh --yes
-          apt-get install -y python3   # for the staging step
+          apt-get install -y python3 ccache   # python3 for the staging step
 
       # SDL3, the Vulkan headers and the other sources cmake/gfx_deps.cmake pins by hash, and the ASTC decoder
       - name: Cache the pinned downloads
@@ -301,6 +305,14 @@ jobs:
           path: ~/.cache/nxrt
           key: nxrt-linux-${{ hashFiles('third_party/fefw-recomp/runtime/cmake/*_deps.cmake', 'tools/setup/xc2_setup_linux.py') }}
 
+      # The compiled objects: a run that changes a few files compiles only those. The newest cache of any commit is the start.
+      - name: Cache the compiler output (ccache)
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-runtime-linux-${{ github.sha }}
+          restore-keys: ccache-runtime-linux-
+
       - name: Fetch the ASTC decoder's sources
         run: python3 tools/setup/xc2_setup_linux.py --stage-astcenc . "$HOME/.cache/nxrt"
 
@@ -308,7 +320,8 @@ jobs:
         run: |
           set -eu
           cmake -S third_party/fefw-recomp/runtime -B build/runtime -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DNXRT_GAMES=xc2ns2 -DNXRT_TEST_GAME=xc2ns2
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DNXRT_GAMES=xc2ns2 -DNXRT_TEST_GAME=xc2ns2
           cmake --build build/runtime --target nxrt_tests nxrt_gfx_tests
 
       # Left out: the groups that open a Vulkan device or a window, the two frame-timing groups (a shared runner cannot
@@ -327,5 +340,7 @@ jobs:
         run: |
           set -eu
           cmake -S xc2/release/linux -B build/xc2-rt -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DXC2_SPLIT_RT=ON
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DXC2_SPLIT_RT=ON
           cmake --build build/xc2-rt --target xc2_rt
+          ccache -s

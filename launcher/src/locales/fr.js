@@ -49,7 +49,7 @@ export const fr = {
     'play.title': 'Jouer',
     'play.intro': 'Une version PC native du jeu, recompilée sur cet ordinateur à partir de votre propre dump.',
     'play.ready': 'Prêt',
-    'play.whatsNew': 'Nouveautés de la 0.5.1',
+    'play.whatsNew': 'Nouveautés de la 0.5.2',
     'play.running': 'En cours',
     'play.exited': 'Terminé, {code}',
     'play.crashed': 'Arrêt anormal, {code}',
