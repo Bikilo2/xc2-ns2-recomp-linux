@@ -1343,6 +1343,10 @@ mod tests {
         let mut other = vec![1u8; 3 << 20];
         other[(2 << 20) + 5] = 9;
         std::fs::write(&b, &other).unwrap();
+        // The answer is cached by size and mtime; a coarse file system clock (Windows CI) can give the rewrite the same mtime as
+        // the first write, so move it explicitly.
+        std::fs::OpenOptions::new().write(true).open(&b).unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10)).unwrap();
         assert!(runtime_differs(&a, &b), "same size, one byte different");
         std::fs::write(&b, vec![1u8; 10]).unwrap();
         assert!(runtime_differs(&a, &b), "another size");

@@ -13,6 +13,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: launcher/package-lock.json
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher/src-tauri
       - name: Build the frontend and test Play, reports and mod order
         working-directory: launcher
         run: |
@@ -34,6 +39,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: tools/build/python-lock.json
       - name: Install PBR tool test dependencies
         run: python -m pip install --disable-pip-version-check numpy==2.5.5 pillow==13.0.0
       - name: No game data, keys or builds in the tree

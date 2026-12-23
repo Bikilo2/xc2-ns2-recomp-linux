@@ -1,0 +1,195 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  # A manual run on main builds everything but publishes nothing: it fills the caches, which tag runs can read
+  # (a cache written on a tag is only visible to that tag).
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  appimage:
+    # The runtime and launcher compile inside a debian:12 container (glibc 2.36 floor, dav1d >= 1.0); the host only needs podman.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      # zig, Python, node and the recompiler: pinned and sha256 checked by the script, so the cache key is the script itself.
+      - uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/../xc2-release-build/cache
+          key: appimage-downloads-${{ hashFiles('tools/release/build-appimage.sh') }}
+      - name: Build dependencies
+        run: |
+          # It exits 1 when python3.12 / .NET are not in its package list; setup-dotnet and the build script bring those.
+          tools/setup/install-deps-linux.sh --launcher --yes || echo "install-deps exited $? (python/.NET are provided separately)"
+          command -v cargo node npm patchelf >/dev/null
+      # The pinned Ryujinx download is gone; the sources are kept as an asset of the 'build-deps' release.
+      - name: Ryujinx shader translator sources
+        run: |
+          set -eu
+          curl -fsSL -o ryubing.tar.gz "https://github.com/${{ github.repository }}/releases/download/build-deps/ryubing-a82350bb77-src.tar.gz"
+          echo "14335851795d90ef080b972bbd4fa0973a9bae25ba7f4d8727089da14de57fd2  ryubing.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/ryubing-src" && tar -xzf ryubing.tar.gz -C "$RUNNER_TEMP/ryubing-src"
+          echo "XC2_RYUBING_DIR=$RUNNER_TEMP/ryubing-src/ryubing" >> "$GITHUB_ENV"
+      - name: Build the AppImage
+        run: |
+          set -eu
+          tools/release/build-appimage.sh --container --out "$PWD/dist" \
+            --update-repo "${{ github.repository }}" --tag "${{ github.ref_name }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage
+          path: dist/*
+
+  windows:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      ZIG_VERSION: "0.17.1"
+      ZIG_SHA256: "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e"
+      NXRECOMP_URL: "https://github.com/weile10000/xc2-ns2-recomp/releases/download/v0.1.0/nxrecomp-e7a5a54-xc2.tar.gz"
+      NXRECOMP_SHA256: "6b140959ada4d74b1843783736569db03ab307d8b84fb376da9c77cdc0729419"
+      FFMPEG_URL: "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Release notes exist for this version (make-package.ps1 requires them)
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          $ver = (Get-Content launcher/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if (-not (Test-Path "docs/RELEASE-$ver.md")) { throw "docs/RELEASE-$ver.md is missing: write it before tagging" }
+          if ("${{ github.ref_name }}" -notlike "v$ver*") { throw "tag ${{ github.ref_name }} does not match tauri.conf.json version $ver" }
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: launcher/package-lock.json
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+          cache: true
+          cache-dependency-path: |
+            third_party/fefw-recomp/tools/shaders/harness/*.csproj
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          vulkan_version: latest
+          install_runtime: false
+          cache: true
+          destination: C:\VulkanSDK
+
+      # Sources that are not in the repository (docs/BUILD.md section 2).
+      - name: Recompiler sources
+        run: |
+          curl.exe -fsSL -o nxrecomp.tar.gz $env:NXRECOMP_URL
+          if ((Get-FileHash nxrecomp.tar.gz).Hash -ne $env:NXRECOMP_SHA256) { throw 'nxrecomp sha256 mismatch' }
+          tar -xzf nxrecomp.tar.gz -C third_party
+          if (-not (Test-Path third_party/nxrecomp)) { throw 'third_party/nxrecomp did not appear' }
+      - name: Zig
+        run: |
+          $zip = "zig-x86_64-windows-$env:ZIG_VERSION.zip"
+          curl.exe -fsSL -o $zip "https://ziglang.org/download/$env:ZIG_VERSION/$zip"
+          if ((Get-FileHash $zip).Hash -ne $env:ZIG_SHA256) { throw 'zig sha256 mismatch' }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP"
+          "XC2_ZIG_DIR=$env:RUNNER_TEMP\zig-x86_64-windows-$env:ZIG_VERSION" >> $env:GITHUB_ENV
+      - name: FFmpeg (GPL shared build)
+        run: |
+          curl.exe -fsSL -o ffmpeg.zip $env:FFMPEG_URL
+          Expand-Archive ffmpeg.zip -DestinationPath "$env:RUNNER_TEMP"
+          "NXRT_FFMPEG_DIR=$env:RUNNER_TEMP\ffmpeg-master-latest-win64-gpl-shared" >> $env:GITHUB_ENV
+      # Same keys as ci.yml's cpp-build, so a main-branch run of either fills the cache the release reads.
+      - uses: actions/cache@v4
+        with:
+          path: C:\vcpkg\installed
+          key: vcpkg-x64-windows-static-vpx-vorbis-v1
+      - uses: actions/cache@v4
+        with:
+          path: third_party/fefw-recomp/build/runtime-gfx/_deps
+          key: fetchcontent-runtime-gfx-v1
+      - uses: actions/cache@v4
+        with:
+          path: third_party/fefw-recomp/tools/textures/third_party
+          key: astc-sources-${{ hashFiles('third_party/fefw-recomp/tools/textures/scripts/fetch_third_party.ps1') }}
+      - name: libvpx and libvorbis (static, /MT)
+        run: C:\vcpkg\vcpkg.exe install libvpx:x64-windows-static libvorbis:x64-windows-static
+      - name: ASTC transcoder sources (pinned, built from source by the runtime)
+        run: pwsh -File third_party/fefw-recomp/tools/textures/scripts/fetch_third_party.ps1
+      - name: Ryujinx shader translator sources
+        run: |
+          curl.exe -fsSL -o ryubing.tar.gz "https://github.com/${{ github.repository }}/releases/download/build-deps/ryubing-a82350bb77-src.tar.gz"
+          if ((Get-FileHash ryubing.tar.gz).Hash.ToLower() -ne "14335851795d90ef080b972bbd4fa0973a9bae25ba7f4d8727089da14de57fd2") { throw 'ryubing sha256 mismatch' }
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\ryubing-src" | Out-Null
+          tar -xzf ryubing.tar.gz -C "$env:RUNNER_TEMP\ryubing-src"
+          pwsh -File third_party/fefw-recomp/tools/shaders/scripts/setup_ryujinx.ps1 -Ryubing "$env:RUNNER_TEMP\ryubing-src\ryubing"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      # sccache (GitHub cache backend) for the runtime's C++ compile: unchanged sources are not compiled again.
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher/src-tauri
+
+      # The runtime DLL, the shader harness and the embedded Python. The exe half needs a lift of the player's
+      # own dump, so it is skipped: players build it on their PC.
+      - name: Runtime, shader harness, embedded Python
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+          CMAKE_C_COMPILER_LAUNCHER: sccache
+          CMAKE_CXX_COMPILER_LAUNCHER: sccache
+        run: |
+          $env:VCPKG_ROOT = 'C:\vcpkg'
+          pwsh -NoProfile -File tools/build/build-release.ps1 -SkipExe -Zig "$env:XC2_ZIG_DIR\zig.exe"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      # Like the AppImage (build-appimage.sh --update-repo/--tag): this launcher checks this repository's releases for
+      # updates, and counts any other latest release tag than its own as newer.
+      - name: Launcher
+        working-directory: launcher
+        env:
+          FEFW_UPDATE_REPO: ${{ github.repository }}
+          FEFW_BUILD_ID: ${{ github.ref_name }}
+        run: |
+          npm ci --ignore-scripts
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run tauri build -- --no-bundle
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Package
+        run: |
+          $ver = (Get-Content launcher/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $zip = Join-Path $PWD "dist/XC2-package-dist-$ver.zip"
+          pwsh -NoProfile -File tools/build/make-package.ps1 -Out "$env:RUNNER_TEMP\xc2-package" -Zig $env:XC2_ZIG_DIR -ZipPath $zip
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() + "  " + (Split-Path $zip -Leaf) | Set-Content "$zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+
+  release:
+    needs: [appimage, windows]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          # -rc / -ci / -test / -beta / -alpha tags are pre-releases; v0.5.1-linux.2 and v0.5.2 are full releases.
+          prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-ci') || contains(github.ref_name, '-test') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha') }}
