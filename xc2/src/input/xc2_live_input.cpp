@@ -702,6 +702,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             hp.down_down = down(VK_DOWN) || down('S') || ((pb & btn(kBtnDown)) != 0);
             hp.left_down = down(VK_LEFT) || down('A') || ((pb & btn(kBtnLeft)) != 0);
             hp.right_down = down(VK_RIGHT) || down('D') || ((pb & btn(kBtnRight)) != 0);
+            hp.language_down = down('G') || ((pb & btn(kBtnStickR)) && !(pb & btn(kBtnZL)));
             hp.tab_prev_down = down('Q') || ((pb & btn(kBtnL)) != 0);
             hp.tab_next_down = down('E') || down(VK_TAB) || ((pb & btn(kBtnR)) != 0);
             hp.action_x_down = down('N') || ((pb & btn(kBtnX)) != 0);

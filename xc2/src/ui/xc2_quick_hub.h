@@ -41,6 +41,9 @@ struct HubModuleDesc {
     const char* title = nullptr;     // tab label, e.g. "存档管理"
     const char* subtitle = nullptr;  // short module header description
     const char* footer_hint = nullptr;
+    const char* title_en = nullptr;
+    const char* subtitle_en = nullptr;
+    const char* footer_en = nullptr;
     int order = 100;                 // ascending tab sort order
 
     std::function<void()> on_open;
@@ -62,6 +65,7 @@ struct RawHubPoll {
     bool down_down = false;
     bool left_down = false;
     bool right_down = false;
+    bool language_down = false;
     bool tab_prev_down = false;   // LB / Q
     bool tab_next_down = false;   // RB / E
     bool action_x_down = false;   // Pad X / N

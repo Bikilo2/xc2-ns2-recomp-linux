@@ -6,6 +6,7 @@
 #include <cstdint>
 
 #include "../src/ui/xc2_quick_hub_logic.h"
+#include "../src/ui/xc2_hub_language.h"
 
 namespace {
 
@@ -122,6 +123,27 @@ void test_toast_queue_and_layout() {
 }  // namespace
 
 int main() {
+    using namespace xc2::ui;
+    for (float sc : {0.5f, 1.f, 2.f}) {
+        const Rect2D bar{100, 70, 932*sc, 34*sc};
+        const auto zh = language_button(bar, false, sc);
+        const auto en = language_button(bar, true, sc);
+        const auto tab = compute_tab_rect(bar, 2, 3, sc);
+        EXPECT_TRUE(zh.x > tab.x + tab.w && en.x > zh.x + zh.w);
+        EXPECT_TRUE(point_in_rect(en.x + 20*sc, en.y + 15*sc, en));
+        EXPECT_TRUE(!point_in_rect(en.x + 20*sc, en.y + 15*sc, zh));
+    }
+    hub_language.store(HubLanguage::English);
+    EXPECT_TRUE(hub_message("自动保存 02") == "Auto 02");
+    EXPECT_TRUE(hub_message("第 3 章 · 战争 · 二周目") == "Chapter 3 · NG+");
+    EXPECT_TRUE(hub_message("2026 [载入前备份]") == "2026 [Pre-load]");
+    EXPECT_TRUE(hub_message("Slot 42") == "Slot 42");
+    for (const auto& phrase : hub_phrases) {
+        EXPECT_TRUE(!phrase.original.empty());
+        EXPECT_TRUE(hub_message(phrase.original) == phrase.english);
+    }
+    hub_language.store(HubLanguage::Chinese);
+    EXPECT_TRUE(hub_message("自动保存 02") == "自动保存 02");
     test_21x9_safe_rect_hit_test();
     test_wrap_and_scroll();
     test_repeater_and_stick_gate();

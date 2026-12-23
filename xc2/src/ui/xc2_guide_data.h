@@ -22,11 +22,12 @@ struct Spot {
     bool conditional;
 };
 struct Item {
+    uint32_t id = 0;
     std::string name;
     std::vector<Spot> spots;
 };
 struct Book {
-    std::string resource;
+    std::string resource, area;
     std::vector<Lesson> lessons;
     std::vector<Item> items;
 };
@@ -155,11 +156,17 @@ inline Book load(const std::string &lang, std::string res, uint32_t map_id = 0) 
     nav::ArchiveTable names, data;
     if (res.empty() && map_id) {
         // Guest language tables can be unavailable during a transition.
-        if (!data.load(common, "FLD_maplist")) return out;
+        if (!data.load(common, "FLD_maplist"))
+            return out;
         res = data.text(map_id - data.first, "resource");
-        if (res.empty()) return out;
+        if (res.empty())
+            return out;
     }
     out.resource = res;
+    if (map_id && data.load(common, "FLD_maplist") && names.load(ms, "fld_mapinfo")) {
+        const auto name_id = data.number(map_id - data.first, "nameID");
+        out.area = names.text(name_id - names.first, "name");
+    }
     if (res.empty()) {
         if (!names.load(ms, "menu_tutorial") || !data.load(common, "MNU_Tutorial"))
             return out;
@@ -196,7 +203,37 @@ inline Book load(const std::string &lang, std::string res, uint32_t map_id = 0) 
             if (l.title.empty())
                 l.title = l.pages[0].substr(0, l.pages[0].find('\n'));
             // Short editorial navigation labels, independent of localized lesson text.
-            if (lang == "cn") {
+            if (lang == "gb") {
+                static constexpr const char *topics[] = {"Targeting and drawing weapons",
+                                                         "Auto-attack rhythm",
+                                                         "Charging Arts",
+                                                         "HP Potions",
+                                                         "Enraged enemies",
+                                                         "Driver and Blade Affinity",
+                                                         "Charging Specials",
+                                                         "Blade Combo routes",
+                                                         "Chaining Specials",
+                                                         "Blade Arts and buffs",
+                                                         "Weaknesses and allies",
+                                                         "Fire and water",
+                                                         "Special levels",
+                                                         "Responding to allies",
+                                                         "Managing aggro",
+                                                         "Combo finishers and seals",
+                                                         "Level IV Specials",
+                                                         "Focus attacks",
+                                                         "From Break to Topple",
+                                                         "Driver Combos",
+                                                         "Chain Attacks and orbs",
+                                                         "Max Affinity and Party Gauge",
+                                                         "Joint Specials",
+                                                         "Attack cancelling",
+                                                         "Combo level reminder",
+                                                         "Special battle tactics"};
+                const auto num = data.first + i;
+                if (num && num <= sizeof(topics) / sizeof(*topics))
+                    l.title = topics[num - 1];
+            } else if (lang == "cn") {
                 static constexpr const char *topics[] = {
                     "锁定目标与拔刀",       "自动攻击的三段节奏",     "武技与充能",         "拾取回复瓶",
                     "敌人的愤怒状态",       "御刃者与异刃的牵绊",     "积累必杀技",         "异刃连击路线",
@@ -238,6 +275,7 @@ inline Book load(const std::string &lang, std::string res, uint32_t map_id = 0) 
             if (label.empty())
                 continue;
             auto &item = items[id];
+            item.id = id;
             item.name = std::move(label);
             item.spots.push_back(
                 {it->second, pop.first + i,

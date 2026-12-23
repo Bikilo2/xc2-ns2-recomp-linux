@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "ui/xc2_hub_language.h"
 #include "ui/xc2_quick_hub.h"
 
 #include <algorithm>
@@ -10,6 +11,12 @@
 #include <vector>
 
 #include "nxrt/config.h"
+#include "nxrt/services.h"
+#include "xc2_nav_mesh.h"
+#include <chrono>
+#include <future>
+#include <map>
+#include <memory>
 #include "nxrt/gfx.h"
 #include "nxrt/input_arbiter.h"
 #include "nxrt/log.h"
@@ -23,7 +30,39 @@ namespace {
 
 constexpr const char* kTag = "xc2.ui";
 
+// Build both sets of area labels off the present thread. The native save
+// stores a map-jump ID, which is distinct from the live field map ID.
+struct SaveAreas {
+    std::map<uint32_t, std::string> names[2];
+};
+std::atomic<std::shared_ptr<const SaveAreas>> areas;
+std::future<std::shared_ptr<SaveAreas>> area_job;
+
+std::shared_ptr<SaveAreas> load_areas() {
+    auto result = std::make_shared<SaveAreas>();
+    std::vector<uint8_t> common, ms;
+    nav::ArchiveTable maps, jumps, messages;
+    if (!nav::read_archive_file("/bdat/common.bdat", common) || !maps.load(common, "FLD_maplist"))
+        return result;
+    for (int i = 0; i < 2; ++i) {
+        if (!nav::read_archive_file(i ? "/bdat/gb/common_ms.bdat" : "/bdat/cn/common_ms.bdat", ms) ||
+            !messages.load(ms, "fld_mapinfo")) continue;
+        for (auto table : {"SYS_MapJumpList", "SYS_MapJumpEvList"}) {
+            if (!jumps.load(common, table)) continue;
+            for (uint32_t row = 0; row < jumps.count; ++row) {
+                auto id = jumps.number(row, "MapList");
+                if (!id) continue;
+                auto name = maps.number(id - maps.first, "nameID");
+                auto text = messages.text(name - messages.first, "name");
+                if (!text.empty()) result->names[i].try_emplace(jumps.first + row, std::move(text));
+            }
+        }
+    }
+    return result;
+}
+
 struct QueuedAction {
+    bool language = false;
     bool tab_prev = false;
     bool tab_next = false;
     bool up = false;
@@ -86,6 +125,7 @@ struct HubState {
     bool prev_f2 = false;
     bool prev_esc = false;
     bool prev_enter = false;
+    bool prev_language = false;
     bool prev_tab_prev = false;
     bool prev_tab_next = false;
     bool prev_x = false;
@@ -213,9 +253,9 @@ void draw_toast(const nxrt::gfx::CanvasBuildCtx& c) {
         const uint32_t title_col = 0xF0FAFF00u | alpha_byte;
         const uint32_t out_col = 0x03091200u | static_cast<uint32_t>(std::clamp(a * 224.f, 0.f, 224.f));
         const uint32_t sub_col = 0x9BD4E800u | static_cast<uint32_t>(std::clamp(a * 235.f, 0.f, 235.f));
-        c.text_outlined(tx, cur_y + 13.f * sc, 16.5f * sc, title_col, out_col, it.title.c_str());
+        c.text_outlined(tx, cur_y + 13.f * sc, 16.5f * sc, title_col, out_col, hub_message(it.title).c_str());
         if (!it.subtitle.empty()) {
-            c.text(tx, cur_y + 39.f * sc, 13.5f * sc, sub_col, it.subtitle.c_str());
+            c.text(tx, cur_y + 39.f * sc, 13.5f * sc, sub_col, hub_message(it.subtitle).c_str());
         }
         cur_y += card_h + gap;
     }
@@ -272,7 +312,10 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
         active = s.modules.empty() ? 0 : std::clamp(s.active_tab, 0, static_cast<int>(s.modules.size()) - 1);
         tabs.reserve(s.modules.size());
         for (const auto& m : s.modules) {
-            tabs.push_back({m.title ? m.title : "Module", m.subtitle ? m.subtitle : "", m.footer_hint});
+            const bool english = hub_english();
+            tabs.push_back({english && m.title_en ? m.title_en : (m.title ? m.title : "Module"),
+                            english && m.subtitle_en ? m.subtitle_en : (m.subtitle ? m.subtitle : ""),
+                            english && m.footer_en ? m.footer_en : m.footer_hint});
         }
         if (!s.modules.empty()) active_draw = s.modules[static_cast<size_t>(active)].on_draw;
     }
@@ -287,12 +330,31 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
                0x9BD4E800u | static_cast<uint32_t>(std::clamp(open_t * 230.f, 0.f, 230.f)),
                tabs[static_cast<size_t>(active)].subtitle);
     }
-    const char* top_hint = "[LB/RB · Q/E] 切换页签   [F2 / Esc / B] 关闭";
+    const char* top_hint = xc2::ui::tr("[LB/RB · Q/E] 切换页签   [F2 / Esc / B] 关闭", "[LB/RB · Q/E] Tabs   [F2 / Esc / B] Close");
     float hw = 0.f, hh = 0.f;
     c.measure_text(13.5f * sc, top_hint, &hw, &hh);
     c.text(L.header.x + L.header.w - hw, L.header.y + 9.f * sc, 13.5f * sc,
            0x87AFC400u | static_cast<uint32_t>(std::clamp(open_t * 224.f, 0.f, 224.f)), top_hint);
 
+    const auto left = logic::language_button(L.tab_bar, false, sc);
+    c.text(left.x - 64.f * sc, left.y + 9.f * sc, 13.f * sc, 0x94BDD500u | a_byte, "[G / R3]");
+    for (bool english : {false, true}) {
+        const auto r = logic::language_button(L.tab_bar, english, sc);
+        const bool selected = hub_english() == english;
+        nxrt::gfx::SdfDrawParams chip{};
+        chip.x = r.x; chip.y = r.y; chip.w = r.w; chip.h = r.h;
+        chip.mode = nxrt::gfx::SdfMode::ChamferBox;
+        chip.bevel_px = 7.f * sc; chip.border_px = 1.3f * sc; chip.alpha = open_t;
+        chip.fill_rgba0 = selected ? 0x174462FFu : 0x0A1B2EE0u;
+        chip.fill_rgba1 = selected ? 0x102F4AFFu : 0x071526E0u;
+        chip.border_rgba = selected ? 0xF5D27AFFu : 0x4A85A388u;
+        c.emit_sdf(chip);
+        const char* name = english ? "EN" : "中文";
+        float w = 0, h = 0;
+        c.measure_text(15.f * sc, name, &w, &h);
+        c.text(r.x + (r.w-w)*.5f, r.y + (r.h-h)*.5f, 15.f * sc,
+               (selected ? 0xFFE59D00u : 0xA8C8DA00u) | a_byte, name);
+    }
     const int ntabs = static_cast<int>(tabs.size());
     for (int i = 0; i < ntabs; ++i) {
         const logic::Rect2D tr = logic::compute_tab_rect(L.tab_bar, i, ntabs, sc);
@@ -329,17 +391,28 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
         active_draw(c, to_gfx_rect(L.body), open_t);
     } else {
         c.text(L.body.x + 16.f * sc, L.body.y + 18.f * sc, 16.f * sc,
-               0xA8C8DA00u | a_byte, "暂无已注册模块");
+               0xA8C8DA00u | a_byte, xc2::ui::tr("暂无已注册模块", "No modules available"));
     }
 
     const char* foot = (!tabs.empty() && tabs[static_cast<size_t>(active)].footer_hint)
                            ? tabs[static_cast<size_t>(active)].footer_hint
-                           : "[↑/↓] 选择   [A / Enter / 双击] 确认   [B / Esc] 返回或关闭";
+                           : xc2::ui::tr("[↑/↓] 选择   [A / Enter / 双击] 确认   [B / Esc] 返回或关闭", "[↑/↓] Select   [A / Enter] Confirm   [B / Esc] Back");
     c.text(L.footer.x + 2.f * sc, L.footer.y + 4.f * sc, 13.f * sc,
            0x8BA8BC00u | static_cast<uint32_t>(std::clamp(open_t * 230.f, 0.f, 230.f)), foot);
 }
 
 }  // namespace
+
+std::string hub_save_area(uint32_t jump_id, bool torna, const std::string& original) {
+    if (hub_language.load() != HubLanguage::Follow) {
+        if (torna) return tr("黄金之国伊拉", "Torna");
+        if (auto cache = areas.load()) {
+            const auto& names = cache->names[hub_english() ? 1 : 0];
+            if (auto it = names.find(jump_id); it != names.end()) return it->second;
+        }
+    }
+    return hub_message(original);
+}
 
 void register_hub_module(HubModuleDesc desc) {
     if (!desc.id || !desc.title) return;
@@ -391,6 +464,10 @@ void init_quick_hub(nxrt::gfx::Renderer* renderer) {
     s.enabled.store(en, std::memory_order_relaxed);
     if (!en) return;
 
+    using L = nxrt::services::Language;
+    const auto language = nxrt::services::profile().language;
+    hub_language.store(language == L::AmericanEnglish || language == L::BritishEnglish
+                       ? HubLanguage::English : HubLanguage::Follow);
     nxrt::gfx::CanvasDesc toast_desc{};
     toast_desc.anchor_safe_16x9 = true;
     toast_desc.allow_sbs_mirror = true;
@@ -445,13 +522,15 @@ void poll_quick_hub_input(const RawHubPoll& raw) {
     if (!s.enabled.load(std::memory_order_relaxed)) return;
 
     if (!raw.focused) {
-        s.prev_f2 = s.prev_esc = s.prev_enter = s.prev_tab_prev = s.prev_tab_next = false;
+        s.prev_language = s.prev_f2 = s.prev_esc = s.prev_enter = s.prev_tab_prev = s.prev_tab_next = false;
         s.prev_x = s.prev_y = s.prev_l = s.prev_a = s.prev_b = s.prev_lmb = false;
         s.stick_x_gate.reset(); s.stick_y_gate.reset();
         s.rep_up.reset(); s.rep_down.reset(); s.rep_left.reset(); s.rep_right.reset();
         return;
     }
 
+    const bool language_edge = raw.language_down && !s.prev_language;
+    s.prev_language = raw.language_down;
     const bool f2_edge = raw.f2_down && !s.prev_f2;
     const bool esc_edge = raw.esc_down && !s.prev_esc;
     const bool enter_edge = raw.enter_down && !s.prev_enter;
@@ -505,7 +584,7 @@ void poll_quick_hub_input(const RawHubPoll& raw) {
     const bool right_edge = s.rep_right.update(raw.right_down || sx > 0, raw.dt_sec);
 
     const bool wheel_evt = std::fabs(raw.mouse_wheel_y) > 0.001f;
-    const bool any_event = tab_prev_edge || tab_next_edge || up_edge || down_edge || left_edge || right_edge ||
+    const bool any_event = language_edge || tab_prev_edge || tab_next_edge || up_edge || down_edge || left_edge || right_edge ||
                            enter_edge || a_edge || esc_edge || b_edge || x_edge || y_edge || l_edge || lmb_edge ||
                            wheel_evt;
 
@@ -516,6 +595,7 @@ void poll_quick_hub_input(const RawHubPoll& raw) {
     s.latest_mouse_down = raw.mouse_left_down;
     if (any_event) {
         QueuedAction qa{};
+        qa.language = language_edge;
         qa.tab_prev = tab_prev_edge;
         qa.tab_next = tab_next_edge;
         qa.up = up_edge;
@@ -620,6 +700,16 @@ void tick_quick_hub(float dt_sec) {
     const float sc = (safe_rect.h > 0.f) ? (safe_rect.h / 1080.0f) : 1.0f;
     const logic::HubLayout L = logic::compute_hub_layout(safe_rect, sc, next);
 
+    if (visually_open && !areas.load()) {
+        try {
+            if (!area_job.valid()) area_job = std::async(std::launch::async, load_areas);
+            if (area_job.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+                areas.store(area_job.get());
+        } catch (const std::exception& e) {
+            NXLOG_W(kTag, "area labels unavailable: %s", e.what());
+            areas.store(std::make_shared<SaveAreas>());
+        }
+    }
     if (visually_open) {
         auto switch_tab = [&](int new_idx) {
             std::function<void()> close_cb, open_cb;
@@ -682,6 +772,10 @@ void tick_quick_hub(float dt_sec) {
                 if (ntabs > 0) input_cb = s.modules[static_cast<size_t>(cur_tab)].on_input;
             }
 
+            if (qa.language) {
+                hub_language.store(hub_english() ? HubLanguage::Chinese : HubLanguage::English);
+                continue;
+            }
             if (qa.tab_prev && ntabs > 1) {
                 switch_tab(cur_tab - 1);
                 continue;
@@ -697,6 +791,14 @@ void tick_quick_hub(float dt_sec) {
                                                                static_cast<float>(vp_h), safe_rect, &mx, &my);
             if (qa.mouse_click) {
                 if (!in_safe) continue;
+                if (logic::point_in_rect(mx, my, logic::language_button(L.tab_bar, false, sc))) {
+                    hub_language.store(HubLanguage::Chinese);
+                    continue;
+                }
+                if (logic::point_in_rect(mx, my, logic::language_button(L.tab_bar, true, sc))) {
+                    hub_language.store(HubLanguage::English);
+                    continue;
+                }
                 bool hit_tab = false;
                 for (int i = 0; i < ntabs; ++i) {
                     if (logic::point_in_rect(mx, my, logic::compute_tab_rect(L.tab_bar, i, ntabs, sc))) {

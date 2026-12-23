@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "ui/xc2_hub_language.h"
 #include "saves/xc2_save_slots.h"
 
 #include <algorithm>
@@ -2176,7 +2177,7 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
         hov_ret = s.hovered_return_title;
         hov_auto_chip = s.hovered_autosave_chip;
         confirm = s.confirm;
-        confirm_label = s.confirm_target_label;
+        confirm_label = xc2::ui::hub_message(s.confirm_target_label);
         load_gate = s.load_gate;
         save_gate = s.save_gate;
         ret_gate = s.return_title_gate;
@@ -2221,9 +2222,9 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
 
     // 1. Sub-pane pills.
     char pill_txt[3][64];
-    std::snprintf(pill_txt[0], sizeof pill_txt[0], "手动存档 (%d/%d)", manual_occ, logic::kMaxManualSlots);
-    std::snprintf(pill_txt[1], sizeof pill_txt[1], "自动保存 (%d/%d)", auto_occ, logic::kMaxAutoSlots);
-    std::snprintf(pill_txt[2], sizeof pill_txt[2], "历史备份 (%d)", backup_cnt);
+    std::snprintf(pill_txt[0], sizeof pill_txt[0], xc2::ui::tr("手动存档 (%d/%d)", "Manual (%d/%d)"), manual_occ, logic::kMaxManualSlots);
+    std::snprintf(pill_txt[1], sizeof pill_txt[1], xc2::ui::tr("自动保存 (%d/%d)", "Auto (%d/%d)"), auto_occ, logic::kMaxAutoSlots);
+    std::snprintf(pill_txt[2], sizeof pill_txt[2], xc2::ui::tr("历史备份 (%d)", "Backups (%d)"), backup_cnt);
     for (int i = 0; i < 3; ++i) {
         const bool active = (static_cast<int>(pane) == i);
         nxrt::gfx::SdfDrawParams p{};
@@ -2267,11 +2268,11 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
         ctx.emit_sdf(sb);
 
         const char* status_msg = save_busy
-            ? "正在后台执行原生保存并生成缩略图，请稍候..."
+            ? xc2::ui::tr("正在后台执行原生保存并生成缩略图，请稍候...", "Saving progress and thumbnail…")
             : (load_gate.allowed ? (on_title ? load_gate.reason
                                              : (save_gate.allowed ? load_gate.reason : save_gate.reason))
                                  : load_gate.reason);
-        ctx.text(sb.x + 12.f * sc, sb.y + 5.f * sc, 15.f * sc, accent, status_msg);
+        ctx.text(sb.x + 12.f * sc, sb.y + 5.f * sc, 15.f * sc, accent, xc2::ui::hub_message(status_msg).c_str());
 
         if (show_ret) {
             const bool ret_en = ret_gate.allowed && !save_busy;
@@ -2288,7 +2289,7 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
             rb.border_rgba = ret_en ? (hov_ret ? 0xFFD97AFFu : 0xF5B942CCu) : 0x2A3B4D66u;
             ctx.emit_sdf(rb);
 
-            const char* rtxt = "返回主标题";
+            const char* rtxt = xc2::ui::tr("返回主标题", "Title screen");
             float rw = 0.f, rh = 0.f;
             ctx.measure_text(14.5f * sc, rtxt, &rw, &rh);
             ctx.text(rb.x + (rb.w - rw) * 0.5f, rb.y + (rb.h - rh) * 0.5f,
@@ -2303,22 +2304,22 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
             if (auto_cfg.enabled && !on_title && sched_inited && periodic_rem_sec >= 0.f) {
                 const int rem_s = static_cast<int>(std::ceil(periodic_rem_sec));
                 if (rem_s <= 0) {
-                    std::snprintf(iv_buf, sizeof iv_buf, "定时: %d分 (关F2存)", auto_cfg.periodic_min);
+                    std::snprintf(iv_buf, sizeof iv_buf, xc2::ui::tr("定时: %d分 (关F2存)", "%dm · Close F2 to save"), auto_cfg.periodic_min);
                 } else {
-                    std::snprintf(iv_buf, sizeof iv_buf, "定时: %d分 (%02d:%02d)",
+                    std::snprintf(iv_buf, sizeof iv_buf, xc2::ui::tr("定时: %d分 (%02d:%02d)", "%dm (%02d:%02d)"),
                                   auto_cfg.periodic_min, rem_s / 60, rem_s % 60);
                 }
             } else {
-                std::snprintf(iv_buf, sizeof iv_buf, "定时: %d分钟", auto_cfg.periodic_min);
+                std::snprintf(iv_buf, sizeof iv_buf, xc2::ui::tr("定时: %d分钟", "Timer: %dm"), auto_cfg.periodic_min);
             }
         } else {
-            std::snprintf(iv_buf, sizeof iv_buf, "定时: 关");
+            std::snprintf(iv_buf, sizeof iv_buf, "%s", xc2::ui::tr("定时: 关", "Timer: Off"));
         }
 
         const char* chip_lbl[4] = {
-            auto_cfg.enabled ? "自动保存: 开" : "自动保存: 关",
-            auto_cfg.on_post_battle ? "脱战触发: 开" : "脱战触发: 关",
-            auto_cfg.on_map_change ? "切图触发: 开" : "切图触发: 关",
+            auto_cfg.enabled ? xc2::ui::tr("自动保存: 开", "Autosave: On") : xc2::ui::tr("自动保存: 关", "Autosave: Off"),
+            auto_cfg.on_post_battle ? xc2::ui::tr("脱战触发: 开", "Battle: On") : xc2::ui::tr("脱战触发: 关", "Battle: Off"),
+            auto_cfg.on_map_change ? xc2::ui::tr("切图触发: 开", "Travel: On") : xc2::ui::tr("切图触发: 关", "Travel: Off"),
             iv_buf,
         };
         const bool chip_on[4] = {
@@ -2354,7 +2355,7 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
     const int total = static_cast<int>(vec.size());
     if (total == 0) {
         const float fsz = 18.f * sc;
-        const char* empty_msg = "暂无历史备份记录（载入或提交存档时将自动生成安全备份）";
+        const char* empty_msg = xc2::ui::tr("暂无历史备份记录（载入或提交存档时将自动生成安全备份）", "No backups yet. Backups are created when saving or loading.");
         float tw = 0.f, th = 0.f;
         ctx.measure_text(fsz, empty_msg, &tw, &th);
         ctx.text(L.list_area.x + (L.list_area.w - tw) * 0.5f,
@@ -2365,6 +2366,9 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
             const int idx = scroll_top + row;
             if (idx >= total) break;
             const auto& slot = vec[static_cast<size_t>(idx)];
+            const auto shown_label = xc2::ui::hub_message(slot.label);
+            const auto shown_reason = xc2::ui::hub_message(slot.trigger_reason);
+            const auto shown_date = xc2::ui::hub_message(slot.updated_at);
             const bool selected = (idx == sel_idx);
             const bool hovered = (idx == hov_card);
             const nxrt::gfx::RectF& cr = L.card_rects[row];
@@ -2429,8 +2433,8 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                 ph.border_rgba = slot.occupied ? 0x34516DAAu : 0x22334688u;
                 ctx.emit_sdf(ph);
 
-                const char* ph_txt = !slot.occupied ? "+ 空槽位"
-                                                    : (slot.is_backup ? "自动备份" : "无缩略图");
+                const char* ph_txt = !slot.occupied ? xc2::ui::tr("+ 空槽位", "+ Empty")
+                                                    : (slot.is_backup ? xc2::ui::tr("自动备份", "Backup") : xc2::ui::tr("无缩略图", "No preview"));
                 float pw = 0.f, phh = 0.f;
                 const float pfsz = 14.f * sc;
                 ctx.measure_text(pfsz, ph_txt, &pw, &phh);
@@ -2446,14 +2450,14 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
             const float r1_y = cr.y + 9.f * sc;
             ctx.text_outlined(mid_x, r1_y, 18.f * sc,
                               selected ? 0xFFFFFFFFu : (slot.occupied ? 0xE2F1FCFFu : 0x7A90A8CCu),
-                              0x020610CCu, slot.label.c_str());
+                              0x020610CCu, shown_label.c_str());
 
             float title_w = 0.f, title_h = 0.f;
-            ctx.measure_text(18.f * sc, slot.label.c_str(), &title_w, &title_h);
+            ctx.measure_text(18.f * sc, shown_label.c_str(), &title_w, &title_h);
             float badge_x = mid_x + title_w + 10.f * sc;
 
             if (slot.locked) {
-                const char* lk_txt = "[已锁定]";
+                const char* lk_txt = xc2::ui::tr("[已锁定]", "[Locked]");
                 ctx.text(badge_x, r1_y + 2.f * sc, 14.f * sc, 0xF5B942FFu, lk_txt);
                 float bw = 0.f, bh = 0.f;
                 ctx.measure_text(14.f * sc, lk_txt, &bw, &bh);
@@ -2461,17 +2465,17 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
             }
             if (slot.occupied) {
                 const bool torna_slot = slot.is_torna || (slot.preview.has_torna && !slot.preview.has_base);
-                const std::string ch_str = logic::format_chapter_zh(slot.preview.chapter,
-                                                                    slot.preview.ng_plus, torna_slot);
+                const std::string ch_str = xc2::ui::hub_message(logic::format_chapter_zh(slot.preview.chapter,
+                                                                    slot.preview.ng_plus, torna_slot));
                 ctx.text(badge_x, r1_y + 2.5f * sc, 14.5f * sc,
                          torna_slot ? 0xF5B942FFu : 0x62E2F5FFu, ch_str.c_str());
                 float bw = 0.f, bh = 0.f;
                 ctx.measure_text(14.5f * sc, ch_str.c_str(), &bw, &bh);
                 badge_x += bw + 10.f * sc;
                 if (!slot.trigger_reason.empty()) {
-                    ctx.text(badge_x, r1_y + 2.5f * sc, 14.f * sc, 0x38BDF8EEu, slot.trigger_reason.c_str());
+                    ctx.text(badge_x, r1_y + 2.5f * sc, 14.f * sc, 0x38BDF8EEu, shown_reason.c_str());
                     float tw = 0.f, th = 0.f;
-                    ctx.measure_text(14.f * sc, slot.trigger_reason.c_str(), &tw, &th);
+                    ctx.measure_text(14.f * sc, shown_reason.c_str(), &tw, &th);
                     badge_x += tw + 10.f * sc;
                 }
             }
@@ -2483,18 +2487,18 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
             if (slot.occupied) {
                 const bool torna_slot = slot.is_torna || (slot.preview.has_torna && !slot.preview.has_base);
                 const std::string scene = !slot.area_name.empty()
-                    ? slot.area_name
-                    : (torna_slot ? "黄金之国伊拉" : "阿伐利缇亚 / 探索区域");
+                    ? xc2::ui::hub_save_area(slot.preview.map_id, torna_slot, slot.area_name)
+                    : (torna_slot ? xc2::ui::tr("黄金之国伊拉", "Torna") : xc2::ui::tr("阿伐利缇亚 / 探索区域", "Field"));
                 ctx.text(mid_x, r2_y, 17.f * sc, 0xD7EEFCFFu, scene.c_str());
                 float sw = 0.f, sh = 0.f;
                 ctx.measure_text(17.f * sc, scene.c_str(), &sw, &sh);
                 r2_end_x = mid_x + sw;
             } else {
                 const char* empty_hint = (pane == SubPane::Manual)
-                    ? (on_title ? "标题画面仅支持载入已有槽位（进入游戏后可新建保存）"
-                                : "双击或按 [N / X] 直接触发原生保存并写入此槽位")
-                    : (auto_cfg.enabled ? "等待脱战 / 切图 / 定时自动保存触发"
-                                        : "自动保存已关闭（点击上方「自动保存」可随时开启）");
+                    ? (on_title ? xc2::ui::tr("标题画面仅支持载入已有槽位（进入游戏后可新建保存）", "Load only. Enter the game to create saves.")
+                                : xc2::ui::tr("双击或按 [N / X] 直接触发原生保存并写入此槽位", "Double-click or press N / X to save here."))
+                    : (auto_cfg.enabled ? xc2::ui::tr("等待脱战 / 切图 / 定时自动保存触发", "Waiting for an autosave trigger.")
+                                        : xc2::ui::tr("自动保存已关闭（点击上方「自动保存」可随时开启）", "Autosave is off. Enable it above."));
                 ctx.text(mid_x, r2_y, 15.f * sc, 0x647B94CCu, empty_hint);
             }
 
@@ -2509,15 +2513,15 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                 const std::string pt = logic::format_playtime_hm(slot.preview.playtime_sec);
                 const std::string gd = format_gold(slot.preview.gold);
                 if (slot.preview.lead_level > 0) {
-                    std::snprintf(info, sizeof info, "游玩 %s   Lv.%u   %s",
+                    std::snprintf(info, sizeof info, xc2::ui::tr("游玩 %s   Lv.%u   %s", "Time %s   Lv.%u   %s"),
                                   pt.c_str(), static_cast<unsigned>(slot.preview.lead_level), gd.c_str());
                 } else {
-                    std::snprintf(info, sizeof info, "游玩 %s   %s", pt.c_str(), gd.c_str());
+                    std::snprintf(info, sizeof info, xc2::ui::tr("游玩 %s   %s", "Time %s   %s"), pt.c_str(), gd.c_str());
                 }
                 ctx.text(mid_x, r3_y, 14.f * sc, is_torna_card ? 0xF5D27AE8u : 0x9BB5CCEEu, info);
             } else if (slot.occupied) {
                 const std::string sz = logic::format_bytes_short(slot.preview.total_bytes);
-                const std::string sub_info = is_torna_card ? ("黄金之国伊拉 DLC 存档 · " + sz) : sz;
+                const std::string sub_info = is_torna_card ? (xc2::ui::tr("黄金之国伊拉 DLC 存档 · ", "Torna DLC · ") + sz) : sz;
                 ctx.text(mid_x, r3_y, 14.f * sc, is_torna_card ? 0xF5D27ACCu : 0x9BB5CCEEu, sub_info.c_str());
             }
 
@@ -2660,8 +2664,8 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                 if (!slot.updated_at.empty()) {
                     float tw = 0.f, th = 0.f;
                     const float tfsz = 14.f * sc;
-                    ctx.measure_text(tfsz, slot.updated_at.c_str(), &tw, &th);
-                    ctx.text(right_edge - tw, r3_y, tfsz, 0x8BA5BECCu, slot.updated_at.c_str());
+                    ctx.measure_text(tfsz, shown_date.c_str(), &tw, &th);
+                    ctx.text(right_edge - tw, r3_y, tfsz, 0x8BA5BECCu, shown_date.c_str());
                 }
             }
         }
@@ -2708,21 +2712,21 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
     };
     std::vector<ActBtn> acts;
     if (pane == SubPane::Manual) {
-        acts.push_back({sel_occ ? "[N/X] 覆盖保存" : "[N/X] 新建存档",
+        acts.push_back({sel_occ ? xc2::ui::tr("[N/X] 覆盖保存", "[N/X] Overwrite") : xc2::ui::tr("[N/X] 新建存档", "[N/X] New save"),
                         has_sel && !sel_locked && !save_busy && save_gate.allowed && !on_title, 0x34D399FFu});
-        acts.push_back({"[A/双击] 直接载入", sel_occ && load_gate.allowed, 0x62E2F5FFu});
-        acts.push_back({sel_locked ? "[L] 解锁槽位" : "[L] 锁定保护", sel_occ, 0xF5B942FFu});
-        acts.push_back({"[Del/Y] 删除槽位", sel_occ && !sel_locked, 0xF87171FFu});
+        acts.push_back({xc2::ui::tr("[A/双击] 直接载入", "[A/2×] Load"), sel_occ && load_gate.allowed, 0x62E2F5FFu});
+        acts.push_back({sel_locked ? xc2::ui::tr("[L] 解锁槽位", "[L] Unlock") : xc2::ui::tr("[L] 锁定保护", "[L] Lock"), sel_occ, 0xF5B942FFu});
+        acts.push_back({xc2::ui::tr("[Del/Y] 删除槽位", "[Del/Y] Delete"), sel_occ && !sel_locked, 0xF87171FFu});
     } else if (pane == SubPane::AutoSave) {
-        acts.push_back({"[A/双击] 直接载入", sel_occ && load_gate.allowed, 0x62E2F5FFu});
-        acts.push_back({sel_locked ? "[L] 解锁槽位" : "[L] 锁定保护", sel_occ, 0xF5B942FFu});
-        acts.push_back({"[Del/Y] 删除槽位", sel_occ && !sel_locked, 0xF87171FFu});
-        acts.push_back({auto_cfg.enabled ? "[N/X] 关闭自动存" : "[N/X] 开启自动存", true, 0x38BDF8FFu});
+        acts.push_back({xc2::ui::tr("[A/双击] 直接载入", "[A/2×] Load"), sel_occ && load_gate.allowed, 0x62E2F5FFu});
+        acts.push_back({sel_locked ? xc2::ui::tr("[L] 解锁槽位", "[L] Unlock") : xc2::ui::tr("[L] 锁定保护", "[L] Lock"), sel_occ, 0xF5B942FFu});
+        acts.push_back({xc2::ui::tr("[Del/Y] 删除槽位", "[Del/Y] Delete"), sel_occ && !sel_locked, 0xF87171FFu});
+        acts.push_back({auto_cfg.enabled ? xc2::ui::tr("[N/X] 关闭自动存", "[N/X] Auto off") : xc2::ui::tr("[N/X] 开启自动存", "[N/X] Auto on"), true, 0x38BDF8FFu});
     } else {
-        acts.push_back({"[A/双击] 直接载入", sel_occ && load_gate.allowed, 0x62E2F5FFu});
-        acts.push_back({"[N/X] 立即备份", !save_busy, 0x34D399FFu});
-        acts.push_back({"[Del/Y] 删除备份", sel_occ, 0xF87171FFu});
-        acts.push_back({"[L] 刷新列表", true, 0x5CE1E6FFu});
+        acts.push_back({xc2::ui::tr("[A/双击] 直接载入", "[A/2×] Load"), sel_occ && load_gate.allowed, 0x62E2F5FFu});
+        acts.push_back({xc2::ui::tr("[N/X] 立即备份", "[N/X] Back up now"), !save_busy, 0x34D399FFu});
+        acts.push_back({xc2::ui::tr("[Del/Y] 删除备份", "[Del/Y] Delete"), sel_occ, 0xF87171FFu});
+        acts.push_back({xc2::ui::tr("[L] 刷新列表", "[L] Refresh"), true, 0x5CE1E6FFu});
     }
 
     for (size_t i = 0; i < acts.size() && i < 4; ++i) {
@@ -2819,37 +2823,37 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
         };
 
         if (is_return_modal) {
-            ctx.text_outlined(dlg.x + 22.f * sc, dlg.y + 18.f * sc, 21.f * sc, 0xFFE8A3FFu, 0x020610DDu, "确认返回标题画面？");
+            ctx.text_outlined(dlg.x + 22.f * sc, dlg.y + 18.f * sc, 21.f * sc, 0xFFE8A3FFu, 0x020610DDu, xc2::ui::tr("确认返回标题画面？", "Return to title?"));
             ctx.text(dlg.x + 22.f * sc, dlg.y + 66.f * sc, 15.5f * sc, 0xDCEAF5F5u,
-                     "可先将当前进度写入自动存档槽再返回；直接返回将丢失未保存进度。");
+                     xc2::ui::tr("可先将当前进度写入自动存档槽再返回；直接返回将丢失未保存进度。", "Leaving without saving will discard unsaved progress."));
             ctx.text(dlg.x + 22.f * sc, dlg.y + 94.f * sc, 13.5f * sc, 0x8BA8BCFFu,
-                     "[←/→] 切换选项   [A / Enter] 确认   [B / Esc] 取消");
-            draw_dbtn(L.dialog3_btn[0], "保存至自动槽并返回", 0x34D399FFu,
+                     xc2::ui::tr("[←/→] 切换选项   [A / Enter] 确认   [B / Esc] 取消", "[←/→] Select   [A / Enter] Confirm   [B / Esc] Cancel"));
+            draw_dbtn(L.dialog3_btn[0], xc2::ui::tr("保存至自动槽并返回", "Save and exit"), 0x34D399FFu,
                       (hov_dlg_btn == 0 || dlg_focus == 0), can_autosave_for_ret);
-            draw_dbtn(L.dialog3_btn[1], "直接返回标题", 0xF5B942FFu,
+            draw_dbtn(L.dialog3_btn[1], xc2::ui::tr("直接返回标题", "Exit unsaved"), 0xF5B942FFu,
                       (hov_dlg_btn == 1 || dlg_focus == 1), ret_gate.allowed);
-            draw_dbtn(L.dialog3_btn[2], "[B/Esc] 取消",
+            draw_dbtn(L.dialog3_btn[2], xc2::ui::tr("[B/Esc] 取消", "Cancel"),
                       (hov_dlg_btn == 2 || dlg_focus == 2) ? 0x94A3B8FFu : 0x64748BDDu,
                       (hov_dlg_btn == 2 || dlg_focus == 2), true);
         } else {
-            const char* heading = (confirm == ConfirmKind::OverwriteManual) ? "确认覆盖存档？"
-                                : (confirm == ConfirmKind::LoadSlot)        ? "确认载入此存档？"
-                                : (confirm == ConfirmKind::DeleteBackup)    ? "确认删除此历史备份？"
-                                                                            : "确认删除此槽位？";
+            const char* heading = (confirm == ConfirmKind::OverwriteManual) ? xc2::ui::tr("确认覆盖存档？", "Overwrite save?")
+                                : (confirm == ConfirmKind::LoadSlot)        ? xc2::ui::tr("确认载入此存档？", "Load this save?")
+                                : (confirm == ConfirmKind::DeleteBackup)    ? xc2::ui::tr("确认删除此历史备份？", "Delete backup?")
+                                                                            : xc2::ui::tr("确认删除此槽位？", "Delete slot?");
             const std::string detail = (confirm == ConfirmKind::OverwriteManual)
-                ? ("将触发游戏原生保存并覆盖：「" + confirm_label + "」")
+                ? (xc2::ui::tr("将触发游戏原生保存并覆盖：「", "Save and overwrite “") + confirm_label + xc2::ui::tr("」", "”"))
                 : (confirm == ConfirmKind::LoadSlot)
-                ? ("将自动备份当前进度，然后无缝载入：「" + confirm_label + "」")
+                ? (xc2::ui::tr("将自动备份当前进度，然后无缝载入：「", "Back up progress and load “") + confirm_label + xc2::ui::tr("」", "”"))
                 : (confirm == ConfirmKind::DeleteBackup)
-                ? ("将永久删除该历史备份文件夹：「" + confirm_label + "」")
-                : ("将永久删除槽位快照及缩略图：「" + confirm_label + "」");
+                ? (xc2::ui::tr("将永久删除该历史备份文件夹：「", "Permanently delete backup “") + confirm_label + xc2::ui::tr("」", "”"))
+                : (xc2::ui::tr("将永久删除槽位快照及缩略图：「", "Delete save and thumbnail for “") + confirm_label + xc2::ui::tr("」", "”"));
 
             ctx.text_outlined(dlg.x + 22.f * sc, dlg.y + 18.f * sc, 21.f * sc, 0xF2FBFFFFu, 0x020610DDu, heading);
             ctx.text(dlg.x + 22.f * sc, dlg.y + 66.f * sc, 16.f * sc, 0xDCEAF5F5u, detail.c_str());
 
-            draw_dbtn(L.dialog_confirm_btn, "[A / Enter] 确认",
+            draw_dbtn(L.dialog_confirm_btn, xc2::ui::tr("[A / Enter] 确认", "[A] Confirm"),
                       is_danger ? 0xF87171FFu : 0x34D399FFu, hov_dlg_btn == 0, true);
-            draw_dbtn(L.dialog_cancel_btn, "[B / Esc] 取消",
+            draw_dbtn(L.dialog_cancel_btn, xc2::ui::tr("[B / Esc] 取消", "[B] Cancel"),
                       hov_dlg_btn == 1 ? 0x94A3B8FFu : 0x64748BDDu, hov_dlg_btn == 1, true);
         }
     }
@@ -2872,6 +2876,9 @@ void init(SaveInitDeps deps) {
     desc.title = "存档管理";
     desc.subtitle = "原生多槽位存盘 · 脱战/切图自动保存 · 双击无缝载入";
     desc.footer_hint = "[↑↓] 选槽  [←→] 切分页  [A/Enter/双击] 载入  [N/X] 新建/备份/开关  [L] 锁定/刷新  [Del/Y] 删除";
+    desc.title_en = "Save manager";
+    desc.subtitle_en = "Save slots · Autosaves · Backups";
+    desc.footer_en = "[↑↓] Slot  [←→] Tab  [A/Enter] Load  [N/X] Save / Back up / Toggle  [L] Lock / Refresh  [Del/Y] Delete";
     desc.order = 10;
     desc.on_open = on_open_module;
     desc.on_close = on_close_module;

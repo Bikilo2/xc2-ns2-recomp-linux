@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "ui/xc2_hub_language.h"
 #include "xc2_guide.h"
 #include "xc2_guide_data.h"
 #include "xc2_quick_hub.h"
@@ -20,6 +21,11 @@ using Canvas = nxrt::gfx::CanvasBuildCtx;
 using Event = ui::HubInputEvent;
 
 std::string language() {
+    const auto choice = ui::hub_language.load();
+    if (choice == ui::HubLanguage::English)
+        return "gb";
+    if (choice == ui::HubLanguage::Chinese)
+        return "cn";
     using L = nxrt::services::Language;
     switch (nxrt::services::profile().language) {
     case L::Japanese:
@@ -102,12 +108,23 @@ void prose(const Canvas &c, Rect r, const std::string &text) {
             while (end < text.size() && (text[end] & 0xc0) == 0x80)
                 ++end;
             auto ch = text.substr(i, end - i);
-            if (ch == "\n" || (!line.empty() && width(c, font, line + ch) > r.w)) {
+            if (ch == "\n") {
                 lines.push_back(line);
                 line.clear();
+            } else {
+                if (!line.empty() && width(c, font, line + ch) > r.w) {
+                    const auto split = ui::hub_english() ? line.rfind(' ') : std::string::npos;
+                    if (split != std::string::npos && split && ch != " ") {
+                        lines.push_back(line.substr(0, split));
+                        line.erase(0, split + 1);
+                    } else {
+                        lines.push_back(line);
+                        line.clear();
+                    }
+                }
+                if (!line.empty() || ch != " ")
+                    line += ch;
             }
-            if (ch != "\n")
-                line += ch;
             i = end;
         }
         if (!line.empty())
@@ -152,7 +169,10 @@ struct Panel {
     uint32_t map = 0;
     Point player{};
     bool located = false;
-    std::future<Book> job;
+    using Editions = std::map<std::string, Book>;
+    std::future<Editions> job;
+    Editions editions;
+    std::string edition;
     Book book;
     int selected = 0, page = 0;
     int count() const { return static_cast<int>(collection ? book.items.size() : book.lessons.size()); }
@@ -195,49 +215,102 @@ struct Panel {
                 char name[256]{}, resource[64]{};
                 nav::resolve_map_label(id, name, sizeof name, resource, sizeof resource);
                 map = id;
-                NXLOG_I("guide", "browse map=%u resource=%s position=%d", id,
-                        resource[0] ? resource : "archive", int(located));
+                NXLOG_I("guide", "browse map=%u resource=%s position=%d", id, resource[0] ? resource : "archive",
+                        int(located));
                 map_name = name[0] ? name : "地图 " + std::to_string(id);
                 res = resource;
                 selected = page = 0;
                 resort = true;
             }
         }
-        const auto lang = language(), wanted = lang + "/" + res + (collection ? "/" + std::to_string(map) : "");
+        const auto lang = language();
+        const auto wanted = collection ? res + "/" + std::to_string(map) : std::string("lessons");
         if (job.valid()) {
             if (job.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
                 return;
-            Book result;
+            Editions result;
             try {
                 result = job.get();
             } catch (const std::exception &error) {
                 NXLOG_W("guide", "archive task failed: %s", error.what());
             }
             if (pending == wanted) {
-                book = std::move(result);
+                editions = std::move(result);
+                edition.clear();
+                book = {};
                 key = pending;
                 selected = page = 0;
                 resort = collection;
-                NXLOG_I("guide", "loaded %s (%d entries)", key.c_str(), count());
             }
         }
         if (key != wanted) {
             pending = wanted;
             try {
-                job = std::async(std::launch::async, [lang, resource = res, id = map] { return load(lang, resource, id); });
+                job = std::async(std::launch::async, [lang, resource = res, id = map] {
+                    Editions result;
+                    for (const auto &code : {lang, std::string("cn"), std::string("gb")})
+                        if (!result.contains(code))
+                            result.emplace(code, load(code, resource, id));
+                    return result;
+                });
             } catch (const std::exception &error) {
                 NXLOG_W("guide", "cannot start worker: %s", error.what());
                 book = {};
+                editions.clear();
+                edition.clear();
                 key = wanted;
             }
             return;
         }
+        if (edition != lang) {
+            // Keep the same collection point even if a locale is missing an item.
+            uint32_t item_id = 0, spot_row = 0;
+            if (collection && count()) {
+                item_id = book.items[selected].id;
+                spot_row = book.items[selected].spots[page].row;
+            }
+            if (!edition.empty())
+                editions[edition] = std::move(book);
+            book = std::move(editions[lang]);
+            if (item_id) {
+                const auto it = std::find_if(book.items.begin(), book.items.end(),
+                                             [&](const Item &item) { return item.id == item_id; });
+                if (it != book.items.end()) {
+                    selected = static_cast<int>(it - book.items.begin());
+                    const auto spot = std::find_if(it->spots.begin(), it->spots.end(),
+                                                   [&](const Spot &entry) { return entry.row == spot_row; });
+                    page = spot == it->spots.end() ? 0 : static_cast<int>(spot - it->spots.begin());
+                }
+            }
+            edition = lang;
+            selected = std::clamp(selected, 0, std::max(0, count() - 1));
+            page = count() ? std::clamp(page, 0, pages() - 1) : 0;
+            NXLOG_I("guide", "show %s/%s (%d entries)", lang.c_str(), key.c_str(), count());
+        }
         if (resort) {
-            for (auto &item : book.items)
-                std::stable_sort(item.spots.begin(), item.spots.end(), [&](const Spot &a, const Spot &b) {
-                    return located ? distance(player, a.pos) < distance(player, b.pos) : a.row < b.row;
-                });
+            const auto sort_spots = [&](Book &b) {
+                for (auto &item : b.items)
+                    std::stable_sort(item.spots.begin(), item.spots.end(), [&](const Spot &a, const Spot &b) {
+                        return located ? distance(player, a.pos) < distance(player, b.pos) : a.row < b.row;
+                    });
+            };
+            sort_spots(book);
+            for (auto &entry : editions)
+                sort_spots(entry.second);
             resort = false;
+        }
+        if (collection && !tracking.empty()) {
+            for (const auto &[code, other] : editions) {
+                auto old = std::find_if(other.items.begin(), other.items.end(),
+                                        [&](const Item &item) { return item.name == tracking; });
+                if (old == other.items.end())
+                    continue;
+                auto translated = std::find_if(book.items.begin(), book.items.end(),
+                                               [&](const Item &item) { return item.id == old->id; });
+                if (translated != book.items.end())
+                    tracking = translated->name;
+                break;
+            }
         }
         ready = true;
     }
@@ -317,25 +390,35 @@ struct Panel {
         };
         if (!ready || !count() || !reveal) {
             if (collection && !map)
-                message("当前地图不可用", "正在等待本篇地图编号。标题、读档期间及伊拉模式不可用。");
+                message(
+                    xc2::ui::tr("当前地图不可用", "Waiting for a map"),
+                    xc2::ui::tr(
+                        "正在等待本篇地图编号。标题、读档期间及伊拉模式不可用。",
+                        "Open the main story to browse gathering spots. Unavailable while loading or in Torna."));
             else if (!ready)
-                message("正在整理资料…", "从本机游戏资源读取，请稍候。");
+                message(xc2::ui::tr("正在整理资料…", "Loading…"),
+                        xc2::ui::tr("从本机游戏资源读取，请稍候。", "Reading local game data."));
             else if (!count())
-                message(collection ? "当前区域没有可定位的采集点" : "未找到本篇教学",
-                        "请检查游戏数据或切换区域后重试。");
+                message(collection ? xc2::ui::tr("当前区域没有可定位的采集点", "No gathering spots in this area")
+                                   : xc2::ui::tr("未找到本篇教学", "No battle lessons found"),
+                        xc2::ui::tr("请检查游戏数据或切换区域后重试。",
+                                    "Check your game files or try a different area."));
             else {
-                message("本篇战斗教学回顾", "包含后期战斗机制和剧情提示。尚未按存档筛选，展开将显示全部课程。");
-                button(l.action, "查看全部课程  ›", true);
+                message(xc2::ui::tr("本篇战斗教学回顾", "Battle lessons"),
+                        xc2::ui::tr("包含后期战斗机制和剧情提示。尚未按存档筛选，展开将显示全部课程。",
+                                    "All lessons will be shown, including spoilers for later chapters."));
+                button(l.action, xc2::ui::tr("查看全部课程  ›", "All lessons  ›"), true);
             }
             if (collection && !tracking.empty())
-                button(l.clear, "取消追踪");
+                button(l.clear, xc2::ui::tr("取消追踪", "Clear pin"));
             return;
         }
         const float x = l.detail.x + 24 * s, y = r.y, w = l.detail.w - 48 * s;
         box(c, l.detail, false, alpha);
         label(c, r.x, y + 6 * s, 17, cyan,
-              (collection ? "本区采集物   " : "战斗教学   ") + std::to_string(selected + 1) + " / " +
-                  std::to_string(count()),
+              (collection ? xc2::ui::tr("本区采集物   ", "Collectibles   ")
+                          : xc2::ui::tr("战斗教学   ", "Lessons   ")) +
+                  std::to_string(selected + 1) + " / " + std::to_string(count()),
               l.list.w);
         for (int j = 0; j < l.visible && first(l) + j < count(); ++j) {
             const int i = first(l) + j;
@@ -348,34 +431,51 @@ struct Panel {
         if (collection) {
             const auto &item = book.items[selected];
             const auto &spot = item.spots[page];
-            label(c, x, y + 20 * s, 16, cyan, map_name + "   /   采集点 " + counter, w - 142 * s);
+            label(c, x, y + 20 * s, 16, cyan,
+                  (book.area.empty() ? map_name : book.area) + xc2::ui::tr("   /   采集点 ", "   /   Spot ") +
+                      counter,
+                  w - 142 * s);
             if (!tracking.empty())
-                button(l.clear, "取消追踪");
+                button(l.clear, xc2::ui::tr("取消追踪", "Clear pin"));
             label(c, x, y + 72 * s, 26, gold, item.name, w);
             char buf[180];
-            std::snprintf(buf, sizeof buf, "直线距离  %.1f m      高差  %+.1f m", distance(player, spot.pos),
-                          spot.pos.y - player.y);
-            label(c, x, y + 138 * s, 21, white, located ? buf : "定位中 · 可先钉选目标", w);
+            std::snprintf(
+                buf, sizeof buf,
+                xc2::ui::tr("直线距离  %.1f m      高差  %+.1f m", "Distance  %.1f m     Height  %+.1f m"),
+                distance(player, spot.pos), spot.pos.y - player.y);
+            label(c, x, y + 138 * s, 21, white,
+                  located ? buf : xc2::ui::tr("定位中 · 可先钉选目标", "Locating… You can still pin a spot."), w);
             std::snprintf(buf, sizeof buf, "#%u     X %.1f     Y %.1f     Z %.1f", spot.row, spot.pos.x,
                           spot.pos.y, spot.pos.z);
             label(c, x, y + 181 * s, 16, dim, buf, w);
             label(c, x, y + 241 * s, 16, cyan,
-                  spot.conditional ? "此点有出现条件，可能受时间、天气或进度限制。"
-                                   : "此处可能采集到该物品，实际产出随机。",
+                  spot.conditional ? xc2::ui::tr("此点有出现条件，可能受时间、天气或进度限制。",
+                                                 "May depend on time, weather or story progress.")
+                                   : xc2::ui::tr("此处可能采集到该物品，实际产出随机。",
+                                                 "You may find this item here. Drops vary."),
                   w);
-            label(c, x, y + 277 * s, 15, dim, "距离和高差为估算值，实际路线可能更远。", w);
+            label(c, x, y + 277 * s, 15, dim,
+                  xc2::ui::tr("距离和高差为估算值，实际路线可能更远。",
+                              "Distances are estimates. The route may be longer."),
+                  w);
             if (!tracking.empty())
-                label(c, x, y + 327 * s, 16, gold, "正在追踪   " + tracking, w);
-            button(l.action, "钉选并导航  ›", true);
+                label(c, x, y + 327 * s, 16, gold, xc2::ui::tr("正在追踪   ", "Tracking   ") + tracking, w);
+            button(l.action, xc2::ui::tr("钉选并导航  ›", "Pin and navigate  ›"), true);
         } else {
             const auto &lesson = book.lessons[selected];
-            label(c, x, y + 22 * s, 16, cyan, "本篇战斗教学     /     第 " + counter + " 页", w);
+            label(c, x, y + 22 * s, 16, cyan,
+                  xc2::ui::tr("本篇战斗教学     /     第 ", "Battle lessons     /     Page ") + counter +
+                      xc2::ui::tr(" 页", ""),
+                  w);
             label(c, x, y + 64 * s, 23, gold, lesson.title, w);
             prose(c, {x, y + 116 * s, w, r.h - 188 * s}, lesson.pages[page]);
-            button(l.action, page + 1 == pages() ? "从头回顾" : "下一页  ›", true);
+            button(l.action,
+                   page + 1 == pages() ? xc2::ui::tr("从头回顾", "Start over")
+                                       : xc2::ui::tr("下一页  ›", "Next page  ›"),
+                   true);
         }
-        button(l.prev, "‹  上一");
-        button(l.next, "下一  ›");
+        button(l.prev, xc2::ui::tr("‹  上一", "‹ Prev"));
+        button(l.next, xc2::ui::tr("下一  ›", "Next ›"));
     }
 };
 } // namespace
@@ -389,6 +489,10 @@ void init() {
         d.subtitle = collect ? "当前地图 · 采集点导航" : "本篇 · 战斗教学回顾";
         d.footer_hint = collect ? "[↑↓] 物品   [←→] 点位   [A/Enter] 钉选导航   [X/N] 取消采集追踪   [滚轮] 浏览"
                                 : "[↑↓] 课程   [←→] 翻页   [A/Enter] 查看   [B/Esc] 收起   [滚轮] 浏览";
+        d.title_en = collect ? "Collectibles" : "Battle lessons";
+        d.subtitle_en = collect ? "Nearby gathering spots" : "Main story · Battle lessons";
+        d.footer_en = collect ? "[↑↓] Item   [←→] Spot   [A/Enter] Pin   [X/N] Clear pin   [Wheel] Browse"
+                              : "[↑↓] Lesson   [←→] Page   [A/Enter] Read   [B/Esc] Hide   [Wheel] Browse";
         d.order = collect ? 30 : 20;
         d.on_open = [p] { p->opened(true); };
         d.on_close = [p] { p->opened(false); };

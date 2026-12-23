@@ -216,6 +216,10 @@ inline HubLayout compute_hub_layout(const Rect2D& safe_rect, float sc, float ope
     return L;
 }
 
+inline Rect2D language_button(const Rect2D& bar, bool english, float sc) {
+    return {bar.x + bar.w - (english ? 66.f : 136.f) * sc, bar.y, 66.f * sc, bar.h};
+}
+
 inline Rect2D compute_tab_rect(const Rect2D& tab_bar, int idx, int count, float sc) {
     if (count <= 0 || idx < 0 || idx >= count) return {};
     const float gap = 8.f * sc;
