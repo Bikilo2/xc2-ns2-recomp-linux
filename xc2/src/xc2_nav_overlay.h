@@ -19,6 +19,9 @@ void shutdown();
 void toggle();
 bool field_position(uint32_t expected_map, float& x, float& y, float& z);
 bool pin_collection(uint32_t expected_map, float x, float y, float z, const std::string& name);
+bool pin_world(uint32_t expected_map, const std::string& resource, float x, float y, float z,
+               const std::string& cn, const std::string& en);
+void expire_world_pin(uint32_t live_map);
 bool clear_collection_pin();
 std::string collection_pin_name();
 // Cycle ribbon color scheme live (Shift+F3 hotkey): crimson (XC3) -> auto -> cyan.

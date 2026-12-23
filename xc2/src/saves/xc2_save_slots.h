@@ -28,5 +28,6 @@ void arm_301(uint64_t main_base);
 void shutdown();
 // Main-story map for browsing, independent of save/party mutation gates.
 uint32_t guide_field_map();
+uint32_t codex_field_map();
 
 }  // namespace xc2::saves

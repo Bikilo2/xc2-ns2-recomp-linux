@@ -201,7 +201,8 @@ bool load_arh_index(const std::filesystem::path& romfs_dir, ArhIndex& out) {
         // without maintaining a hardcoded path list inside xc2_nav_mesh.
         const bool is_menu_wilay = (full.rfind("/menu/image/", 0) == 0 && full.size() > 6 &&
                                     full.compare(full.size() - 6, 6, ".wilay") == 0);
-        const bool guide = full.ends_with("_collection.lvb") || full == "/bdat/common.bdat" ||
+        const bool guide = full.ends_with("_enemy.lvb") || full.ends_with("_grave.lvb") ||
+                           full.ends_with("_collection.lvb") || full == "/bdat/common.bdat" ||
                            (full.starts_with("/bdat/") && full.ends_with("/common_ms.bdat")) ||
                            (full.starts_with("/script/jp/tut_btl") && full.ends_with(".sb"));
         if (!guide && !is_nav && !is_lvb && !is_gmk && !is_common_ms && !is_menu_wilay) continue;

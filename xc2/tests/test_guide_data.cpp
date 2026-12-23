@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Synthetic host tests, no game archive required.
-#include "../src/ui/xc2_guide_data.h"
+#include "../src/ui/xc2_world_codex.h"
 #include <cassert>
 #include <cstdio>
 #include <limits>
@@ -11,7 +11,72 @@ static void set(Bytes &b, size_t at, uint32_t value) {
     std::memcpy(b.data() + at, &value, 4);
 }
 
+static void test_world() {
+    Bytes b(32);
+    std::memcpy(b.data(), "LVLB", 4);
+    auto chunk = [&](const char *tag, uint32_t count, uint32_t stride, uint32_t first, uint32_t bytes) {
+        const size_t at = b.size();
+        b.resize(at + 32 + bytes);
+        std::memcpy(b.data() + at, tag, 4);
+        set(b, at + 4, 32 + bytes);
+        set(b, at + 12, count);
+        set(b, at + 16, stride);
+        set(b, at + 20, first);
+        return at + 32;
+    };
+    const Point start{1, 2, 3}, end{7, 8, 9};
+    const auto xf = chunk("XFRM", 2, 64, 0, 128);
+    std::memcpy(b.data() + xf, &start, sizeof start);
+    const auto info = chunk("INFO", 4, 16, 0, 64);
+    set(b, info, 3);
+    set(b, info + 8, 1);
+    set(b, info + 16, 1);
+    const auto other = chunk("BTLC", 1, 2, 0, 2);
+    const auto route = chunk("RENM", 1, 24, 1, 24);
+    set(b, route + 4, 2);
+    const auto pts = chunk("ENRP", 2, 48, 2, 96);
+    std::memcpy(b.data() + pts, &start, sizeof start);
+    std::memcpy(b.data() + pts + 48, &end, sizeof end);
+    const auto strings = chunk("STRG", 3, 0, 0, 5);
+    b[strings + 1] = 'r';
+    b[strings + 3] = 'g';
+    auto enemies = world::objects(b, false);
+    assert(enemies.size() == 1 && enemies.at("r").route.size() == 2);
+    assert(enemies.at("r").route[1].z == 9);
+    assert(world::objects(b, true).empty());
+    std::memcpy(b.data() + other - 32, "GRAV", 4);
+    assert(world::objects(b, true).contains("g"));
+    set(b, route + 4, 3);
+    assert(world::objects(b, false).empty());
+    set(b, route + 4, 2);
+    set(b, info, 1);
+    assert(world::objects(b, false).empty());
+    set(b, info, 3);
+    set(b, info + 24, 1);
+    assert(world::objects(b, false).empty());
+    set(b, info + 24, 0);
+    set(b, route - 12, 0);
+    assert(world::objects(b, false).empty());
+    set(b, route - 12, 1);
+    b.resize(strings - 32);
+    assert(world::objects(b, false).empty());
+
+    world::Entry unverified{};
+    unverified.map = 6;
+    unverified.resource = "ma05a";
+    unverified.config = 707;
+    unverified.pop = 5170;
+    unverified.grave = 78;
+    unverified.route.assign(13, start);
+    unverified.tomb = end;
+    for (auto type : {world::Target::Spawn, world::Target::Patrol, world::Target::Grave}) {
+        assert(!world::destination(unverified, type, 6));
+        assert(!world::destination(unverified, type, 7));
+    }
+}
+
 int main() {
+    test_world();
     assert(plain("[System:Color name=x ]Test[/System:Color]\r\n[ML:icon icon=ZR ]") == "Test\n[ZR]");
     assert(plain("[other] or [") == "[other] or [");
     Bytes b(164);

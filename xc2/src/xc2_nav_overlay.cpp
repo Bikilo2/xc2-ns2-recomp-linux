@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "xc2_nav_overlay.h"
 #include "xc2_nav_mesh.h"
+#include "ui/xc2_hub_language.h"
 
 #include <algorithm>
 #include <atomic>
@@ -301,13 +302,17 @@ std::atomic<bool> g_debug{false};
 std::atomic<int64_t> g_toast_until_ms{0};
 std::atomic<int64_t> g_reveal_start_ms{0};
 
+constexpr uint8_t kWorldGroup = 4;
 struct CustomPinState {
     std::mutex mu;
     bool active = false;
     uint32_t map_id = 0;
     Vec3 pos{};
-    std::string name;
+    std::string name, english_name;
     uint8_t group = 0;
+    const std::string& label() const {
+        return group == kWorldGroup && ui::hub_english() ? english_name : name;
+    }
     // Cached entries from latest picker query (indexed by PickerItem::id)
     struct Entry {
         Vec3 pos;
@@ -786,7 +791,7 @@ bool read_landmark_localized_name(uint64_t mb, const LandmarkInfo& lm, char* out
     return out[0] != '\0';
 }
 
-bool read_map_resource_name(uint64_t mb, uint32_t map_id, char* out, size_t out_n) {
+bool read_map_resource_name(uint64_t mb, uint32_t map_id, char* out, size_t out_n, const char* column = "resource") {
     if (!out || out_n < 2 || map_id == 0) return false;
     out[0] = '\0';
     uint64_t bdat_mgr = 0, map_tbl = 0;
@@ -801,7 +806,7 @@ bool read_map_resource_name(uint64_t mb, uint32_t map_id, char* out, size_t out_
     if (!safe_read(map_tbl + 0x18, str_tbl_off) || !safe_read(map_tbl + 0x1C, str_tbl_sz)) return false;
     const uint64_t tbl_end = static_cast<uint64_t>(str_tbl_off) + static_cast<uint64_t>(str_tbl_sz);
     if (tbl_end < 0x20ull || tbl_end > 64ull * 1024ull * 1024ull) return false;
-    if (!bdat_find_column(map_tbl, "resource", voff, typ) || !bdat_row_addr(map_tbl, map_id, row)) return false;
+    if (!bdat_find_column(map_tbl, column, voff, typ) || !bdat_row_addr(map_tbl, map_id, row)) return false;
     if (!safe_read(row + voff, str_off) || str_off == 0 || str_off >= tbl_end) return false;
     const size_t max_read = static_cast<size_t>(std::min<uint64_t>(out_n - 1, tbl_end - str_off));
     if (max_read == 0 || !safe_read_bytes(map_tbl + str_off, out, max_read)) return false;
@@ -2208,7 +2213,7 @@ void draw(const nxrt::gfx::HudCanvas& c) {
                     markers.push_back(nm);
                     using_custom_pin = true;
                     is_custom_chest = (custom_pin().group == 2);
-                    custom_pin_name = custom_pin().name;
+                    custom_pin_name = custom_pin().label();
                 }
             }
         }
@@ -2417,10 +2422,40 @@ bool pin_collection(uint32_t expected_map, float x, float y, float z, const std:
     return true;
 }
 
+bool pin_world(uint32_t expected_map, const std::string& resource, float x, float y, float z,
+               const std::string& cn, const std::string& en) {
+    const auto mb = g_main_base.load();
+    uint32_t map = 0;
+    char actual[64]{}, selected[64]{};
+    if (!mb || !expected_map || resource.empty() || cn.empty() || en.empty() || !is_finite3({x,y,z}) ||
+        !read_current_map_id(mb, map) || map != expected_map ||
+        !read_map_resource_name(mb, map, actual, sizeof actual) || actual != resource ||
+        !read_map_resource_name(mb, map, selected, sizeof selected, "select") || selected != resource)
+        return false;
+    auto& p = custom_pin();
+    std::lock_guard<std::mutex> lk(p.mu);
+    if (!read_current_map_id(mb, map) || map != expected_map) return false;
+    p.map_id = map;
+    p.pos = {x, y, z};
+    p.name = cn;
+    p.english_name = en;
+    p.group = kWorldGroup;
+    p.active = true;
+    if (!g_mode.load()) g_mode.store(2);
+    g_reveal_start_ms.store(now_ms());
+    return true;
+}
+
+void expire_world_pin(uint32_t live_map) {
+    auto& p = custom_pin();
+    std::lock_guard<std::mutex> lk(p.mu);
+    if (p.active && p.group == kWorldGroup && p.map_id != live_map) p.active = false;
+}
+
 bool clear_collection_pin() {
     auto& p = custom_pin();
     std::lock_guard<std::mutex> lk(p.mu);
-    if (!p.active || p.group != kCollectionGroup) return false;
+    if (!p.active || (p.group != kCollectionGroup && p.group != kWorldGroup)) return false;
     p.active = false;
     p.name.clear();
     return true;
@@ -2429,7 +2464,7 @@ bool clear_collection_pin() {
 std::string collection_pin_name() {
     auto& p = custom_pin();
     std::lock_guard<std::mutex> lk(p.mu);
-    return p.active && p.group == kCollectionGroup ? p.name : std::string{};
+    return p.active && (p.group == kCollectionGroup || p.group == kWorldGroup) ? p.label() : std::string{};
 }
 
 nxrt::gfx::PickerCallbacks make_picker_callbacks() {
@@ -2548,7 +2583,7 @@ nxrt::gfx::PickerCallbacks make_picker_callbacks() {
         std::lock_guard<std::mutex> lk(custom_pin().mu);
         custom_pin().entries = std::move(new_entries);
         out_has_pin = custom_pin().active && custom_pin().map_id == map_id;
-        out_pin_name = out_has_pin ? custom_pin().name : std::string();
+        out_pin_name = out_has_pin ? custom_pin().label() : std::string();
     };
 
     cb.select = [](uint64_t id) {

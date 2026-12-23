@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui/xc2_hub_language.h"
 #include "xc2_guide.h"
-#include "xc2_guide_data.h"
+#include "xc2_world_codex.h"
 #include "xc2_quick_hub.h"
 #include "../saves/xc2_save_slots.h"
 #include "../xc2_nav_overlay.h"
@@ -325,7 +325,7 @@ struct Panel {
         };
         if (collection && (e.action_x || (!tracking.empty() && clicked(l.clear)))) {
             if (nav::clear_collection_pin())
-                ui::push_toast("已取消采集导航", "已恢复任务追踪");
+                ui::push_toast(ui::tr("已取消图鉴导航","Codex pin cleared"),ui::tr("已恢复任务追踪","Quest tracking restored"));
             tracking.clear();
             return false;
         }
@@ -478,31 +478,364 @@ struct Panel {
         button(l.next, xc2::ui::tr("下一  ›", "Next ›"));
     }
 };
+using ui::tr;
+using world::Target;
+
+struct WorldLayout {
+    Rect monsters, gathering, body, clear;
+    std::array<Rect, 3> scope, target;
+    WorldLayout(Rect r, float s) {
+        auto tab = [&](float x, float w) { return Rect{r.x + x * s, r.y, w * s, 34 * s}; };
+        monsters = tab(0, 168);
+        gathering = tab(176, 144);
+        body = {r.x, r.y + 48 * s, r.w, r.h - 48 * s};
+        scope = {tab(338, 138), tab(484, 136), tab(628, 116)};
+        clear = tab(762, 166);
+        Layout l(body, s);
+        float w = (l.detail.w - 60 * s) / 3;
+        for (int i = 0; i < 3; i++)
+            target[i] = {l.detail.x + 22 * s + i * (w + 8 * s), body.y + 112 * s, w, 37 * s};
+    }
+};
+
+struct WorldPanel {
+    std::mutex mu;
+    Panel gathering{true};
+    bool active = false, gather = false, loaded = false, failed = false, located = false;
+    bool spoilers = false;
+    uint32_t map = 0;
+    Point player{};
+    int scope = 0, selected = 0;
+    Target target = Target::Spawn;
+    std::future<world::Index> job;
+    world::Index index;
+    std::vector<size_t> visible;
+    std::string tracking;
+
+    int count() const { return static_cast<int>(visible.size()); }
+    const world::Entry &entry(int i) const { return index.entries[visible[i]]; }
+    int first(const Layout &l) const {
+        return std::clamp(selected - l.visible / 2, 0, std::max(0, count() - l.visible));
+    }
+    void choose(int i) {
+        selected = i;
+        target = Target::Spawn;
+        if (count()) {
+            const auto &e = entry(i);
+            if (world::destination(e, Target::Grave, map))
+                target = Target::Grave;
+            else if (!e.route.empty())
+                target = Target::Patrol;
+        }
+    }
+    void filter(int next) {
+        const auto keep = count() ? entry(selected).config : 0u;
+        scope = next;
+        visible.clear();
+        int match = 0;
+        for (size_t i = 0; i < index.entries.size(); ++i) {
+            const auto &e = index.entries[i];
+            if (!scope ? (!map || e.map != map || e.story) : (!spoilers || e.torna != (scope == 2)))
+                continue;
+            if (e.config == keep)
+                match = count();
+            visible.push_back(i);
+        }
+        choose(match);
+    }
+    void opened(bool value) {
+        std::lock_guard guard(mu);
+        active = value;
+        if (gather)
+            gathering.opened(false);
+        gather = false;
+        spoilers = false;
+        map = 0;
+        located = false;
+        tracking.clear();
+        visible.clear();
+        filter(0);
+        if (value && !loaded && !job.valid()) {
+            failed = false;
+            try {
+                job = std::async(std::launch::async, world::load_index);
+            } catch (const std::exception &e) {
+                failed = true;
+                NXLOG_W("guide", "codex worker unavailable: %s", e.what());
+            }
+        }
+    }
+    void tick() {
+        std::lock_guard guard(mu);
+        const auto live = saves::codex_field_map();
+        nav::expire_world_pin(live);
+        if (!active)
+            return;
+        if (map != live) {
+            map = live;
+            spoilers = false;
+            filter(0);
+        }
+        if (job.valid() && job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            try {
+                index = job.get();
+                loaded = !index.entries.empty();
+                NXLOG_I("guide", "world codex: %zu roster entries", index.entries.size());
+            } catch (const std::exception &e) {
+                NXLOG_W("guide", "codex read failed: %s", e.what());
+            }
+            failed = !loaded;
+            filter(scope);
+        }
+        if (gather) {
+            gathering.tick();
+            return;
+        }
+        tracking = nav::collection_pin_name();
+        located = map && nav::field_position(map, player.x, player.y, player.z);
+    }
+    void pin() {
+        const auto &e = entry(selected);
+        const auto pos = world::destination(e, target, map);
+        if (!pos)
+            return;
+        const bool grave = target == Target::Grave;
+        const auto cn = e.name.cn + (grave ? " · 墓碑" : " · 巡逻路段");
+        const auto en = e.name.en + (grave ? " · Grave" : " · Patrol");
+        if (saves::guide_field_map() != map ||
+            !nav::pin_world(map, e.resource, pos->x, pos->y, pos->z, cn, en)) {
+            ui::push_toast(tr("暂时无法导航", "Cannot pin here"),
+                           tr("请先确认所在地图", "Check the current area."));
+            return;
+        }
+        ui::push_toast(tr("已钉选图鉴目标", "Codex pin set"), ui::hub_english() ? en : cn);
+        ui::close_quick_hub();
+    }
+    bool input(const Event &e, Rect r, float s) {
+        std::lock_guard guard(mu);
+        if (!active)
+            return false;
+        WorldLayout w(r, s);
+        Layout l(w.body, s);
+        auto clicked = [&](Rect a) {
+            return e.mouse_click && e.mouse_in_safe && e.mouse_x >= a.x && e.mouse_x < a.x + a.w &&
+                   e.mouse_y >= a.y && e.mouse_y < a.y + a.h;
+        };
+        if (e.action_l || clicked(gather ? w.monsters : w.gathering)) {
+            gather = !gather;
+            gathering.opened(gather);
+            return false;
+        }
+        if (gather)
+            return gathering.input(e, w.body, s);
+        if (saves::codex_field_map() != map)
+            return false;
+        if (e.action_x || (!tracking.empty() && clicked(w.clear))) {
+            if (nav::clear_collection_pin())
+                ui::push_toast(tr("已取消图鉴导航", "Codex pin cleared"),
+                               tr("已恢复任务追踪", "Quest tracking restored"));
+            tracking.clear();
+            return false;
+        }
+        if (e.cancel && scope) {
+            spoilers = false;
+            filter(0);
+            return true;
+        }
+        if (!loaded)
+            return false;
+        for (int i = 0; i < 3; ++i)
+            if (clicked(w.scope[i]) || (e.action_y && i == (scope + 1) % 3)) {
+                if (i != scope)
+                    filter(i);
+                return false;
+            }
+        if (scope && !spoilers) {
+            if (e.confirm || clicked(l.action)) {
+                spoilers = true;
+                filter(scope);
+            }
+            return false;
+        }
+        if (!count())
+            return false;
+        const int wheel = (e.mouse_wheel_y < 0) - (e.mouse_wheel_y > 0);
+        const bool detail = e.mouse_in_safe && e.mouse_x >= l.detail.x;
+        int i = std::clamp(selected + int(e.down) - int(e.up) + (detail ? 0 : wheel), 0, count() - 1);
+        for (int j = 0; j < l.visible && first(l) + j < count(); ++j)
+            if (clicked(l.row(j)))
+                i = first(l) + j;
+        if (i != selected) {
+            choose(i);
+            return false;
+        }
+        const int delta = int(e.right) - int(e.left) + (detail ? wheel : 0);
+        if (delta)
+            target = static_cast<Target>((int(target) + delta + 3) % 3);
+        for (int j = 0; j < 3; ++j)
+            if (clicked(w.target[j]))
+                target = static_cast<Target>(j);
+        if (e.confirm || clicked(l.action))
+            pin();
+        return false;
+    }
+    void draw(const Canvas &c, Rect r, float alpha) const {
+        if (!active)
+            return;
+        const auto s = c.scale;
+        const bool en = ui::hub_english();
+        WorldLayout w(r, s);
+        Layout l(w.body, s);
+        auto button = [&](Rect a, const std::string &str, bool focus = false) {
+            box(c, a, focus, alpha);
+            const float pad = std::max(8 * s, (a.w - width(c, 15 * s, str)) / 2);
+            label(c, a.x + pad, a.y + (a.h - 18 * s) / 2, 15, focus ? gold : cyan, str, a.w - 2 * pad + 1);
+        };
+        button(w.monsters, tr("冠名怪", "Unique Monsters"), !gather);
+        button(w.gathering, tr("采集物", "Collectibles"), gather);
+        if (gather) {
+            label(c, r.x + 348 * s, r.y + 7 * s, 16, dim,
+                  tr("当前地图  /  选择物品后切换采集点", "Local area  /  Pick an item, then choose a spot."),
+                  r.w - 360 * s);
+            gathering.draw(c, w.body, alpha);
+            return;
+        }
+        button(w.scope[0], tr("当前区域", "Nearby"), scope == 0);
+        button(w.scope[1], tr("本篇全览", "Main story"), scope == 1);
+        button(w.scope[2], tr("伊拉全览", "Torna"), scope == 2);
+        if (!tracking.empty())
+            button(w.clear, tr("取消追踪", "Clear pin"));
+        if (!loaded || !count()) {
+            box(c, w.body, false, alpha);
+            std::string title, hint;
+            if (failed) {
+                title = tr("未能读取冠名名单", "Roster unavailable");
+                hint = tr("请检查本机游戏资源，重新打开图鉴。", "Check local game files and reopen the codex.");
+            } else if (!loaded) {
+                title = tr("正在整理世界图鉴…", "Loading world codex…");
+                hint = tr("可先浏览采集物。", "You can browse collectibles while this loads.");
+            } else if (scope && !spoilers) {
+                title = tr("全览含后期区域与怪物名称", "Spoilers for later areas and encounters");
+                hint = tr("本篇与伊拉全览会显示尚未探索的区域和剧情相关目标。",
+                          "Full lists reveal unexplored locations and story encounters in both campaigns.");
+                button(l.action, tr("展开全览  ›", "Show full lists  ›"), true);
+            } else {
+                title = map ? tr("本区暂无可公开条目", "No local entries to show")
+                            : tr("等待进入地图", "Waiting for a field map");
+                hint = tr("可主动切换本篇或伊拉全览，查看包含剧透的名单。",
+                          "Choose Main story or Torna to browse the full roster with spoilers.");
+            }
+            label(c, r.x + 32 * s, w.body.y + 56 * s, 24, gold, title, r.w - 64 * s);
+            label(c, r.x + 32 * s, w.body.y + 110 * s, 17, white, hint, r.w - 64 * s);
+            return;
+        }
+        const auto &e = entry(selected);
+        label(c, r.x, w.body.y + 6 * s, 16, cyan,
+              std::string(tr("等级  ↑    ", "Level  ↑    ")) + std::to_string(selected + 1) + " / " +
+                  std::to_string(count()),
+              l.list.w);
+        for (int j = 0; j < l.visible && first(l) + j < count(); ++j) {
+            const auto i = first(l) + j;
+            const auto &row = entry(i);
+            auto a = l.row(j);
+            box(c, a, i == selected, alpha);
+            label(c, a.x + 11 * s, a.y + 8 * s, 15, cyan, "Lv " + std::to_string(row.level), 61 * s);
+            label(c, a.x + 75 * s, a.y + 8 * s, 16, i == selected ? gold : white, row.name.get(en),
+                  a.w - 85 * s);
+        }
+        box(c, l.detail, false, alpha);
+        const float x = l.detail.x + 22 * s, y = l.detail.y, dw = l.detail.w - 44 * s;
+        auto line = [&](float dy, float sz, uint32_t color, const std::string &text) {
+            label(c, x, y + dy * s, sz, color, text, dw);
+        };
+        line(18, 16, cyan,
+             std::string(e.torna ? tr("伊拉", "Torna") : tr("本篇", "Main story")) + "   /   " +
+                 e.area.get(en) + "     ·     Lv " + std::to_string(e.level));
+        line(54, 25, gold, e.name.get(en));
+        button(w.target[0], tr("自然刷新", "Spawn"), target == Target::Spawn);
+        button(w.target[1], tr("巡逻路线", "Patrol"), target == Target::Patrol);
+        button(w.target[2], tr("再战墓碑", "Grave"), target == Target::Grave);
+        const auto pos = world::destination(e, target, map);
+        const auto known = world::destination(e, target, e.map);
+        const bool grave = target == Target::Grave, patrol = target == Target::Patrol;
+        if (grave) {
+            line(177, 20, white,
+                 e.tomb ? tr("再战地点", "Rematch location") : tr("墓碑位置未知", "Grave location unknown"));
+            line(215, 16, dim,
+                 tr("击败后可调查墓碑。本存档的讨伐状态未知。",
+                    "Inspect after defeat. Defeat status is unknown for this save."));
+        } else if (patrol) {
+            line(177, 20, white,
+                 e.route.empty() ? tr("未找到巡逻路线", "No patrol route recorded")
+                                 : std::to_string(e.route.size()) + tr(" 个路径点", " route points"));
+            line(215, 16, dim,
+                 known ? tr("仅引导至再战时目击的路段，不追踪实时位置。",
+                            "Guides you to a rematch sighting, not a live position.")
+                       : tr("路径只描述活动范围，当前位置未知。",
+                            "The route describes a roaming area. Current position unknown."));
+        } else {
+            line(177, 20, white, tr("自然刷新位置尚未实测", "Natural spawn not verified"));
+            line(215, 16, dim,
+                 e.conditional ? tr("出现可能受时间、天气、任务或剧情限制。",
+                                    "Time, weather, quests or story progress may affect appearance.")
+                               : tr("当前是否在场未知。墓碑和路线不能证明出生位置。",
+                                    "A grave or patrol route does not establish a spawn location."));
+        }
+        if (pos) {
+            char buf[128]{};
+            std::snprintf(buf, sizeof buf,
+                          tr("直线距离 %.1f m    高差 %+.1f m", "Distance %.1f m    Height %+.1f m"),
+                          distance(player, *pos), pos->y - player.y);
+            line(266, 18, cyan,
+                 located ? buf : tr("已核地点 · 等待玩家定位", "Verified location · Locating player"));
+            button(l.action, tr("钉选并导航  ›", "Pin and navigate  ›"), true);
+        } else {
+            line(266, 17, dim,
+                 known ? tr("请先前往目标区域。", "Travel to this area to pin a destination.")
+                       : tr("此项仅供浏览，暂不开放导航。", "Browse only · Navigation unavailable"));
+        }
+        line(315, 15, dim,
+             scope ? tr("全览 · 未读取发现或讨伐进度", "Full list · Discovery and defeat status unknown")
+                   : tr("本区 · 已隐藏可能涉及剧情的条目", "Local list · Story-sensitive entries hidden"));
+        if (!tracking.empty())
+            line(354, 15, gold, tr("追踪中   ", "Tracking   ") + tracking);
+    }
+};
+
+template <class P> void bind_panel(ui::HubModuleDesc d, std::shared_ptr<P> p) {
+    d.on_open = [p] { p->opened(true); };
+    d.on_close = [p] { p->opened(false); };
+    d.on_tick = [p](float, bool) { p->tick(); };
+    d.on_input = [p](const Event &e, Rect r, float s) { return p->input(e, r, s); };
+    d.on_draw = [p](const Canvas &c, Rect r, float a) {
+        std::lock_guard guard(p->mu);
+        p->draw(c, r, a);
+    };
+    ui::register_hub_module(std::move(d));
+}
 } // namespace
 
 void init() {
-    for (bool collect : {false, true}) {
-        auto p = std::make_shared<Panel>(collect);
-        ui::HubModuleDesc d{};
-        d.id = collect ? "gathering" : "battle_lessons";
-        d.title = collect ? "采集物图鉴" : "战斗教学";
-        d.subtitle = collect ? "当前地图 · 采集点导航" : "本篇 · 战斗教学回顾";
-        d.footer_hint = collect ? "[↑↓] 物品   [←→] 点位   [A/Enter] 钉选导航   [X/N] 取消采集追踪   [滚轮] 浏览"
-                                : "[↑↓] 课程   [←→] 翻页   [A/Enter] 查看   [B/Esc] 收起   [滚轮] 浏览";
-        d.title_en = collect ? "Collectibles" : "Battle lessons";
-        d.subtitle_en = collect ? "Nearby gathering spots" : "Main story · Battle lessons";
-        d.footer_en = collect ? "[↑↓] Item   [←→] Spot   [A/Enter] Pin   [X/N] Clear pin   [Wheel] Browse"
-                              : "[↑↓] Lesson   [←→] Page   [A/Enter] Read   [B/Esc] Hide   [Wheel] Browse";
-        d.order = collect ? 30 : 20;
-        d.on_open = [p] { p->opened(true); };
-        d.on_close = [p] { p->opened(false); };
-        d.on_tick = [p](float, bool) { p->tick(); };
-        d.on_input = [p](const Event &e, Rect r, float s) { return p->input(e, r, s); };
-        d.on_draw = [p](const Canvas &c, Rect r, float a) {
-            std::lock_guard guard(p->mu);
-            p->draw(c, r, a);
-        };
-        ui::register_hub_module(std::move(d));
-    }
+    ui::HubModuleDesc d{};
+    d.id = "battle_lessons";
+    d.title = "战斗教学";
+    d.subtitle = "本篇 · 战斗教学回顾";
+    d.footer_hint = "[↑↓] 课程   [←→] 翻页   [A/Enter] 查看   [B/Esc] 收起   [滚轮] 浏览";
+    d.title_en = "Battle lessons";
+    d.subtitle_en = "Main story · Battle lessons";
+    d.footer_en = "[↑↓] Lesson   [←→] Page   [A/Enter] Read   [B/Esc] Hide   [Wheel] Browse";
+    d.order = 20;
+    bind_panel(d, std::make_shared<Panel>(false));
+
+    d.id = "world_codex";
+    d.title = "世界图鉴";
+    d.subtitle = "冠名怪与采集物";
+    d.footer_hint = "[-/L] 分类   [Y/Del] 名单范围   [↑↓] 选择   [←→] 目标   [A/Enter] 确认   [X/N] 取消追踪";
+    d.title_en = "World Codex";
+    d.subtitle_en = "Unique Monsters and collectibles";
+    d.footer_en =
+        "[-/L] Category   [Y/Del] Roster   [↑↓] Select   [←→] Target   [A/Enter] Confirm   [X/N] Clear pin";
+    d.order = 30;
+    bind_panel(d, std::make_shared<WorldPanel>());
 }
 } // namespace xc2::guide

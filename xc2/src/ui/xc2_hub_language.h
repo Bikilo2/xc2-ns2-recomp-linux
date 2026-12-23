@@ -38,7 +38,7 @@ inline constexpr HubPhrase hub_phrases[] = {
     {"当前场景状态不允许保存（请在自由探索时保存）", "Save during free exploration."},
     {"5 个自动槽位均已锁定，请解锁至少 1 个", "Unlock at least one of the five auto slots."},
     {"检测到未提交的存档写入缓存，请等待保存完成", "Pending save writes. Please wait."},
-    {"按 [F2] 打开现代存档管理与玩家中枢", "Press F2 for saves, lessons and collectibles."},
+    {"按 [F2] 打开现代存档管理与玩家中枢", "Press F2 for saves, lessons and the World Codex."},
     {"写入 slots.json.tmp 失败", "Failed to write slots.json.tmp"},
     {"无法写入 slots.json.tmp", "Cannot write slots.json.tmp"},
     {"请检查游戏状态，必要时手动返回标题画面", "Check game state or return to title manually."},
