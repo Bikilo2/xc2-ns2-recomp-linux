@@ -201,7 +201,10 @@ bool load_arh_index(const std::filesystem::path& romfs_dir, ArhIndex& out) {
         // without maintaining a hardcoded path list inside xc2_nav_mesh.
         const bool is_menu_wilay = (full.rfind("/menu/image/", 0) == 0 && full.size() > 6 &&
                                     full.compare(full.size() - 6, 6, ".wilay") == 0);
-        if (!is_nav && !is_lvb && !is_gmk && !is_common_ms && !is_menu_wilay) continue;
+        const bool guide = full.ends_with("_collection.lvb") || full == "/bdat/common.bdat" ||
+                           (full.starts_with("/bdat/") && full.ends_with("/common_ms.bdat")) ||
+                           (full.starts_with("/script/jp/tut_btl") && full.ends_with(".sb"));
+        if (!guide && !is_nav && !is_lvb && !is_gmk && !is_common_ms && !is_menu_wilay) continue;
 
         const uint8_t* ep = ents + static_cast<size_t>(entry_idx) * 24;
         ArhEntry ae;
@@ -1852,6 +1855,50 @@ bool host_bdat_read_str(const std::vector<uint8_t>& d, uint16_t r_idx, uint16_t 
 
 }  // namespace
 
+bool ArchiveTable::load(const std::vector<uint8_t>& raw, const std::string& name) {
+    bytes.clear();
+    first = count = 0;
+    if (raw.size() < 12) return false;
+    const uint32_t n = rd_u32(raw.data());
+    if (n > 4096 || 8ull + n * 4ull > raw.size()) return false;
+    for (uint32_t i = 0; i < n; ++i) {
+        const size_t off = rd_u32(raw.data() + 8 + i * 4);
+        const size_t end = i + 1 == n ? raw.size() : rd_u32(raw.data() + 12 + i * 4);
+        if (off < 8 + n * 4 || off + 32 > end || end > raw.size() ||
+            std::memcmp(raw.data() + off, "BDAT", 4)) continue;
+        std::vector<uint8_t> t(raw.begin() + off, raw.begin() + end);
+        decrypt_bdat_v2(t);
+        const size_t at = rd_u16(t.data() + 6);
+        if (at + name.size() >= t.size() || std::memcmp(t.data() + at, name.c_str(), name.size() + 1)) continue;
+        const size_t stride = rd_u16(t.data() + 8);
+        if (!stride || rd_u16(t.data() + 14) + stride * rd_u16(t.data() + 16) > t.size()) return false;
+        first = rd_u16(t.data() + 18);
+        count = rd_u16(t.data() + 16);
+        bytes.swap(t);
+        return true;
+    }
+    return false;
+}
+
+uint32_t ArchiveTable::number(uint32_t row, const char* column) const {
+    uint16_t off = 0;
+    uint8_t type = 0;
+    uint32_t value = 0;
+    if (row >= count || !host_bdat_find_col(bytes, column, off, type) || type < 1 || type > 6 ||
+        off + (1u << ((type - 1) % 3)) > rd_u16(bytes.data() + 8)) return 0;
+    return host_bdat_read_u32(bytes, static_cast<uint16_t>(row), off, type, value) ? value : 0;
+}
+
+std::string ArchiveTable::text(uint32_t row, const char* column) const {
+    uint16_t off = 0;
+    uint8_t type = 0;
+    std::string s;
+    if (row < count && host_bdat_find_col(bytes, column, off, type) && type == 7 &&
+        off + 4u <= rd_u16(bytes.data() + 8))
+        host_bdat_read_str(bytes, static_cast<uint16_t>(row), off, s);
+    return s;
+}
+
 bool mesh_get_map_landmarks(const std::string& map_res, std::vector<LvbLandmark>& out) {
     out.clear();
     if (map_res.empty()) return false;
@@ -1966,13 +2013,20 @@ bool mesh_find_offmap_npc_pos(const std::string& map_res, uint32_t npc_id, NavVe
 bool read_archive_file(const std::string& lower_path, std::vector<uint8_t>& out) {
     out.clear();
     if (lower_path.empty()) return false;
-    std::lock_guard<std::mutex> lk(ws().mu);
-    if (!ws().lvb_arh.loaded && !ws().romfs_dir.empty()) {
-        load_arh_index(ws().romfs_dir, ws().lvb_arh);
+    ArhEntry entry;
+    std::filesystem::path path;
+    {
+        std::lock_guard<std::mutex> lk(ws().mu);
+        if (!ws().lvb_arh.loaded && !ws().romfs_dir.empty()) {
+            load_arh_index(ws().romfs_dir, ws().lvb_arh);
+        }
+        auto ait = ws().lvb_arh.by_path.find(lower_path);
+        if (ait == ws().lvb_arh.by_path.end()) return false;
+        entry = ait->second;
+        path = ws().lvb_arh.ard_path;
     }
-    auto ait = ws().lvb_arh.by_path.find(lower_path);
-    if (ait == ws().lvb_arh.by_path.end()) return false;
-    return read_ard_entry(ws().lvb_arh.ard_path, ait->second, out);
+    // Archive reads own their stream. Never stall path updates while inflating a guide table.
+    return read_ard_entry(path, entry, out);
 }
 
 }  // namespace xc2::nav

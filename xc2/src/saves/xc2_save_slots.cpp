@@ -2882,6 +2882,13 @@ void init(SaveInitDeps deps) {
     NXLOG_I(kTag, "modern multi-slot save manager registered (32 manual + 5 autosave)");
 }
 
+uint32_t guide_field_map() {
+    auto& g = bridge();
+    if (!g.field_ready.load() || g.in_title_screen.load() || g.is_ira.load() ||
+        g.in_event.load() || g.hotload_phase.load() != static_cast<int>(HotLoadPhase::Idle)) return 0;
+    return g.live_map_id.load();
+}
+
 void arm_301(uint64_t main_base) {
     if (!main_base || !xc2::ui::quick_hub_enabled()) return;
     auto& g = bridge();

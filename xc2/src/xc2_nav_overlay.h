@@ -5,6 +5,7 @@
 // skip-travel hints on nxrt::gfx::HudCanvas (Dear ImGui foreground draw list, SDR + HDR safe, zero input capture).
 #pragma once
 #include <cstdint>
+#include <string>
 
 #include "nxrt/overlay.h"
 
@@ -16,6 +17,10 @@ void shutdown();
 
 // Cycle display mode live (F3 hotkey): 2 = Beacons + Ground Guide Line, 1 = Beacons Only, 0 = Off.
 void toggle();
+bool field_position(uint32_t expected_map, float& x, float& y, float& z);
+bool pin_collection(uint32_t expected_map, float x, float y, float z, const std::string& name);
+bool clear_collection_pin();
+std::string collection_pin_name();
 // Cycle ribbon color scheme live (Shift+F3 hotkey): crimson (XC3) -> auto -> cyan.
 void cycle_color();
 bool enabled();

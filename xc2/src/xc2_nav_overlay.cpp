@@ -2385,6 +2385,47 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     }
 }
 
+bool field_position(uint32_t expected_map, float& x, float& y, float& z) {
+    const uint64_t mb = g_main_base.load();
+    uint32_t map = 0;
+    Vec3 p{};
+    if (!mb || !read_current_map_id(mb, map) || map != expected_map || !read_player_pos(mb, {}, p)) return false;
+    x = p.x; y = p.y; z = p.z;
+    return true;
+}
+
+static constexpr uint8_t kCollectionGroup = 3;
+
+bool pin_collection(uint32_t expected_map, float x, float y, float z, const std::string& name) {
+    float px, py, pz;
+    if (name.empty() || !is_finite3({x,y,z}) || !field_position(expected_map, px, py, pz)) return false;
+    auto& p = custom_pin();
+    std::lock_guard<std::mutex> lk(p.mu);
+    p.active = true;
+    p.map_id = expected_map;
+    p.pos = {x, y, z};
+    p.name = name;
+    p.group = kCollectionGroup;
+    if (!g_mode.load()) g_mode.store(2);
+    g_reveal_start_ms.store(now_ms());
+    return true;
+}
+
+bool clear_collection_pin() {
+    auto& p = custom_pin();
+    std::lock_guard<std::mutex> lk(p.mu);
+    if (!p.active || p.group != kCollectionGroup) return false;
+    p.active = false;
+    p.name.clear();
+    return true;
+}
+
+std::string collection_pin_name() {
+    auto& p = custom_pin();
+    std::lock_guard<std::mutex> lk(p.mu);
+    return p.active && p.group == kCollectionGroup ? p.name : std::string{};
+}
+
 nxrt::gfx::PickerCallbacks make_picker_callbacks() {
     nxrt::gfx::PickerCallbacks cb;
     const NavStrings& S = nav_strings();

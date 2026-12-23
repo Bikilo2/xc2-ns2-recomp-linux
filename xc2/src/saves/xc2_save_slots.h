@@ -26,5 +26,7 @@ struct SaveInitDeps {
 void init(SaveInitDeps deps);
 void arm_301(uint64_t main_base);
 void shutdown();
+// Zero outside a stable main-story field or during a restore.
+uint32_t guide_field_map();
 
 }  // namespace xc2::saves

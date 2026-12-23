@@ -53,6 +53,15 @@ bool mesh_get_map_landmarks(const std::string& map_res, std::vector<LvbLandmark>
 bool mesh_get_offmap_landmarks(const std::string& map_res, std::vector<OffMapLandmark>& out);
 bool mesh_find_offmap_npc_pos(const std::string& map_res, uint32_t npc_id, NavVec3& out_pos);
 
+// Host table access for read-only archive consumers. Row numbers are zero-based.
+struct ArchiveTable {
+    std::vector<uint8_t> bytes;
+    uint32_t first = 0, count = 0;
+    bool load(const std::vector<uint8_t>& container, const std::string& table);
+    uint32_t number(uint32_t row, const char* column) const;
+    std::string text(uint32_t row, const char* column) const;
+};
+
 // Read an indexed file (e.g. "/menu/image/face.wilay") from the player's own bf2.arh/bf2.ard (decompresses xbc1 if needed).
 bool read_archive_file(const std::string& lower_path, std::vector<uint8_t>& out);
 

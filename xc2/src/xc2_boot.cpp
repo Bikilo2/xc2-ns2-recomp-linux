@@ -79,6 +79,7 @@ struct Xc2PgoFlushArm {
 #include "camera/xc2_freecam.h"
 #include "saves/xc2_save_slots.h"
 #include "ui/xc2_quick_hub.h"
+#include "ui/xc2_guide.h"
 #include "diag/xc2_probes.h"
 #include "display/xc2_native_res.h"
 #include "env/xc2_world_env_debug.h"
@@ -412,6 +413,7 @@ int main(int argc, char **argv) {
                     return {};
                 };
                 xc2::saves::init(std::move(sdeps));
+                xc2::guide::init();
             }
             nxrt::play::set_hud_callback([](const nxrt::gfx::HudCanvas& c) {
                 static auto s_prev_t = std::chrono::steady_clock::now();
