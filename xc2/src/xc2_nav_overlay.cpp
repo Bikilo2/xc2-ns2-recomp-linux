@@ -2194,6 +2194,7 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     OffMapTarget offmap;
     bool using_custom_pin = false;
     bool is_custom_chest = false;
+    bool is_world_pin = false;
     std::string custom_pin_name;
     {
         std::lock_guard<std::mutex> lk(custom_pin().mu);
@@ -2218,6 +2219,7 @@ void draw(const nxrt::gfx::HudCanvas& c) {
                     markers.push_back(nm);
                     using_custom_pin = true;
                     is_custom_chest = (custom_pin().group == 2);
+                    is_world_pin = custom_pin().group == kWorldGroup;
                     custom_pin_name = custom_pin().label();
                 }
             }
@@ -2311,8 +2313,13 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     char cross_sub_name[96] = {};
     char cross_lm_name[96] = {};
     if (using_custom_pin && s_vis_alpha > 0.02f) {
+        const char* hint = nav_key_hint;
+        if (nav_path.partial)
+            hint = ui::tr("先到枯树处，过桥后继续导航", "Reach the tree, then cross to resume");
+        else if (is_world_pin && nav_path.loaded && !nav_path.reachable)
+            hint = ui::tr("暂无连通路线，请参考附近地标", "No connected path. Check nearby landmarks.");
         draw_cross_map_banner(c, scale, s_vis_alpha, lbl_custom,
-                              custom_pin_name.c_str(), "", "", nav_key_hint, 0x56C8FA00u);
+                              custom_pin_name.c_str(), "", "", hint, 0x56C8FA00u);
     } else if (markers.empty() && offmap.valid && s_vis_alpha > 0.02f) {
         resolve_cross_map_hint(mb, offmap,
                                cross_map_name, sizeof cross_map_name,

@@ -16,11 +16,12 @@ struct NavVec3 {
 
 struct PathResult {
     std::string map_res;
+    NavVec3 goal{};  // Original request, also for a staged route
     std::vector<NavVec3> points;  // 3D world-space walkable path from player -> primary objective
     float path_len = 0.f;         // total walkable length in meters
     bool loaded = false;          // true once the map's NavMesh is ready
     bool reachable = false;       // true if A* found a walkable path (full or best-effort partial)
-    bool partial = false;         // true if goal is on a disconnected island and path leads to closest reachable edge
+    bool partial = false;         // true for a route to a field action. Never bridges an unverified gap.
     size_t poly_count = 0;
 };
 

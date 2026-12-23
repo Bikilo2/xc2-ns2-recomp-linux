@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "xc2_nav_mesh.h"
+#include "xc2_lvb_anchors.h"
 
 #include <algorithm>
 #include <atomic>
@@ -201,7 +202,8 @@ bool load_arh_index(const std::filesystem::path& romfs_dir, ArhIndex& out) {
         // without maintaining a hardcoded path list inside xc2_nav_mesh.
         const bool is_menu_wilay = (full.rfind("/menu/image/", 0) == 0 && full.size() > 6 &&
                                     full.compare(full.size() - 6, 6, ".wilay") == 0);
-        const bool guide = full.ends_with("_enemy.lvb") || full.ends_with("_grave.lvb") ||
+        const bool guide = full == "/gmk/ma40a_map_gimmick.lvb" ||
+                           full.ends_with("_enemy.lvb") || full.ends_with("_grave.lvb") ||
                            full.ends_with("_collection.lvb") || full == "/bdat/common.bdat" ||
                            (full.starts_with("/bdat/") && full.ends_with("/common_ms.bdat")) ||
                            (full.starts_with("/script/jp/tut_btl") && full.ends_with(".sb"));
@@ -278,7 +280,16 @@ struct CellKeyHash {
     }
 };
 
+// A field action can change the terrain without changing the static mesh.
+// Guide only to the action on the player's bank. Never union the two banks.
+struct Crossing {
+    uint32_t from = UINT32_MAX;
+    uint32_t to = UINT32_MAX;
+    int32_t approach = -1;
+};
+
 struct MapNavMesh {
+    Crossing crossing;
     std::string map_res;
     std::vector<PolyNode> polys;
     std::vector<NavVec3> poly_verts;
@@ -788,6 +799,7 @@ bool build_map_navmesh(const ArhIndex& arh, const std::string& map_res, MapNavMe
         out.polys[i].is_boundary = (open_edge_cnt[i] > 0);
     }
 
+    std::map<std::string, NavVec3> actions, landmarks;
     // 3b. Inject vertical Off-Mesh Links from _climbing.lvb (ladders/vines) and _elv.lvb (elevators).
     size_t offmesh_links = 0;
     {
@@ -825,6 +837,11 @@ bool build_map_navmesh(const ArhIndex& arh, const std::string& map_res, MapNavMe
         };
 
         std::vector<uint8_t> lvb_raw;
+        if (res_lo == "ma40a" && read_lvb_raw("/gmk/ma40a_map_gimmick.lvb", lvb_raw)) {
+            actions = lvb::anchors(lvb_raw);
+            if (read_lvb_raw("/gmk/ma40a_landmark.lvb", lvb_raw))
+                landmarks = lvb::anchors(lvb_raw);
+        }
         if (read_lvb_raw("/gmk/" + res_lo + "_climbing.lvb", lvb_raw)) {
             std::vector<NavVec3> xfrm;
             size_t pos = 0x20;
@@ -908,6 +925,29 @@ bool build_map_navmesh(const ArhIndex& arh, const std::string& map_res, MapNavMe
     for (size_t i = 0; i < N; ++i) {
         if (root_cnt[i] > 0) ++num_comps;
         out.comp_size[i] = root_cnt[out.comp_id[i]];
+    }
+
+    // Torna's starting forest: the field-skill tree is on the village side
+    // of the bridge. Identify the far bank by its own travel landmark and
+    // require nearby terrain on both sides. Component IDs change with builds.
+    if (actions.contains("ma40a_mapgmk_001") && landmarks.contains("landmark_ma40a_019") &&
+        landmarks.contains("landmark_ma40a_018")) {
+        const auto tree = actions.at("ma40a_mapgmk_001");
+        const auto bridge = landmarks.at("landmark_ma40a_018");
+        const int32_t a = out.find_nearest(tree, 8, UINT32_MAX, 4.f, 2.f);
+        const int32_t b = out.find_nearest(landmarks.at("landmark_ma40a_019"), 8, UINT32_MAX, 5.f, 3.f);
+        if (a >= 0 && b >= 0 && out.comp_id[a] != out.comp_id[b] &&
+            std::hypot(tree.x - bridge.x, tree.y - bridge.y, tree.z - bridge.z) < 22.f) {
+            for (size_t i = 0; i < N; ++i) {
+                if (out.comp_id[i] != out.comp_id[b]) continue;
+                const auto p = out.polys[i].center;
+                if (std::hypot(tree.x - p.x, tree.z - p.z) <= 20.f && std::abs(tree.y - p.y) <= 3.f &&
+                    std::hypot(bridge.x - p.x, bridge.z - p.z) <= 14.f) {
+                    out.crossing = {out.comp_id[a], out.comp_id[b], a};
+                    break;
+                }
+            }
+        }
     }
 
     out.edges.reserve((shared_edges + stitched_edges + offmesh_links) * 2);
@@ -1183,13 +1223,16 @@ bool solve_astar(const MapNavMesh& mesh, NavVec3 start_p, NavVec3 goal_p,
     if (s_id < 0) return false;
 
     const uint32_t s_comp = mesh.comp_id.empty() ? UINT32_MAX : mesh.comp_id[static_cast<size_t>(s_id)];
-    const int32_t g_id = mesh.find_nearest(goal_p, 1u, s_comp, 12.0f, 6.0f);
+    int32_t g_id = mesh.find_nearest(goal_p, 1u, s_comp, 12.0f, 6.0f);
     if (g_id < 0) return false;
 
-    // Fast reject if start and goal sit on disconnected NavMesh islands (even with ladders/elevators).
-    // Never emit fake wall-piercing straight lines or dead-end partial wall-hugging paths.
-    if (!mesh.comp_id.empty() && mesh.comp_id[static_cast<size_t>(s_id)] != mesh.comp_id[static_cast<size_t>(g_id)]) {
-        return false;
+    if (!mesh.comp_id.empty() && s_comp != mesh.comp_id[g_id]) {
+        const auto& gate = mesh.crossing;
+        if (gate.approach < 0 || gate.from != s_comp || gate.to != mesh.comp_id[g_id]) return false;
+        // Keep the actual pin intact. Only this A* request ends at the tree.
+        g_id = gate.approach;
+        goal_p = mesh.polys[g_id].center;
+        out_partial = true;
     }
 
     float sy = mesh.polys[s_id].center.y;
@@ -1572,19 +1615,24 @@ void worker_loop() {
 
         PathResult pr;
         pr.map_res = map_res;
+        pr.goal = goal_p;
         pr.loaded = true;
         pr.poly_count = mesh.polys.size();
         pr.reachable = solve_astar(mesh, start_p, goal_p, pr.points, pr.path_len, pr.partial);
 
+        static NavVec3 last_logged_goal{};
         static std::string s_last_logged_map;
         static int s_last_logged_state = -1;
         const int cur_state = !pr.reachable ? 0 : (pr.partial ? 1 : 2);
-        if (s_last_logged_map != map_res || s_last_logged_state != cur_state) {
+        if (s_last_logged_map != map_res || s_last_logged_state != cur_state ||
+            (map_res == "ma40a" && std::hypot(last_logged_goal.x - goal_p.x, last_logged_goal.y - goal_p.y,
+                                              last_logged_goal.z - goal_p.z) > 5.f)) {
+            last_logged_goal = goal_p;
             s_last_logged_map = map_res;
             s_last_logged_state = cur_state;
             NXLOG_I(kTag, "path %s: %s (len=%.1fm, pts=%zu)",
                     map_res.c_str(),
-                    cur_state == 2 ? "full" : (cur_state == 1 ? "partial-best-effort" : "none"),
+                    cur_state == 2 ? "full" : (cur_state == 1 ? "field-action" : "none"),
                     pr.path_len, pr.points.size());
         }
 
@@ -1671,7 +1719,9 @@ void mesh_update_and_get(const std::string& map_res, NavVec3 player, NavVec3 goa
                                        (goal.y - ws().last_sub_goal.y) * (goal.y - ws().last_sub_goal.y) +
                                        (goal.z - ws().last_sub_goal.z) * (goal.z - ws().last_sub_goal.z));
             const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - ws().last_sub_time).count();
-            const bool has_valid_path = ws().result.loaded && ws().result.reachable &&
+            const auto& old = ws().result.goal;
+            const bool same_goal = std::hypot(old.x - goal.x, old.y - goal.y, old.z - goal.z) <= 2.f;
+            const bool has_valid_path = same_goal && ws().result.loaded && ws().result.reachable &&
                                         ws().result.map_res == map_res && ws().result.points.size() >= 2;
             bool off_path = false;
             if (has_valid_path) {
@@ -1679,7 +1729,11 @@ void mesh_update_and_get(const std::string& map_res, NavVec3 player, NavVec3 goa
                 off_path = (off_d > 25.0f) || (off_d > 4.0f && dt_ms >= 300);
             }
             const bool retry_unreach = (!has_valid_path && ws().result.map_res == map_res && dp > 3.0f && dt_ms >= 400);
-            const bool changed = (map_res != ws().last_sub_map) || (dg > 2.0f) || off_path || retry_unreach;
+            // A staged route must be reconsidered once the player crosses,
+            // even when the old line still ends within the corridor tolerance.
+            const bool retry_stage = has_valid_path && ws().result.partial && dp > 3.f && dt_ms >= 300;
+            const bool changed = (map_res != ws().last_sub_map) || (dg > 2.0f) || off_path ||
+                                 retry_unreach || retry_stage;
             if (changed) {
                 ws().req_map = map_res;
                 ws().req_start = player;
@@ -1691,8 +1745,12 @@ void mesh_update_and_get(const std::string& map_res, NavVec3 player, NavVec3 goa
                 ++ws().req_gen;
                 wake = true;
             }
+            // Do not show a previous pin's ribbon while the worker catches up.
+            if (same_goal && ws().result.map_res == map_res) out = ws().result;
+            else out = {};
+        } else {
+            out = {};
         }
-        out = ws().result;
     }
     if (wake) ws().cv.notify_one();
 }
