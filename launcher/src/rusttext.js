@@ -125,3 +125,9 @@ export function fileDetail(d) {
   }
   return s;
 }
+/** The add-on's name for its title id ("Torna ~ The Golden Country"); an id this launcher has no name for is shown as the id. */
+export function dlcName(id) {
+  const key = `dlc.${String(id).toUpperCase()}`;
+  const name = t(key);
+  return name === key ? id : name;
+}

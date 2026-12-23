@@ -1,6 +1,6 @@
 import { api, esc, icon, refreshIcons, toast, errText, VOICE_LANG_NAMES } from '../util.js';
 import { t } from '../i18n.js';
-import { statusText, stepTitle } from '../rusttext.js';
+import { dlcName, statusText, stepTitle } from '../rusttext.js';
 
 const hex = (c) => '0x' + (c >>> 0).toString(16).toUpperCase().padStart(8, '0');
 
@@ -106,7 +106,7 @@ export async function render(el, ctx) {
             <dt>${esc(t('play.gameFiles'))}</dt>
             <dd>${chosen ? `${esc(chosen.kind === 'update' ? t('common.update', { version: chosen.version }) : chosen.kind === 'base' ? t('common.baseGame') : t('common.folder'))}<div class="path">${esc(chosen.path)}</div>` : `<span class="faint">${esc(t('common.notSet'))}</span>`}</dd>
             <dt>${esc(t('play.dlc'))}</dt>
-            <dd>${report && report.dlc && report.dlc.length ? `${esc(t(report.dlc.length === 1 ? 'play.dlcFound' : 'play.dlcFoundMany', { count: report.dlc.length }))}<div class="path">${esc(report.dlc_dir)}</div>` : `<span class="faint">${esc(t('play.dlcNone'))}</span>`}</dd>
+            <dd>${report && report.dlc && report.dlc.length ? `${esc(t(report.dlc.length === 1 ? 'play.dlcFound' : 'play.dlcFoundMany', { count: report.dlc.length }))}<ul class="dlc-list">${report.dlc.map((id) => `<li title="${esc(id)}">${esc(dlcName(id))}</li>`).join('')}</ul><div class="path">${esc(report.dlc_dir)}</div>` : `<span class="faint">${esc(t('play.dlcNone'))}</span>`}</dd>
             <dt>${esc(t('play.setup'))}</dt>
             <dd>${setup && setup.complete ? esc(t('common.complete')) : `<span class="faint">${esc(upgradeNeeded ? t('common.upgradeNeeded', { list: left.join(', ') }) : left.length ? t('common.todo', { list: left.join(', ') }) : t('common.notStarted'))}</span>`}</dd>
             <dt>${esc(t('play.exe'))}</dt>
