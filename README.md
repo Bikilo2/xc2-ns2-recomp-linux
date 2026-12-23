@@ -46,8 +46,8 @@ An ahead-of-time ("static") recompilation of the **Nintendo Switch 2 program of 
 | Subsystem | Implementation |
 |---|---|
 | **Recompilation & Link** | `nxrecomp` lifts all 7 Switch 2 NSO modules (`main`, `sdk`, `subsdk0..3`, `rtld`) to C++ and links natively with bundled Zig/Clang or MSVC/clang-cl |
-| **Graphics & Upscaling** | NVN / NVN2 → Vulkan 1.3 replay; Maxwell & Ampere SASS translated offline to SPIR-V; built-in **TAAU**, configurable render-quality & output presets (`1080p`/`1440p`/`4K`), plus optional official downloaders in the launcher for **AMD FSR 3/4** and **NVIDIA DLSS** |
-| **Movies & Cutscenes** | 4K AV1 (`3840×2160`) hardware decoding via FFmpeg Vulkan Video / D3D11VA / NVDEC with `dav1d` software fallback (the Linux path) and live cutscene hand-back |
+| **Graphics & Upscaling** | NVN / NVN2 → Vulkan 1.3 replay; Maxwell & Ampere SASS translated offline to SPIR-V; built-in **TAAU**, configurable render-quality & output presets (`1080p`/`1440p`/`4K`), plus optional official downloaders in the launcher for **AMD FSR 3/4** and **NVIDIA DLSS** (Windows); on Linux **FSR 3.1** is built in |
+| **Movies & Cutscenes** | 4K AV1 (`3840×2160`) hardware decoding via FFmpeg Vulkan Video / D3D11VA / NVDEC (Vulkan Video / NVDEC on Linux) with `dav1d` software fallback and live cutscene hand-back |
 | **Audio** | Software Opus + `nn::audio` routed to Windows XAudio2 (SDL3 audio on Linux) |
 | **Languages** | All 11 retail text languages selectable in the launcher (`zh-Hans`, `zh-Hant`, `ja`, `en-GB`, `fr`, `de`, `it`, `es`, `ko`, etc.); Japanese & English voices |
 | **Input & UI** | Keyboard/mouse and gamepad remapping; live **F1** in-game overlay (display, upscaling, audio, pad, keybindings; Chinese, English and German menus); launcher handles pre-boot options and one-click diagnostic reports |
@@ -65,7 +65,8 @@ This repository is a fork of [weile10000/xc2-ns2-recomp](https://github.com/weil
 | **Linux port** | Native Linux x86-64 build of the runtime (`libxc2_rt.so`) and the game: POSIX layer for the Windows API surface, SDL3 audio and input, native Set up (`tools/setup/xc2_setup_linux.py`) and a dependency installer (`tools/setup/install-deps-linux.sh`) |
 | **AppImage** | Self-contained launcher with bundled Zig, Python and shader translator; self-updates from this repository's releases; desktop menu entry. Built by `tools/release/build-appimage.sh` |
 | **Releases** | Pushing a `v*` tag builds the AppImage and the Windows package in CI and publishes both (`.github/workflows/release.yml`). Both launchers check **this** repository for updates |
-| **Launcher** | German translation, dark theme, optional Discord Rich Presence, names of the add-ons (DLC) found in your dump, Set up is asked for again when the launcher carries a different runtime |
+| **Launcher** | German and French translation, dark theme, optional Discord Rich Presence, names of the add-ons (DLC) found in your dump, Set up is asked for again when the launcher carries a different runtime |
+| **Linux graphics & media** | **FSR 3.1** built in, 4K AV1 hardware decoding through Vulkan Video / NVDEC, HDR detection |
 | **Game UI** | German F1 menu and Graphics Tuner, Chinese menu font on Linux, navigation markers hidden in cutscenes and while an NPC speech bubble is shown |
 | **Amiibo** | `.bin` dumps from an `amiibo/` folder are presented as scanned tags (`[amiibo] bin`, `dir`, `pick`) |
 | **Build** | Experimental Windows cross-build from Linux with clang-cl and xwin ([docs/BUILD.md](docs/BUILD.md), section 8) |
@@ -90,11 +91,11 @@ No Visual Studio, Python, .NET, or Zig installation is required.
 
 No Wine or Proton: the game runs as a native Linux program, and the AppImage carries everything it needs (compiler, Python, shader translator, prebuilt runtime).
 
-1. **Download** `XC2-launcher-<version>-linux-x86_64.AppImage` from the [releases of this fork](https://github.com/Bikilo2/xc2-ns2-recomp-linux/releases), then `chmod +x` it and run it. Needs a 64-bit desktop with **glibc 2.36 or newer** (Debian 12+, Ubuntu 24.04+, Fedora 38+) and **FUSE 2**; without FUSE start it as `./XC2-launcher-*.AppImage --appimage-extract-and-run`. On start it adds itself to your application menu (`XC2_NO_DESKTOP_ENTRY=1` turns that off).
+1. **Download** `XC2-launcher-<version>-linux-x86_64.AppImage` from the [releases of this fork](https://github.com/Bikilo2/xc2-ns2-recomp-linux/releases), then `chmod +x` it and run it. Needs a 64-bit desktop with **glibc 2.36 or newer** (Debian 12+, Ubuntu 24.04+, Fedora 38+) and **FUSE 2**; without FUSE start it as `./XC2-launcher-*.AppImage --appimage-extract-and-run`. If it stops with a message about `libGLESv2.so.2`, install your distribution's OpenGL ES library (`libgles2` on Debian and Ubuntu). On start it adds itself to your application menu (`XC2_NO_DESKTOP_ENTRY=1` turns that off).
 2. **Set up** — choose your own 3.0.1 dump and click **Set up**. Your game is lifted and compiled on your machine into `~/.local/share/xc2-ns2-recomp/play` (about 4–5 minutes on the first run; no game data is in the AppImage).
 3. **Play** — the launcher opens on **Play** once setup is done. `XC2_PLAY=1 ./XC2-launcher-*.AppImage` starts the game directly (handy for Steam launch options; add `XC2_SAFE_MODE=1` to skip mods).
 
-The launcher and the in-game F1 menu come in Chinese, English and German. Building from a checkout instead: [docs/BUILD.md](docs/BUILD.md), sections 7 and 7.2 (`tools/setup/install-deps-linux.sh` installs the packages on Fedora and Debian / Ubuntu).
+The launcher and the in-game F1 menu come in Chinese, English and German; the launcher also in French. Building from a checkout instead: [docs/BUILD.md](docs/BUILD.md), sections 7 and 7.2 (`tools/setup/install-deps-linux.sh` installs the packages on Fedora and Debian / Ubuntu).
 
 <details>
 <summary><strong>What you must supply, save locations, in-game hotkeys &amp; bug reports</strong></summary>
@@ -102,11 +103,11 @@ The launcher and the in-game F1 menu come in Chinese, English and German. Buildi
 | What | Where / Notes |
 |---|---|
 | **3.0.1 Game Dump** (`.nup` or `exefs/` + `romfs/`) | Selected in Launcher → **Set up** (add-on content under `<id>/romfs` or `<id>/0/romfs` is picked up automatically) |
-| **Upscaler DLLs** *(optional)* | TAAU works out of the box; for FSR 3/4 or DLSS, use **Launcher → Settings → Upscaler** to fetch official NVIDIA Streamline / AMD FidelityFX packages into `upscalers/` |
+| **Upscaler DLLs** *(optional, Windows)* | TAAU works out of the box, on Linux FSR 3.1 as well; for FSR 3/4 or DLSS on Windows, use **Launcher → Settings → Upscaler** to fetch official NVIDIA Streamline / AMD FidelityFX packages into `upscalers/` |
 | **Saves & Config** | Saved next to the launcher in `save/`, `nxrt.ini` (runtime), and `controls.ini` (in-game F1 overlay settings); on Linux inside the play folder, `~/.local/share/xc2-ns2-recomp/play` for the AppImage |
 
 * **In-game hotkeys**: `F1` — Settings overlay · `F10` — FPS counter · `F11` / `Alt+Enter` — Fullscreen toggle
-* **Discord Rich Presence** *(on by default)*: while the game runs, the launcher shows "Xenoblade Chronicles 2" and the elapsed time in Discord (Windows and Linux; nothing else is sent, and nothing happens when Discord is not running). Switch it off with `"discord_app_id": "off"` in the launcher's `launcher.json`; a Discord application id of your own in the same field (or in `XC2_DISCORD_APP_ID`) replaces the project's.
+* **Discord Rich Presence** *(off by default)*: to switch it on, put the id of a Discord application of your own in `discord_app_id` in the launcher's `launcher.json` (or in the environment variable `XC2_DISCORD_APP_ID`). While the game runs, the launcher then shows "Xenoblade Chronicles 2" and the elapsed time in Discord (Windows and Linux; nothing else is sent, and nothing happens when Discord is not running). No application id is built in.
 * **Reporting a bug**: Always check you are on the [latest release](https://github.com/weile10000/xc2-ns2-recomp/releases/latest) first, then use **Launcher → Play → Record a report** (or **About → Record a report**) to capture `work\reports\report-<stamp>.zip` (`work/reports/` on Linux; contains logs, settings, and GPU capabilities — no game data) and attach it to a [GitHub Issue](https://github.com/weile10000/xc2-ns2-recomp/issues).
 
 </details>

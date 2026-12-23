@@ -1,18 +1,18 @@
 # Launcher language packs
 
-The launcher ships with built-in English, German and Simplified Chinese. Additional
+The launcher ships with built-in English, German, French and Simplified Chinese. Additional
 languages are plain JSON files in a `locales` folder next to `fefw-launcher.exe`:
 
 ```
 fefw-launcher.exe
 locales/
   template.json   <- starting point for a new translation
-  de.json         <- example: German
+  es.json         <- example: Spanish
 ```
 
 ## Making a translation
 
-1. Copy `template.json` to `<code>.json` (`de.json`, `fr.json`, ...).
+1. Copy `template.json` to `<code>.json` (`es.json`, `it.json`, ...).
 2. Set `code` to the same `<code>` as the file name. A pack whose `code` does
    not match its file name is skipped, and the reason is printed on stderr:
    the launcher lists languages by `code` but opens `<code>.json`, so a
@@ -26,11 +26,11 @@ locales/
 
 ```json
 {
-  "code": "de",
-  "name": "Deutsch",
+  "code": "es",
+  "name": "Español",
   "strings": {
-    "nav.play": "Spielen",
-    "nav.setup": "Einrichten"
+    "nav.play": "Jugar",
+    "nav.setup": "Instalación"
   }
 }
 ```

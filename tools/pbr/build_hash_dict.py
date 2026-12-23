@@ -27,8 +27,9 @@ from pathlib import Path
 
 _PBR_DIR = Path(__file__).resolve().parent
 REPO_ROOT = _PBR_DIR.parents[1]
-IS_INSTALLED_LAYOUT = REPO_ROOT.name.lower() == "app" and (REPO_ROOT.parent / "xc2_boot.exe").exists()
-INSTALL_ROOT = REPO_ROOT.parent if IS_INSTALLED_LAYOUT else REPO_ROOT
+INSTALL_DIR = os.environ.get("XC2_INSTALL_DIR", "")   # see workbench_server.py
+IS_INSTALLED_LAYOUT = bool(INSTALL_DIR) or REPO_ROOT.name.lower() == "app" and (REPO_ROOT.parent / "xc2_boot.exe").exists()
+INSTALL_ROOT = Path(INSTALL_DIR) if INSTALL_DIR else REPO_ROOT.parent if IS_INSTALLED_LAYOUT else REPO_ROOT
 sys.path.insert(0, str(REPO_ROOT / "tools" / "mods"))
 import arh_index  # noqa: E402
 

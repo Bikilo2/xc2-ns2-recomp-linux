@@ -222,6 +222,8 @@
     "settings.upscaler.taau": "",
     "settings.upscaler.dlss": "",
     "settings.upscaler.fsr3": "",
+    "settings.upscaler.fsr3Linux": "",
+    "settings.upscaler.hintLinux": "",
     "settings.upscaler.bilinear": "",
     "settings.upscaler.auto": "",
     "settings.dlssDll.label": "",

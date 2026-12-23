@@ -42,6 +42,14 @@ input::Event make_event(input::EventType type, uint64_t ts) {
 
 bool window_flag(SDL_WindowFlags flag) { return g_window != nullptr && (SDL_GetWindowFlags(g_window) & flag) != 0; }
 
+// Wayland does not tell a program that it is minimised, only that its window is not shown (minimised, on another desktop, screen locked):
+// SDL's OCCLUDED. Presenting to it then waits for the compositor's own pace (KWin: 29 fps with fifo), and the game with it.
+#ifdef NXRT_LINUX
+constexpr SDL_WindowFlags kMinimized = SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED;
+#else
+constexpr SDL_WindowFlags kMinimized = SDL_WINDOW_MINIMIZED;
+#endif
+
 // SDL reports pointer positions in window coordinates; the input queue wants window pixels.
 float pixel_density() {
     const float d = g_window ? SDL_GetWindowPixelDensity(g_window) : 0.f;
@@ -51,7 +59,7 @@ float pixel_density() {
 // Client size in pixels, 0 x 0 while minimised or without a window.
 void current_pixel_size(int* w, int* h) {
     int pw = 0, ph = 0;
-    if (g_window && !window_flag(SDL_WINDOW_MINIMIZED) && !SDL_GetWindowSizeInPixels(g_window, &pw, &ph)) pw = ph = 0;
+    if (g_window && !window_flag(kMinimized) && !SDL_GetWindowSizeInPixels(g_window, &pw, &ph)) pw = ph = 0;
     if (w) *w = pw;
     if (h) *h = ph;
 }
@@ -472,7 +480,7 @@ bool set_window_size(int w, int h) {
     return true;
 }
 
-bool minimized() { return window_flag(SDL_WINDOW_MINIMIZED); }
+bool minimized() { return window_flag(kMinimized); }
 
 bool focused() { return window_flag(SDL_WINDOW_INPUT_FOCUS); }
 

@@ -8,7 +8,7 @@ is the .NET harness published for linux-x64. Nothing here touches the game dump:
 
 Steps (ids are the Windows ones, so the launcher's titles apply):
   doctor   the tools on PATH, with the install command for each one that is missing
-  sources  the recompiler archive (sha256 checked), the Ryujinx sources, the Python 3.12 venv
+  sources  the recompiler archive (sha256 checked), the Ryujinx and ASTC decoder sources, the Python 3.12 venv
   ingest   symlink exefs/romfs/dlc from the dump
   lift     the NSO modules -> C++
   link     cmake + ninja -> <install>/xc2_boot
@@ -79,6 +79,43 @@ def download(r, url, sha256, dest):
     return True
 
 
+def fetch_commit(r, urls, commit, paths, work, dst):
+    """The files under paths of one commit of a git repository, copied into dst, from the first of urls that has the commit.
+
+    git names every object by its hash and checks it on arrival, so asking for a full commit id pins the content whatever
+    server it came from: a mirror can be missing the commit, it cannot hand over a different one. Only the wanted files are
+    downloaded (a partial clone with a sparse checkout): astc-encoder alone carries hundreds of MB of test images."""
+    if len(commit) != 40 or not shutil.which("git"):
+        r.log("  git and a full commit id are needed to fetch sources by commit")
+        return False
+    for url in urls:
+        r.log("  fetching commit %s from %s" % (commit[:12], url))
+        if r.dry:
+            return True
+        shutil.rmtree(work, ignore_errors=True)
+        work.parent.mkdir(parents=True, exist_ok=True)
+        git = ["git", "-C", work]
+        if (r.run(["git", "init", "-q", work]) == 0
+                and r.run(git + ["remote", "add", "origin", url]) == 0
+                and r.run(git + ["fetch", "-q", "--depth", "1", "--no-tags", "--filter=blob:none", "origin", commit]) == 0
+                and r.run(git + ["sparse-checkout", "set", "--no-cone"] + ["/" + p for p in paths]) == 0
+                and r.run(git + ["-c", "advice.detachedHead=false", "checkout", "-q", commit]) == 0):
+            for p in paths:
+                src, out = work / p.rstrip("/"), dst / p.rstrip("/")
+                out.parent.mkdir(parents=True, exist_ok=True)
+                if src.is_dir():
+                    shutil.copytree(src, out, dirs_exist_ok=True)
+                elif src.is_file():
+                    shutil.copy2(src, out)
+            shutil.rmtree(work, ignore_errors=True)
+            return True
+    return False
+
+
+RYUBING_DIRS = ("src/Ryujinx.Common", "src/Spv.Generator", "src/Ryujinx.Graphics.Shader")
+RYUBING_FILES = ("Directory.Build.props", "Directory.Packages.props", "global.json", "nuget.config", "LICENSE.txt")
+
+
 def stage_ryubing(r, repo, spec, cache_dir):
     """Port of tools/shaders/scripts/setup_ryujinx.ps1: copy the three projects the translator needs."""
     dst = repo / "third_party" / "fefw-recomp" / "tools" / "shaders" / "third_party" / "ryubing"
@@ -86,12 +123,17 @@ def stage_ryubing(r, repo, spec, cache_dir):
         r.log("  Ryujinx sources already staged")
         return True
     tgz = cache_dir / "ryubing.tar.gz"
-    if not download(r, spec["url"], spec["sha256"], tgz):
-        return False
+    try:
+        have = download(r, spec["url"], spec["sha256"], tgz)
+    except OSError as e:   # urllib's HTTPError and URLError are OSErrors
+        r.log("  the archive is not available (%s)" % e)
+        have = False
+    if not have:
+        ok = fetch_commit(r, spec.get("git_mirrors", []), spec.get("commit", ""),
+                          [d + "/" for d in RYUBING_DIRS] + list(RYUBING_FILES), cache_dir / "ryubing-git", dst)
+        return ok and (r.dry or (dst / "src" / "Ryujinx.Graphics.Shader").is_dir())
     if r.dry:
         return True
-    want_dirs = ("src/Ryujinx.Common", "src/Spv.Generator", "src/Ryujinx.Graphics.Shader")
-    want_files = ("Directory.Build.props", "Directory.Packages.props", "global.json", "nuget.config", "LICENSE.txt")
     r.log("  staging Ryujinx sources into the shader tool folder")
     with tarfile.open(tgz, "r:gz") as tf:
         for m in tf.getmembers():
@@ -99,7 +141,7 @@ def stage_ryubing(r, repo, spec, cache_dir):
             rel = "/".join(p for p in parts if p)
             if not rel or ".." in parts:
                 continue
-            if not (rel in want_files or any(rel == d or rel.startswith(d + "/") for d in want_dirs)):
+            if not (rel in RYUBING_FILES or any(rel == d or rel.startswith(d + "/") for d in RYUBING_DIRS)):
                 continue
             if "/obj/" in "/" + rel + "/" or "/bin/" in "/" + rel + "/":
                 continue
@@ -111,6 +153,17 @@ def stage_ryubing(r, repo, spec, cache_dir):
                 with tf.extractfile(m) as src, open(out, "wb") as f:
                     shutil.copyfileobj(src, f)
     return (dst / "src" / "Ryujinx.Graphics.Shader").is_dir()
+
+
+def stage_astcenc(r, repo, spec, cache_dir):
+    """The ASTC decoder's sources (tools/textures/scripts/fetch_third_party.ps1 on Windows). No desktop GPU samples ASTC, so without
+    the transcoder built from them the game's ASTC textures are never prepared. The BC7 encoder is in the tree already (bc7e_cpp.cpp)."""
+    dst = repo / spec["dest"]
+    if (dst / "Source" / "astcenc.h").is_file():
+        r.log("  astc-encoder sources already staged")
+        return True
+    ok = fetch_commit(r, [spec["url"]], spec["commit"], ["Source/", "LICENSE.txt"], cache_dir / "astc-encoder-git", dst)
+    return ok and (r.dry or (dst / "Source" / "astcenc.h").is_file())
 
 
 def venv_python(install):
@@ -168,6 +221,8 @@ def step_sources_linux(r, repo, install):
                             shutil.copyfileobj(src, f)
     if not stage_ryubing(r, repo, by["ryubing"], cache):
         return r.end_step("sources", started, False, "the Ryujinx sources could not be fetched")
+    if not stage_astcenc(r, repo, by["astc-encoder"], cache):
+        return r.end_step("sources", started, False, "the ASTC decoder's sources could not be fetched")
     if not r.dry and not ensure_venv(r, install):
         return r.end_step("sources", started, False, "the Python packages could not be installed")
     return r.end_step("sources", started, True)
@@ -180,7 +235,7 @@ def step_link_linux(r, repo, install, jobs):
     lift = install / "build" / "lift"
     cfg = ["cmake", "-S", src, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
            "-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++", "-DXC2_LIFT_DIR=%s" % lift,
-           "-DNXRT_ASTC2BC7=OFF"]
+           "-DNXRT_ASTC2BC7=ON"]
     if r.run(cfg, cwd=repo, on_line=S.build_progress(r, "configure")) != 0:
         return r.end_step("link", started, False, "cmake could not configure the game build; see the log")
     cmd = ["cmake", "--build", build, "--target", "xc2_boot"]
@@ -354,9 +409,20 @@ def make_harness_bundle(repo, out):
     return 0
 
 
+def stage_astcenc_only(repo, cache):
+    """Release tool, not part of Set up: the ASTC decoder's sources for a runtime built outside Set up (build-appimage.sh, CI)."""
+    cache = Path(cache).resolve()
+    cache.mkdir(parents=True, exist_ok=True)
+    lock = json.loads((repo / "tools" / "setup" / "deps.lock.json").read_text(encoding="utf-8"))
+    spec = next(x for x in lock["sources"] if x["name"] == "astc-encoder")
+    return 0 if stage_astcenc(S.Runner(cache, False), repo, spec, cache) else 1
+
+
 def main():
     if len(sys.argv) == 4 and sys.argv[1] == "--make-harness-bundle":
         return make_harness_bundle(Path(sys.argv[2]).resolve(), sys.argv[3])
+    if len(sys.argv) == 4 and sys.argv[1] == "--stage-astcenc":
+        return stage_astcenc_only(Path(sys.argv[2]).resolve(), sys.argv[3])
     ap = argparse.ArgumentParser(description="first run of the XC2 NS2 recompilation on Linux")
     ap.add_argument("--repo", required=True)
     ap.add_argument("--install", required=True)

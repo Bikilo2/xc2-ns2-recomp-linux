@@ -1,16 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Pipeline prewarm end to end (src/gfx/nvn/nvn_prewarm.cpp): the key file is written by a first run and read back by a second one,
 // whose draw takes the pipeline that a worker built ahead; a disabled prewarm writes nothing; a key file of another layout is
-// ignored; the pipeline cache is written while the process is still running. The scene is the triangle of
-// test_nvn_scene_triangle (two real translated shaders, skipped when work/shader_cache is not on this machine).
+// ignored; the pipeline cache is written while the process is still running; a disk that does not answer does not hold a draw. The scene is
+// the triangle of test_nvn_scene_triangle (two real translated shaders, skipped when work/shader_cache is not on this machine).
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <string>
 #include <system_error>
 #include <thread>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "nvn_app.h"
 #include "nvn_pipeline.h"
@@ -331,6 +339,76 @@ NXTEST(cache_saved_while_running) {
     CHECK(size > 0);
     app.shutdown();
 }
+
+#if !defined(_WIN32)
+// A draw records its new pipeline while the disk does not answer (another program writes gigabytes, the disk sleeps): the draw must not wait
+// for the file. The key file is a pipe nobody reads here, so opening it blocks for as long as the case wants, like a write that is stuck.
+NXTEST(a_stuck_disk_does_not_hold_the_draw) {
+    TempDir td;
+    const fs::path keys = td.path / "pipeline_keys.bin", cache = td.path / "pipeline_cache.bin";
+    PrewarmConfig cfg(keys, cache);
+    App::Opts o;
+    o.width = 64;
+    o.height = 48;
+    App app;
+    REQUIRE(app.init(o));
+    gpu::prewarm_init();                       // reads the key file (there is none yet) and starts the thread that writes
+    const uint64_t recorded = gpu::prewarm_stats().recorded;
+    REQUIRE(mkfifo(keys.c_str(), 0600) == 0);
+
+    nxrt::nvn::be::ShaderInfo vs[2];
+    vs[0].hash = "00000000000000a1";
+    vs[1].hash = "00000000000000a2";
+    const auto t0 = std::chrono::steady_clock::now();
+    auto draw = std::async(std::launch::async, [&] {
+        for (const auto& s : vs) {             // the second one comes while the first is being written
+            gpu::GraphicsKey k;
+            std::memset(static_cast<void*>(&k), 0, sizeof k);
+            k.stage[0] = &s;
+            gpu::prewarm_record(k);
+            std::this_thread::sleep_for(50ms);
+        }
+    });
+    const bool free = draw.wait_for(3s) == std::future_status::ready;
+    std::printf("    two new pipelines recorded %s (%.0f ms) with a key file that does not open\n", free ? "at once" : "NOT YET",
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    CHECK(free);
+
+    // The disk answers again: both records arrive, in the order of the draws. (A pipe has no size, so each opening of it starts with a header.)
+    const int fd = open(keys.c_str(), O_RDWR | O_NONBLOCK);
+    REQUIRE(fd >= 0);
+    std::vector<uint8_t> got;
+    std::vector<uint64_t> vertex;              // the vertex shader's hash of each record
+    size_t at_byte = 0, record = 0;
+    for (int i = 0; i < 500 && vertex.size() < 2; ++i) {
+        uint8_t b[4096];
+        const ssize_t n = read(fd, b, sizeof b);
+        if (n > 0) got.insert(got.end(), b, b + n);
+        else std::this_thread::sleep_for(10ms);
+        while (got.size() >= at_byte + 16) {
+            if (std::memcmp(got.data() + at_byte, "NXPKEYS2", 8) == 0) {
+                uint32_t rest = 0;
+                std::memcpy(&rest, got.data() + at_byte + 8, 4);
+                record = 32 + static_cast<size_t>(rest);           // three shader hashes, the integer samplers, the rest of the key
+                at_byte += 16;
+                continue;
+            }
+            if (!record || got.size() < at_byte + record) break;
+            uint64_t h = 0;
+            std::memcpy(&h, got.data() + at_byte, 8);
+            vertex.push_back(h);
+            at_byte += record;
+        }
+    }
+    draw.wait();
+    CHECK_EQ(gpu::prewarm_stats().recorded - recorded, 2ull);
+    REQUIRE(vertex.size() == 2);
+    CHECK_EQ(vertex[0], 0xa1ull);
+    CHECK_EQ(vertex[1], 0xa2ull);
+    app.shutdown();
+    close(fd);
+}
+#endif
 
 // should_save_pipeline_cache policy (#49 Intel igvk64 vkGetPipelineCacheData guard).
 NXTEST(pipeline_cache_save_policy) {

@@ -626,7 +626,9 @@ pub(crate) fn appimage_fixes(vars: &[(String, String)]) -> Vec<(String, Option<S
     };
     let mut out = vec![];
     for (k, v) in vars {
-        if matches!(k.as_str(), "APPDIR" | "APPIMAGE" | "ARGV0" | "OWD" | "PYTHONHOME" | "PYTHONPATH" | "PYTHONDONTWRITEBYTECODE" | "PERLLIB") {
+        // the AppImage's GTK hook also forces a theme, a value that does not name the mount
+        let forced_theme = k == "GTK_THEME" && (v == "Adwaita:light" || v == "Adwaita:dark" || vars.iter().any(|(n, t)| n == "APPIMAGE_GTK_THEME" && t == v));
+        if forced_theme || matches!(k.as_str(), "APPDIR" | "APPIMAGE" | "ARGV0" | "OWD" | "PYTHONHOME" | "PYTHONPATH" | "PYTHONDONTWRITEBYTECODE" | "PERLLIB") {
             out.push((k.clone(), None));
         } else if v.contains(&appdir) {
             let kept: Vec<&str> = v.split(':').filter(|p| !p.is_empty() && !p.contains(&appdir)).collect();
@@ -634,6 +636,17 @@ pub(crate) fn appimage_fixes(vars: &[(String, String)]) -> Vec<(String, Option<S
         }
     }
     out
+}
+
+/// Starts a program the launcher does not follow (a file manager, a browser tool, Steam) and collects it when it exits: a child
+/// nobody waits for stays a zombie on Unix for as long as the launcher runs. Returns its process id.
+pub(crate) fn spawn_reaped(cmd: &mut Command) -> std::io::Result<u32> {
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
 }
 
 pub(crate) fn quiet(cmd: &mut Command) {
@@ -1337,16 +1350,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let (a, b) = (root.join("a.so"), root.join("b.so"));
+        // The answer is remembered by size and time. Two writes in a row can get the same time (Windows' clock ticks every 15 ms), so each gets its own.
+        let dated = |p: &Path, secs: u64| {
+            let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + secs);
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+        };
         std::fs::write(&a, vec![1u8; 3 << 20]).unwrap();
         std::fs::write(&b, vec![1u8; 3 << 20]).unwrap();
+        dated(&b, 1);
         assert!(!runtime_differs(&a, &b), "same bytes");
         let mut other = vec![1u8; 3 << 20];
         other[(2 << 20) + 5] = 9;
         std::fs::write(&b, &other).unwrap();
-        // The answer is cached by size and mtime; a coarse file system clock (Windows CI) can give the rewrite the same mtime as
-        // the first write, so move it explicitly.
-        std::fs::OpenOptions::new().write(true).open(&b).unwrap()
-            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10)).unwrap();
+        dated(&b, 2);
         assert!(runtime_differs(&a, &b), "same size, one byte different");
         std::fs::write(&b, vec![1u8; 10]).unwrap();
         assert!(runtime_differs(&a, &b), "another size");
@@ -1354,6 +1370,42 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_appimages_libraries_and_theme_stay_out_of_child_programs() {
+        let v = |k: &str, x: &str| (k.to_string(), x.to_string());
+        let env = [
+            v("APPDIR", "/tmp/.mount_x"),
+            v("APPIMAGE", "/opt/XC2.AppImage"),
+            v("LD_LIBRARY_PATH", "/tmp/.mount_x/usr/lib/:/tmp/.mount_x/usr/lib64/:/opt/cuda/lib:"),
+            v("GDK_PIXBUF_MODULE_FILE", "/tmp/.mount_x//usr/lib/gdk-pixbuf-2.0/loaders.cache"),
+            v("GTK_THEME", "Adwaita:dark"),
+            v("GDK_BACKEND", "wayland"),
+        ];
+        let f = appimage_fixes(&env);
+        let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, x)| x.clone());
+        assert_eq!(get("LD_LIBRARY_PATH"), Some(Some("/opt/cuda/lib".into())), "the player's own entry stays");
+        assert_eq!(get("GDK_PIXBUF_MODULE_FILE"), Some(None));
+        assert_eq!(get("GTK_THEME"), Some(None), "forced by the AppImage's GTK hook");
+        assert_eq!(get("GDK_BACKEND"), None, "the player's choice: the hook does not set it");
+        // outside an AppImage a theme is the player's own
+        assert!(appimage_fixes(&[v("GTK_THEME", "Adwaita:dark")]).is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_program_that_is_not_followed_leaves_no_zombie() {
+        let pid = spawn_reaped(&mut Command::new("true")).unwrap();
+        let proc = PathBuf::from(format!("/proc/{pid}"));
+        for _ in 0..500 {
+            if !proc.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("process {pid} is still there: {}", fs::read_to_string(proc.join("stat")).unwrap_or_default());
+    }
 
     #[test]
     fn progress_lines() {

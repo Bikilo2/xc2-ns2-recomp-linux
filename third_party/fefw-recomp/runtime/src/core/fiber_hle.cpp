@@ -44,6 +44,17 @@ std::unordered_map<uint64_t, HostFiber*> g_by_guest;   // guest FiberType* -> ho
 thread_local HostFiber* t_current = nullptr;           // the fiber running on this host thread
 thread_local HostFiber* t_root = nullptr;              // the thread's original fiber (SwitchToFiber(nullptr) target)
 
+// A fiber may be resumed by another thread than the one it left. The compiler does not know that a call can change the thread: it kept the
+// address of t_current in a register across the switch, and the thread the fiber had left got the write. A call of its own looks it up again.
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((noinline))
+#else
+__declspec(noinline)
+#endif
+void set_current(HostFiber* f) {
+    t_current = f;
+}
+
 VOID CALLBACK fiber_entry(void* param);
 
 HostFiber* create_host_fiber(HostFiber* self) {
@@ -170,9 +181,9 @@ void hle_switch_to_fiber(Ctx* c) {
     // t_current must follow the switch: GetCurrentFiber reads it, and the game skips a switch whose target is the fiber it
     // thinks it is on. Leaving it on the fiber we switched to made every later switch a no-op (the build microthread
     // never ran again, so the launcher never built its applet).
-    t_current = tgt;
+    set_current(tgt);
     ::SwitchToFiber(tgt->win);
-    t_current = cur;                 // resumed here: this fiber is current again
+    set_current(cur);                // resumed here, perhaps on another thread: this fiber is current again
     *c = cur->ctx;
     c->x[0] = 0;
 }

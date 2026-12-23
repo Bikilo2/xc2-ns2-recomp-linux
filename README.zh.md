@@ -46,8 +46,8 @@
 | 子系统 | 实现能力 |
 |---|---|
 | **静态重编译与链接** | 通过 `nxrecomp` 举升全套 7 个 Switch 2 NSO 模块（`main`、`sdk`、`subsdk0..3`、`rtld`），并用自带 Zig/Clang 或 MSVC/clang-cl 链接为原生程序 |
-| **图形渲染与超分** | NVN / NVN2 → Vulkan 1.3 重放；Maxwell / Ampere 着色器离线转译为 SPIR-V；内建 **TAAU**，支持多档渲染质量与输出分辨率预设（`1080p` / `1440p` / `4K`），启动器内置 **AMD FSR 3/4** 与 **NVIDIA DLSS** 官方直链可选下载 |
-| **4K 影片与过场** | FFmpeg Vulkan Video / D3D11VA / NVDEC 硬件解码 4K AV1 影片（`dav1d` 软解兜底，Linux 即走此路径），叠加实时过场可无缝交还场景 |
+| **图形渲染与超分** | NVN / NVN2 → Vulkan 1.3 重放；Maxwell / Ampere 着色器离线转译为 SPIR-V；内建 **TAAU**，支持多档渲染质量与输出分辨率预设（`1080p` / `1440p` / `4K`），启动器内置 **AMD FSR 3/4** 与 **NVIDIA DLSS** 官方直链可选下载（Windows）；Linux 版内建 **FSR 3.1** |
+| **4K 影片与过场** | FFmpeg Vulkan Video / D3D11VA / NVDEC 硬件解码 4K AV1 影片（Linux 为 Vulkan Video / NVDEC；`dav1d` 软解兜底），叠加实时过场可无缝交还场景 |
 | **音频** | 软件 Opus 解码 + `nn::audio` 路由至 Windows XAudio2（Linux 使用 SDL3 音频） |
 | **多语言支持** | 启动器直接切换零售 3.0.1 自带的全部 11 种文本语言（含简繁中文、日、英、法、德、意、西、韩等）；支持日/英双语语音 |
 | **操作与交互** | 键鼠与手柄自定义重映射；游戏内按 **F1** 呼出实时设置浮层（显示、画质、音频、手柄、按键绑定；菜单支持中、英、德文）；启动器负责前置配置与一键诊断打包 |
@@ -65,7 +65,8 @@
 | **Linux 移植** | 原生 Linux x86-64 运行时（`libxc2_rt.so`）与游戏构建：Windows API 的 POSIX 兼容层、SDL3 音频与输入、原生 Set up（`tools/setup/xc2_setup_linux.py`）及依赖安装脚本（`tools/setup/install-deps-linux.sh`） |
 | **AppImage** | 自包含启动器（内置 Zig、Python、着色器翻译器），从本仓库的发行版自更新，自动添加应用菜单入口；由 `tools/release/build-appimage.sh` 构建 |
 | **发布** | 推送 `v*` 标签即在 CI 中构建 AppImage 与 Windows 包并发布（`.github/workflows/release.yml`）；两个启动器都从**本**仓库检查更新 |
-| **启动器** | 德语翻译、深色主题、可选 Discord Rich Presence、显示 dump 中检测到的追加内容（DLC）名称、运行时变化时重新要求 Set up |
+| **启动器** | 德语与法语翻译、深色主题、可选 Discord Rich Presence、显示 dump 中检测到的追加内容（DLC）名称、运行时变化时重新要求 Set up |
+| **Linux 图形与媒体** | 内建 **FSR 3.1**、通过 Vulkan Video / NVDEC 硬件解码 4K AV1、HDR 检测 |
 | **游戏界面** | 德语 F1 菜单与 Graphics Tuner、Linux 下的中文菜单字体、过场动画与 NPC 对话气泡期间隐藏导航标记 |
 | **Amiibo** | 将 `amiibo/` 文件夹中的 `.bin` 作为扫描的标签使用（`[amiibo] bin`、`dir`、`pick`） |
 | **构建** | 在 Linux 上用 clang-cl 与 xwin 交叉构建 Windows 版（实验性，见 [docs/BUILD.md](docs/BUILD.md) 第 8 节） |
@@ -90,11 +91,11 @@
 
 无需 Wine 或 Proton：游戏作为原生 Linux 程序运行，AppImage 自带全部所需组件（编译器、Python、着色器翻译器、预编译运行时）。
 
-1. **下载** [本 Fork 的 Releases](https://github.com/Bikilo2/xc2-ns2-recomp-linux/releases) 中的 `XC2-launcher-<版本>-linux-x86_64.AppImage`，执行 `chmod +x` 后运行。需要 64 位桌面系统，**glibc 2.36 及以上**（Debian 12+、Ubuntu 24.04+、Fedora 38+）并安装 **FUSE 2**；没有 FUSE 时用 `./XC2-launcher-*.AppImage --appimage-extract-and-run` 启动。启动时会自动在应用程序菜单中添加入口（设置 `XC2_NO_DESKTOP_ENTRY=1` 可关闭）。
+1. **下载** [本 Fork 的 Releases](https://github.com/Bikilo2/xc2-ns2-recomp-linux/releases) 中的 `XC2-launcher-<版本>-linux-x86_64.AppImage`，执行 `chmod +x` 后运行。需要 64 位桌面系统，**glibc 2.36 及以上**（Debian 12+、Ubuntu 24.04+、Fedora 38+）并安装 **FUSE 2**；没有 FUSE 时用 `./XC2-launcher-*.AppImage --appimage-extract-and-run` 启动。若提示缺少 `libGLESv2.so.2`，请安装发行版的 OpenGL ES 库（Debian / Ubuntu 为 `libgles2`）。启动时会自动在应用程序菜单中添加入口（设置 `XC2_NO_DESKTOP_ENTRY=1` 可关闭）。
 2. **Set up**：选择你自己的 3.0.1 游戏副本并点击 **Set up**。游戏会在你的机器上举升并编译，输出到 `~/.local/share/xc2-ns2-recomp/play`（首次约 4–5 分钟；AppImage 内不含任何游戏数据）。
 3. **Play**：初始化完成后启动器直接打开 **Play** 页。`XC2_PLAY=1 ./XC2-launcher-*.AppImage` 可直接启动游戏（适合 Steam 启动选项，加 `XC2_SAFE_MODE=1` 可跳过模组）。
 
-启动器与游戏内 F1 菜单支持中文、英文和德文。从源码构建请见 [docs/BUILD.md](docs/BUILD.md) 第 7、7.2 节（`tools/setup/install-deps-linux.sh` 可在 Fedora 与 Debian / Ubuntu 上安装依赖包）。
+启动器与游戏内 F1 菜单支持中文、英文和德文；启动器另有法文。从源码构建请见 [docs/BUILD.md](docs/BUILD.md) 第 7、7.2 节（`tools/setup/install-deps-linux.sh` 可在 Fedora 与 Debian / Ubuntu 上安装依赖包）。
 
 <details>
 <summary><strong>自备清单、存档位置、游戏内快捷键与反馈报告方法（点击展开）</strong></summary>
@@ -102,11 +103,11 @@
 | 需要准备 | 说明 |
 |---|---|
 | **3.0.1 游戏副本**（`.nup` 或 `exefs/` + `romfs/`） | 在启动器 **Set up** 指定；符合 `<id>/romfs` 或 `<id>/0/romfs` 结构的 DLC 会自动挂载 |
-| **超分厂商 DLL** *(可选)* | 内建 TAAU 开箱即用；如需 FSR 3/4 或 DLSS，可在 **启动器 → 设置 → 超分** 勾选许可后一键从 NVIDIA / AMD 官方渠道下载至 `upscalers/` |
+| **超分厂商 DLL** *(可选，Windows)* | 内建 TAAU 开箱即用，Linux 另内建 FSR 3.1；如需在 Windows 上使用 FSR 3/4 或 DLSS，可在 **启动器 → 设置 → 超分** 勾选许可后一键从 NVIDIA / AMD 官方渠道下载至 `upscalers/` |
 | **存档与配置位置** | 均保存在启动器同级的 `save/`、`nxrt.ini`（运行时配置）与 `controls.ini`（游戏内 F1 设置与键位）中；Linux 下位于 play 目录（AppImage 为 `~/.local/share/xc2-ns2-recomp/play`） |
 
 * **游戏内快捷键**：`F1` —— 打开设置浮层 · `F10` —— 帧率监控 · `F11` / `Alt+Enter` —— 切换全屏
-* **Discord Rich Presence**（默认开启）：游戏运行期间，启动器会在 Discord 中显示「Xenoblade Chronicles 2」与已游玩时间（Windows 与 Linux；不发送其他任何信息，未运行 Discord 时无任何动作）。在启动器的 `launcher.json` 中设置 `"discord_app_id": "off"` 即可关闭；在同一字段（或环境变量 `XC2_DISCORD_APP_ID`）填入你自己的 Discord 应用 ID 可替换项目默认的应用。
+* **Discord Rich Presence**（默认关闭）：在启动器的 `launcher.json` 的 `discord_app_id` 字段（或环境变量 `XC2_DISCORD_APP_ID`）中填入你自己的 Discord 应用 ID 即可开启。开启后，游戏运行期间启动器会在 Discord 中显示「Xenoblade Chronicles 2」与已游玩时间（Windows 与 Linux；不发送其他任何信息，未运行 Discord 时无任何动作）。启动器不内置任何应用 ID。
 * **反馈问题**：请先确认使用的是 [最新发行版](https://github.com/weile10000/xc2-ns2-recomp/releases/latest)，然后通过 **启动器 → Play → 录一份报告**（或 **About → 录一份报告**）复现后关闭窗口，把生成的 `work\reports\report-<时间戳>.zip`（Linux 为 `work/reports/`）附到 [GitHub Issues](https://github.com/weile10000/xc2-ns2-recomp/issues)（内含日志、配置与显卡参数，不含任何游戏文件）。
 
 </details>

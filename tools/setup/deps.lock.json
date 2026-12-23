@@ -82,6 +82,13 @@
       "name": "ryubing",
       "kind": "archive",
       "url": "https://git.ryujinx.app/projects/Ryubing/archive/a82350bb774f70fcbd41c9987bf67a3775409963.tar.gz",
+      "commit": "a82350bb774f70fcbd41c9987bf67a3775409963",
+      "git_mirrors": [
+        "https://github.com/Leuconoe/Ryubing.git",
+        "https://github.com/SorkoPiko/Ryubing.git",
+        "https://github.com/HyperCed/Ryujinx.git"
+      ],
+      "mirror_note": "the archive url answered 404 on 2026-12-22. The Linux setup then fetches `commit` from the first mirror that has it: git checks every object against the commit id, so the mirror does not have to be trusted",
       "sha256": "0092586e9fcff0f6029b44d89061c5e8959243df9e9ca4fade2202168749ecf8",
       "size": 12781153,
       "license": "MIT",

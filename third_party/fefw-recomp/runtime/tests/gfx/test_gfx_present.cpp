@@ -109,11 +109,15 @@ NXTEST(minimise_and_restore) {
     SceneRunDesc d = base_desc();
     d.headless = false;
     d.frames = 90;
-    bool minimised_seen = false;
+    bool minimised_seen = false, wayland = false;
     uint64_t calls = 0;   // per_frame runs on every loop pass, also on the passes where nothing could be drawn
     d.per_frame = [&](uint64_t, Renderer&) {
         ++calls;
         auto* w = static_cast<SDL_Window*>(platform::native_window());
+        // Wayland has no request that brings a minimised window back: only the compositor does, so this loop would never end.
+        const char* driver = SDL_GetCurrentVideoDriver();
+        if (driver && !std::strcmp(driver, "wayland")) wayland = true;
+        if (wayland) return;
         if (calls == 20) SDL_MinimizeWindow(w);
         if (calls == 40) SDL_RestoreWindow(w);
         if (calls > 20 && calls < 40 && platform::minimized()) minimised_seen = true;
@@ -122,6 +126,10 @@ NXTEST(minimise_and_restore) {
     print_result("minimise", r);
     REQUIRE(r.ok);
     CHECK_EQ(r.validation.errors, 0ull);
+    if (wayland) {
+        nxtest::skip("a Wayland client cannot restore its own minimised window (SDL_VIDEODRIVER=x11 runs this test)");
+        return;
+    }
     std::printf("    minimised state seen: %d, frames skipped while minimised: %llu\n", minimised_seen, static_cast<unsigned long long>(r.renderer.skipped));
     if (!minimised_seen) {
         nxtest::skip("SDL did not minimise the hidden window on this machine");

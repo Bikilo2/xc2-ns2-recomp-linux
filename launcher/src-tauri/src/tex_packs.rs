@@ -291,6 +291,7 @@ pub fn run_pack_spec_audit(
     if sem.is_file() {
         cmd.arg("--semantic").arg(&sem);
     }
+    crate::setup::host_env(&mut cmd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -458,7 +459,7 @@ fn find_latest_log_path(game_dir: &Path) -> Option<PathBuf> {
             }
         }
     }
-    for name in ["nxrt.log", "fefw.log"] {
+    for name in crate::play::RUN_LOGS.into_iter().chain(["fefw.log"]) {
         let p = game_dir.join(name);
         if p.is_file() {
             let mtime = fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);

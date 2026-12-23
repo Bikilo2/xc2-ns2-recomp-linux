@@ -16,10 +16,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
+/// The repository followed when the build names none. The upstream project publishes Windows packages only, so a Linux launcher
+/// follows the Linux fork.
+const DEFAULT_REPO: &str = if cfg!(target_os = "linux") { "shikosu/xc2-ns2-recomp-linux" } else { "weile10000/xc2-ns2-recomp" };
 /// The GitHub repository whose releases the launcher follows. FEFW_UPDATE_REPO at build time: a fork's launcher follows the fork.
 pub const REPO: &str = match option_env!("FEFW_UPDATE_REPO") {
-    Some(r) => r,
-    None => "weile10000/xc2-ns2-recomp",
+    Some(r) if !r.is_empty() => r,
+    _ => DEFAULT_REPO,
 };
 /// FEFW_BUILD_ID at build time: the release tag this launcher was built for (a fork tagging its releases by commit). Any other
 /// latest release then counts as newer, as tags like that have no order.
@@ -144,6 +147,22 @@ fn select_latest_release(v: &serde_json::Value) -> Result<Release, String> {
         return Ok(parse_release(v));
     }
     Err("GitHub sent an unexpected release list.".to_string())
+}
+
+/// Linux: a download is installed only when it is a release asset of REPO. The release to install comes back from the page, so
+/// the launcher checks where it points instead of trusting it. Windows: not restricted here.
+pub fn check_source(asset_url: &str) -> Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+    let url = asset_url.to_ascii_lowercase();
+    let prefix = format!("https://github.com/{REPO}/releases/download/").to_ascii_lowercase();
+    // ".." (also percent-encoded) would let the path climb out of the repository again
+    match url.strip_prefix(&prefix) {
+        // "%2b" is the '+' of a tag or file name with build metadata; no other escape belongs in a release asset's address
+        Some(rest) if !rest.contains("..") && !rest.replace("%2b", "").contains('%') => Ok(()),
+        _ => Err(format!("This download is not a release of {REPO}, so it is not installed.")),
+    }
 }
 
 /// The latest published release of REPO and its package for this platform. A release without one (Linux, while only the Windows
@@ -933,6 +952,69 @@ mod tests {
         assert_eq!((r.asset_name.as_str(), r.asset_url.as_str(), r.size, r.sha256.as_str()), ("XC2-launcher-0.4.1-linux-x86_64.AppImage", "u1", 320551416, "e2fc"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_follows_the_linux_fork_by_default() {
+        assert_eq!(DEFAULT_REPO, "shikosu/xc2-ns2-recomp-linux");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn other_systems_follow_the_upstream_project_by_default() {
+        assert_eq!(DEFAULT_REPO, "weile10000/xc2-ns2-recomp");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_offers_nothing_from_a_windows_only_release() {
+        let v = serde_json::json!({"tag_name": "v9.9.9", "assets": [
+            {"name": "XC2-package-dist-9.9.9.zip", "browser_download_url": "u", "size": 1, "digest": "sha256:aa"},
+            {"name": "xc2-launcher.exe", "browser_download_url": "u", "size": 1, "digest": "sha256:aa"}]});
+        let r = parse_release(&v);
+        assert!(r.asset_name.is_empty() && r.asset_url.is_empty() && r.sha256.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_installs_only_release_assets_of_its_repository() {
+        let own = format!("https://github.com/{REPO}/releases/download/v1/XC2-launcher-1-linux-x86_64.AppImage");
+        assert!(check_source(&own).is_ok());
+        assert!(check_source(&own.replace("/v1/", "/v1%2Bbuild/")).is_ok());
+        for bad in [
+            "https://github.com/weile10000/xc2-ns2-recomp/releases/download/v1/XC2-package-dist-1-linux-x64.tar.gz".to_string(),
+            format!("https://github.com/{REPO}-other/releases/download/v1/a.AppImage"),
+            format!("https://example.com/{REPO}/releases/download/v1/a.AppImage"),
+            format!("http://github.com/{REPO}/releases/download/v1/a.AppImage"),
+            format!("https://github.com/{REPO}/releases/download/../../../../weile10000/xc2-ns2-recomp/releases/download/v1/a.AppImage"),
+            format!("https://github.com/{REPO}/releases/download/%2e%2e/%2e%2e/a.AppImage"),
+            String::new(),
+        ] {
+            assert!(check_source(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_update_without_a_sha256_digest_is_refused() {
+        let dir = tmp("no-digest");
+        let me = dir.join("XC2-launcher.AppImage");
+        fs::write(&me, b"old").unwrap();
+        let shared = Shared::default();
+        let emit = |_s: Status| {};
+        let run = Run { shared: &shared, install: dir.clone(), game_dir: dir.clone(), emit: &emit };
+        // no digest at all, and a digest of another kind
+        for digest in [serde_json::Value::Null, serde_json::json!("sha512:abcd"), serde_json::json!("abcd")] {
+            let v = serde_json::json!({"tag_name": "v9.9.9", "assets": [
+                {"name": format!("XC2-package-dist-9.9.9{}", PACKAGE.0), "browser_download_url": "http://127.0.0.1:1/x", "size": 1, "digest": digest}]});
+            let rel = parse_release(&v);
+            assert_eq!(rel.sha256, "");
+            assert!(run.run(&rel).err().unwrap().contains("checksum"));
+            let appimage = Release { asset_name: "XC2-launcher-9.9.9-linux-x86_64.AppImage".into(), ..rel };
+            assert!(run.run_appimage(&appimage, &me).err().unwrap().contains("checksum"));
+        }
+        assert_eq!(fs::read(&me).unwrap(), b"old");
+        assert!(!dir.join(WORK).exists(), "nothing was downloaded");
+    }
+
     #[test]
     fn equal_versions_pick_the_latest_published() {
         // releases cut from one commit share the list's sort key: the later publication wins, whatever the list order
@@ -1190,6 +1272,8 @@ mod tests {
         assert!(!inst2.join("xc2_rt.dll").exists());
     }
 
+    /// Windows only: an open handle does not keep Linux from renaming the folder.
+    #[cfg(windows)]
     #[test]
     fn install_rolls_back_the_app_swap_when_the_payload_is_in_use() {
         // A handle under app/ (the running launcher's own loaded files are one) keeps Windows from renaming the folder.
@@ -1286,18 +1370,19 @@ mod tests {
 
     #[test]
     fn release_selection_includes_prereleases_and_picks_dist_zip() {
+        let dist = |v: &str| format!("XC2-package-dist-{v}{}", PACKAGE.0);
         let list = serde_json::json!([
             {
                 "tag_name": "v0.2.3-draft",
                 "draft": true,
                 "prerelease": true,
-                "assets": [{"name": "XC2-package-dist-0.2.3.zip", "browser_download_url": "https://x/0.2.3.zip", "size": 10, "digest": "sha256:aa"}]
+                "assets": [{"name": dist("0.2.3"), "browser_download_url": "https://x/0.2.3.zip", "size": 10, "digest": "sha256:aa"}]
             },
             {
                 "tag_name": "v0.2.1",
                 "draft": false,
                 "prerelease": true,
-                "assets": [{"name": "XC2-package-dist-0.2.1.zip", "browser_download_url": "https://x/0.2.1.zip", "size": 20, "digest": "sha256:bb"}]
+                "assets": [{"name": dist("0.2.1"), "browser_download_url": "https://x/0.2.1.zip", "size": 20, "digest": "sha256:bb"}]
             },
             {
                 "tag_name": "v0.2.2",
@@ -1305,13 +1390,13 @@ mod tests {
                 "prerelease": true,
                 "assets": [
                     {"name": "xc2-launcher-0.2.2-src.zip", "browser_download_url": "https://x/src.zip", "size": 1, "digest": "sha256:cc"},
-                    {"name": "XC2-package-dist-0.2.2.zip", "browser_download_url": "https://x/0.2.2.zip", "size": 30, "digest": "sha256:dd"}
+                    {"name": dist("0.2.2"), "browser_download_url": "https://x/0.2.2.zip", "size": 30, "digest": "sha256:dd"}
                 ]
             }
         ]);
         let rel = select_latest_release(&list).unwrap();
         assert_eq!(rel.version, "0.2.2");
-        assert_eq!(rel.asset_name, "XC2-package-dist-0.2.2.zip");
+        assert_eq!(rel.asset_name, dist("0.2.2"));
         assert_eq!(rel.sha256, "dd");
     }
 

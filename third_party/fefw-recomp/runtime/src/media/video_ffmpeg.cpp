@@ -50,6 +50,12 @@ namespace nxrt::media {
 //   AMD keeps Vulkan Video: D3D11VA hands back mosaic frames at 4K under load on an RX 6800 XT (2026-11-21).
 //   Others get D3D11VA, the long-standing path; Intel's Vulkan Video crashes outright (igvkMedia64, #63/#87).
 std::vector<HwDecBackend> hwdec_ladder(uint32_t vendor_id) {
+#ifdef NXRT_LINUX
+    // Linux has no D3D11VA, and none of the notes above about Windows drivers apply: Mesa's and NVIDIA's drivers both offer Vulkan Video.
+    // A driver without it declines at the first film and the CPU decodes.
+    if (vendor_id == 0x10DEu) return {HwDecBackend::Vulkan, HwDecBackend::Cuda};
+    return {HwDecBackend::Vulkan};
+#endif
     if (vendor_id == 0x10DEu) return {HwDecBackend::Vulkan, HwDecBackend::Cuda, HwDecBackend::D3D11VA};
     if (vendor_id == 0x1002u) return {HwDecBackend::Vulkan, HwDecBackend::D3D11VA};
     return {HwDecBackend::D3D11VA};
@@ -240,6 +246,12 @@ AVBufferRef* shared_device() {
 }
 
 enum AVPixelFormat pick_fmt(AVCodecContext*, const enum AVPixelFormat* fmts) {
+    // The format of the device that was created. The list names every backend this FFmpeg has: taking the first one asked for CUDA surfaces
+    // on a Vulkan device, which FFmpeg refuses with an error line before it asks again without them.
+    const enum AVPixelFormat own = g_used_type == AV_HWDEVICE_TYPE_VULKAN ? AV_PIX_FMT_VULKAN
+                                   : g_used_type == AV_HWDEVICE_TYPE_CUDA ? AV_PIX_FMT_CUDA : AV_PIX_FMT_D3D11;
+    for (const enum AVPixelFormat* p = fmts; *p != AV_PIX_FMT_NONE; ++p)
+        if (*p == own) return *p;
     for (const enum AVPixelFormat* p = fmts; *p != AV_PIX_FMT_NONE; ++p)
         if (*p == AV_PIX_FMT_D3D11 || *p == AV_PIX_FMT_VULKAN || *p == AV_PIX_FMT_CUDA) return *p;
     return fmts[0];
@@ -257,7 +269,7 @@ struct FfDec {
 
 bool ffdec_available(std::string* why) {
     if (!avcodec_find_decoder(AV_CODEC_ID_AV1)) { if (why) *why = "avcodec has no AV1 decoder"; return false; }
-    if (!shared_device()) { if (why) *why = "no D3D11VA device"; return false; }
+    if (!shared_device()) { if (why) *why = "no hardware decode device"; return false; }
     return true;
 }
 
@@ -275,7 +287,7 @@ FfDec* ffdec_create(int codec, std::string* why) {
     if (!shared) {
         avcodec_free_context(&d->ctx);
         delete d;
-        if (why) *why = "D3D11VA device creation failed";
+        if (why) *why = "no hardware decode device";
         return nullptr;
     }
     d->hw = av_buffer_ref(shared);

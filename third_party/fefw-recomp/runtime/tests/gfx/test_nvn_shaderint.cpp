@@ -164,6 +164,7 @@ bool cache_ready() {
     nxrt::config_set("nvn", "shader_cache", d.c_str());
     nxrt::config_set("nvn", "shader_order", "");      // no boot preload order file in the test's folder
     nxrt::config_set("nvn", "shader_pack", "false");
+    _putenv_s("NXRT_NVN_GPL_ASYNC", "0");       // each draw waits for its pipeline: shortly after a present it would be skipped while that compiles
     state = 1;
     return true;
 }

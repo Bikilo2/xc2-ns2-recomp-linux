@@ -10,13 +10,19 @@ use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 
 /// Files the launcher may open for the player, by name, inside the run folder (the runtime writes the reports next to the log).
-pub const REPORT_FILES: [&str; 4] = ["fefw_crash.txt", "fefw_freeze.txt", "fefw_fatal.txt", "fefw.log"];
+/// The names come from the exe (`<exe name>_crash.txt` and so on, runtime/src/diag and src/services/logfault.cpp).
+pub const REPORT_FILES: [&str; 6] = ["xc2_boot_crash.txt", "xc2_boot_devicelost.txt", "xc2_boot_freeze.txt", "xc2_boot_fatal.txt", RUN_LOGS[0], RUN_LOGS[1]];
+/// The logs a run may leave in the run folder: `boot.log` is the one `native_command` asks for, `nxrt.log` the runtime's default name ([log] path
+/// may say it too). A native run writes a line to nxrt.log before it opens boot.log, so both can be there: the log is the one written last.
+pub const RUN_LOGS: [&str; 2] = ["boot.log", "nxrt.log"];
 
 #[derive(Serialize, Clone, Default)]
 pub struct ReportFile {
     pub name: String,
     /// written since this run started
     pub fresh: bool,
+    /// the log of the run, not a report about a crash
+    pub log: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -44,12 +50,15 @@ fn set_status(app: &AppHandle, s: Status) {
 }
 
 fn report_files(dir: &Path, started: SystemTime) -> Vec<ReportFile> {
+    let written = |n: &str| std::fs::metadata(dir.join(n)).and_then(|m| m.modified()).ok();
+    let run_log = RUN_LOGS.iter().filter_map(|n| written(n).map(|t| (t, *n))).max_by_key(|(t, _)| *t).map(|(_, n)| n);
     REPORT_FILES
         .iter()
+        .filter(|n| !RUN_LOGS.contains(n) || run_log == Some(**n))
         .filter_map(|n| {
             let md = std::fs::metadata(dir.join(n)).ok()?;
             let fresh = md.modified().map(|m| m + Duration::from_secs(2) >= started).unwrap_or(false);
-            Some(ReportFile { name: n.to_string(), fresh })
+            Some(ReportFile { name: n.to_string(), fresh, log: RUN_LOGS.contains(n) })
         })
         .collect()
 }
@@ -265,26 +274,54 @@ fn package_inputs(dir: &Path) -> (PathBuf, std::collections::BTreeMap<String, St
     (exefs, env)
 }
 
-pub fn report_inputs(dir: &Path, launcher: &Path) -> Result<String, String> {
-    let (exefs, mut env) = package_inputs(dir);
+pub fn report_inputs(dir: &Path, launcher: &Path, native: bool) -> Result<String, String> {
+    let (exefs, mut env) = if native { native_inputs(dir) } else { package_inputs(dir) };
     env.insert("NXRT_LAUNCHER_DIR".into(), launcher.to_string_lossy().into_owned());
     serde_json::to_string(&(exefs, env)).map_err(|e| e.to_string())
 }
 
-/// Start a native Linux `xc2_boot` the way tools/run/play-linux.sh does: in the run folder, with `launch.env` and `nxrt.ini` from it, and the
-/// game's folders from that ini (the package layout's romfs/save overrides do not apply to a hand-built run folder). The exefs is
-/// `<run>/exefs`, else `XC2_EXEFS` (launch.env, then the launcher's environment).
-fn native_command(dir: &Path, exe: &Path) -> Command {
-    let logs = dir.join("work").join("logs");
-    let _ = std::fs::create_dir_all(&logs);
-    let envs = read_launch_env(dir);
+/// A value as the shell that sources launch.env in play-linux.sh reads it, for the one form a hand edit uses: in matching quotes.
+fn unquote(v: &str) -> &str {
+    ['"', '\''].iter().find_map(|q| v.strip_prefix(*q).and_then(|r| r.strip_suffix(*q))).unwrap_or(v)
+}
+
+/// What a native Linux `xc2_boot` is started with, by Play and by Report: `launch.env` and `nxrt.ini` from the run folder, and the game's
+/// folders from that ini (the package layout's romfs/save overrides do not apply to a hand-built run folder). The exefs is `<run>/exefs`,
+/// else `XC2_EXEFS` (launch.env, then the launcher's environment).
+fn native_inputs(dir: &Path) -> (PathBuf, std::collections::BTreeMap<String, String>) {
+    let mut env: std::collections::BTreeMap<_, _> = read_launch_env(dir).into_iter().map(|(k, v)| (k, unquote(&v).to_string())).collect();
     let exefs = if dir.join("exefs").is_dir() {
         dir.join("exefs")
     } else {
-        envs.iter().find(|(k, _)| k == "XC2_EXEFS").map(|(_, v)| PathBuf::from(v)).or_else(|| std::env::var_os("XC2_EXEFS").map(PathBuf::from)).unwrap_or_else(|| dir.join("exefs"))
+        env.get("XC2_EXEFS").map(PathBuf::from).or_else(|| std::env::var_os("XC2_EXEFS").map(PathBuf::from)).unwrap_or_else(|| dir.join("exefs"))
     };
+    let path = |p: PathBuf| p.to_string_lossy().into_owned();
+    env.insert("NXRT_INI".into(), path(dir.join("nxrt.ini")));
+    // the environment wins over nxrt.ini in the runtime: the frame rate chosen in the launcher has to replace launch.env's
+    if ini_value(dir, "xc2", "fps").is_some() {
+        let (fps, hz) = fps_env_for_dir(dir);
+        env.insert("NXRT_XC2_FPS".into(), fps);
+        env.insert("NXRT_NVN_PRESENT_INTERVAL_HZ".into(), hz);
+    }
+    // the runtime puts scene_scan/ and tex_export/ beside the save folder, where the launcher and the texture workbench look for them, but
+    // only when that folder's path is absolute
+    if let Some(save) = ini_value(dir, "fs", "save_dir") {
+        env.entry("NXRT_FS_SAVE_DIR".into()).or_insert_with(|| path(dir.join(save)));
+    }
+    // the shaders the cache lacks, for fill_missing_shaders
+    if ini_value(dir, "nvn", "dump_missing").is_none() && std::env::var_os("NXRT_NVN_DUMP_MISSING").is_none() {
+        env.entry("NXRT_NVN_DUMP_MISSING".into()).or_insert_with(|| path(dir.join("work").join("missing")));
+    }
+    (exefs, env)
+}
+
+/// Start a native Linux `xc2_boot` the way tools/run/play-linux.sh does, in the run folder.
+fn native_command(dir: &Path, exe: &Path) -> Command {
+    let logs = dir.join("work").join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    let (exefs, env) = native_inputs(dir);
     let mut c = Command::new(exe);
-    c.current_dir(dir).envs(envs).env("NXRT_INI", dir.join("nxrt.ini")).arg("--exefs").arg(exefs).args(["--link", "host", "--gfx", "window", "--log"]).arg("boot.log");
+    c.current_dir(dir).envs(env).arg("--exefs").arg(exefs).args(["--link", "host", "--gfx", "window", "--log"]).arg("boot.log");
     if let Ok(f) = std::fs::File::create(logs.join("play-native.err.txt")) {
         c.stderr(f);
     }
@@ -425,24 +462,24 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
         // Every block the game asked for and the cache lacked was written into [nvn] dump_missing. Translate them now:
         // this is the only way a player's cache grows past the archive scan, because those variants are built by the
         // game and exist in no file (measured: the maintainer's cache holds 21,171, the archive yields 12,149).
-        if package {
+        if package || native {
             fill_missing_shaders(&payload, &dir);
         }
         let files = report_files(&dir, started);
-        let crash_file = files.iter().any(|f| f.fresh && f.name != "fefw.log");
+        let crash_file = files.iter().any(|f| f.fresh && !f.log);
         let crashed = crash_file || code.map_or(true, |c| c != 0);
-        // Code 4 is both the CPU check's exit and the crash handler's: only a fresh fefw_fatal.txt means the processor (#82).
-        // fefw_fatal.txt is also written for other problems found before the game starts (the game's files cannot be read, #142):
+        // Code 4 is both the CPU check's exit and the crash handler's: only a fresh xc2_boot_fatal.txt means the processor (#82).
+        // xc2_boot_fatal.txt is also written for other problems found before the game starts (the game's files cannot be read, #142):
         // those show its explanation, after its first line
         let fatal_text = files
             .iter()
-            .any(|f| f.fresh && f.name == "fefw_fatal.txt")
-            .then(|| std::fs::read_to_string(dir.join("fefw_fatal.txt")).unwrap_or_default());
+            .any(|f| f.fresh && f.name == "xc2_boot_fatal.txt")
+            .then(|| std::fs::read_to_string(dir.join("xc2_boot_fatal.txt")).unwrap_or_default());
         let cpu_fatal = fatal_text.as_deref().is_some_and(|t| t.is_empty() || t.starts_with("fefw cannot start on this processor"));
         let mut other_fatal = fatal_text.filter(|_| !cpu_fatal).map(|t| fatal_message(&t)).filter(|m| !m.is_empty());
         // a crash report that starts with the cause the game found beforehand (an incomplete dump, #64)
-        if other_fatal.is_none() && files.iter().any(|f| f.fresh && f.name == "fefw_crash.txt") {
-            other_fatal = likely_cause(&std::fs::read_to_string(dir.join("fefw_crash.txt")).unwrap_or_default());
+        if other_fatal.is_none() && files.iter().any(|f| f.fresh && f.name == "xc2_boot_crash.txt") {
+            other_fatal = likely_cause(&std::fs::read_to_string(dir.join("xc2_boot_crash.txt")).unwrap_or_default());
         }
         let message = match (&wait_err, code) {
             (Some(e), _) => format!("Lost track of xc2_boot.exe: {e}"),
@@ -450,8 +487,8 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
             (None, Some(_)) if other_fatal.is_some() => other_fatal.unwrap_or_default(),
             (None, Some(4)) if cpu_fatal => match crate::cpu::build_variant() {
                 // xc2_boot.exe was built for another processor (the folder moved, the processor changed): Set up builds the one for this
-                Some(_) => "xc2_boot.exe stopped before the game started: it was built for a processor with features this one lacks (fefw_fatal.txt says which). Run Set up again: it builds the version of the game for this processor.".to_string(),
-                None => "xc2_boot.exe stopped before the game started: this processor lacks CMPXCHG16B, SSE4.2 or POPCNT, which the game needs (an Intel Core i3 / i5 / i7 of 2008 or an AMD FX of 2011, or newer). fefw_fatal.txt says which.".to_string(),
+                Some(_) => "xc2_boot.exe stopped before the game started: it was built for a processor with features this one lacks (xc2_boot_fatal.txt says which). Run Set up again: it builds the version of the game for this processor.".to_string(),
+                None => "xc2_boot.exe stopped before the game started: this processor lacks CMPXCHG16B, SSE4.2 or POPCNT, which the game needs (an Intel Core i3 / i5 / i7 of 2008 or an AMD FX of 2011, or newer). xc2_boot_fatal.txt says which.".to_string(),
             },
             (None, Some(c)) => format!("xc2_boot.exe exited with code {} (0x{:08X}).", c, c as u32),
             (None, None) => "xc2_boot.exe was ended by the system.".to_string(),
@@ -538,6 +575,17 @@ fn refresh_file(shipped: &Path, live: &Path, copy_when_missing: bool) {
     }
 }
 
+/// The interpreter, build_cache.py and the shader translator under a payload: the Windows package's names, then the AppImage's.
+fn shader_tools(app: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let tools = app.join("tools");
+    let first = |c: [PathBuf; 2]| c.into_iter().find(|p| p.is_file());
+    Some((
+        crate::payload_python(app)?,
+        first([tools.join("shader-cache").join("build_cache.py"), tools.join("shader").join("cache").join("build_cache.py")])?,
+        first([tools.join("spirv_harness").join("spirv_harness.exe"), app.join("spirv_harness").join("spirv_harness")])?,
+    ))
+}
+
 fn fill_missing_shaders(app: &Path, dir: &Path) {
     let missing = dir.join("work").join("missing");
     let some = std::fs::read_dir(&missing)
@@ -551,13 +599,9 @@ fn fill_missing_shaders(app: &Path, dir: &Path) {
     if !some {
         return;
     }
-    // the tools ship in the payload root (app/tools); the cache they fill stays in the install root (dir/shader_cache)
-    let py = app.join("tools").join("python").join("python.exe");
-    let tool = app.join("tools").join("shader-cache").join("build_cache.py");
-    let harness = app.join("tools").join("spirv_harness").join("spirv_harness.exe");
-    if !(py.is_file() && tool.is_file() && harness.is_file()) {
-        return;
-    }
+    // the tools ship in the payload root (app/tools, or the tree inside the AppImage); the cache they fill stays in the install
+    // root (dir/shader_cache). A checkout carries none of them.
+    let Some((py, tool, harness)) = shader_tools(app) else { return };
     let logs = dir.join("work").join("logs");
     let _ = std::fs::create_dir_all(&logs);
     let mut c = Command::new(py);
@@ -571,6 +615,11 @@ fn fill_missing_shaders(app: &Path, dir: &Path) {
         .arg("--jobs")
         .arg("4")
         .current_dir(dir);
+    if cfg!(target_os = "linux") {
+        // as Set up does: no spirv-val, no ICU on the player's machine, and a read-only tree
+        c.arg("--no-val").env("PYTHONDONTWRITEBYTECODE", "1").env("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1").env("DOTNET_CLI_TELEMETRY_OPTOUT", "1");
+        crate::setup::host_env(&mut c);
+    }
     if let Ok(f) = std::fs::File::create(logs.join("fill-cache.log")) {
         if let Ok(f2) = f.try_clone() {
             c.stdout(f2);
@@ -621,8 +670,12 @@ fn likely_cause(report: &str) -> Option<String> {
     (!cause.is_empty()).then(|| format!("The game stopped: {cause}"))
 }
 
-/// The explanation in fefw_fatal.txt: the text after its first line (a heading), on one line.
+/// The explanation in xc2_boot_fatal.txt: the text after its first line (a heading), on one line. Empty for the
+/// runtime's own report ("nxrt fatal report": a result code, registers and threads), which is to be opened, not read as a sentence.
 fn fatal_message(text: &str) -> String {
+    if text.starts_with("nxrt fatal report") {
+        return String::new();
+    }
     let body = text.split_once('\n').map_or(text, |(_, rest)| rest);
     body.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -642,7 +695,7 @@ pub fn open_with_shell(path: &Path) -> Result<(), String> {
     {
         c.arg(path);
     }
-    c.spawn().map(|_| ()).map_err(|e| format!("Could not open {}: {}", path.display(), e))
+    crate::setup::spawn_reaped(&mut c).map(|_| ()).map_err(|e| format!("Could not open {}: {}", path.display(), e))
 }
 
 #[cfg(test)]
@@ -654,8 +707,44 @@ mod tests {
         let t = "fefw cannot find the game's files.\n\nThe game's files cannot be read:\n  /x/romfs\n\nRun Set up again.\n";
         assert_eq!(fatal_message(t), "The game's files cannot be read: /x/romfs Run Set up again.");
         assert_eq!(fatal_message(""), "");
+        assert_eq!(fatal_message("nxrt fatal report\n  ResultCode: 2001-0001 (0x00000201)\nthreads:\n"), "");
         assert_eq!(likely_cause("LIKELY CAUSE: the files are incomplete.\n\nHOST EXCEPTION").as_deref(), Some("The game stopped: the files are incomplete."));
         assert_eq!(likely_cause("HOST EXCEPTION 0xC0000005\n"), None);
+    }
+
+    #[test]
+    fn the_reports_of_a_run_are_found_under_the_names_the_game_writes() {
+        let dir = std::env::temp_dir().join(format!("xc2-play-reports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["xc2_boot_crash.txt", "xc2_boot_devicelost.txt", "nxrt.log", "other.txt"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let names = |v: Vec<ReportFile>| v.into_iter().filter(|f| f.fresh).map(|f| f.name).collect::<Vec<_>>();
+        assert_eq!(names(report_files(&dir, SystemTime::now())), ["xc2_boot_crash.txt", "xc2_boot_devicelost.txt", "nxrt.log"]);
+        assert!(names(report_files(&dir, SystemTime::now() + Duration::from_secs(60))).is_empty(), "files of an earlier run are not fresh");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_log_of_a_run_is_the_one_written_last() {
+        let dir = std::env::temp_dir().join(format!("xc2-play-log-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = SystemTime::now();
+        let write = |n: &str, secs: u64| {
+            std::fs::write(dir.join(n), b"x").unwrap();
+            std::fs::File::options().write(true).open(dir.join(n)).unwrap().set_modified(start + Duration::from_secs(secs)).unwrap();
+        };
+        let logs = || report_files(&dir, start).into_iter().filter(|f| f.log).map(|f| f.name).collect::<Vec<_>>();
+        assert!(logs().is_empty());
+        write("nxrt.log", 1); // a native run's first line
+        assert_eq!(logs(), ["nxrt.log"]);
+        write("boot.log", 500); // the rest of the session
+        assert_eq!(logs(), ["boot.log"]);
+        write("nxrt.log", 900); // [log] path = nxrt.log: the whole of a later session
+        assert_eq!(logs(), ["nxrt.log"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -770,7 +859,7 @@ mod tests {
         std::fs::write(patched.join("m3_state.json"), "{}").unwrap();
         for (fps, rate, hz) in [(0,0,30), (30,0,30), (60,60,60), (90,90,90), (120,120,120), (240,240,240)] {
             std::fs::write(dir.join("nxrt.ini"), format!("[xc2]\nfps={fps}\n[system]\nlanguage=ja")).unwrap();
-            let spec: serde_json::Value = serde_json::from_str(&report_inputs(&dir, &dir).unwrap()).unwrap();
+            let spec: serde_json::Value = serde_json::from_str(&report_inputs(&dir, &dir, false).unwrap()).unwrap();
             assert_eq!(Path::new(spec[0].as_str().unwrap()), patched);
             assert_eq!(spec[1]["NXRT_XC2_FPS"], rate.to_string());
             assert_eq!(spec[1]["NXRT_NVN_PRESENT_INTERVAL_HZ"], hz.to_string());
@@ -815,6 +904,70 @@ mod tests {
         assert!(env.iter().any(|(k, _)| k == "NXRT_INI") && !env.iter().any(|(k, _)| k == "NXRT_FS_ROMFS"));
         std::fs::remove_file(root.join("xc2_boot")).unwrap();
         assert_eq!(crate::setup::resolve_exe(&root, default.clone()), default);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_native_start_reads_launch_env_like_the_script_and_keeps_the_chosen_frame_rate() {
+        let root = std::env::temp_dir().join(format!("xc2-native3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("launch.env"), "NXRT_XC2_FPS=60\nXC2_EXEFS=\"/my games/exefs\"\nA='x y'\nB=it's\nC=\"\n").unwrap();
+        std::fs::write(root.join("nxrt.ini"), "[xc2]\nfps = 30\n").unwrap();
+        let cmd = native_command(&root, &root.join("xc2_boot"));
+        let env: std::collections::HashMap<_, _> = cmd.get_envs().filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?))).collect();
+        assert_eq!(cmd.get_args().nth(1).unwrap(), "/my games/exefs");
+        assert_eq!((env["A"], env["B"], env["C"]), ("x y", "it's", "\""));
+        assert_eq!((env["NXRT_XC2_FPS"], env["NXRT_NVN_PRESENT_INTERVAL_HZ"]), ("0", "30"));
+        // Report starts the game with what Play starts it with
+        let spec: serde_json::Value = serde_json::from_str(&report_inputs(&root, &root, true).unwrap()).unwrap();
+        assert_eq!(spec[0], "/my games/exefs");
+        for (k, v) in env.iter() {
+            assert_eq!(spec[1][k], *v, "{k}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_native_start_names_the_save_and_missing_shader_folders_unless_the_player_did() {
+        let root = std::env::temp_dir().join(format!("xc2-native4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let at = |p: &str| root.join(p).to_string_lossy().into_owned();
+        std::fs::write(root.join("nxrt.ini"), "[fs]\nsave_dir = save\n").unwrap();
+        let (_, env) = native_inputs(&root);
+        assert_eq!((&env["NXRT_FS_SAVE_DIR"], &env["NXRT_NVN_DUMP_MISSING"]), (&at("save"), &at("work/missing")));
+        std::fs::write(root.join("nxrt.ini"), "[fs]\nsave_dir = /games/xc2\n[nvn]\ndump_missing = mine\n").unwrap();
+        let (_, env) = native_inputs(&root);
+        assert_eq!(env["NXRT_FS_SAVE_DIR"], "/games/xc2");
+        assert!(!env.contains_key("NXRT_NVN_DUMP_MISSING"));
+        std::fs::write(root.join("nxrt.ini"), "").unwrap();
+        std::fs::write(root.join("launch.env"), "NXRT_NVN_DUMP_MISSING=/tmp/m\n").unwrap();
+        let (_, env) = native_inputs(&root);
+        assert!(!env.contains_key("NXRT_FS_SAVE_DIR"));
+        assert_eq!(env["NXRT_NVN_DUMP_MISSING"], "/tmp/m");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_shader_tools_are_found_in_a_package_and_in_an_appimage() {
+        let root = std::env::temp_dir().join(format!("xc2-shader-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (dir, files) in [
+            ("win", ["tools/python/python.exe", "tools/shader-cache/build_cache.py", "tools/spirv_harness/spirv_harness.exe"]),
+            ("app", ["tools/python/bin/python3", "tools/shader/cache/build_cache.py", "spirv_harness/spirv_harness"]),
+        ] {
+            assert!(shader_tools(&root.join(dir)).is_none());
+            let want = files.map(|f| root.join(dir).join(f));
+            for f in &want {
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, "").unwrap();
+            }
+            let (py, tool, harness) = shader_tools(&root.join(dir)).unwrap();
+            assert_eq!([py, tool, harness], want);
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

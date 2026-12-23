@@ -46,8 +46,8 @@ Eine Ahead-of-Time-Rekompilierung („statisch“) des **Nintendo-Switch-2-Progr
 | Teilsystem | Umsetzung |
 |---|---|
 | **Rekompilierung & Linken** | `nxrecomp` setzt alle 7 Switch-2-NSO-Module (`main`, `sdk`, `subsdk0..3`, `rtld`) zu C++ um und linkt nativ mit dem mitgelieferten Zig/Clang oder MSVC/clang-cl |
-| **Grafik & Upscaling** | NVN / NVN2 → Vulkan-1.3-Replay; Maxwell- und Ampere-SASS wird offline zu SPIR-V übersetzt; eingebautes **TAAU**, einstellbare Render-Qualität und Ausgabe-Voreinstellungen (`1080p`/`1440p`/`4K`) sowie optionale offizielle Downloader im Launcher für **AMD FSR 3/4** und **NVIDIA DLSS** |
-| **Videos & Zwischensequenzen** | 4K-AV1-Hardwaredekodierung (`3840×2160`) über FFmpeg Vulkan Video / D3D11VA / NVDEC mit `dav1d` als Software-Fallback (der Weg unter Linux) und Live-Übergabe zurück ins Spiel |
+| **Grafik & Upscaling** | NVN / NVN2 → Vulkan-1.3-Replay; Maxwell- und Ampere-SASS wird offline zu SPIR-V übersetzt; eingebautes **TAAU**, einstellbare Render-Qualität und Ausgabe-Voreinstellungen (`1080p`/`1440p`/`4K`) sowie optionale offizielle Downloader im Launcher für **AMD FSR 3/4** und **NVIDIA DLSS** (Windows); unter Linux ist **FSR 3.1** eingebaut |
+| **Videos & Zwischensequenzen** | 4K-AV1-Hardwaredekodierung (`3840×2160`) über FFmpeg Vulkan Video / D3D11VA / NVDEC (unter Linux Vulkan Video / NVDEC) mit `dav1d` als Software-Fallback und Live-Übergabe zurück ins Spiel |
 | **Audio** | Software-Opus + `nn::audio`, geleitet an Windows XAudio2 (unter Linux SDL3-Audio) |
 | **Sprachen** | Alle 11 Textsprachen der Retail-Version im Launcher wählbar (`zh-Hans`, `zh-Hant`, `ja`, `en-GB`, `fr`, `de`, `it`, `es`, `ko` usw.); japanische und englische Sprachausgabe |
 | **Eingabe & Oberfläche** | Tastatur/Maus und Gamepad frei belegbar; **F1**-Overlay im Spiel (Anzeige, Upscaling, Audio, Pad, Tastenbelegung; Menüs auf Chinesisch, Englisch und Deutsch); der Launcher übernimmt Optionen vor dem Start und Diagnoseberichte per Klick |
@@ -65,7 +65,8 @@ Dieses Repository ist ein Fork von [weile10000/xc2-ns2-recomp](https://github.co
 | **Linux-Port** | Nativer Linux-x86-64-Build der Laufzeit (`libxc2_rt.so`) und des Spiels: POSIX-Schicht für die Windows-API, SDL3-Audio und -Eingabe, natives Set up (`tools/setup/xc2_setup_linux.py`) und ein Installer für Abhängigkeiten (`tools/setup/install-deps-linux.sh`) |
 | **AppImage** | Eigenständiger Launcher mit Zig, Python und Shader-Übersetzer; aktualisiert sich selbst aus den Releases dieses Repositorys; Eintrag im Anwendungsmenü. Gebaut mit `tools/release/build-appimage.sh` |
 | **Releases** | Ein gepushter `v*`-Tag baut AppImage und Windows-Paket in der CI und veröffentlicht beide (`.github/workflows/release.yml`). Beide Launcher suchen Updates in **diesem** Repository |
-| **Launcher** | Deutsche Übersetzung, dunkles Design, optionale Discord Rich Presence, Namen der in deinem Dump gefundenen Zusatzinhalte (DLC), Set up wird erneut verlangt, wenn der Launcher eine andere Laufzeit mitbringt |
+| **Launcher** | Deutsche und französische Übersetzung, dunkles Design, optionale Discord Rich Presence, Namen der in deinem Dump gefundenen Zusatzinhalte (DLC), Set up wird erneut verlangt, wenn der Launcher eine andere Laufzeit mitbringt |
+| **Linux-Grafik & -Medien** | **FSR 3.1** eingebaut, 4K-AV1-Hardwaredekodierung über Vulkan Video / NVDEC, HDR-Erkennung |
 | **Spiel-Oberfläche** | Deutsches F1-Menü und Graphics Tuner, chinesische Menüschrift unter Linux, Navigationsmarker in Zwischensequenzen und während einer NPC-Sprechblase ausgeblendet |
 | **Amiibo** | `.bin`-Dumps aus einem Ordner `amiibo/` werden als gescannte Tags angeboten (`[amiibo] bin`, `dir`, `pick`) |
 | **Build** | Experimenteller Windows-Cross-Build unter Linux mit clang-cl und xwin ([docs/BUILD.md](docs/BUILD.md), Abschnitt 8) |
@@ -90,11 +91,11 @@ Visual Studio, Python, .NET oder Zig müssen nicht installiert sein.
 
 Ohne Wine oder Proton: Das Spiel läuft als natives Linux-Programm, und das AppImage bringt alles mit, was es braucht (Compiler, Python, Shader-Übersetzer, vorgebaute Laufzeit).
 
-1. **Herunterladen:** Lade `XC2-launcher-<version>-linux-x86_64.AppImage` aus den [Releases dieses Forks](https://github.com/Bikilo2/xc2-ns2-recomp-linux/releases) herunter, setze es mit `chmod +x` ausführbar und starte es. Nötig sind ein 64-Bit-Desktop mit **glibc 2.36 oder neuer** (Debian 12+, Ubuntu 24.04+, Fedora 38+) und **FUSE 2**; ohne FUSE startest du es mit `./XC2-launcher-*.AppImage --appimage-extract-and-run`. Beim Start trägt es sich in dein Anwendungsmenü ein (`XC2_NO_DESKTOP_ENTRY=1` schaltet das ab).
+1. **Herunterladen:** Lade `XC2-launcher-<version>-linux-x86_64.AppImage` aus den [Releases dieses Forks](https://github.com/Bikilo2/xc2-ns2-recomp-linux/releases) herunter, setze es mit `chmod +x` ausführbar und starte es. Nötig sind ein 64-Bit-Desktop mit **glibc 2.36 oder neuer** (Debian 12+, Ubuntu 24.04+, Fedora 38+) und **FUSE 2**; ohne FUSE startest du es mit `./XC2-launcher-*.AppImage --appimage-extract-and-run`. Meldet es einen Fehler zu `libGLESv2.so.2`, installiere die OpenGL-ES-Bibliothek deiner Distribution (`libgles2` unter Debian und Ubuntu). Beim Start trägt es sich in dein Anwendungsmenü ein (`XC2_NO_DESKTOP_ENTRY=1` schaltet das ab).
 2. **Set up:** Wähle deinen eigenen 3.0.1-Dump und klicke auf **Set up**. Dein Spiel wird auf deinem Rechner umgesetzt und kompiliert, nach `~/.local/share/xc2-ns2-recomp/play` (beim ersten Mal etwa 4–5 Minuten; im AppImage stecken keine Spieldaten).
 3. **Spielen:** Nach dem Set up öffnet der Launcher auf **Play**. `XC2_PLAY=1 ./XC2-launcher-*.AppImage` startet das Spiel direkt (praktisch für Steam-Startoptionen; mit `XC2_SAFE_MODE=1` werden Mods übersprungen).
 
-Launcher und F1-Menü im Spiel gibt es auf Chinesisch, Englisch und Deutsch. Aus einem Checkout bauen: [docs/BUILD.md](docs/BUILD.md), Abschnitte 7 und 7.2 (`tools/setup/install-deps-linux.sh` installiert die Pakete unter Fedora und Debian / Ubuntu).
+Launcher und F1-Menü im Spiel gibt es auf Chinesisch, Englisch und Deutsch; der Launcher zusätzlich auf Französisch. Aus einem Checkout bauen: [docs/BUILD.md](docs/BUILD.md), Abschnitte 7 und 7.2 (`tools/setup/install-deps-linux.sh` installiert die Pakete unter Fedora und Debian / Ubuntu).
 
 <details>
 <summary><strong>Was du bereitstellen musst, Speicherorte, Tastenkürzel im Spiel &amp; Fehlerberichte</strong></summary>
@@ -102,11 +103,11 @@ Launcher und F1-Menü im Spiel gibt es auf Chinesisch, Englisch und Deutsch. Aus
 | Was | Wo / Hinweise |
 |---|---|
 | **3.0.1-Spiel-Dump** (`.nup` oder `exefs/` + `romfs/`) | Wird im Launcher unter **Set up** gewählt (Zusatzinhalte unter `<id>/romfs` oder `<id>/0/romfs` werden automatisch erkannt) |
-| **Upscaler-DLLs** *(optional)* | TAAU funktioniert ohne Zutun; für FSR 3/4 oder DLSS holst du über **Launcher → Einstellungen → Upscaler** die offiziellen NVIDIA-Streamline- bzw. AMD-FidelityFX-Pakete nach `upscalers/` |
+| **Upscaler-DLLs** *(optional, Windows)* | TAAU funktioniert ohne Zutun, unter Linux auch FSR 3.1; für FSR 3/4 oder DLSS unter Windows holst du über **Launcher → Einstellungen → Upscaler** die offiziellen NVIDIA-Streamline- bzw. AMD-FidelityFX-Pakete nach `upscalers/` |
 | **Spielstände & Konfiguration** | Neben dem Launcher in `save/`, `nxrt.ini` (Laufzeit) und `controls.ini` (Einstellungen des F1-Overlays); unter Linux im Play-Ordner, beim AppImage `~/.local/share/xc2-ns2-recomp/play` |
 
 * **Tastenkürzel im Spiel:** `F1` – Einstellungs-Overlay · `F10` – FPS-Anzeige · `F11` / `Alt+Enter` – Vollbild umschalten
-* **Discord Rich Presence** *(standardmäßig an)*: Solange das Spiel läuft, zeigt der Launcher in Discord „Xenoblade Chronicles 2“ und die verstrichene Zeit an (Windows und Linux; es wird nichts anderes gesendet, und ohne laufendes Discord passiert nichts). Abschalten mit `"discord_app_id": "off"` in der `launcher.json` des Launchers; eine eigene Discord-Application-ID im selben Feld (oder in `XC2_DISCORD_APP_ID`) ersetzt die des Projekts.
+* **Discord Rich Presence** *(standardmäßig aus)*: Zum Einschalten trägst du die ID einer eigenen Discord-Anwendung in `discord_app_id` in der `launcher.json` des Launchers ein (oder in die Umgebungsvariable `XC2_DISCORD_APP_ID`). Solange das Spiel läuft, zeigt der Launcher dann in Discord „Xenoblade Chronicles 2“ und die verstrichene Zeit an (Windows und Linux; es wird nichts anderes gesendet, und ohne laufendes Discord passiert nichts). Es ist keine Anwendungs-ID eingebaut.
 * **Fehler melden:** Prüfe zuerst, dass du das [neueste Release](https://github.com/weile10000/xc2-ns2-recomp/releases/latest) nutzt, und erstelle dann über **Launcher → Play → Bericht aufzeichnen** (oder **Info → Bericht aufzeichnen**) die Datei `work\reports\report-<stamp>.zip` (unter Linux `work/reports/`; enthält Logs, Einstellungen und GPU-Fähigkeiten – keine Spieldaten) und hänge sie an ein [GitHub-Issue](https://github.com/weile10000/xc2-ns2-recomp/issues).
 
 </details>

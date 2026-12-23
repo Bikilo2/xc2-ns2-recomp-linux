@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "api_dlss.h"
+#include "extras/temporal.h"
+#include "nxrt/nvn.h"
 #include "nvn_app.h"
 #include "nvn_cmd.h"
 #include "nvn_impl.h"
@@ -728,3 +730,188 @@ NXTEST(history_reset_is_honoured) {
     CHECK(dev[0] > 0.2);
     CHECK(dev[1] < 0.5 * dev[0]);
 }
+
+#ifdef NXRT_LINUX
+// ---- FSR 3.1, compiled in on Linux (extras/fsr3_sdk_linux.cpp) -------------------------------------------------------------------------
+namespace {
+struct UseUpscaler {   // for the length of a test
+    std::string before = nxrt::nvn::dlss_live_info().upscaler;
+    explicit UseUpscaler(const char* u) { nxrt::nvn::set_dlss_live(u, nullptr, -1.0f); }
+    ~UseUpscaler() { nxrt::nvn::set_dlss_live(before.c_str(), nullptr, -1.0f); }
+};
+}  // namespace
+
+// Closer to the full-size scene than bilinear scaling and than its own first frame, wrong with the opposite jitter, still once converged;
+// every size of input and output on its own network, one after the other and back again.
+NXTEST(fsr3_static_scene_converges) {
+    App app;
+    App::Opts o;
+    o.width = 64;
+    o.height = 64;
+    REQUIRE(app.init(o));
+    UseUpscaler use("fsr3");
+    const int sizes[][2] = {{32, 32}, {96, 54}, {32, 32}, {40, 24}};
+    for (const auto& z : sizes) {
+        double bilinear = 0, first = 0, last[2] = {}, shimmer = 0;
+        for (int s = 0; s < 3; ++s) {   // 0: as declared, 1: the opposite jitter, 2: bilinear
+            nxrt::nvn::set_dlss_live(s == 2 ? "bilinear" : "fsr3", nullptr, -1.0f);
+            Pass ps(app, z[0], z[1], 2 * z[0], 2 * z[1]);
+            REQUIRE(ps.ok());
+            REQUIRE(ps.init(0));
+            std::vector<float> prev;
+            for (uint32_t frame = 0; frame < (s == 2 ? 1u : 40u); ++frame) {
+                float jx = 0, jy = 0;
+                if (s != 2) halton_jitter(frame, &jx, &jy);
+                ps.set_color(render(z[0], z[1], jx, jy, s == 1 ? -1.0f : 1.0f));
+                ps.evaluate(jx, jy, frame == 0);
+                CHECK_EQ(std::string(be::dlss_upscaler_in_use()), std::string(s == 2 ? "bilinear" : "FSR 3"));
+                if (s == 0 && frame == 0) first = error_vs_scene(ps);
+                std::vector<float> cur = output_red(ps);
+                if (s == 0 && frame >= 32) shimmer += mean_change(cur, prev) / 8.0;
+                prev = std::move(cur);
+            }
+            (s == 2 ? bilinear : last[s]) = error_vs_scene(ps);
+            ps.d.n_finalize(ps.net());
+        }
+        std::printf("    %dx%d: mean error %.4f bilinear, %.4f first frame, %.4f after 40 (%.4f with the opposite jitter), %.5f between frames\n", z[0], z[1],
+                    bilinear, first, last[0], last[1], shimmer);
+        CHECK(last[0] < 0.9 * bilinear);
+        CHECK(last[0] < 0.85 * first);
+        CHECK(last[0] < 0.7 * last[1]);
+        CHECK(shimmer < 0.002);
+    }
+    CHECK_EQ(nxrt::extras::temporal_ffx_active_version(), std::string("FSR 3.1.4"));
+    const auto v = app.validation();
+    std::printf("    validation: %llu errors %s\n", static_cast<unsigned long long>(v.errors), v.first_error.c_str());
+    CHECK_EQ(v.errors, 0ull);
+}
+
+// The light goes down on one half of a converged picture: the history of that half is wrong and has to go, the other half has to stay.
+NXTEST(fsr3_follows_a_change_of_light) {
+    App app;
+    App::Opts o;
+    o.width = 64;
+    o.height = 64;
+    REQUIRE(app.init(o));
+    UseUpscaler use("fsr3");
+    const int n = 48;   // below 64 KiB: a larger texture rewritten every frame is read once per present (tex_ensure_current), and nothing presents here
+    const float dim = 0.4f;
+    Pass ps(app, n, n, 2 * n, 2 * n);
+    REQUIRE(ps.ok());
+    REQUIRE(ps.init(0));
+    double lit[16] = {}, dark[16] = {}, level = 0;
+    for (uint32_t frame = 0; frame < 48; ++frame) {
+        float jx, jy;
+        halton_jitter(frame, &jx, &jy);
+        std::vector<float> c = render(n, n, jx, jy, 1.0f);
+        if (frame >= 32)
+            for (int y = 0; y < n; ++y)
+                for (int x = 0; x < n / 2; ++x)
+                    for (int i = 0; i < 3; ++i) c[(static_cast<size_t>(y) * n + x) * 4 + i] *= dim;
+        ps.set_color(c);
+        ps.evaluate(jx, jy, frame == 0);
+        if (frame == 31) {   // the brightness is the scene's (the SDK's 16-bit luma pyramid measures none: half of it)
+            double have = 0, want = 0;
+            for (int y = 8; y < 2 * n - 8; ++y)
+                for (int x = 8; x < 2 * n - 8; ++x) {
+                    float a[4];
+                    ps.at(x, y, a);
+                    have += a[0];
+                    want += scene(x + 0.5f, y + 0.5f);
+                }
+            level = have / want;
+        }
+        if (frame < 32) continue;
+        int k = 0;
+        for (int y = 8; y < 2 * n - 8; ++y)
+            for (int x = 8; x < n - 8; ++x, ++k) {
+                float a[4], b[4];
+                ps.at(x, y, a);
+                ps.at(x + n, y, b);
+                dark[frame - 32] += std::fabs(a[0] / dim - scene(x + 0.5f, y + 0.5f));
+                lit[frame - 32] += std::fabs(b[0] - scene(x + n + 0.5f, y + 0.5f));
+            }
+        dark[frame - 32] /= k;
+        lit[frame - 32] /= k;
+    }
+    std::printf("    relative error of the darker half by frame:");
+    for (double d : dark) std::printf(" %.3f", d);
+    std::printf("\n    of the other half:");
+    for (double d : lit) std::printf(" %.3f", d);
+    std::printf("\n");
+    std::printf("    brightness before the change: %.3f of the scene's\n", level);
+    CHECK(level > 0.98 && level < 1.02);
+    CHECK(dark[0] < 0.2);    // 0.75 with all of the old light left in the history
+    CHECK(dark[15] < 0.6 * dark[0]);
+    CHECK(lit[0] < 0.04);
+    ps.d.n_finalize(ps.net());
+}
+
+// The game's dynamic resolution: one network whose input shrinks and grows, up to the largest size and past it.
+NXTEST(fsr3_follows_dynamic_resolution) {
+    App app;
+    App::Opts o;
+    o.width = 64;
+    o.height = 64;
+    REQUIRE(app.init(o));
+    UseUpscaler use("fsr3");
+    Pass ps(app, 80, 45, 120, 68);
+    REQUIRE(ps.ok());
+    REQUIRE(ps.init(0));
+    const int sizes[][2] = {{64, 36}, {60, 34}, {72, 41}, {80, 45}, {60, 34}, {80, 45}};
+    for (const auto& z : sizes) {
+        ps.in_w = z[0];
+        ps.in_h = z[1];
+        const float rx = 120.0f / z[0], ry = 68.0f / z[1];
+        for (uint32_t frame = 0; frame < 16; ++frame) {
+            float jx, jy;
+            halton_jitter(frame, &jx, &jy);
+            std::vector<float> c(static_cast<size_t>(z[0]) * z[1] * 4, 1.0f);
+            for (int y = 0; y < z[1]; ++y)
+                for (int x = 0; x < z[0]; ++x)
+                    for (int i = 0; i < 3; ++i) c[(static_cast<size_t>(y) * z[0] + x) * 4 + i] = scene(rx * (x + 0.5f - jx), ry * (y + 0.5f - jy));
+            ps.set_color(c);
+            ps.evaluate(jx, jy, false);
+        }
+        const double e = error_vs_scene(ps);
+        std::printf("    %dx%d -> 120x68: mean error %.4f\n", z[0], z[1], e);
+        CHECK(e < 0.03);
+    }
+    const auto v = app.validation();
+    std::printf("    validation: %llu errors %s\n", static_cast<unsigned long long>(v.errors), v.first_error.c_str());
+    CHECK_EQ(v.errors, 0ull);
+    ps.d.n_finalize(ps.net());
+}
+
+NXTEST(fsr3_follows_motion_and_resets) {
+    App app;
+    App::Opts o;
+    o.width = 64;
+    o.height = 64;
+    REQUIRE(app.init(o));
+    UseUpscaler use("fsr3");
+    double pan[2] = {}, cut[2] = {};
+    for (int s = 0; s < 2; ++s) {
+        Pass ps(app, 32, 32, 64, 64);
+        REQUIRE(ps.ok());
+        REQUIRE(ps.init(0));
+        float jx, jy, shift = 0;
+        for (uint32_t frame = 0; frame < 24; ++frame) {
+            halton_jitter(frame, &jx, &jy);
+            shift = 2.0f * frame;
+            ps.set_color(render(32, 32, jx, jy, 1.0f, shift));
+            ps.evaluate(jx, jy, frame == 0, s == 0 ? -1.0f / 32.0f : 0.0f, 0.0f);
+        }
+        pan[s] = error_vs_scene(ps, shift, 4);
+        // another picture at once: grey with the reset, still the scene's colours without
+        ps.set_color(std::vector<float>(32 * 32 * 4, 0.5f));
+        ps.evaluate(0, 0, s == 0);
+        for (float v : output_red(ps)) cut[s] += std::fabs(v - 0.5f) / (64 * 64);
+        ps.d.n_finalize(ps.net());
+    }
+    std::printf("    panning scene: %.4f with the motion vectors, %.4f without; distance from the next picture: %.4f with a reset, %.4f without\n", pan[0], pan[1],
+                cut[0], cut[1]);
+    CHECK(pan[0] < 0.5 * pan[1]);
+    CHECK(cut[0] < 0.001);
+}
+#endif   // NXRT_LINUX

@@ -97,7 +97,7 @@ const LAYOUT_MARKER: &str = ".migrating";
 /// The package's own interpreter under `tools/`, when the payload carries one: tools/python/python.exe (Windows) or
 /// tools/python/bin/python3 (Linux), the same two paths `setup::package_python` picks from. A payload without one is a
 /// checkout, or a package that is not complete.
-fn payload_python(payload: &Path) -> Option<PathBuf> {
+pub(crate) fn payload_python(payload: &Path) -> Option<PathBuf> {
     let python = payload.join("tools").join("python");
     let exe = python.join("python.exe");
     if exe.is_file() {
@@ -105,6 +105,13 @@ fn payload_python(payload: &Path) -> Option<PathBuf> {
     }
     let linux = python.join("bin").join("python3");
     linux.is_file().then_some(linux)
+}
+
+/// The interpreter for the scripts under `repo`: the one an AppImage's tree carries, else XC2_PYTHON, else the one on PATH.
+fn repo_python(repo: &Path) -> PathBuf {
+    payload_python(repo)
+        .or_else(|| std::env::var_os("XC2_PYTHON").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }))
 }
 
 /// The folder holding the package's payload (tools/python, runtime/, engine/, xc2/, third_party/): <install root>/app once
@@ -1278,10 +1285,9 @@ fn pbr_tools_env(repo: &Path, game_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
             .unwrap_or_else(|| tools.join("python").join("python.exe"));
         (py, tools.join("pbr"), game_dir.join("scene_scan"))
     } else {
-        let py = std::env::var_os("XC2_PYTHON")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("python"));
-        (py, repo.join("tools").join("pbr"), repo.join("work").join("scene_scan"))
+        // an AppImage's tree is read-only, and its game writes to the run folder
+        let scan = if appimage_payload().is_some() { game_dir.to_path_buf() } else { repo.join("work") };
+        (repo_python(repo), repo.join("tools").join("pbr"), scan.join("scene_scan"))
     }
 }
 
@@ -1388,13 +1394,16 @@ fn launch_pbr_workbench(app: AppHandle) -> Result<(), String> {
     }
     let mut c = std::process::Command::new(&py);
     c.arg(&script).current_dir(&game_dir);
+    if appimage_payload().is_some() {
+        c.env("XC2_INSTALL_DIR", &game_dir);
+    }
     setup::host_env(&mut c);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
-    c.spawn().map_err(|e| format!("Failed to launch PBR Workbench: {e}"))?;
+    setup::spawn_reaped(&mut c).map_err(|e| format!("Failed to launch PBR Workbench: {e}"))?;
     Ok(())
 }
 
@@ -1473,9 +1482,10 @@ fn start_report(app: AppHandle) -> Result<String, String> {
     let (py, script) = if let Some(tools) = package_tools() {
         (tools.join("python").join("python.exe"), tools.join("report.py"))
     } else {
-        let py = std::env::var_os("XC2_PYTHON").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("python"));
-        (py, repo.join("tools").join("report.py"))
+        (repo_python(&repo), repo.join("tools").join("report.py"))
     };
+    // a native Linux build runs in the run folder, which is not where the script is
+    let native = setup::is_native_elf(&dir.join("xc2_boot"));
     if !script.is_file() {
         return Err("tools/report.py is not in this folder.".into());
     }
@@ -1484,10 +1494,12 @@ fn start_report(app: AppHandle) -> Result<String, String> {
     let mut c = std::process::Command::new(&py);
     c.arg(&script).current_dir(&dir);
     if package_tools().is_some() {
-        c.env("XC2_REPORT_INPUTS", play::report_inputs(&dir, &exe_dir())?);
+        c.env("XC2_REPORT_INPUTS", play::report_inputs(&dir, &exe_dir(), false)?);
+    } else if native {
+        c.env("XC2_REPORT_INPUTS", play::report_inputs(&dir, &exe_dir(), true)?).env("XC2_INSTALL_DIR", &dir);
     }
     setup::host_env(&mut c);
-    c.spawn().map_err(|e| format!("cannot start {}: {e}", py.display()))?;
+    setup::spawn_reaped(&mut c).map_err(|e| format!("cannot start {}: {e}", py.display()))?;
     Ok(reports.to_string_lossy().to_string())
 }
 
@@ -1533,6 +1545,7 @@ fn start_update(
     if release.asset_url.is_empty() {
         return Err(format!("Release {} has no package for this system yet.", release.version));
     }
+    update::check_source(&release.asset_url)?;
     if setup_state.progress.lock().unwrap().state == "running" {
         return Err("Setup is running. Wait for it or pause it first.".into());
     }
@@ -1696,6 +1709,14 @@ fn cancel_fsr_download(state: State<'_, Arc<fsr::Shared>>) {
     state.cancel.store(true, Ordering::SeqCst);
 }
 
+fn restart_command(exe: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new(exe);
+    setup::host_env(&mut c); // not this AppImage's environment: its mount goes away when this launcher exits
+    // XC2_PLAY started the game once; a restart (after an update) opens the launcher
+    c.env_remove("XC2_PLAY").env_remove("XC2_SAFE_MODE").current_dir(exe_dir());
+    c
+}
+
 /// Starts the (new) launcher from the install folder and closes this one.
 #[tauri::command]
 fn restart_launcher(app: AppHandle) -> Result<(), String> {
@@ -1703,9 +1724,7 @@ fn restart_launcher(app: AppHandle) -> Result<(), String> {
         Some(a) if !cfg!(windows) => PathBuf::from(a),
         _ => exe_dir().join(if cfg!(windows) { "xc2-launcher.exe" } else { "xc2-launcher" }),
     };
-    let mut c = std::process::Command::new(&exe);
-    setup::host_env(&mut c); // not this AppImage's environment: its mount goes away when this launcher exits
-    c.current_dir(exe_dir()).spawn().map_err(|e| format!("cannot start {}: {e}", exe.display()))?;
+    restart_command(&exe).spawn().map_err(|e| format!("cannot start {}: {e}", exe.display()))?;
     app.exit(0);
     Ok(())
 }
@@ -1718,6 +1737,37 @@ fn play_on_start(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) ->
 fn safe_mode_on_start(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) -> bool {
     let args: Vec<_> = args.into_iter().collect();
     play_on_start(args.iter()) && args.iter().any(|arg| arg.as_ref() == "--safe-mode")
+}
+
+/// A string value of a desktop entry: the escapes of the Desktop Entry spec. A raw newline would start a new key.
+fn desktop_string(v: &str) -> String {
+    v.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t")
+}
+
+/// One quoted argument of an Exec line: the quoting rule first, then the string escapes over it; `%` starts a field code.
+fn desktop_exec_arg(arg: &str) -> String {
+    let mut quoted = String::from("\"");
+    for c in arg.chars() {
+        match c {
+            '"' | '`' | '$' | '\\' => quoted.extend(['\\', c]),
+            '%' => quoted.push_str("%%"),
+            _ => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    desktop_string(&quoted)
+}
+
+fn desktop_entry_text(appimage: &str, icon: &str) -> String {
+    let exec = desktop_exec_arg(appimage);
+    // `env` takes every argument with a '=' for a variable, the program's path included: then the switch is --play
+    let play = if appimage.contains('=') { format!("{exec} --play") } else { format!("env XC2_PLAY=1 {exec}") };
+    let icon = desktop_string(icon);
+    // GLib looks the program up before it turns "%%" back into "%", so a path with one has to be an argument of `env`
+    let open = if appimage.contains('%') && !appimage.contains('=') { format!("env {exec}") } else { exec };
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Xenoblade Chronicles 2 (recomp)\nComment=Launcher for the XC2 NS2 recompilation\nExec={open}\nIcon={icon}\nTerminal=false\nCategories=Game;\nStartupWMClass=xc2-launcher\nActions=Play;\n\n[Desktop Action Play]\nName=Play directly\nExec={play}\n"
+    )
 }
 
 /// Linux AppImage: put the launcher into the desktop's application menu (a .desktop file and the icon under ~/.local/share, pointing at
@@ -1745,14 +1795,9 @@ fn install_desktop_entry() {
     // The icon by absolute path: a theme name is looked up in the icon cache, and a cache that was built before the icon existed
     // (KDE keeps one for ~/.local/share/icons/hicolor) shows no picture at all.
     let icon_ref = if icon_dst.is_file() { icon_dst.to_string_lossy().into_owned() } else { "xc2-ns2-recomp".to_string() };
-    // an Exec argument is quoted, with the characters the Desktop Entry spec escapes
-    let quoted = {
-        let raw = appimage.to_string_lossy().replace('\\', "\\\\\\\\").replace('"', "\\\\\"").replace('`', "\\\\`").replace('$', "\\\\$").replace('%', "%%");
-        format!("\"{raw}\"")
-    };
-    let text = format!(
-        "[Desktop Entry]\nType=Application\nName=Xenoblade Chronicles 2 (recomp)\nComment=Launcher for the XC2 NS2 recompilation\nExec={quoted}\nIcon={icon_ref}\nTerminal=false\nCategories=Game;\nStartupWMClass=xc2-launcher\nActions=Play;\n\n[Desktop Action Play]\nName=Play directly\nExec=env XC2_PLAY=1 {quoted}\n"
-    );
+    // a desktop entry is UTF-8 text: a path that is not cannot be written into one
+    let Some(appimage) = appimage.to_str() else { return };
+    let text = desktop_entry_text(appimage, &icon_ref);
     let apps = share.join("applications");
     let file = apps.join("xc2-ns2-recomp.desktop");
     if fs::read_to_string(&file).ok().as_deref() == Some(text.as_str()) {
@@ -1760,7 +1805,9 @@ fn install_desktop_entry() {
     }
     if fs::create_dir_all(&apps).is_ok() && fs::write(&file, &text).is_ok() {
         // menus pick the file up on their own; the cache refresh is a courtesy where the tool exists
-        let _ = std::process::Command::new("update-desktop-database").arg(&apps).status();
+        let mut c = std::process::Command::new("update-desktop-database");
+        setup::host_env(&mut c);
+        let _ = c.arg(&apps).status();
     }
 }
 
@@ -1888,6 +1935,86 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_desktop_entry_keeps_an_awkward_path_in_one_argument() {
+        let text = desktop_entry_text("/home/a b/My \"Games\"/$X `y` 100%/back\\slash.AppImage", "/home/a b/icon\\.png");
+        let exec = r#""/home/a b/My \\"Games\\"/\\$X \\`y\\` 100%%/back\\\\slash.AppImage""#;
+        assert!(text.contains(&format!("\nExec=env {exec}\n")), "a '%' in the path: {text}");
+        assert!(text.contains(&format!("\nExec=env XC2_PLAY=1 {exec}\n")), "{text}");
+        assert!(desktop_entry_text("/a b/XC2.AppImage", "i").contains("\nExec=\"/a b/XC2.AppImage\"\n"));
+        assert!(text.contains("\nIcon=/home/a b/icon\\\\.png\n"), "{text}");
+    }
+
+    #[test]
+    fn a_desktop_entry_cannot_be_given_extra_lines_by_a_path() {
+        let text = desktop_entry_text("/tmp/x\nExec=false\r.AppImage", "i\nHidden=true");
+        assert_eq!(text.lines().count(), desktop_entry_text("/tmp/x", "i").lines().count(), "{text}");
+        assert!(!text.contains('\r'));
+    }
+
+    #[test]
+    fn play_directly_survives_an_equals_sign_in_the_path() {
+        let text = desktop_entry_text("/srv/a=b/XC2.AppImage", "i");
+        assert!(text.contains("\nExec=\"/srv/a=b/XC2.AppImage\" --play\n"), "{text}");
+        assert!(!text.contains("env XC2_PLAY"));
+    }
+
+    #[test]
+    fn a_restarted_launcher_does_not_start_the_game_again() {
+        let c = restart_command(Path::new("/x"));
+        for name in ["XC2_PLAY", "XC2_SAFE_MODE"] {
+            assert!(c.get_envs().any(|(k, v)| k == name && v.is_none()), "{name}");
+        }
+    }
+
+    /// The host programs the launcher starts, run from a copy of this test process that looks like it is inside an AppImage
+    /// (its own process: the variables must not reach the other tests).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_programs_started_from_an_appimage_get_the_host_environment() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "XC2_TEST_APPIMAGE_DIR";
+        if let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) {
+            install_desktop_entry();
+            mod_import::extract_7z_via_tar(&root.join("a.7z"), &root.join("out")).unwrap();
+            let _ = tex_packs::run_pack_spec_audit(&root.join("bin").join("python"), &root.join("a.7z"), &root, &root);
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("xc2-hostenv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(root.join("a.7z"), "").unwrap();
+        for name in ["update-desktop-database", "tar", "python"] {
+            let f = root.join("bin").join(name);
+            // each stand-in writes down what it was given
+            fs::write(&f, format!("#!/bin/sh\necho \"${{PYTHONHOME-unset}} ${{LD_LIBRARY_PATH-unset}}\" > '{}'\n", root.join(format!("{name}.env")).display())).unwrap();
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let appdir = root.join("mount");
+        let mut path = vec![root.join("bin")];
+        path.extend(std::env::var_os("PATH").iter().flat_map(|p| std::env::split_paths(p)));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::host_programs_started_from_an_appimage_get_the_host_environment", "--test-threads=1"])
+            .env(CHILD, &root)
+            .env("PATH", std::env::join_paths(path).unwrap())
+            .env("HOME", &root)
+            .env("XDG_DATA_HOME", root.join("share"))
+            .env("APPIMAGE", root.join("XC2 launcher.AppImage"))
+            .env("APPDIR", &appdir)
+            .env("PYTHONHOME", appdir.join("usr"))
+            .env("LD_LIBRARY_PATH", appdir.join("usr/lib"))
+            .env_remove("XC2_NO_DESKTOP_ENTRY")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        for name in ["update-desktop-database", "tar", "python"] {
+            let got = fs::read_to_string(root.join(format!("{name}.env"))).unwrap_or_else(|e| panic!("{name} did not run: {e}"));
+            assert_eq!(got.trim(), "unset unset", "{name}");
+        }
+        assert!(root.join("share/applications/xc2-ns2-recomp.desktop").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn play_arguments_enable_direct_and_safe_mode() {

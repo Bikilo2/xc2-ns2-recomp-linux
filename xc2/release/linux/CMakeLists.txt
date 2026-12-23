@@ -35,6 +35,23 @@ if(NOT DEFINED XC2_BUILD_STAMP)
 endif()
 message(STATUS "xc2 build stamp: ${XC2_BUILD_STAMP}")
 
+# The boot code is the Windows release's own list, read from its project file. A copy here went stale the first time upstream added a
+# file (camera/xc2_freecam.cpp, 0.5.1), and a shared object links without the missing functions: the player's
+# game was built without a word and then stopped at its start with a symbol lookup error.
+set(_xc2_win_project "${XC2_ROOT}/xc2/release/CMakeLists.txt")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_xc2_win_project}")
+file(STRINGS "${_xc2_win_project}" _xc2_lines REGEX "^[ \t]*\"[$]{XC2_ROOT}/xc2/src/[^\"]+[.]cpp\"[ \t]*$")
+set(XC2_BOOT_SOURCES "")
+foreach(_l ${_xc2_lines})
+    string(REGEX REPLACE "^[ \t]*\"[$]{XC2_ROOT}/([^\"]+)\"[ \t]*$" "${XC2_ROOT}/\\1" _f "${_l}")
+    list(APPEND XC2_BOOT_SOURCES "${_f}")
+endforeach()
+list(LENGTH XC2_BOOT_SOURCES _xc2_n)
+if(NOT "${XC2_ROOT}/xc2/src/xc2_boot.cpp" IN_LIST XC2_BOOT_SOURCES)
+    message(FATAL_ERROR "xc2/release/CMakeLists.txt no longer lists the boot sources as \"\${XC2_ROOT}/xc2/src/*.cpp\" lines; update this parser")
+endif()
+message(STATUS "xc2 boot sources: ${_xc2_n} files, from xc2/release/CMakeLists.txt")
+
 set(NXRT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NXRT_BUILD_GFX ON CACHE BOOL "" FORCE)
 set(NXRT_BUILD_GAMES ON CACHE BOOL "" FORCE)
@@ -48,17 +65,7 @@ add_subdirectory("${FEFW}/runtime" runtime)
 
 if(XC2_SPLIT_RT)
     set(X "${XC2_ROOT}/xc2/src")
-    add_library(xc2_rt SHARED
-        "${X}/xc2_boot.cpp" "${X}/aegis/xc2_dual_aegis.cpp" "${X}/boot/xc2_shader_prepare.cpp" "${X}/diag/xc2_probes.cpp"
-        "${X}/display/xc2_native_res.cpp" "${X}/env/xc2_world_env_debug.cpp" "${X}/fps/xc2_frame_rate.cpp"
-        "${X}/gfx/xc2_manual_exposure.cpp" "${X}/gfx/xc2_qte_ring.cpp" "${X}/grass/xc2_seam_grass.cpp"
-        "${X}/input/xc2_live_input.cpp" "${X}/pbr/xc2_pbr_lighting.cpp" "${X}/physics/xc2_bone_probe.cpp"
-        "${X}/play/xc2_play_defaults.cpp"
-        "${X}/x2_opus301.cpp" "${X}/x2_audio301.cpp" "${X}/xc2_nav_overlay.cpp" "${X}/xc2_nav_mesh.cpp"
-        "${X}/xc2_party_overlay.cpp" "${X}/xc2_game_state.cpp" "${X}/xc2_party_switch.cpp" "${X}/xc2_wardrobe.cpp"
-        "${X}/xc2_weapon_transmog.cpp" "${X}/xc2_gfx_enhance.cpp" "${X}/xc2_prompts.cpp" "${X}/xc2_toon_grad.cpp"
-        "${X}/voice/xc2_voice_db.cpp" "${X}/voice/xc2_voice_director.cpp" "${X}/voice/xc2_voice_renderer.cpp"
-        "${X}/voice/xc2_voice_hooks.cpp" "${X}/voice/xc2_voice_overlay.cpp")
+    add_library(xc2_rt SHARED ${XC2_BOOT_SOURCES})
     target_include_directories(xc2_rt BEFORE PRIVATE "${FEFW}/runtime/src/os/posix/include")
     target_include_directories(xc2_rt PRIVATE "${FEFW}/recomp/include" "${FEFW}/runtime/include" "${FEFW}/runtime/games"
                                               "${FEFW}/runtime/src/gfx/play" "${X}")
@@ -80,6 +87,8 @@ if(XC2_SPLIT_RT)
             target_link_options(xc2_rt PRIVATE "LINKER:-u,${CMAKE_MATCH_1}")
         endif()
     endforeach()
+    # A shared object may leave symbols undefined by default; nothing here may (the module table is handed over at run time).
+    target_link_options(xc2_rt PRIVATE "LINKER:-z,defs")
     # the host frames in a crash dump are named through dladdr
     target_link_options(xc2_rt PRIVATE -rdynamic)
     return()
@@ -105,18 +114,7 @@ endforeach()
 
 # ---- the boot code -----------------------------------------------------------------------------------------------------------
 set(X "${XC2_ROOT}/xc2/src")
-add_executable(xc2_boot
-    "${X}/xc2_boot.cpp" "${X}/aegis/xc2_dual_aegis.cpp" "${X}/boot/xc2_shader_prepare.cpp" "${X}/diag/xc2_probes.cpp"
-        "${X}/display/xc2_native_res.cpp" "${X}/env/xc2_world_env_debug.cpp" "${X}/fps/xc2_frame_rate.cpp"
-        "${X}/gfx/xc2_manual_exposure.cpp" "${X}/gfx/xc2_qte_ring.cpp" "${X}/grass/xc2_seam_grass.cpp"
-        "${X}/input/xc2_live_input.cpp" "${X}/pbr/xc2_pbr_lighting.cpp" "${X}/physics/xc2_bone_probe.cpp"
-        "${X}/play/xc2_play_defaults.cpp"
-        "${X}/x2_opus301.cpp" "${X}/x2_audio301.cpp" "${X}/xc2_nav_overlay.cpp" "${X}/xc2_nav_mesh.cpp"
-    "${X}/xc2_party_overlay.cpp" "${X}/xc2_game_state.cpp" "${X}/xc2_party_switch.cpp" "${X}/xc2_wardrobe.cpp"
-    "${X}/xc2_weapon_transmog.cpp" "${X}/xc2_gfx_enhance.cpp" "${X}/xc2_prompts.cpp" "${X}/xc2_toon_grad.cpp"
-    "${X}/voice/xc2_voice_db.cpp" "${X}/voice/xc2_voice_director.cpp" "${X}/voice/xc2_voice_renderer.cpp"
-    "${X}/voice/xc2_voice_hooks.cpp" "${X}/voice/xc2_voice_overlay.cpp"
-    ${XC2_LIFT_OBJECTS})
+add_executable(xc2_boot ${XC2_BOOT_SOURCES} ${XC2_LIFT_OBJECTS})
 # The Windows stand-in headers come first, as for the runtime itself.
 target_include_directories(xc2_boot BEFORE PRIVATE "${FEFW}/runtime/src/os/posix/include")
 target_include_directories(xc2_boot PRIVATE "${FEFW}/recomp/include" "${FEFW}/runtime/include" "${FEFW}/runtime/games"

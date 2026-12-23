@@ -120,6 +120,7 @@ The runtime decodes Opus in software and hands it to the host's audio device. If
 |---|---|
 | `MapViewOfFileEx error 487` | the previous instance has not released its memory yet. Wait about 25 s after it exits |
 | it starts and exits immediately | read the log: a missing `NXRT_FS_ROMFS` path is the usual cause |
+| `RomFS folder 'game/romfs' cannot be served` (Linux) | `nxrt.ini` has no `[fs] romfs`: before the fix of 2026-12-22, saving the Settings page while Set up was running left the paths out. Run Set up again with a newer build; it adds them |
 | `permission denied` when linking | the game is running; it is single-instance |
 | the window opens, 22 s of nothing, then it plays | that is the first-run pipeline compile. It does not happen again |
 | `VK_ERROR_INCOMPATIBLE_DRIVER` right after start-up | the GPU driver is older than Vulkan 1.3: update it (see "The setup stops at the prefill step") |
@@ -155,6 +156,7 @@ with `[dlss] upscaler = taau` and with a 1280x720 window — that separates rend
 After the launcher moves the payload into `app`, run
 `app\tools\python\python.exe app\tools\report.py --no-validation` from the
 install folder for a timing report. Before migration, omit both `app\` prefixes.
+On Linux, from a checkout: `XC2_INSTALL_DIR=~/.local/share/xc2-ns2-recomp/play python3 tools/report.py --no-validation`.
 The launcher passes the resolved Play settings directly to the recorder. Each
 recording gets a separate folder. `--from-log` packages only the requested log
 and information derived from it, without current settings or unrelated dumps.

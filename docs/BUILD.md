@@ -290,7 +290,16 @@ POSIX code under `third_party/fefw-recomp/runtime/src/os/posix/` (selected by `N
   tests with `LC_ALL=en_US.UTF-8` (the language defaults follow the locale).
 * Game: `xc2/release/linux/CMakeLists.txt` builds one static `xc2_boot` from your own lifted sources (`-DXC2_LIFT_DIR=<lift output>`).
 * Run: `tools/run/play-linux.sh` (reads `XC2_LINUX_BIN`, `XC2_LINUX_RUN`, `XC2_EXEFS`). Keep a separate copy of the shader cache for Linux.
-* Not available on Linux: Media Foundation, NVDEC, DLSS/Streamline. Audio goes through SDL3. Folder names in a dump are matched case-insensitively.
+* ASTC textures: `python3 tools/setup/xc2_setup_linux.py --stage-astcenc . <cache folder>` fetches the decoder's sources (Set up does it by itself).
+  Without them pass `-DNXRT_ASTC2BC7=OFF`: the game's ASTC textures are then never prepared, so such a build is only good for checks.
+* Films are decoded on the GPU: CMake builds FFmpeg 9.0.3 from its pinned release with only the AV1, VP9 and VP8 decoders for Vulkan Video and NVDEC (static,
+  LGPL; needs `make` and `pkg-config`). `-DNXRT_LINUX_FFMPEG=OFF` leaves it out; without a capable driver the CPU decodes with dav1d. `[media] hwdec_backend`
+  = `auto` tries `vulkan`, then `cuda` on NVIDIA.
+* HDR: `[hdr] mode = auto` follows the desktop's HDR switch on Wayland. X11 has no such query; `mode = on` forces HDR where the driver offers it.
+  Highlights get the room between the desktop's SDR brightness and the monitor's peak. When KDE's SDR brightness is set close to the peak there is
+  none, and HDR looks like SDR: lower it (Display settings, or `kscreen-doctor output.<name>.sdr-brightness.<nits>`). `nxrt_gfx_demo` draws its scene
+  without the HDR conversion, so its colours are wrong on an HDR output; the game's picture goes through `extras/output_pass.cpp`.
+* Not available on Linux: Media Foundation, DLSS/Streamline. Audio goes through SDL3. Folder names in a dump are matched case-insensitively.
 * Amiibo: put `.bin` dumps (532, 540 or 572 bytes) in an `amiibo` folder next to the working directory (`[amiibo] dir = <folder>` changes it);
   series sub-folders are fine. When the game scans for a figure, a browser appears over the game: folders (`>`), `..` to go up, and the
   files of the current folder (pad d-pad and A/B, arrow keys and Enter/Esc, or the mouse). The chosen file is read at that moment. A single
@@ -318,14 +327,14 @@ POSIX code under `third_party/fefw-recomp/runtime/src/os/posix/` (selected by `N
   for linux-x64 (`dotnet publish`), translates the shaders, runs the headless prefill and writes `nxrt.ini` and `launch.env`. A fresh run folder takes a few
   minutes plus the library downloads. The same steps by hand: `python3 tools/setup/xc2_setup_linux.py --repo <checkout> --install <run folder> --exefs
   <dump>/exefs --romfs <dump>/romfs`. The prefill starts the game headless for a few seconds, so close a running game first.
-* Look and languages: dark theme by default; English, German and Simplified Chinese are built in (Settings, or the corner button).
+* Look and languages: dark theme by default; English, German, French and Simplified Chinese are built in (Settings, or the corner button).
 
 ### 7.2 AppImage
 
 `tools/release/build-appimage.sh` builds `XC2-launcher-<version>-linux-x86_64.AppImage` (plus a `.sha256`) from the committed tree (`git archive HEAD`), in a
 folder next to the checkout (`XC2_RELEASE_WORK` changes it) so nothing lands in the checkout.
 
-* It is self-contained. Besides the launcher it carries the zig compiler, a Python 3.12 with the recompiler's packages, the recompiler, the shader translator
+* It is self-contained. Besides the launcher it carries the zig compiler, a Python 3.12 with the recompiler's packages (and NumPy and Pillow for the texture workbench), the recompiler, the shader translator
   (published self-contained for linux-x64, so no .NET SDK) and the prebuilt runtime `libxc2_rt.so` with the few libraries it needs (libdav1d, libvpx, libvorbis,
   libogg). Nothing has to be installed. Windows is split the same way (`xc2_rt.dll` plus a stub); `XC2_SPLIT_RT=ON` in `xc2/release/linux` builds the shared
   object.
@@ -333,16 +342,17 @@ folder next to the checkout (`XC2_RELEASE_WORK` changes it) so nothing lands in 
   `~/.local/share/xc2-ns2-recomp/play` (the default run folder; the shared libraries are copied beside `xc2_boot`, which finds them through its runpath).
   The first run takes a few minutes. The tree inside the AppImage is used in place from its read-only mount: nothing is extracted or copied.
 * The build machine needs git, curl, node and npm, a Rust toolchain and the .NET 10 SDK, and either the packages of
-  `tools/setup/install-deps-linux.sh --launcher` or podman. Downloads are pinned and sha256 checked (zig, Python, the recompiler, the Ryujinx sources); the Tauri
+  `tools/setup/install-deps-linux.sh --launcher` or podman. Downloads are pinned and sha256 checked (zig, Python, the recompiler); the Ryujinx
+  and ASTC decoder sources are git commits, which their id pins. The Tauri
   bundler fetches linuxdeploy and appimagetool into `~/.cache/tauri`.
 * The AppImage needs at least the glibc of the machine it was built on (`glibc needed:` at the end of the build). `--container [image]` compiles the runtime and
   the launcher inside a podman container (default `debian:12`), which makes the floor glibc 2.36 (Debian 12, Ubuntu 24.04, Fedora). `--worktree` includes
   uncommitted changes to tracked files (test builds only).
 * On start the AppImage adds itself to the desktop's application menu (`~/.local/share/applications/xc2-ns2-recomp.desktop` and its icon, with a "Play directly" action that
   sets `XC2_PLAY=1`); the entry follows the file when it is moved. `XC2_NO_DESKTOP_ENTRY=1` turns this off.
-* Updates: the launcher checks the GitHub releases of the repository it was built for. `--update-repo <owner/name>` sets it (default: the upstream project) and `--tag <tag>`
-  names the release the build is published as, so any other latest tag counts as a newer version: `--update-repo Bikilo2/xc2-ns2-recomp-linux --tag v0.4.1-linux.5`
-  (`XC2_UPDATE_REPO` / `XC2_BUILD_TAG` do the same). A Linux AppImage updates itself: the About page offers the release's `XC2-launcher-<version>-linux-x86_64.AppImage`, downloads it beside the running file, checks GitHub's sha256 of it and renames it over the old one (restart to use it; Set up then relinks the game against the new runtime). A release without that file is only shown, with a link.
+* Updates: the launcher checks the GitHub releases of the repository it was built for. `--update-repo <owner/name>` sets it (default on Linux: `shikosu/xc2-ns2-recomp-linux`, because the upstream project publishes Windows packages only; on Windows: the upstream project) and `--tag <tag>`
+  names the release the build is published as, so any other latest tag counts as a newer version: `--update-repo <owner>/xc2-ns2-recomp-linux --tag v0.4.1-linux.5`
+  (`XC2_UPDATE_REPO` / `XC2_BUILD_TAG` do the same). A Linux AppImage updates itself: the About page offers the release's `XC2-launcher-<version>-linux-x86_64.AppImage`, downloads it beside the running file, checks GitHub's sha256 of it and renames it over the old one (restart to use it; Set up then relinks the game against the new runtime). A release without that file is only shown, with a link. A Linux launcher installs release assets of that one repository only, and no update without a sha256 digest from GitHub.
 * Running an AppImage needs FUSE 2 on the player's machine, or `--appimage-extract-and-run` (the `APPIMAGE_EXTRACT_AND_RUN=1` variable) without it.
 * A checkout without the bundled tools still works as in 7.1: Set up then uses the clang, CMake and .NET it finds (`tools/setup/install-deps-linux.sh`).
 

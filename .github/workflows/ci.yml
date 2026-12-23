@@ -252,3 +252,80 @@ jobs:
         run: |
           cmake --build build/ci-xc2-rt --target xc2_rt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  # The same launcher tests on Linux, where the AppImage is built: the cfg(target_os = "linux") paths only compile here.
+  launcher-tests-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Tauri's build packages
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config file libwebkit2gtk-4.1-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+      - name: Build the frontend and run the launcher tests
+        working-directory: launcher
+        run: |
+          set -eu
+          npm ci --ignore-scripts
+          npm run build
+          cargo test --locked --manifest-path "$PWD/src-tauri/Cargo.toml"
+
+  # The native Linux runtime, with no game data: the unit tests that need no GPU, then libxc2_rt.so, which proves the
+  # runtime library links. A plain ubuntu:24.04 container (clang 18), so that the same steps run on any machine.
+  runtime-linux:
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    timeout-minutes: 90
+    env:
+      LC_ALL: C.UTF-8
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the build packages
+        run: |
+          set -eu
+          apt-get update
+          bash tools/setup/install-deps-linux.sh --yes
+          apt-get install -y python3   # for the staging step
+
+      # SDL3, the Vulkan headers and the other sources cmake/gfx_deps.cmake pins by hash, and the ASTC decoder
+      - name: Cache the pinned downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/nxrt
+          key: nxrt-linux-${{ hashFiles('third_party/fefw-recomp/runtime/cmake/*_deps.cmake', 'tools/setup/xc2_setup_linux.py') }}
+
+      - name: Fetch the ASTC decoder's sources
+        run: python3 tools/setup/xc2_setup_linux.py --stage-astcenc . "$HOME/.cache/nxrt"
+
+      - name: Configure and build the runtime tests
+        run: |
+          set -eu
+          cmake -S third_party/fefw-recomp/runtime -B build/runtime -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DNXRT_GAMES=xc2ns2 -DNXRT_TEST_GAME=xc2ns2
+          cmake --build build/runtime --target nxrt_tests nxrt_gfx_tests
+
+      # Left out: the groups that open a Vulkan device or a window, the two frame-timing groups (a shared runner cannot
+      # hold their limits). VK_DRIVER_FILES keeps a software Vulkan driver from changing the result.
+      - name: Run the unit tests that need no GPU
+        env:
+          VK_DRIVER_FILES: /dev/null
+        run: |
+          set -eu
+          gpu='gfx_device|gfx_overlay|gfx_present|gfx_scene|gfx_platform|play_pad_live'
+          nvn='gfx_nvn_(dlss|mask_clear|pool_import|present_pass|prewarm|scene_clear|scene_state|scene_texture|shaderint|subgroup|texgpu)'
+          timing='gfx_limiter|gfx_pacing'
+          ctest --test-dir build/runtime --output-on-failure --no-tests=error -j4 -E "^($gpu|$nvn|$timing)\$"
+
+      - name: Link libxc2_rt.so
+        run: |
+          set -eu
+          cmake -S xc2/release/linux -B build/xc2-rt -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DXC2_SPLIT_RT=ON
+          cmake --build build/xc2-rt --target xc2_rt

@@ -15,12 +15,10 @@
 
 #include <imgui.h>
 
-#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include <windows.h>
-#endif
+#include <windows.h>   // on Linux the runtime's stand-in header, whose GetAsyncKeyState answers from SDL
 
 #include <algorithm>
 #include <atomic>
@@ -120,12 +118,7 @@ bool write_bytes(uint64_t addr, const void* src, size_t n) {
 }
 
 bool key_down(int vk) {
-#ifdef _WIN32
     return (GetAsyncKeyState(vk) & 0x8000) != 0;
-#else
-    (void)vk;
-    return false;
-#endif
 }
 
 bool is_main_scene_cam_candidate(uint64_t info, float& out_fov, float& out_asp, float& out_zn, float& out_zf) {

@@ -41,11 +41,11 @@ fi
 
 if [ "$family" = fedora ]; then
     pkgs=(
-        clang cmake ninja-build git pkgconf-pkg-config curl tar xz unzip
+        clang cmake ninja-build make git pkgconf-pkg-config curl tar xz unzip
         python3.12 dotnet-sdk-10.0
         # SDL3 is built from source by CMake; these are the things it links against
         alsa-lib-devel pipewire-devel pulseaudio-libs-devel
-        libX11-devel libXext-devel libXcursor-devel libXi-devel libXrandr-devel libXfixes-devel libXScrnSaver-devel
+        libX11-devel libXext-devel libXcursor-devel libXi-devel libXrandr-devel libXfixes-devel libXScrnSaver-devel libXtst-devel
         libxkbcommon-devel wayland-devel wayland-protocols-devel libdecor-devel
         libdrm-devel mesa-libgbm-devel mesa-libEGL-devel libusb1-devel dbus-devel systemd-devel
         # video and audio of the cut scenes, and the Vulkan headers
@@ -56,10 +56,10 @@ if [ "$family" = fedora ]; then
     install_cmd=(dnf install -y)
 else
     pkgs=(
-        clang cmake ninja-build git pkg-config curl ca-certificates tar xz-utils unzip
+        clang cmake ninja-build make git pkg-config curl ca-certificates tar xz-utils unzip
         python3.12 python3.12-venv dotnet-sdk-10.0
         libasound2-dev libpipewire-0.3-dev libpulse-dev
-        libx11-dev libxext-dev libxcursor-dev libxi-dev libxrandr-dev libxfixes-dev libxss-dev
+        libx11-dev libxext-dev libxcursor-dev libxi-dev libxrandr-dev libxfixes-dev libxss-dev libxtst-dev
         libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev
         libdrm-dev libgbm-dev libegl-dev libusb-1.0-0-dev libdbus-1-dev libudev-dev
         libdav1d-dev libvorbis-dev libogg-dev libvpx-dev libvulkan-dev

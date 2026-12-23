@@ -2,13 +2,14 @@ import { invoke } from '@tauri-apps/api/core';
 import { en } from './locales/en.js';
 import { zh } from './locales/zh.js';
 import { de } from './locales/de.js';
+import { fr } from './locales/fr.js';
 
 /*
  * Interface language.
  *
  * English is the source table: every key exists there and any key a translation
  * leaves out falls back to it, so an incomplete pack shows English instead of a
- * raw key. Chinese is built in as well.
+ * raw key. Chinese, German and French are built in as well.
  *
  * Third-party packs are plain JSON files in locales/ next to the launcher:
  *   { "code": "de", "name": "Deutsch", "strings": { "nav.play": "Spielen", ... } }
@@ -17,11 +18,11 @@ import { de } from './locales/de.js';
  * never change how the launcher works. A file that does not parse is skipped.
  */
 
-const BUILTIN = { en, zh, de };
+const BUILTIN = { en, zh, de, fr };
 
 let current = 'en';
 let table = en.strings;
-let langs = [{ code: 'en', name: en.name }, { code: 'zh', name: zh.name }, { code: 'de', name: de.name }];
+let langs = [{ code: 'en', name: en.name }, { code: 'zh', name: zh.name }, { code: 'de', name: de.name }, { code: 'fr', name: fr.name }];
 
 /** The active language code. */
 export const getLang = () => current;

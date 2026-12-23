@@ -169,8 +169,8 @@ void pipeline_cache_flush();
 // game to set a program's shaders. A draw finds the pipeline by content (shader hashes and key bytes), not by ShaderInfo pointer. The shader
 // parts of every recorded key are also built ahead (nvn_gpl.cpp), so a draw whose pipeline is still being built links it from the parts.
 struct PipeUpgrade;
-void prewarm_init();                                                      // loads the key file, queues its keys, starts the cache saver (idempotent)
-void prewarm_record(const GraphicsKey& key);                              // a draw used this key (built, linked or waiting for its parts)
+void prewarm_init();                                                      // loads the key file, queues its keys, starts the thread that writes both files (idempotent)
+void prewarm_record(const GraphicsKey& key);                              // a draw used this key (built, linked or waiting for its parts); no file is touched here
 size_t prewarm_program(const ShaderInfo* const stages[6]);                // a program got its shaders: its recorded pipelines go first in line (how many)
 // True with *out: the pipeline was built ahead. False: build it here, except that when a background build of it is under way and can_link()
 // says the draw can link it from parts now, *later gets the whole pipeline that will replace the linked one (link with no upgrade of its own).
