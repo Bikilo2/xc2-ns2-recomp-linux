@@ -2388,8 +2388,10 @@ void draw(const nxrt::gfx::HudCanvas& c) {
 bool field_position(uint32_t expected_map, float& x, float& y, float& z) {
     const uint64_t mb = g_main_base.load();
     uint32_t map = 0;
-    Vec3 p{};
-    if (!mb || !read_current_map_id(mb, map) || map != expected_map || !read_player_pos(mb, {}, p)) return false;
+    Vec3 p{}, cam_tgt{};
+    if (!mb || !read_current_map_id(mb, map) || map != expected_map) return false;
+    safe_read(mb + off301::kGfInfoCamTgt, cam_tgt);
+    if (!read_player_pos(mb, cam_tgt, p)) return false;
     x = p.x; y = p.y; z = p.z;
     return true;
 }
@@ -2397,8 +2399,12 @@ bool field_position(uint32_t expected_map, float& x, float& y, float& z) {
 static constexpr uint8_t kCollectionGroup = 3;
 
 bool pin_collection(uint32_t expected_map, float x, float y, float z, const std::string& name) {
-    float px, py, pz;
-    if (name.empty() || !is_finite3({x,y,z}) || !field_position(expected_map, px, py, pz)) return false;
+    // A pin needs a live matching map and a destination, not a player transform.
+    // The HUD resolves the origin independently each frame, as for F4.
+    const uint64_t mb = g_main_base.load();
+    uint32_t map = 0;
+    if (name.empty() || !is_finite3({x,y,z}) || !mb ||
+        !read_current_map_id(mb, map) || map != expected_map) return false;
     auto& p = custom_pin();
     std::lock_guard<std::mutex> lk(p.mu);
     p.active = true;

@@ -151,6 +151,7 @@ struct Panel {
     std::string key, pending, map_name, res, tracking;
     uint32_t map = 0;
     Point player{};
+    bool located = false;
     std::future<Book> job;
     Book book;
     int selected = 0, page = 0;
@@ -170,6 +171,7 @@ struct Panel {
         reveal = collection;
         ready = false;
         map = 0;
+        located = false;
         selected = page = 0;
     }
     void tick() {
@@ -180,24 +182,28 @@ struct Panel {
         if (collection) {
             tracking = nav::collection_pin_name();
             const auto id = saves::guide_field_map();
-            if (!id || !nav::field_position(id, player.x, player.y, player.z)) {
+            if (!id) {
                 map = 0;
+                located = false;
                 return;
             }
+            const bool was_located = located;
+            located = nav::field_position(id, player.x, player.y, player.z);
+            if (located != was_located && id == map)
+                NXLOG_I("guide", "map=%u position=%d", id, int(located));
             if (id != map) {
                 char name[256]{}, resource[64]{};
-                if (!nav::resolve_map_label(id, name, sizeof name, resource, sizeof resource) || !resource[0]) {
-                    map = 0;
-                    return;
-                }
+                nav::resolve_map_label(id, name, sizeof name, resource, sizeof resource);
                 map = id;
-                map_name = name[0] ? name : resource;
+                NXLOG_I("guide", "browse map=%u resource=%s position=%d", id,
+                        resource[0] ? resource : "archive", int(located));
+                map_name = name[0] ? name : "地图 " + std::to_string(id);
                 res = resource;
                 selected = page = 0;
                 resort = true;
             }
         }
-        const auto lang = language(), wanted = lang + "/" + res;
+        const auto lang = language(), wanted = lang + "/" + res + (collection ? "/" + std::to_string(map) : "");
         if (job.valid()) {
             if (job.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
                 return;
@@ -218,7 +224,7 @@ struct Panel {
         if (key != wanted) {
             pending = wanted;
             try {
-                job = std::async(std::launch::async, [lang, resource = res] { return load(lang, resource); });
+                job = std::async(std::launch::async, [lang, resource = res, id = map] { return load(lang, resource, id); });
             } catch (const std::exception &error) {
                 NXLOG_W("guide", "cannot start worker: %s", error.what());
                 book = {};
@@ -229,7 +235,7 @@ struct Panel {
         if (resort) {
             for (auto &item : book.items)
                 std::stable_sort(item.spots.begin(), item.spots.end(), [&](const Spot &a, const Spot &b) {
-                    return distance(player, a.pos) < distance(player, b.pos);
+                    return located ? distance(player, a.pos) < distance(player, b.pos) : a.row < b.row;
                 });
             resort = false;
         }
@@ -284,8 +290,9 @@ struct Panel {
             auto &item = book.items[selected];
             const auto p = item.spots[page].pos;
             char resource[64]{};
-            if (map && saves::guide_field_map() == map &&
-                nav::resolve_map_label(map, nullptr, 0, resource, sizeof resource) && res == resource &&
+            nav::resolve_map_label(map, nullptr, 0, resource, sizeof resource);
+            if (map && saves::guide_field_map() == map && !book.resource.empty() &&
+                (!resource[0] || book.resource == resource) &&
                 nav::pin_collection(map, p.x, p.y, p.z, item.name)) {
                 ui::push_toast("已设为采集目标", item.name + "   ·   F4 可取消追踪");
                 ui::close_quick_hub();
@@ -310,7 +317,7 @@ struct Panel {
         };
         if (!ready || !count() || !reveal) {
             if (collection && !map)
-                message("当前地图不可用", "请进入本篇大世界，在自由探索时打开采集物图鉴。");
+                message("当前地图不可用", "正在等待本篇地图编号。标题、读档期间及伊拉模式不可用。");
             else if (!ready)
                 message("正在整理资料…", "从本机游戏资源读取，请稍候。");
             else if (!count())
@@ -348,7 +355,7 @@ struct Panel {
             char buf[180];
             std::snprintf(buf, sizeof buf, "直线距离  %.1f m      高差  %+.1f m", distance(player, spot.pos),
                           spot.pos.y - player.y);
-            label(c, x, y + 138 * s, 21, white, buf, w);
+            label(c, x, y + 138 * s, 21, white, located ? buf : "定位中 · 可先钉选目标", w);
             std::snprintf(buf, sizeof buf, "#%u     X %.1f     Y %.1f     Z %.1f", spot.row, spot.pos.x,
                           spot.pos.y, spot.pos.z);
             label(c, x, y + 181 * s, 16, dim, buf, w);
@@ -356,7 +363,7 @@ struct Panel {
                   spot.conditional ? "此点有出现条件，可能受时间、天气或进度限制。"
                                    : "此处可能采集到该物品，实际产出随机。",
                   w);
-            label(c, x, y + 277 * s, 15, dim, "按打开时的直线距离排序，实际路线可能更远。", w);
+            label(c, x, y + 277 * s, 15, dim, "距离和高差为估算值，实际路线可能更远。", w);
             if (!tracking.empty())
                 label(c, x, y + 327 * s, 16, gold, "正在追踪   " + tracking, w);
             button(l.action, "钉选并导航  ›", true);

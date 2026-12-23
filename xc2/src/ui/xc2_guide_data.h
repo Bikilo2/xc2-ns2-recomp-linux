@@ -26,6 +26,7 @@ struct Item {
     std::vector<Spot> spots;
 };
 struct Book {
+    std::string resource;
     std::vector<Lesson> lessons;
     std::vector<Item> items;
 };
@@ -145,13 +146,20 @@ inline std::map<std::string, Point> anchors(const Bytes &b) {
 }
 
 // Worker only. The archive is owned by the player; cache only the selected language and map.
-inline Book load(const std::string &lang, const std::string &res) {
+inline Book load(const std::string &lang, std::string res, uint32_t map_id = 0) {
     Bytes ms, common, blob;
     Book out;
     if (!nav::read_archive_file("/bdat/" + lang + "/common_ms.bdat", ms) ||
         !nav::read_archive_file("/bdat/common.bdat", common))
         return out;
     nav::ArchiveTable names, data;
+    if (res.empty() && map_id) {
+        // Guest language tables can be unavailable during a transition.
+        if (!data.load(common, "FLD_maplist")) return out;
+        res = data.text(map_id - data.first, "resource");
+        if (res.empty()) return out;
+    }
+    out.resource = res;
     if (res.empty()) {
         if (!names.load(ms, "menu_tutorial") || !data.load(common, "MNU_Tutorial"))
             return out;

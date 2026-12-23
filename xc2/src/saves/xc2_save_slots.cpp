@@ -2884,8 +2884,10 @@ void init(SaveInitDeps deps) {
 
 uint32_t guide_field_map() {
     auto& g = bridge();
-    if (!g.field_ready.load() || g.in_title_screen.load() || g.is_ira.load() ||
-        g.in_event.load() || g.hotload_phase.load() != static_cast<int>(HotLoadPhase::Idle)) return 0;
+    // Browsing a host-side book neither saves nor changes the party. Paused
+    // gameplay and a locked party manager are valid while Quick Hub is open.
+    if (g.in_title_screen.load() || g.is_ira.load() ||
+        g.hotload_phase.load() != static_cast<int>(HotLoadPhase::Idle)) return 0;
     return g.live_map_id.load();
 }
 
