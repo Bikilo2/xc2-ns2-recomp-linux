@@ -234,6 +234,8 @@ const SECTIONS = [
       { id: 'game_dir', type: 'path', label: 'settings.gameDir.label', sec: '', key: 'game_dir', def: '', placeholder: 'settings.gameDir.placeholder', hint: 'settings.gameDir.hint' },
       { id: 'jobs', type: 'number', label: 'settings.jobs.label', sec: '', key: 'jobs', def: '0', min: 0, max: 256, hint: 'settings.jobs.hint' },
       { id: 'minimize_on_play', type: 'toggle', label: 'settings.minimizeOnPlay.label', sec: '', key: 'minimize_on_play', def: '0' },
+      { id: 'discord_app_id', type: 'text', label: 'settings.discordAppId.label', sec: '', key: 'discord_app_id', def: '',
+        placeholder: 'settings.discordAppId.placeholder', hint: 'settings.discordAppId.hint' },
     ],
   },
 ];
@@ -267,7 +269,7 @@ export async function render(el, ctx) {
   gpuNames = adapters;
   installedVoiceLangs = voiceStatus && Array.isArray(voiceStatus.packs) ? voiceStatus.packs : [];
   const data = await api('read_settings').catch(() => ({ game_dir: '', game: {}, controls: {}, controls_exists: false }));
-  const files = { game: data.game, controls: data.controls, config: { repo_dir: cfg.repo_dir, game_dir: cfg.game_dir, jobs: String(cfg.jobs || 0), minimize_on_play: cfg.minimize_on_play ? '1' : '0', runner: cfg.runner || '' } };
+  const files = { game: data.game, controls: data.controls, config: { repo_dir: cfg.repo_dir, game_dir: cfg.game_dir, jobs: String(cfg.jobs || 0), minimize_on_play: cfg.minimize_on_play ? '1' : '0', runner: cfg.runner || '', discord_app_id: cfg.discord_app_id || '' } };
   const exists = { game: true, controls: data.controls_exists, config: true };
   const keyOf = (f, k) => (f.file === 'config' ? k : `${f.sec}.${k}`);
   const get = (f, k, def) => files[f.file][keyOf(f, k)] ?? def;
@@ -650,12 +652,17 @@ export async function render(el, ctx) {
   }
 
   async function save() {
+    // the Rust side reads anything else as "off" without saying so (discord.rs, pick_app_id)
+    if (dirtyFields().some((f) => f.id === 'discord_app_id') && !/^(off|\d{0,24})$/i.test(String(model.discord_app_id).trim())) {
+      toast(t('settings.discordAppId.invalid'), 'error');
+      return;
+    }
     const edits = [];
     const cfgNew = { ...cfg };
     for (const f of dirtyFields()) {
       for (const [sec, key, value] of WRITE[f.type](f, model[f.id])) {
         if (f.file === 'config') {
-          cfgNew[key] = key === 'minimize_on_play' ? value === '1' : key === 'jobs' ? parseInt(value, 10) || 0 : key === 'runner' ? String(value).trim() : fwd(value);
+          cfgNew[key] = key === 'minimize_on_play' ? value === '1' : key === 'jobs' ? parseInt(value, 10) || 0 : key === 'runner' || key === 'discord_app_id' ? String(value).trim() : fwd(value);
         } else {
           edits.push({ file: f.file, section: sec, key, value });
         }

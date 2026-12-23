@@ -107,7 +107,7 @@
 | **存档与配置位置** | 均保存在启动器同级的 `save/`、`nxrt.ini`（运行时配置）与 `controls.ini`（游戏内 F1 设置与键位）中；Linux 下位于 play 目录（AppImage 为 `~/.local/share/xc2-ns2-recomp/play`） |
 
 * **游戏内快捷键**：`F1` —— 打开设置浮层 · `F10` —— 帧率监控 · `F11` / `Alt+Enter` —— 切换全屏
-* **Discord Rich Presence**（默认关闭）：在启动器的 `launcher.json` 的 `discord_app_id` 字段（或环境变量 `XC2_DISCORD_APP_ID`）中填入你自己的 Discord 应用 ID 即可开启。开启后，游戏运行期间启动器会在 Discord 中显示「Xenoblade Chronicles 2」与已游玩时间（Windows 与 Linux；不发送其他任何信息，未运行 Discord 时无任何动作）。启动器不内置任何应用 ID。
+* **Discord Rich Presence**（默认关闭）：在启动器的「设置 → 启动器 → Discord 应用 ID」中填入你自己的 Discord 应用 ID 即可开启（保存为 `launcher.json` 中的 `discord_app_id`；也可使用环境变量 `XC2_DISCORD_APP_ID`）。开启后，游戏运行期间启动器会在 Discord 中显示「Xenoblade Chronicles 2」与已游玩时间（Windows 与 Linux；不发送其他任何信息，未运行 Discord 时无任何动作）。启动器不内置任何应用 ID。
 * **反馈问题**：请先确认使用的是 [最新发行版](https://github.com/weile10000/xc2-ns2-recomp/releases/latest)，然后通过 **启动器 → Play → 录一份报告**（或 **About → 录一份报告**）复现后关闭窗口，把生成的 `work\reports\report-<时间戳>.zip`（Linux 为 `work/reports/`）附到 [GitHub Issues](https://github.com/weile10000/xc2-ns2-recomp/issues)（内含日志、配置与显卡参数，不含任何游戏文件）。
 
 </details>

@@ -101,8 +101,11 @@ function drawLangSwitch() {
     b.type = 'button';
     b.addEventListener('click', async () => {
       const next = nextLang();
-      cfg = { ...cfg, lang: next };
-      try { await api('save_config', { config: cfg }); } catch (e) { /* applies for this session anyway */ }
+      // read it again: the Settings page may have saved since boot, and saving the old copy would undo that
+      try {
+        cfg = { ...(await api('get_config')), lang: next };
+        await api('save_config', { config: cfg });
+      } catch (e) { /* applies for this session anyway */ }
       try {
         await api('write_settings', { edits: [{ file: 'game', section: 'gfx', key: 'ui_language', value: next === 'zh' ? 'zh' : 'auto' }] });
       } catch (e) { /* nxrt.ini may not exist yet; the menu keeps its language */ }
