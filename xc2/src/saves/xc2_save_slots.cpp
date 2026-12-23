@@ -44,10 +44,12 @@ constexpr uint64_t kRvaTitleMainScreenUpdate   = 0x1521f0ull;  // TitleStateMain
 constexpr uint64_t kRvaTitleReloadSaveFromDisk = 0x14eea0ull;  // TitleStateMainScreen save reload from save:/
 constexpr uint64_t kRvaReturnToTitle           = 0x38b5b0ull;  // System Menu return-to-title trigger(u16* flag)
 constexpr uint64_t kRvaSyncBeforeSave          = 0x52f8b0ull;  // System Menu pre-save sync flag (called before 0x63cbc0)
-constexpr uint64_t kRvaNativeSaveAsync         = 0x63cbc0ull;  // System Menu async save launcher(save_type = 0x16)
-constexpr uint64_t kRvaSaveTaskManagerBusy     = 0x641520ull;  // TaskManager::isBusy(0) -> bit 0
+constexpr uint64_t kRvaNativeSaveAsync         = 0x63cbc0ull;  // System Menu async save launcher(save_type = 0x16) -> u32 task_id
+constexpr uint64_t kRvaNativeSaveTaskMain      = 0x63cc20ull;  // Async save worker fn enqueued by 0x63cbc0 / 0x63cee0
+constexpr uint64_t kRvaNativeSaveTaskSub       = 0x63cf90ull;  // Async save worker fn enqueued by 0x63cf40
+constexpr uint64_t kRvaTaskMgrHasFn            = 0x6415a0ull;  // TaskManager::hasPendingFn(fn_va) -> bit 0 (save-queue only; ignores bg streaming)
+constexpr uint64_t kRvaTaskMgrHasId            = 0x641640ull;  // TaskManager::hasPendingTaskId(u32 id) -> bit 0 (used by System Menu save wait)
 
-constexpr uint64_t kRvaSaveBusyLockU32         = 0x11a9800ull; // u32 != 0 while engine save mutex/phase is busy
 constexpr uint64_t kRvaReturnTitleGuardU64     = 0x11a9858ull; // u64 == 0 required by f_710038b5b0
 constexpr uint64_t kRvaMapIdSingleton          = 0x1070f88ull; // ptr -> +0x0C u32 currentMapBdatId
 constexpr uint64_t kRvaGameTypeSingleton       = 0x0f26a78ull; // ptr -> +0x08 u32 == 1 when Torna (isIra() f_7100305bc0)
@@ -147,6 +149,7 @@ struct GuestBridge {
     std::atomic<int> hotload_phase{static_cast<int>(HotLoadPhase::Idle)};
     std::atomic<bool> hotload_want_torna{false};
     std::atomic<bool> hotload_did_switch{false};
+    uint32_t guest_save_task_id = 0xFFFFFFFFu;
     uint32_t guest_save_wait_frames = 0;
 };
 
@@ -210,22 +213,40 @@ bool capture_live_torna_snapshot_guest(uint64_t mb, LiveTornaSnapshot& out) {
     return true;
 }
 
-bool query_save_task_busy_guest(::Ctx* c, uint64_t mb) {
+// Checks ONLY whether an actual native save task (0x63cc20 or 0x63cf90) is queued/running in TaskManager.
+// Unlike f_7100641520(0), f_71006415a0 never tail-calls f_7100659d40 (general asset/streaming I/O), so Title Screen
+// and free-roam asset streaming never cause false-positive "save busy" locks.
+bool query_native_save_busy_guest(::Ctx* c, uint64_t mb) {
     if (!c || !mb) return false;
     const ::Ctx saved = *c;
-    c->x[0] = 0;
-    nxrt::dispatch_call(c, mb + kRvaSaveTaskManagerBusy);
-    const bool busy = (c->x[0] & 1ull) != 0;
+    c->x[0] = mb + kRvaNativeSaveTaskMain;
+    nxrt::dispatch_call(c, mb + kRvaTaskMgrHasFn);
+    bool busy = (c->x[0] & 1ull) != 0;
+    if (!busy) {
+        *c = saved;
+        c->x[0] = mb + kRvaNativeSaveTaskSub;
+        nxrt::dispatch_call(c, mb + kRvaTaskMgrHasFn);
+        busy = (c->x[0] & 1ull) != 0;
+    }
     *c = saved;
     return busy;
+}
+
+// Exact System Menu completion probe (f_710050f970): returns true while `task_id` is still queued/executing.
+bool query_task_id_active_guest(::Ctx* c, uint64_t mb, uint32_t task_id) {
+    if (!c || !mb || task_id == 0xFFFFFFFFu) return false;
+    const ::Ctx saved = *c;
+    c->x[0] = task_id;
+    nxrt::dispatch_call(c, mb + kRvaTaskMgrHasId);
+    const bool active = (c->x[0] & 1ull) != 0;
+    *c = saved;
+    return active;
 }
 
 void wrap_game_applet_update(::Ctx* c) {
     auto& g = bridge();
     const uint64_t mb = g.main_base.load(std::memory_order_relaxed);
     if (mb && c) {
-        uint32_t save_lock = 0;
-        xc2::game::read_guest(mb + kRvaSaveBusyLockU32, save_lock);
         const xc2::game::FieldState fs = xc2::game::field_state();
         const bool in_battle = xc2::game::game_mode_bit(0) || xc2::game::game_mode_bit(1);
         const bool in_event = xc2::game::is_event_active();
@@ -246,12 +267,13 @@ void wrap_game_applet_update(::Ctx* c) {
         const int save_ph = g.native_save_phase.load(std::memory_order_acquire);
         const int load_ph = g.hotload_phase.load(std::memory_order_acquire);
 
-        bool busy = (save_lock != 0u);
-        if (save_ph == static_cast<int>(NativeSavePhase::Requested) ||
-            save_ph == static_cast<int>(NativeSavePhase::WaitingGuestTask) ||
-            xc2::ui::quick_hub_open()) {
-            busy = busy || query_save_task_busy_guest(c, mb);
-        }
+        // Fast, pure read-only check on TaskManager's ring buffer every frame so both Hub UI and background
+        // Auto-Save always observe identical, zero-false-positive save busy state.
+        const bool save_fn_busy = query_native_save_busy_guest(c, mb);
+        const bool own_task_active =
+            (save_ph == static_cast<int>(NativeSavePhase::WaitingGuestTask)) &&
+            query_task_id_active_guest(c, mb, g.guest_save_task_id);
+        const bool busy = save_fn_busy || own_task_active;
 
         const bool cur_ira = read_is_ira(mb);
         g.field_ready.store(fs.block == xc2::game::FieldBlock::None, std::memory_order_relaxed);
@@ -274,7 +296,7 @@ void wrap_game_applet_update(::Ctx* c) {
             }
         }
 
-        // 1. Native async save state machine (matches System Menu Save: f_710052f8b0 + f_710063cbc0(0x16)).
+        // 1. Native async save state machine (matches System Menu Save: f_710052f8b0 + f_710063cbc0(0x16) + f_7100641640(id)).
         if (save_ph == static_cast<int>(NativeSavePhase::Requested)) {
             if (!on_title && map_id != 0u && fs.block == xc2::game::FieldBlock::None &&
                 !in_battle && !in_event && !merc && !busy) {
@@ -282,22 +304,35 @@ void wrap_game_applet_update(::Ctx* c) {
                 nxrt::dispatch_call(c, mb + kRvaSyncBeforeSave);
                 c->x[0] = kNativeSaveTypeMain;
                 nxrt::dispatch_call(c, mb + kRvaNativeSaveAsync);
+                const uint32_t tid = static_cast<uint32_t>(c->x[0]);
                 *c = saved;
-                g.guest_save_wait_frames = 0;
-                g.native_save_phase.store(static_cast<int>(NativeSavePhase::WaitingGuestTask),
-                                          std::memory_order_release);
-                NXLOG_I(kTag, "dispatched native async save (type=0x%x, map=%u)", kNativeSaveTypeMain, map_id);
+                if (tid == 0xFFFFFFFFu) {
+                    g.guest_save_task_id = 0xFFFFFFFFu;
+                    g.native_save_phase.store(static_cast<int>(NativeSavePhase::Failed), std::memory_order_release);
+                    NXLOG_W(kTag, "native async save enqueue returned invalid task_id (map=%u)", map_id);
+                } else {
+                    g.guest_save_task_id = tid;
+                    g.guest_save_wait_frames = 0;
+                    g.native_save_phase.store(static_cast<int>(NativeSavePhase::WaitingGuestTask),
+                                              std::memory_order_release);
+                    NXLOG_I(kTag, "dispatched native async save (type=0x%x, task_id=%u, map=%u)",
+                            kNativeSaveTypeMain, tid, map_id);
+                }
             } else {
                 g.native_save_phase.store(static_cast<int>(NativeSavePhase::Failed), std::memory_order_release);
-                NXLOG_W(kTag, "native save rejected on guest thread (title=%d map=%u block=%d battle=%d event=%d busy=%d)",
-                        on_title ? 1 : 0, map_id, static_cast<int>(fs.block), in_battle ? 1 : 0, in_event ? 1 : 0, busy ? 1 : 0);
+                NXLOG_W(kTag, "native save rejected on guest thread (title=%d map=%u block=%d battle=%d event=%d merc=%d busy=%d)",
+                        on_title ? 1 : 0, map_id, static_cast<int>(fs.block), in_battle ? 1 : 0,
+                        in_event ? 1 : 0, merc ? 1 : 0, busy ? 1 : 0);
             }
         } else if (save_ph == static_cast<int>(NativeSavePhase::WaitingGuestTask)) {
             ++g.guest_save_wait_frames;
-            if (g.guest_save_wait_frames >= 4u && !busy) {
+            if (g.guest_save_wait_frames >= 2u && !own_task_active && !save_fn_busy) {
+                const uint32_t done_id = g.guest_save_task_id;
+                g.guest_save_task_id = 0xFFFFFFFFu;
                 g.native_save_phase.store(static_cast<int>(NativeSavePhase::GuestDone), std::memory_order_release);
-                NXLOG_I(kTag, "native async save finished on guest (%u frames)", g.guest_save_wait_frames);
+                NXLOG_I(kTag, "native async save finished on guest (task_id=%u, %u frames)", done_id, g.guest_save_wait_frames);
             } else if (g.guest_save_wait_frames > 900u) {
+                g.guest_save_task_id = 0xFFFFFFFFu;
                 g.native_save_phase.store(static_cast<int>(NativeSavePhase::Failed), std::memory_order_release);
                 NXLOG_W(kTag, "native async save timed out after %u frames", g.guest_save_wait_frames);
             }
@@ -482,6 +517,7 @@ struct PendingSaveJob {
     bool return_to_title_after = false;
     bool native_dispatched = false;
     bool io_dispatched = false;
+    logic::AutoSaveReason autosave_reason = logic::AutoSaveReason::None;
     std::string slot_id;
     std::string label;
     std::string trigger_reason;
@@ -616,7 +652,6 @@ struct SaveSlotsState {
     std::mutex mu;
     SaveInitDeps deps{};
     bool registered = false;
-    bool backup_pruned_once = false;
     bool autosave_cfg_loaded = false;
 
     stdfs::path save_root;
@@ -922,12 +957,11 @@ void refresh_slots_locked(SaveSlotsState& s) {
 
     s.backup_slots.clear();
     {
-        if (!s.backup_pruned_once) {
-            s.backup_pruned_once = true;
-            const int pruned = logic::prune_pre_restore_backups(s.backups_root, logic::kMaxPreRestoreBackups);
-            if (pruned > 0) {
-                NXLOG_I(kTag, "pruned %d old pre_restore backup(s) (limit=%d)", pruned, logic::kMaxPreRestoreBackups);
-            }
+        const int pruned = logic::prune_auto_backups(s.backups_root, logic::kMaxAutoBackups,
+                                                     logic::kMinNativeBackupReserve);
+        if (pruned > 0) {
+            NXLOG_I(kTag, "pruned %d old automatic backup(s) (limit=%d, native_reserve=%d)",
+                    pruned, logic::kMaxAutoBackups, logic::kMinNativeBackupReserve);
         }
         std::error_code ec;
         if (stdfs::is_directory(s.backups_root, ec)) {
@@ -1252,7 +1286,8 @@ void launch_async_slot_snapshot_locked(SaveSlotsState& s) {
 // Starts a native async save (in-game only; Title Screen is strictly read-only load & manage).
 void start_save_to_slot_locked(SaveSlotsState& s, const std::string& slot_id, const std::string& label,
                                bool is_autosave, const std::string& trigger_reason,
-                               bool return_to_title_after = false) {
+                               bool return_to_title_after = false,
+                               logic::AutoSaveReason autosave_reason = logic::AutoSaveReason::None) {
     if (s.pending_save.active || s.io_in_flight) {
         if (!is_autosave || return_to_title_after) {
             xc2::ui::push_toast("正在保存中", "请等待当前保存任务完成", 0xF5B942FFu, 2.5f);
@@ -1271,6 +1306,8 @@ void start_save_to_slot_locked(SaveSlotsState& s, const std::string& slot_id, co
     if (!s.save_gate.allowed) {
         if (!is_autosave || return_to_title_after) {
             xc2::ui::push_toast("当前无法保存", s.save_gate.reason, 0xF5B942FFu, 3.2f);
+        } else if (autosave_reason != logic::AutoSaveReason::None) {
+            s.autosave_sched.notify_failed(autosave_reason);
         }
         return;
     }
@@ -1279,6 +1316,7 @@ void start_save_to_slot_locked(SaveSlotsState& s, const std::string& slot_id, co
     job.active = true;
     job.is_autosave = is_autosave;
     job.return_to_title_after = return_to_title_after;
+    job.autosave_reason = autosave_reason;
     job.slot_id = slot_id;
     job.label = label;
     job.trigger_reason = trigger_reason;
@@ -1288,6 +1326,7 @@ void start_save_to_slot_locked(SaveSlotsState& s, const std::string& slot_id, co
     if (is_autosave && !return_to_title_after) {
         // Ask Quick Hub to grab a brand-new clean frame (generation >= want_thumb_gen) while native save runs.
         job.want_thumb_gen = xc2::ui::request_clean_frame_capture();
+        NXLOG_I(kTag, "autosave: dispatching '%s' (%s)", slot_id.c_str(), trigger_reason.c_str());
     } else {
         // Manual save or Return-to-Title save while Quick Hub is open: clean frame was captured when F2 opened.
         job.want_thumb_gen = 0;
@@ -1725,8 +1764,14 @@ void on_tick_module(float dt_sec, bool hub_open) {
         } else if (ph == static_cast<int>(NativeSavePhase::Failed) || s.pending_save.elapsed_sec > 15.0f) {
             const bool was_auto = s.pending_save.is_autosave;
             const bool was_ret = s.pending_save.return_to_title_after;
+            const logic::AutoSaveReason failed_reason = s.pending_save.autosave_reason;
             s.pending_save = {};
             bridge().native_save_phase.store(static_cast<int>(NativeSavePhase::Idle), std::memory_order_release);
+            if (was_auto && !was_ret && failed_reason != logic::AutoSaveReason::None) {
+                s.autosave_sched.notify_failed(failed_reason);
+                NXLOG_W(kTag, "autosave: native save failed; re-queued '%s' for retry",
+                        logic::autosave_reason_label(failed_reason));
+            }
             if (!was_auto || was_ret) {
                 xc2::ui::push_toast("原生保存失败", "当前游戏状态拒绝存盘或等待超时", 0xFF6B6BFFu, 3.8f);
             }
@@ -1756,8 +1801,9 @@ void on_tick_module(float dt_sec, bool hub_open) {
         }
     }
 
-    // 3. Background Auto-Save scheduler (only while Hub closed, game idle & armed).
-    if (!hub_open && !s.pending_save.active && !s.io_in_flight &&
+    // 3. Background Auto-Save scheduler: always advances active-play timers (even while F2 is open, since XC2
+    // keeps running underneath), but only dispatches saves when Hub is closed so clean thumbnails never capture UI.
+    if (!s.pending_save.active && !s.io_in_flight &&
         lph == static_cast<int>(HotLoadPhase::Idle) &&
         bridge().armed.load(std::memory_order_acquire)) {
         const auto& g = bridge();
@@ -1771,9 +1817,9 @@ void on_tick_module(float dt_sec, bool hub_open) {
         nenv.on_title_screen = on_title;
         nenv.save_task_busy = g.save_task_busy.load(std::memory_order_relaxed);
         const bool safe_now = logic::evaluate_native_save_gate(nenv).allowed;
-        const bool in_gameplay = !on_title && (map_id != 0u);
 
-        const logic::AutoSaveReason reason = s.autosave_sched.update(safe_now, nenv.in_battle, in_gameplay, map_id, dt);
+        const logic::AutoSaveReason reason =
+            s.autosave_sched.update(safe_now, nenv.in_battle, on_title, map_id, dt, /*allow_dispatch=*/!hub_open);
         if (reason != logic::AutoSaveReason::None) {
             const std::string slot_id = pick_next_autosave_slot_locked(s);
             if (!slot_id.empty()) {
@@ -1784,7 +1830,7 @@ void on_tick_module(float dt_sec, bool hub_open) {
                         break;
                     }
                 }
-                start_save_to_slot_locked(s, slot_id, label, true, logic::autosave_reason_label(reason));
+                start_save_to_slot_locked(s, slot_id, label, true, logic::autosave_reason_label(reason), false, reason);
             } else if (s.all_locked_toast_cd <= 0.f) {
                 s.all_locked_toast_cd = 60.f;
                 xc2::ui::push_toast("自动保存已跳过", "5 个自动槽位均已锁定，请解锁至少 1 个", 0xF5B942FFu, 3.5f);
@@ -2104,6 +2150,8 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
     logic::NativeSaveGateResult save_gate{};
     logic::ReturnTitleGateResult ret_gate{};
     logic::AutoSaveConfig auto_cfg{};
+    float periodic_rem_sec = -1.f;
+    bool sched_inited = false;
     bool can_autosave_for_ret = false;
     bool save_busy = false;
     bool on_title = false;
@@ -2133,6 +2181,8 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
         save_gate = s.save_gate;
         ret_gate = s.return_title_gate;
         auto_cfg = s.autosave_cfg;
+        periodic_rem_sec = s.autosave_sched.periodic_remaining_sec();
+        sched_inited = s.autosave_sched.initialized;
         can_autosave_for_ret = s.save_gate.allowed && !pick_next_autosave_slot_locked(s).empty();
         save_busy = s.pending_save.active || s.io_in_flight;
         on_title = s.env.on_title_screen;
@@ -2248,9 +2298,22 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
 
     // 2b. Inline Auto-Save toggle chips on AutoSave pane (live-persisted to nxrt.ini).
     if (show_auto_bar) {
-        char iv_buf[32];
-        if (auto_cfg.periodic_min > 0) std::snprintf(iv_buf, sizeof iv_buf, "定时: %d分钟", auto_cfg.periodic_min);
-        else std::snprintf(iv_buf, sizeof iv_buf, "定时: 关");
+        char iv_buf[48];
+        if (auto_cfg.periodic_min > 0) {
+            if (auto_cfg.enabled && !on_title && sched_inited && periodic_rem_sec >= 0.f) {
+                const int rem_s = static_cast<int>(std::ceil(periodic_rem_sec));
+                if (rem_s <= 0) {
+                    std::snprintf(iv_buf, sizeof iv_buf, "定时: %d分 (关F2存)", auto_cfg.periodic_min);
+                } else {
+                    std::snprintf(iv_buf, sizeof iv_buf, "定时: %d分 (%02d:%02d)",
+                                  auto_cfg.periodic_min, rem_s / 60, rem_s % 60);
+                }
+            } else {
+                std::snprintf(iv_buf, sizeof iv_buf, "定时: %d分钟", auto_cfg.periodic_min);
+            }
+        } else {
+            std::snprintf(iv_buf, sizeof iv_buf, "定时: 关");
+        }
 
         const char* chip_lbl[4] = {
             auto_cfg.enabled ? "自动保存: 开" : "自动保存: 关",

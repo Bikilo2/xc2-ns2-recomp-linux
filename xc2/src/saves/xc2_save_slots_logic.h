@@ -35,7 +35,9 @@ constexpr uint32_t kThumbW = 320u;
 constexpr uint32_t kThumbH = 180u;
 constexpr int kMaxManualSlots = 32;
 constexpr int kMaxAutoSlots = 5;
-constexpr int kMaxPreRestoreBackups = 15;
+constexpr int kMaxAutoBackups = 15;
+constexpr int kMinNativeBackupReserve = 5;
+constexpr int kMaxPreRestoreBackups = kMaxAutoBackups;  // legacy alias for tests/callers
 
 inline std::string path_to_u8(const stdfs::path& p) {
     const auto s = p.u8string();
@@ -123,11 +125,86 @@ inline bool is_backup_folder_name(const std::string& name) {
     return false;
 }
 
+inline bool is_manual_backup_name(const std::string& name) {
+    return is_backup_folder_name(name) && name.find("_manual") != std::string::npos;
+}
+
 inline bool is_pre_restore_backup_name(const std::string& name) {
     return is_backup_folder_name(name) && name.find("_pre_restore") != std::string::npos;
 }
 
-// Pure rotation selector for *_pre_restore safety backups: keeps the newest `max_keep` and returns older ones to drop.
+inline bool is_native_backup_name(const std::string& name) {
+    return is_stamp_19(name);
+}
+
+// Unified automatic-backup rotation (Plan A):
+// - Keeps total non-manual backups (native rolling + *_pre_restore) <= max_total (default 15).
+// - Reserves up to `min_native_reserve` (default 5) newest native backups so rapid consecutive hot-loads
+//   never wipe out cross-day native safety snapshots.
+// - Never touches *_manual backups created explicitly by the player.
+inline std::vector<std::string> auto_backups_to_prune(std::vector<std::string> names,
+                                                      int max_total = kMaxAutoBackups,
+                                                      int min_native_reserve = kMinNativeBackupReserve) {
+    std::vector<std::string> autos;
+    for (auto& n : names) {
+        if (is_backup_folder_name(n) && !is_manual_backup_name(n)) {
+            autos.push_back(std::move(n));
+        }
+    }
+    std::sort(autos.begin(), autos.end(), std::greater<>());
+    autos.erase(std::unique(autos.begin(), autos.end()), autos.end());
+
+    const size_t limit = (max_total > 0) ? static_cast<size_t>(max_total) : 0u;
+    if (autos.size() <= limit) return {};
+
+    const size_t native_reserve =
+        (min_native_reserve > 0) ? (std::min)(static_cast<size_t>(min_native_reserve), limit) : 0u;
+    std::vector<bool> keep(autos.size(), false);
+    size_t kept = 0;
+
+    // Pass 1: reserve up to `native_reserve` newest native timestamp backups.
+    for (size_t i = 0; i < autos.size() && kept < native_reserve; ++i) {
+        if (is_native_backup_name(autos[i])) {
+            keep[i] = true;
+            ++kept;
+        }
+    }
+    // Pass 2: fill remaining quota with newest automatic backups regardless of kind.
+    for (size_t i = 0; i < autos.size() && kept < limit; ++i) {
+        if (!keep[i]) {
+            keep[i] = true;
+            ++kept;
+        }
+    }
+
+    std::vector<std::string> drop;
+    for (size_t i = 0; i < autos.size(); ++i) {
+        if (!keep[i]) drop.push_back(std::move(autos[i]));
+    }
+    return drop;
+}
+
+inline int prune_auto_backups(const stdfs::path& backup_root,
+                              int max_total = kMaxAutoBackups,
+                              int min_native_reserve = kMinNativeBackupReserve) {
+    std::error_code ec;
+    if (!stdfs::is_directory(backup_root, ec)) return 0;
+    std::vector<std::string> names;
+    for (const auto& ent : stdfs::directory_iterator(backup_root, ec)) {
+        std::error_code e2;
+        if (!ent.is_directory(e2)) continue;
+        names.push_back(path_to_u8(ent.path().filename()));
+    }
+    int removed = 0;
+    for (const auto& old_name : auto_backups_to_prune(std::move(names), max_total, min_native_reserve)) {
+        std::error_code e2;
+        stdfs::remove_all(backup_root / u8_to_path(old_name), e2);
+        if (!e2) ++removed;
+    }
+    return removed;
+}
+
+// Legacy helper kept for backward-compatible unit tests.
 inline std::vector<std::string> pre_restore_backups_to_prune(std::vector<std::string> names,
                                                              int max_keep = kMaxPreRestoreBackups) {
     std::vector<std::string> pre;
@@ -145,21 +222,7 @@ inline std::vector<std::string> pre_restore_backups_to_prune(std::vector<std::st
 }
 
 inline int prune_pre_restore_backups(const stdfs::path& backup_root, int max_keep = kMaxPreRestoreBackups) {
-    std::error_code ec;
-    if (!stdfs::is_directory(backup_root, ec)) return 0;
-    std::vector<std::string> names;
-    for (const auto& ent : stdfs::directory_iterator(backup_root, ec)) {
-        std::error_code e2;
-        if (!ent.is_directory(e2)) continue;
-        names.push_back(path_to_u8(ent.path().filename()));
-    }
-    int removed = 0;
-    for (const auto& old_name : pre_restore_backups_to_prune(std::move(names), max_keep)) {
-        std::error_code e2;
-        stdfs::remove_all(backup_root / u8_to_path(old_name), e2);
-        if (!e2) ++removed;
-    }
-    return removed;
+    return prune_auto_backups(backup_root, max_keep, kMinNativeBackupReserve);
 }
 
 inline bool paths_overlap(const stdfs::path& a_in, const stdfs::path& b_in) {
@@ -501,14 +564,16 @@ struct RestoreGateResult {
 
 inline RestoreGateResult evaluate_restore_gate(const RestoreEnv& env) {
     if (env.save_task_busy) return {false, false, "正在执行后台保存任务，请稍候"};
-    if (env.in_battle) return {false, false, "战斗中禁止读取/保存存档"};
-    if (env.in_event) return {false, false, "剧情或过场演出中禁止读取/保存存档"};
-    if (env.merc_assault) return {false, false, "佣兵团演出中禁止读取/保存存档"};
     if (env.has_commit_or_journal) return {false, false, "检测到存档正在提交，请稍候再试"};
     if (env.has_dirty_work_files) return {false, false, "检测到未提交的存档写入缓存，请等待保存完成"};
+    // Main Title Screen runs a live scripted background diorama where GfGameEvent::isEvent() is true;
+    // permit read-only load whenever the title main menu is ready and disk save state is quiescent.
     if (env.on_title_screen) {
         return {true, true, "标题画面（仅读档模式）：双击或按 [A/Enter] 直接载入存档"};
     }
+    if (env.in_battle) return {false, false, "战斗中禁止读取/保存存档"};
+    if (env.in_event) return {false, false, "剧情或过场演出中禁止读取/保存存档"};
+    if (env.merc_assault) return {false, false, "佣兵团演出中禁止读取/保存存档"};
     if (!env.field_ready || !env.has_map) {
         return {false, false, "当前界面不支持读档（请在主标题画面或自由探索时操作）"};
     }
@@ -597,6 +662,7 @@ struct AutoSaveScheduler {
     static constexpr float kMinCooldownSec = 20.0f;
     static constexpr float kPostBattleDelay = 2.0f;
     static constexpr float kMapChangeDelay = 3.0f;
+    static constexpr float kRetryBackoffSec = 4.0f;
 
     AutoSaveConfig cfg{};
     bool initialized = false;
@@ -605,7 +671,8 @@ struct AutoSaveScheduler {
 
     AutoSaveReason pending_reason = AutoSaveReason::None;
     float pending_delay = 0.f;
-    float since_last_save = 0.f;
+    float cooldown_remaining = 0.f;   // 0 initially so the first post-battle / map-change saves promptly
+    float since_last_save = 0.f;      // active gameplay seconds for periodic interval
 
     void apply_config(const AutoSaveConfig& c) {
         cfg = c;
@@ -625,8 +692,27 @@ struct AutoSaveScheduler {
 
     void notify_saved() {
         since_last_save = 0.f;
+        cooldown_remaining = kMinCooldownSec;
         pending_reason = AutoSaveReason::None;
         pending_delay = 0.f;
+    }
+
+    // Re-queues a transiently rejected auto-save trigger with a short backoff instead of silently dropping it.
+    void notify_failed(AutoSaveReason reason) {
+        if (!cfg.enabled || reason == AutoSaveReason::None) return;
+        if (reason == AutoSaveReason::PostBattle && cfg.on_post_battle) {
+            pending_reason = AutoSaveReason::PostBattle;
+            pending_delay = kRetryBackoffSec;
+            cooldown_remaining = 0.f;
+        } else if (reason == AutoSaveReason::MapChange && cfg.on_map_change) {
+            pending_reason = AutoSaveReason::MapChange;
+            pending_delay = kRetryBackoffSec;
+            cooldown_remaining = 0.f;
+        } else if (reason == AutoSaveReason::Periodic && cfg.periodic_min > 0) {
+            const float target = static_cast<float>(cfg.periodic_min) * 60.0f;
+            since_last_save = (std::max)(0.f, target - kRetryBackoffSec);
+            cooldown_remaining = 0.f;
+        }
     }
 
     // Resets gameplay anchor (called on Title Screen, Hot-Load completion, and Return-to-Title)
@@ -637,14 +723,27 @@ struct AutoSaveScheduler {
         prev_map_id = 0;
         pending_reason = AutoSaveReason::None;
         pending_delay = 0.f;
+        cooldown_remaining = 0.f;
         since_last_save = 0.f;
     }
 
-    // `in_gameplay` is true iff !on_title_screen && map_id != 0.
-    // Timer only counts active gameplay (`safe_now || in_battle`), pausing cleanly during cutscenes/menus/loading.
-    AutoSaveReason update(bool safe_now, bool in_battle, bool in_gameplay, uint32_t map_id, float dt_sec) {
+    // Remaining seconds until the next Periodic auto-save (-1 if disabled, full interval if not yet in-game).
+    float periodic_remaining_sec() const {
+        if (!cfg.enabled || cfg.periodic_min <= 0) return -1.f;
+        const float target = static_cast<float>(cfg.periodic_min) * 60.0f;
+        if (!initialized) return target;
+        return (std::max)(0.f, target - since_last_save);
+    }
+
+    // `on_title_screen`: resets anchor cleanly ONLY when truly back on the Title Screen.
+    // Transient map_id == 0 during in-game fast-travel/area loading pauses timers WITHOUT wiping `prev_map_id`,
+    // so MapChange is reliably detected once the destination map loads.
+    // `allow_dispatch`: false while Quick Hub overlay is open so timers keep advancing with the live game world
+    // without snapping a thumbnail of the Hub UI; due saves fire immediately once Hub closes.
+    AutoSaveReason update(bool safe_now, bool in_battle, bool on_title_screen, uint32_t map_id, float dt_sec,
+                          bool allow_dispatch = true) {
         if (!cfg.enabled) return AutoSaveReason::None;
-        if (!in_gameplay) {
+        if (on_title_screen) {
             reset_anchor();
             return AutoSaveReason::None;
         }
@@ -661,6 +760,9 @@ struct AutoSaveScheduler {
 
         if (safe_now || in_battle) {
             since_last_save += dt;
+            if (cooldown_remaining > 0.f) {
+                cooldown_remaining = (std::max)(0.f, cooldown_remaining - dt);
+            }
         }
 
         // Detect combat exit.
@@ -670,21 +772,21 @@ struct AutoSaveScheduler {
         }
         prev_battle = in_battle;
 
-        // Detect map change (teleport / area transition).
+        // Detect map change (teleport / area transition, even across transient map_id == 0 loading screens).
         if (map_id != 0u && prev_map_id != 0u && map_id != prev_map_id && cfg.on_map_change) {
             pending_reason = AutoSaveReason::MapChange;
             pending_delay = kMapChangeDelay;
         }
         if (map_id != 0u) prev_map_id = map_id;
 
-        if (!safe_now) return AutoSaveReason::None;
+        if (!safe_now || map_id == 0u || !allow_dispatch) return AutoSaveReason::None;
 
         if (pending_reason != AutoSaveReason::None) {
             if (pending_delay > 0.f) {
                 pending_delay -= dt;
                 return AutoSaveReason::None;
             }
-            if (since_last_save >= kMinCooldownSec) {
+            if (cooldown_remaining <= 0.f) {
                 const AutoSaveReason r = pending_reason;
                 notify_saved();
                 return r;
@@ -1292,7 +1394,7 @@ inline bool restore_save_tree_safe(const stdfs::path& src_slot_dir, const stdfs:
         if (opt_safety_meta) {
             write_backup_meta_file(safety_dir, *opt_safety_meta);
         }
-        prune_pre_restore_backups(backup_root, kMaxPreRestoreBackups);
+        prune_auto_backups(backup_root, kMaxAutoBackups, kMinNativeBackupReserve);
         if (out_safety_name) *out_safety_name = safety_name;
     }
 
@@ -1393,6 +1495,8 @@ inline std::string format_stamp_pretty(const std::string& stamp) {
         pretty += " [载入前备份]";
     } else if (stamp.find("_manual") != std::string::npos) {
         pretty += " [手动备份]";
+    } else if (stamp.size() == 19) {
+        pretty += " [原生备份]";
     }
     return pretty;
 }
