@@ -18,7 +18,10 @@ jobs:
         with:
           dotnet-version: "10.0.x"
       - name: Build dependencies
-        run: tools/setup/install-deps-linux.sh --launcher --yes
+        run: |
+          # It exits 1 when python3.12 / .NET are not in its package list; setup-dotnet and the build script bring those.
+          tools/setup/install-deps-linux.sh --launcher --yes || echo "install-deps exited $? (python/.NET are provided separately)"
+          command -v cargo node npm patchelf >/dev/null
       - name: Build the AppImage
         run: |
           set -eu
@@ -71,7 +74,7 @@ jobs:
         run: |
           curl.exe -fsSL -o nxrecomp.tar.gz $env:NXRECOMP_URL
           if ((Get-FileHash nxrecomp.tar.gz).Hash -ne $env:NXRECOMP_SHA256) { throw 'nxrecomp sha256 mismatch' }
-          tar -xzf nxrecomp.tar.gz
+          tar -xzf nxrecomp.tar.gz -C third_party
           if (-not (Test-Path third_party/nxrecomp)) { throw 'third_party/nxrecomp did not appear' }
       - name: Zig
         run: |
