@@ -54,7 +54,7 @@ LIFTER_PIP="zbic lz4 capstone unicorn pyelftools zstandard"
 stage="$work/stage"
 cache="$work/cache"
 payload="$stage/payload/repo"
-payload_dirs=(xc2 third_party config tools/setup tools/shader tools/mods tools/analysis tools/run docs/BUILD.md docs/WHATSNEW.txt LICENSE LICENSE.nxnative.MIT THIRD_PARTY_NOTICES.md licenses README.md)
+payload_dirs=(xc2 third_party config tools/setup tools/shader tools/mods tools/analysis tools/run docs/BUILD.md docs/WHATSNEW.txt LICENSE LICENSE.nxnative.MIT THIRD_PARTY_NOTICES.md licenses README.md README.de.md README.zh.md)
 
 version="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$repo/launcher/src-tauri/tauri.conf.json" | head -1)"
 stamp="$(git -C "$repo" describe --tags --always 2>/dev/null || git -C "$repo" rev-parse --short HEAD)"
