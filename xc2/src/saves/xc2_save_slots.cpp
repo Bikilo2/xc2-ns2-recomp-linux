@@ -12,6 +12,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -82,6 +83,8 @@ enum class ConfirmKind : int {
     OverwriteManual = 1,
     LoadSlot = 2,
     DeleteSlot = 3,
+    DeleteBackup = 4,
+    ReturnToTitle = 5,
 };
 
 enum class NativeSavePhase : int {
@@ -99,6 +102,8 @@ enum class HotLoadPhase : int {
     WaitingTitleIntercept = 3,
     Completed = 4,
     Failed = 5,
+    TriggerReturnTitleOnly = 6,
+    ReturnTitleCompleted = 7,
 };
 
 struct LiveTornaSnapshot {
@@ -134,6 +139,7 @@ struct GuestBridge {
 
     // Title screen state tracked by wrap_title_main_screen_update.
     std::atomic<bool> in_title_screen{false};
+    std::atomic<uint32_t> title_ready_frames{0};
     std::atomic<uint64_t> title_ctx{0};
 
     // Cross-thread state machines (present thread <-> guest thread).
@@ -229,7 +235,14 @@ void wrap_game_applet_update(::Ctx* c) {
             xc2::game::read_guest(mp + 0x0Cull, map_id);
         }
 
-        const bool on_title = g.in_title_screen.load(std::memory_order_acquire);
+        const bool raw_on_title = g.in_title_screen.load(std::memory_order_acquire);
+        if (raw_on_title) {
+            const uint32_t cur_tf = g.title_ready_frames.load(std::memory_order_relaxed);
+            if (cur_tf < 60u) g.title_ready_frames.store(cur_tf + 1u, std::memory_order_release);
+        } else {
+            g.title_ready_frames.store(0u, std::memory_order_release);
+        }
+        const bool on_title = raw_on_title && (g.title_ready_frames.load(std::memory_order_acquire) >= 2u);
         const int save_ph = g.native_save_phase.load(std::memory_order_acquire);
         const int load_ph = g.hotload_phase.load(std::memory_order_acquire);
 
@@ -323,6 +336,25 @@ void wrap_game_applet_update(::Ctx* c) {
                 g.hotload_phase.store(static_cast<int>(HotLoadPhase::Failed), std::memory_order_release);
                 NXLOG_W(kTag, "hot-load: TitleScreen reload unavailable (on_title=%d ctx=0x%llx)",
                         on_title ? 1 : 0, static_cast<unsigned long long>(tctx));
+            }
+        } else if (load_ph == static_cast<int>(HotLoadPhase::TriggerReturnTitleOnly)) {
+            uint64_t guard = 1;
+            const bool guard_ok = xc2::game::read_guest(mb + kRvaReturnTitleGuardU64, guard) && guard == 0;
+            const uint64_t flag_addr = (c->x[31] & ~0xfull) - 0x40ull;
+            if (!on_title && guard_ok && !busy && nxrt::mem::is_mapped(flag_addr, 16)) {
+                const uint16_t zero = 0;
+                xc2::game::write_guest(flag_addr, zero);
+                const ::Ctx saved = *c;
+                c->x[0] = flag_addr;
+                nxrt::dispatch_call(c, mb + kRvaReturnToTitle);
+                *c = saved;
+                g.hotload_phase.store(static_cast<int>(HotLoadPhase::ReturnTitleCompleted),
+                                      std::memory_order_release);
+                NXLOG_I(kTag, "return-to-title: triggered native returnToTitle (f_710038b5b0)");
+            } else {
+                g.hotload_phase.store(static_cast<int>(HotLoadPhase::Failed), std::memory_order_release);
+                NXLOG_W(kTag, "return-to-title: guard blocked (on_title=%d guard=0x%llx busy=%d)",
+                        on_title ? 1 : 0, static_cast<unsigned long long>(guard), busy ? 1 : 0);
             }
         }
     }
@@ -447,20 +479,37 @@ struct ThumbCacheEntry {
 struct PendingSaveJob {
     bool active = false;
     bool is_autosave = false;
+    bool return_to_title_after = false;
     bool native_dispatched = false;
+    bool io_dispatched = false;
     std::string slot_id;
     std::string label;
     std::string trigger_reason;
     float elapsed_sec = 0.f;
+    float thumb_wait_sec = 0.f;
     // Captured clean thumbnail (downsampled 320x180 RGBA8) if grabbed before save started.
     std::vector<uint8_t> thumb_rgba;
     uint64_t want_thumb_gen = 0;
     bool thumb_ready = false;
 };
 
+struct AsyncSnapshotResult {
+    bool ready = false;
+    bool ok = false;
+    bool is_autosave = false;
+    bool return_to_title_after = false;
+    std::string slot_id;
+    std::string label;
+    std::string trigger_reason;
+    std::string err;
+    logic::SlotEntry updated_entry{};
+};
+
 struct ModuleLayout {
     nxrt::gfx::RectF pane_btn[3]{};
     nxrt::gfx::RectF status_bar{};
+    nxrt::gfx::RectF return_title_btn{};
+    nxrt::gfx::RectF autosave_chip[4]{};
     nxrt::gfx::RectF list_area{};
     nxrt::gfx::RectF scrollbar_hit_rect{};
     nxrt::gfx::RectF card_rects[kVisibleCards]{};
@@ -468,9 +517,11 @@ struct ModuleLayout {
     nxrt::gfx::RectF dialog_box{};
     nxrt::gfx::RectF dialog_confirm_btn{};
     nxrt::gfx::RectF dialog_cancel_btn{};
+    nxrt::gfx::RectF dialog3_box{};
+    nxrt::gfx::RectF dialog3_btn[3]{};
 };
 
-ModuleLayout compute_layout(const nxrt::gfx::RectF& body, float sc) {
+ModuleLayout compute_layout(const nxrt::gfx::RectF& body, float sc, bool show_return_title, bool show_autosave_bar) {
     ModuleLayout L{};
     const float pad = 12.f * sc;
     const float x0 = body.x + pad;
@@ -484,8 +535,30 @@ ModuleLayout compute_layout(const nxrt::gfx::RectF& body, float sc) {
         L.pane_btn[i] = {x0 + i * (pill_w + pill_gap), body.y + 8.f * sc, pill_w, pill_h};
     }
 
-    // 2. Full-width status & live gate bar.
-    L.status_bar = {x0, L.pane_btn[0].y + pill_h + 8.f * sc, w, 28.f * sc};
+    // 2. Status & live gate bar (+ right-aligned One-Click Return-to-Title button when in-game).
+    const float sb_y = L.pane_btn[0].y + pill_h + 8.f * sc;
+    const float sb_h = 28.f * sc;
+    if (show_return_title) {
+        const float ret_w = 152.f * sc;
+        const float ret_gap = 8.f * sc;
+        L.status_bar = {x0, sb_y, (std::max)(120.f * sc, w - ret_w - ret_gap), sb_h};
+        L.return_title_btn = {x0 + w - ret_w, sb_y, ret_w, sb_h};
+    } else {
+        L.status_bar = {x0, sb_y, w, sb_h};
+        L.return_title_btn = {};
+    }
+
+    // 2b. Optional inline Auto-Save settings strip on the AutoSave pane.
+    float cur_y = sb_y + sb_h + 8.f * sc;
+    if (show_autosave_bar) {
+        const float ch_h = 28.f * sc;
+        const float ch_gap = 8.f * sc;
+        const float ch_w = (w - ch_gap * 3.f) / 4.f;
+        for (int i = 0; i < 4; ++i) {
+            L.autosave_chip[i] = {x0 + i * (ch_w + ch_gap), cur_y, ch_w, ch_h};
+        }
+        cur_y += ch_h + 8.f * sc;
+    }
 
     // 3. Bottom action bar (4 buttons).
     const float act_h = 40.f * sc;
@@ -497,7 +570,7 @@ ModuleLayout compute_layout(const nxrt::gfx::RectF& body, float sc) {
     }
 
     // 4. Scrollable list area holding 4 tall modern cards + right scrollbar rail.
-    const float list_y = L.status_bar.y + L.status_bar.h + 8.f * sc;
+    const float list_y = cur_y;
     const float list_h = (std::max)(80.f * sc, act_y - list_y - 10.f * sc);
     L.list_area = {x0, list_y, w, list_h};
     L.scrollbar_hit_rect = {x0 + w - 14.f * sc, list_y, 16.f * sc, list_h};
@@ -509,7 +582,7 @@ ModuleLayout compute_layout(const nxrt::gfx::RectF& body, float sc) {
         L.card_rects[i] = {x0, list_y + i * (card_h + gap), card_w, card_h};
     }
 
-    // 5. Confirmation dialog centered in body.
+    // 5a. Standard 2-button confirmation dialog centered in body.
     const float dw = (std::min)(w * 0.72f, 560.f * sc);
     const float dh = 196.f * sc;
     L.dialog_box = {body.x + (body.w - dw) * 0.5f, body.y + (body.h - dh) * 0.5f, dw, dh};
@@ -520,6 +593,22 @@ ModuleLayout compute_layout(const nxrt::gfx::RectF& body, float sc) {
     const float dbtn_x0 = L.dialog_box.x + (dw - dbtn_w * 2.f - dbtn_gap) * 0.5f;
     L.dialog_confirm_btn = {dbtn_x0, dbtn_y, dbtn_w, dbtn_h};
     L.dialog_cancel_btn = {dbtn_x0 + dbtn_w + dbtn_gap, dbtn_y, dbtn_w, dbtn_h};
+
+    // 5b. 3-button Return-to-Title confirmation dialog centered in body.
+    const float d3w = (std::min)(w * 0.86f, 680.f * sc);
+    const float d3h = 204.f * sc;
+    L.dialog3_box = {body.x + (body.w - d3w) * 0.5f, body.y + (body.h - d3h) * 0.5f, d3w, d3h};
+    const float d3_pad = 22.f * sc;
+    const float d3_gap = 12.f * sc;
+    const float d3_bh = 38.f * sc;
+    const float d3_by = L.dialog3_box.y + d3h - d3_bh - 18.f * sc;
+    const float d3_inner = d3w - d3_pad * 2.f - d3_gap * 2.f;
+    const float d3_w0 = d3_inner * 0.44f;  // "保存至自动槽并返回"
+    const float d3_w1 = d3_inner * 0.30f;  // "直接返回标题"
+    const float d3_w2 = d3_inner - d3_w0 - d3_w1;  // "[B/Esc] 取消"
+    L.dialog3_btn[0] = {L.dialog3_box.x + d3_pad, d3_by, d3_w0, d3_bh};
+    L.dialog3_btn[1] = {L.dialog3_btn[0].x + d3_w0 + d3_gap, d3_by, d3_w1, d3_bh};
+    L.dialog3_btn[2] = {L.dialog3_btn[1].x + d3_w1 + d3_gap, d3_by, d3_w2, d3_bh};
     return L;
 }
 
@@ -527,6 +616,8 @@ struct SaveSlotsState {
     std::mutex mu;
     SaveInitDeps deps{};
     bool registered = false;
+    bool backup_pruned_once = false;
+    bool autosave_cfg_loaded = false;
 
     stdfs::path save_root;
     stdfs::path slots_root;
@@ -545,6 +636,9 @@ struct SaveSlotsState {
     int hovered_card = -1;
     int hovered_action = -1;
     int hovered_dialog_btn = -1;
+    int dialog_focus_idx = 0;
+    bool hovered_return_title = false;
+    int hovered_autosave_chip = -1;
 
     ConfirmKind confirm = ConfirmKind::None;
     std::string confirm_target_id;
@@ -554,12 +648,21 @@ struct SaveSlotsState {
     logic::RestoreGateResult load_gate{};
     logic::NativeSaveEnv save_env{};
     logic::NativeSaveGateResult save_gate{};
+    logic::ReturnTitleGateResult return_title_gate{};
+    logic::AutoSaveConfig autosave_cfg{};
     logic::AutoSaveScheduler autosave_sched{};
     logic::DoubleClickTracker dbl_click{};
 
     PendingSaveJob pending_save{};
     float hotload_wait_sec = 0.f;
     float env_probe_accum = 0.f;
+    float all_locked_toast_cd = 0.f;
+
+    // Background snapshot/PNG I/O worker (keeps render/present thread completely free of disk/PNG stalls).
+    std::thread io_thread;
+    std::mutex io_mu;
+    AsyncSnapshotResult io_result{};
+    bool io_in_flight = false;
 
     std::unordered_map<std::string, ThumbCacheEntry> thumb_cache;
     // Snapshot of resolved texture handles for pure read-only draw (key = slot_id).
@@ -819,6 +922,13 @@ void refresh_slots_locked(SaveSlotsState& s) {
 
     s.backup_slots.clear();
     {
+        if (!s.backup_pruned_once) {
+            s.backup_pruned_once = true;
+            const int pruned = logic::prune_pre_restore_backups(s.backups_root, logic::kMaxPreRestoreBackups);
+            if (pruned > 0) {
+                NXLOG_I(kTag, "pruned %d old pre_restore backup(s) (limit=%d)", pruned, logic::kMaxPreRestoreBackups);
+            }
+        }
         std::error_code ec;
         if (stdfs::is_directory(s.backups_root, ec)) {
             for (const auto& ent : stdfs::directory_iterator(s.backups_root, ec)) {
@@ -837,9 +947,43 @@ void refresh_slots_locked(SaveSlotsState& s) {
                 }
                 b.is_backup = true;
                 b.preview = logic::inspect_save_tree(ent.path());
-                b.is_torna = (!b.preview.has_base && b.preview.has_torna);
+                logic::ParsedSlotMeta bmeta{};
+                const bool has_bmeta = logic::read_backup_meta_file(ent.path(), &bmeta);
+                b.is_torna = logic::infer_backup_is_torna(b.preview, has_bmeta, bmeta.is_torna);
                 b.occupied = (b.preview.total_bytes > 0);
-                b.area_name = resolve_area_name_locked(s, b.preview.map_id, b.is_torna, "");
+                if (b.is_torna) {
+                    // Clear Base-only preview fields when a dual-save backup actually represents Torna DLC.
+                    b.preview.base_header_valid = false;
+                    b.preview.party_drivers = {0, 0, 0};
+                    b.preview.party_levels = {0, 0, 0};
+                    b.preview.party_groups = {};
+                    b.preview.gold = 0;
+                    b.preview.playtime_sec = 0;
+                    b.preview.lead_level = 0;
+                    b.preview.chapter = 11u;
+                    b.preview.ng_plus = false;
+                    if (has_bmeta && bmeta.is_torna) {
+                        if (bmeta.has_party) {
+                            b.preview.party_groups = bmeta.party_groups;
+                            for (size_t k = 0; k < 3u; ++k) b.preview.party_drivers[k] = b.preview.party_groups[k].driver_id;
+                        }
+                        if (bmeta.playtime_sec > 0u || bmeta.lead_level > 0u || bmeta.gold > 0u) {
+                            b.preview.playtime_sec = bmeta.playtime_sec;
+                            b.preview.lead_level = bmeta.lead_level;
+                            b.preview.gold = bmeta.gold;
+                            b.preview.ng_plus = bmeta.ng_plus;
+                            b.preview.chapter = bmeta.chapter ? bmeta.chapter : 11u;
+                        }
+                    }
+                    b.area_name = resolve_area_name_locked(s, b.preview.map_id, true,
+                                                           (has_bmeta && bmeta.is_torna) ? bmeta.area_name : "");
+                } else {
+                    b.area_name = resolve_area_name_locked(s, b.preview.map_id, false,
+                                                           (has_bmeta && !bmeta.is_torna) ? bmeta.area_name : "");
+                }
+                if (b.preview.has_base && b.preview.has_torna) {
+                    b.trigger_reason = b.is_torna ? "双档 · 伊拉" : "双档 · 本篇";
+                }
                 if (b.occupied) s.backup_slots.push_back(std::move(b));
             }
             std::sort(s.backup_slots.begin(), s.backup_slots.end(),
@@ -853,22 +997,61 @@ void refresh_slots_locked(SaveSlotsState& s) {
     }
 }
 
+void load_autosave_config_locked(SaveSlotsState& s) {
+    if (s.autosave_cfg_loaded) return;
+    s.autosave_cfg_loaded = true;
+    s.autosave_cfg.enabled = nxrt::config_get_bool("xc2", "autosave", true);
+    s.autosave_cfg.on_post_battle = nxrt::config_get_bool("xc2", "autosave_post_battle", true);
+    s.autosave_cfg.on_map_change = nxrt::config_get_bool("xc2", "autosave_map_change", true);
+    s.autosave_cfg.periodic_min = static_cast<int>(
+        std::clamp<int64_t>(nxrt::config_get_int("xc2", "autosave_interval_min", 5), 0, 120));
+    s.autosave_sched.apply_config(s.autosave_cfg);
+}
+
+void persist_autosave_config_locked(SaveSlotsState& s) {
+    s.autosave_sched.apply_config(s.autosave_cfg);
+    const std::string en_s = s.autosave_cfg.enabled ? "true" : "false";
+    const std::string pb_s = s.autosave_cfg.on_post_battle ? "true" : "false";
+    const std::string mc_s = s.autosave_cfg.on_map_change ? "true" : "false";
+    const std::string iv_s = std::to_string(s.autosave_cfg.periodic_min);
+    std::string werr;
+    if (!nxrt::config_write_keys("xc2",
+                                 {{"autosave", en_s},
+                                  {"autosave_post_battle", pb_s},
+                                  {"autosave_map_change", mc_s},
+                                  {"autosave_interval_min", iv_s}},
+                                 &werr)) {
+        nxrt::config_set("xc2", "autosave", en_s.c_str());
+        nxrt::config_set("xc2", "autosave_post_battle", pb_s.c_str());
+        nxrt::config_set("xc2", "autosave_map_change", mc_s.c_str());
+        nxrt::config_set("xc2", "autosave_interval_min", iv_s.c_str());
+    }
+}
+
 void refresh_env_locked(SaveSlotsState& s) {
     const auto& g = bridge();
     bool commit_busy = false, dirty_work = false;
     logic::probe_save_dir_activity(s.save_root, &commit_busy, &dirty_work);
 
+    const bool raw_title = g.in_title_screen.load(std::memory_order_acquire);
+    const bool title_ready = raw_title && (g.title_ready_frames.load(std::memory_order_acquire) >= 2u);
+    const bool field_ready = g.field_ready.load(std::memory_order_relaxed);
+    const bool has_map = (g.live_map_id.load(std::memory_order_relaxed) != 0u);
+
+    s.env.field_ready = field_ready;
+    s.env.has_map = has_map;
     s.env.in_battle = g.in_battle.load(std::memory_order_relaxed);
     s.env.in_event = g.in_event.load(std::memory_order_relaxed);
     s.env.merc_assault = g.merc_assault.load(std::memory_order_relaxed);
-    s.env.on_title_screen = g.in_title_screen.load(std::memory_order_acquire);
-    s.env.save_task_busy = g.save_task_busy.load(std::memory_order_relaxed) || s.pending_save.active;
+    s.env.on_title_screen = title_ready;
+    s.env.save_task_busy = g.save_task_busy.load(std::memory_order_relaxed) || s.pending_save.active || s.io_in_flight;
     s.env.has_commit_or_journal = commit_busy;
     s.env.has_dirty_work_files = dirty_work;
     s.load_gate = logic::evaluate_restore_gate(s.env);
+    s.return_title_gate = logic::evaluate_return_title_gate(s.env);
 
-    s.save_env.field_ready = g.field_ready.load(std::memory_order_relaxed);
-    s.save_env.has_map = (g.live_map_id.load(std::memory_order_relaxed) != 0u);
+    s.save_env.field_ready = field_ready;
+    s.save_env.has_map = has_map;
     s.save_env.in_battle = s.env.in_battle;
     s.save_env.in_event = s.env.in_event;
     s.save_env.on_title_screen = s.env.on_title_screen;
@@ -919,25 +1102,48 @@ void capture_thumb_into_job(PendingSaveJob& job) {
     }
 }
 
-// Writes the finalized snapshot + thumbnail + slots.json from <save_dir> into `slot_id`.
-bool finalize_slot_snapshot_locked(SaveSlotsState& s, const std::string& slot_id, const std::string& label,
-                                   bool is_autosave, const std::string& trigger_reason,
-                                   const std::vector<uint8_t>* opt_thumb, std::string* out_err) {
-    if (!logic::is_valid_slot_id(slot_id)) {
-        if (out_err) *out_err = "无效槽位 ID";
-        return false;
+logic::SlotEntry build_live_backup_meta_locked(const SaveSlotsState& s, const std::string& label) {
+    const bool cur_ira = bridge().is_ira.load(std::memory_order_relaxed);
+    const uint32_t live_map = bridge().live_map_id.load(std::memory_order_relaxed);
+    LiveTornaSnapshot live_torna{};
+    if (cur_ira) {
+        std::lock_guard<std::mutex> llk(bridge().live_mu);
+        live_torna = bridge().live_torna;
     }
-    const stdfs::path dst = s.slots_root / logic::u8_to_path(slot_id);
-    if (!logic::snapshot_save_tree_atomic(s.save_root, dst, out_err)) {
-        return false;
+    std::string live_area;
+    if (live_map != 0u && s.deps.resolve_map_name) {
+        live_area = s.deps.resolve_map_name(live_map);
     }
+    logic::SlotEntry meta{};
+    meta.id = "backup_meta";
+    meta.label = label;
+    meta.updated_at = now_pretty_stamp();
+    meta.is_torna = cur_ira;
+    meta.occupied = true;
+    meta.preview = logic::inspect_save_tree(s.save_root);
+    if (cur_ira && live_torna.valid) {
+        apply_live_torna_to_preview(live_torna, meta.preview);
+    }
+    meta.area_name = !live_area.empty()
+        ? live_area
+        : resolve_area_name_locked(s, meta.preview.map_id, meta.is_torna, "");
+    return meta;
+}
 
-    bool wrote_thumb = false;
-    if (opt_thumb && opt_thumb->size() == static_cast<size_t>(logic::kThumbW) * logic::kThumbH * 4u) {
-        const stdfs::path tp = dst / "thumb.png";
-        wrote_thumb = nxrt::gfx::save_png_rgba(logic::path_to_u8(tp), opt_thumb->data(),
-                                               logic::kThumbW, logic::kThumbH);
-    }
+// Dispatches snapshot copy + PNG encode + slots.json write onto a background worker thread
+// so the presenting thread never stalls on disk I/O or PNG compression.
+void launch_async_slot_snapshot_locked(SaveSlotsState& s) {
+    if (s.io_thread.joinable()) s.io_thread.join();
+
+    const std::string slot_id = s.pending_save.slot_id;
+    const std::string label = s.pending_save.label;
+    const bool is_autosave = s.pending_save.is_autosave;
+    const bool ret_after = s.pending_save.return_to_title_after;
+    const std::string trigger_reason = s.pending_save.trigger_reason;
+    const stdfs::path save_root = s.save_root;
+    const stdfs::path slots_root = s.slots_root;
+    const std::string stamp = now_pretty_stamp();
+    std::vector<uint8_t> thumb_rgba = s.pending_save.thumb_ready ? s.pending_save.thumb_rgba : std::vector<uint8_t>{};
 
     const bool cur_ira = bridge().is_ira.load(std::memory_order_relaxed);
     const uint32_t live_map = bridge().live_map_id.load(std::memory_order_relaxed);
@@ -951,63 +1157,119 @@ bool finalize_slot_snapshot_locked(SaveSlotsState& s, const std::string& slot_id
         live_area = s.deps.resolve_map_name(live_map);
     }
 
-    auto& vec = is_autosave ? s.auto_slots : s.manual_slots;
-    for (auto& e : vec) {
-        if (e.id == slot_id) {
-            e.label = label.empty() ? e.label : label;
-            e.updated_at = now_pretty_stamp();
-            e.trigger_reason = trigger_reason;
-            e.is_autosave = is_autosave;
-            e.is_torna = cur_ira;
-            e.occupied = true;
-            e.has_thumb = wrote_thumb;
-            e.preview = logic::inspect_save_tree(dst);
-            if (cur_ira && live_torna.valid) {
-                apply_live_torna_to_preview(live_torna, e.preview);
-            }
-            e.area_name = !live_area.empty()
-                ? live_area
-                : resolve_area_name_locked(s, e.preview.map_id, e.is_torna, "");
-            break;
-        }
-    }
+    // Snapshot current slot table & build fallback area resolver text for the worker (zero access to `s.mu` in worker).
+    std::vector<logic::SlotEntry> all_slots;
+    all_slots.reserve(s.manual_slots.size() + s.auto_slots.size());
+    for (const auto& e : s.manual_slots) all_slots.push_back(e);
+    for (const auto& e : s.auto_slots) all_slots.push_back(e);
 
-    std::string jerr;
-    write_slots_index_locked(s, &jerr);
-    invalidate_thumb_locked(s, slot_id);
-    refresh_slots_locked(s);
-    s.autosave_sched.notify_saved();
-    NXLOG_I(kTag, "saved slot '%s' (auto=%d, thumb=%d, map=%u)", slot_id.c_str(), is_autosave ? 1 : 0,
-            wrote_thumb ? 1 : 0, s.deps.main_base ? bridge().live_map_id.load(std::memory_order_relaxed) : 0u);
-    return true;
+    auto resolve_mapjump_cb = s.deps.resolve_mapjump_name;
+
+    {
+        std::lock_guard<std::mutex> iolk(s.io_mu);
+        s.io_result = {};
+    }
+    s.io_in_flight = true;
+    s.pending_save.io_dispatched = true;
+
+    s.io_thread = std::thread([&s, slot_id, label, is_autosave, ret_after, trigger_reason,
+                               save_root, slots_root, stamp, thumb = std::move(thumb_rgba),
+                               cur_ira, live_map, live_torna, live_area,
+                               all_slots = std::move(all_slots), resolve_mapjump_cb]() mutable {
+        AsyncSnapshotResult res{};
+        res.is_autosave = is_autosave;
+        res.return_to_title_after = ret_after;
+        res.slot_id = slot_id;
+        res.label = label;
+        res.trigger_reason = trigger_reason;
+
+        if (!logic::is_valid_slot_id(slot_id)) {
+            res.err = "无效槽位 ID";
+        } else {
+            const stdfs::path dst = slots_root / logic::u8_to_path(slot_id);
+            if (logic::snapshot_save_tree_atomic(save_root, dst, &res.err)) {
+                bool wrote_thumb = false;
+                if (thumb.size() == static_cast<size_t>(logic::kThumbW) * logic::kThumbH * 4u) {
+                    const stdfs::path tp = dst / "thumb.png";
+                    wrote_thumb = nxrt::gfx::save_png_rgba(logic::path_to_u8(tp), thumb.data(),
+                                                           logic::kThumbW, logic::kThumbH);
+                }
+
+                logic::SlotEntry updated{};
+                for (auto& e : all_slots) {
+                    if (e.id == slot_id) {
+                        e.label = label.empty() ? e.label : label;
+                        e.updated_at = stamp;
+                        e.trigger_reason = trigger_reason;
+                        e.is_autosave = is_autosave;
+                        e.is_torna = cur_ira;
+                        e.occupied = true;
+                        e.has_thumb = wrote_thumb;
+                        e.preview = logic::inspect_save_tree(dst);
+                        if (cur_ira && live_torna.valid) {
+                            apply_live_torna_to_preview(live_torna, e.preview);
+                        }
+                        if (!live_area.empty()) {
+                            e.area_name = live_area;
+                        } else if (e.is_torna) {
+                            e.area_name = "黄金之国伊拉";
+                        } else if (!cur_ira && e.preview.map_id != 0u && resolve_mapjump_cb) {
+                            e.area_name = resolve_mapjump_cb(e.preview.map_id);
+                        }
+                        updated = e;
+                        break;
+                    }
+                }
+
+                // Atomically persist updated slots.json on the worker thread.
+                std::error_code ec;
+                stdfs::create_directories(slots_root, ec);
+                const stdfs::path idx = slots_root / "slots.json";
+                const stdfs::path tmp = slots_root / "slots.json.tmp";
+                const std::string body = logic::serialize_slots_index_json(all_slots);
+                std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+                if (out) {
+                    out.write(body.data(), static_cast<std::streamsize>(body.size()));
+                    out.close();
+                    std::string rerr;
+                    logic::atomic_replace_file(tmp, idx, &rerr);
+                    stdfs::remove(tmp, ec);
+                }
+
+                res.updated_entry = std::move(updated);
+                res.ok = true;
+                NXLOG_I(kTag, "saved slot '%s' async (auto=%d, thumb=%d, map=%u)",
+                        slot_id.c_str(), is_autosave ? 1 : 0, wrote_thumb ? 1 : 0, live_map);
+            }
+        }
+
+        std::lock_guard<std::mutex> iolk(s.io_mu);
+        res.ready = true;
+        s.io_result = std::move(res);
+    });
 }
 
-// Starts a native async save (or disk-snapshot fallback when on Title Screen).
+// Starts a native async save (in-game only; Title Screen is strictly read-only load & manage).
 void start_save_to_slot_locked(SaveSlotsState& s, const std::string& slot_id, const std::string& label,
-                               bool is_autosave, const std::string& trigger_reason) {
-    if (s.pending_save.active) {
-        xc2::ui::push_toast("正在保存中", "请等待当前保存任务完成", 0xF5B942FFu, 2.5f);
+                               bool is_autosave, const std::string& trigger_reason,
+                               bool return_to_title_after = false) {
+    if (s.pending_save.active || s.io_in_flight) {
+        if (!is_autosave || return_to_title_after) {
+            xc2::ui::push_toast("正在保存中", "请等待当前保存任务完成", 0xF5B942FFu, 2.5f);
+        }
         return;
     }
     refresh_env_locked(s);
 
-    // On Title Screen (manual save only): directly snapshot the existing disk <save_dir> as a backup copy.
-    if (!is_autosave && s.save_env.on_title_screen) {
-        if (s.env.has_commit_or_journal || s.env.has_dirty_work_files) {
-            xc2::ui::push_toast("无法备份", "检测到存档目录正在写入，请稍候", 0xF5B942FFu, 3.0f);
-            return;
-        }
-        std::string err;
-        if (finalize_slot_snapshot_locked(s, slot_id, label, false, "标题备份", nullptr, &err)) {
-            xc2::ui::push_toast("已备份磁盘存档", label + "（标题画面快照）", 0x5CE1E6FFu, 3.0f);
-        } else {
-            xc2::ui::push_toast("备份失败", err, 0xFF6B6BFFu, 4.0f);
+    if (s.save_env.on_title_screen) {
+        if (!is_autosave) {
+            xc2::ui::push_toast("标题画面仅支持读档", "请先进入游戏大世界后再新建或覆盖存档", 0xF5B942FFu, 3.0f);
         }
         return;
     }
 
     if (!s.save_gate.allowed) {
-        if (!is_autosave) {
+        if (!is_autosave || return_to_title_after) {
             xc2::ui::push_toast("当前无法保存", s.save_gate.reason, 0xF5B942FFu, 3.2f);
         }
         return;
@@ -1016,16 +1278,18 @@ void start_save_to_slot_locked(SaveSlotsState& s, const std::string& slot_id, co
     PendingSaveJob job{};
     job.active = true;
     job.is_autosave = is_autosave;
+    job.return_to_title_after = return_to_title_after;
     job.slot_id = slot_id;
     job.label = label;
     job.trigger_reason = trigger_reason;
     job.elapsed_sec = 0.f;
+    job.thumb_wait_sec = 0.f;
 
-    if (is_autosave) {
+    if (is_autosave && !return_to_title_after) {
         // Ask Quick Hub to grab a brand-new clean frame (generation >= want_thumb_gen) while native save runs.
         job.want_thumb_gen = xc2::ui::request_clean_frame_capture();
     } else {
-        // Manual save while Quick Hub is open: clean frame was ALREADY captured right before F2 drew!
+        // Manual save or Return-to-Title save while Quick Hub is open: clean frame was captured when F2 opened.
         job.want_thumb_gen = 0;
         capture_thumb_into_job(job);
     }
@@ -1034,9 +1298,36 @@ void start_save_to_slot_locked(SaveSlotsState& s, const std::string& slot_id, co
     s.pending_save.native_dispatched = true;
     bridge().native_save_phase.store(static_cast<int>(NativeSavePhase::Requested), std::memory_order_release);
 
-    if (!is_autosave) {
+    if (return_to_title_after) {
+        xc2::ui::push_toast("保存至自动槽并返回...", label + "（完成后自动返回主标题）", 0x62E2F5FFu, 2.5f);
+    } else if (!is_autosave) {
         xc2::ui::push_toast("正在保存...", label + "（写入原生存档与缩略图）", 0x62E2F5FFu, 2.2f);
     }
+}
+
+void execute_return_to_title_locked(SaveSlotsState& s, bool already_saved) {
+    refresh_env_locked(s);
+    if (!s.return_title_gate.allowed) {
+        xc2::ui::push_toast("无法返回标题画面", s.return_title_gate.reason, 0xF5B942FFu, 3.5f);
+        return;
+    }
+    if (!bridge().armed.load(std::memory_order_acquire)) {
+        xc2::ui::push_toast("未启用热跳转钩子", "请使用游戏内系统菜单返回标题画面", 0xF5B942FFu, 3.5f);
+        return;
+    }
+    if (bridge().hotload_phase.load(std::memory_order_acquire) != static_cast<int>(HotLoadPhase::Idle)) {
+        xc2::ui::push_toast("跳转进行中", "请等待当前流程完成", 0xF5B942FFu, 2.5f);
+        return;
+    }
+
+    bridge().hotload_phase.store(static_cast<int>(HotLoadPhase::TriggerReturnTitleOnly), std::memory_order_release);
+    s.hotload_wait_sec = 0.f;
+    s.autosave_sched.reset_anchor();
+    xc2::ui::close_quick_hub();
+    xc2::ui::push_toast("正在返回标题画面...",
+                        already_saved ? "已保存至自动存档槽，正在返回主标题" : "正在返回原版主标题画面",
+                        0x5CE1E6FFu, 3.0f);
+    NXLOG_I(kTag, "return-to-title requested (already_saved=%d)", already_saved ? 1 : 0);
 }
 
 void execute_hot_load_locked(SaveSlotsState& s, const std::string& id, const std::string& label,
@@ -1059,9 +1350,10 @@ void execute_hot_load_locked(SaveSlotsState& s, const std::string& id, const std
     }
 
     const bool cur_ira = bridge().is_ira.load(std::memory_order_relaxed);
-    const bool want_torna = is_backup
-        ? ((!prev.has_base && prev.has_torna) ? true : (cur_ira && prev.has_torna))
-        : slot_is_torna;
+    // WYSIWYG mode selection: use the exact mode resolved and displayed on the card (`slot_is_torna`).
+    bool want_torna = slot_is_torna;
+    if (want_torna && !prev.has_torna && prev.has_base) want_torna = false;
+    if (!want_torna && !prev.has_base && prev.has_torna) want_torna = true;
     if (want_torna && !prev.has_torna) {
         xc2::ui::push_toast("无法载入黄金之国存档", "该槽位不包含 irasavefile.sav", 0xFF6B6BFFu, 3.5f);
         return;
@@ -1071,9 +1363,11 @@ void execute_hot_load_locked(SaveSlotsState& s, const std::string& id, const std
         return;
     }
 
+    const logic::SlotEntry safety_meta = build_live_backup_meta_locked(s, "载入前备份");
     std::string safety_name;
     std::string err;
-    if (!logic::restore_save_tree_safe(src, s.save_root, s.backups_root, now_folder_stamp(), &safety_name, &err)) {
+    if (!logic::restore_save_tree_safe(src, s.save_root, s.backups_root, now_folder_stamp(),
+                                       &safety_name, &err, &safety_meta)) {
         xc2::ui::push_toast("载入失败", err, 0xFF6B6BFFu, 4.0f);
         NXLOG_W(kTag, "restore_save_tree_safe failed for '%s': %s", id.c_str(), err.c_str());
         return;
@@ -1094,6 +1388,7 @@ void execute_hot_load_locked(SaveSlotsState& s, const std::string& id, const std
         static_cast<int>(on_title ? HotLoadPhase::TriggerTitleReload : HotLoadPhase::TriggerReturnTitle),
         std::memory_order_release);
     s.hotload_wait_sec = 0.f;
+    s.autosave_sched.reset_anchor();
 
     // Close Quick Hub immediately so the player sees the clean fade & reload transition.
     xc2::ui::close_quick_hub();
@@ -1104,6 +1399,48 @@ void execute_hot_load_locked(SaveSlotsState& s, const std::string& id, const std
     xc2::ui::push_toast("正在载入存档...", sub, want_torna ? 0xF5B942FFu : 0x5CE1E6FFu, 3.8f);
     NXLOG_I(kTag, "hot-load started for '%s' (on_title=%d, cur_ira=%d, want_torna=%d, safety=%s)",
             id.c_str(), on_title ? 1 : 0, cur_ira ? 1 : 0, want_torna ? 1 : 0, safety_name.c_str());
+}
+
+void create_manual_backup_locked(SaveSlotsState& s) {
+    refresh_env_locked(s);
+    if (s.env.save_task_busy || s.env.has_commit_or_journal || s.env.has_dirty_work_files) {
+        xc2::ui::push_toast("当前无法备份", "检测到存档正在写入，请稍候再试", 0xF5B942FFu, 3.0f);
+        return;
+    }
+    const std::string base_name = now_folder_stamp() + "_manual";
+    std::string folder_name = base_name;
+    stdfs::path dst = s.backups_root / logic::u8_to_path(folder_name);
+    std::error_code ec;
+    int suffix = 1;
+    while (stdfs::exists(dst, ec) && suffix < 100) {
+        folder_name = base_name + "_" + std::to_string(suffix++);
+        dst = s.backups_root / logic::u8_to_path(folder_name);
+    }
+    std::string err;
+    if (!logic::snapshot_save_tree_atomic(s.save_root, dst, &err)) {
+        xc2::ui::push_toast("手动备份失败", err, 0xFF6B6BFFu, 3.8f);
+        return;
+    }
+    const logic::SlotEntry meta = build_live_backup_meta_locked(s, "手动备份");
+    logic::write_backup_meta_file(dst, meta);
+    refresh_slots_locked(s);
+    xc2::ui::push_toast("已创建手动备份", logic::format_stamp_pretty(folder_name), 0x34D399FFu, 3.0f);
+    NXLOG_I(kTag, "created manual backup '%s'", folder_name.c_str());
+}
+
+void delete_backup_locked(SaveSlotsState& s, const std::string& backup_id) {
+    if (!logic::is_backup_folder_name(backup_id)) return;
+    const stdfs::path target = s.backups_root / logic::u8_to_path(backup_id);
+    if (logic::paths_overlap(target, s.save_root)) return;
+    std::error_code ec;
+    stdfs::remove_all(target, ec);
+    if (ec) {
+        xc2::ui::push_toast("删除备份失败", ec.message(), 0xFF6B6BFFu, 3.5f);
+        return;
+    }
+    refresh_slots_locked(s);
+    xc2::ui::push_toast("已删除历史备份", logic::format_stamp_pretty(backup_id), 0x94A3B8FFu, 2.5f);
+    NXLOG_I(kTag, "deleted backup '%s'", backup_id.c_str());
 }
 
 void delete_slot_locked(SaveSlotsState& s, const std::string& slot_id, bool is_autosave) {
@@ -1189,6 +1526,10 @@ void trigger_action_for_selected_locked(SaveSlotsState& s, int act_idx) {
 
     if (s.pane == SubPane::Manual) {
         if (act_idx == 0 && sel) {
+            if (s.env.on_title_screen) {
+                xc2::ui::push_toast("标题画面仅支持读档", "请先进入游戏后再新建或覆盖存档", 0xF5B942FFu, 3.0f);
+                return;
+            }
             // New / Overwrite manual slot.
             if (sel->occupied && sel->locked) {
                 xc2::ui::push_toast("槽位已锁定", "请先按 [L] 解锁后再覆盖", 0xF5B942FFu, 3.0f);
@@ -1231,14 +1572,26 @@ void trigger_action_for_selected_locked(SaveSlotsState& s, int act_idx) {
             s.confirm = ConfirmKind::DeleteSlot;
             s.confirm_target_id = sel->id;
             s.confirm_target_label = sel->label;
+        } else if (act_idx == 3) {
+            s.autosave_cfg.enabled = !s.autosave_cfg.enabled;
+            persist_autosave_config_locked(s);
+            xc2::ui::push_toast(s.autosave_cfg.enabled ? "已开启自动保存" : "已关闭自动保存",
+                                s.autosave_cfg.enabled ? "可在上方自由开关脱战/切图/定时触发" : "手动存档与读前安全备份仍正常工作",
+                                s.autosave_cfg.enabled ? 0x34D399FFu : 0x94A3B8FFu, 2.6f);
         }
     } else {
-        // Backups pane: Load backup OR create quick backup of current disk save into first free manual slot.
+        // Backups pane: Load backup, Instant Manual Backup, Delete backup, Refresh list.
         if (act_idx == 0 && sel && sel->occupied) {
             s.confirm = ConfirmKind::LoadSlot;
             s.confirm_target_id = sel->id;
             s.confirm_target_label = sel->label;
         } else if (act_idx == 1) {
+            create_manual_backup_locked(s);
+        } else if (act_idx == 2 && sel && sel->occupied) {
+            s.confirm = ConfirmKind::DeleteBackup;
+            s.confirm_target_id = sel->id;
+            s.confirm_target_label = sel->label;
+        } else if (act_idx == 3) {
             refresh_slots_locked(s);
             xc2::ui::push_toast("已刷新历史备份", "共 " + std::to_string(s.backup_slots.size()) + " 份记录",
                                 0x5CE1E6FFu, 2.0f);
@@ -1246,14 +1599,31 @@ void trigger_action_for_selected_locked(SaveSlotsState& s, int act_idx) {
     }
 }
 
+void open_return_title_dialog_locked(SaveSlotsState& s) {
+    refresh_env_locked(s);
+    if (!s.return_title_gate.allowed) {
+        xc2::ui::push_toast("当前无法返回标题", s.return_title_gate.reason, 0xF5B942FFu, 3.0f);
+        return;
+    }
+    const bool can_autosave = s.save_gate.allowed && !pick_next_autosave_slot_locked(s).empty();
+    s.confirm = ConfirmKind::ReturnToTitle;
+    s.confirm_target_id.clear();
+    s.confirm_target_label.clear();
+    s.dialog_focus_idx = can_autosave ? 0 : 1;
+    s.hovered_dialog_btn = -1;
+}
+
 void on_open_module() {
     auto& s = mod();
     std::lock_guard<std::mutex> lk(s.mu);
+    load_autosave_config_locked(s);
     s.confirm = ConfirmKind::None;
     s.wheel_accum = 0.f;
     s.dragging_scrollbar = false;
     s.hovered_scrollbar = false;
     s.hovered_dialog_btn = -1;
+    s.hovered_return_title = false;
+    s.hovered_autosave_chip = -1;
     s.dbl_click.reset();
     refresh_slots_locked(s);
     refresh_env_locked(s);
@@ -1268,6 +1638,8 @@ void on_close_module() {
     s.dragging_scrollbar = false;
     s.hovered_scrollbar = false;
     s.hovered_dialog_btn = -1;
+    s.hovered_return_title = false;
+    s.hovered_autosave_chip = -1;
     s.dbl_click.reset();
 }
 
@@ -1275,16 +1647,66 @@ void on_tick_module(float dt_sec, bool hub_open) {
     auto& s = mod();
     std::lock_guard<std::mutex> lk(s.mu);
     const float dt = std::clamp(dt_sec, 0.f, 0.25f);
+    if (s.all_locked_toast_cd > 0.f) s.all_locked_toast_cd = (std::max)(0.f, s.all_locked_toast_cd - dt);
 
+    load_autosave_config_locked(s);
     if (s.save_root.empty()) {
         refresh_paths_locked(s);
         refresh_slots_locked(s);
     }
 
-    // 1. Poll pending native async save finalization.
-    if (s.pending_save.active) {
+    // 0. Harvest completed background disk snapshot / PNG encode job (zero render-thread disk hitch!).
+    if (s.io_in_flight) {
+        AsyncSnapshotResult done{};
+        {
+            std::lock_guard<std::mutex> iolk(s.io_mu);
+            if (s.io_result.ready) {
+                done = std::move(s.io_result);
+                s.io_result = {};
+            }
+        }
+        if (done.ready) {
+            if (s.io_thread.joinable()) s.io_thread.join();
+            s.io_in_flight = false;
+            s.pending_save = {};
+            bridge().native_save_phase.store(static_cast<int>(NativeSavePhase::Idle), std::memory_order_release);
+
+            if (done.ok) {
+                auto& vec = done.is_autosave ? s.auto_slots : s.manual_slots;
+                for (auto& e : vec) {
+                    if (e.id == done.slot_id) {
+                        e = done.updated_entry;
+                        break;
+                    }
+                }
+                if (done.is_autosave) {
+                    std::stable_sort(s.auto_slots.begin(), s.auto_slots.end(),
+                                     [](const logic::SlotEntry& a, const logic::SlotEntry& b) {
+                                         if (a.occupied != b.occupied) return a.occupied > b.occupied;
+                                         if (a.occupied && b.occupied && a.updated_at != b.updated_at)
+                                             return a.updated_at > b.updated_at;
+                                         return a.id < b.id;
+                                     });
+                }
+                clamp_selection_locked(s, done.is_autosave ? 1 : 0);
+                invalidate_thumb_locked(s, done.slot_id);
+                s.autosave_sched.notify_saved();
+                if (done.return_to_title_after) {
+                    execute_return_to_title_locked(s, /*already_saved=*/true);
+                } else if (done.is_autosave) {
+                    xc2::ui::push_toast("自动保存完成", done.trigger_reason + " · " + done.label, 0x38BDF8FFu, 2.8f);
+                } else {
+                    xc2::ui::push_toast("保存成功", done.label + "（原生存档 + 场景缩略图）", 0x34D399FFu, 3.0f);
+                }
+            } else {
+                xc2::ui::push_toast("快照写入失败", done.err, 0xFF6B6BFFu, 4.0f);
+            }
+        }
+    }
+
+    // 1. Poll pending native async save guest completion -> hand off to background disk worker.
+    if (s.pending_save.active && !s.pending_save.io_dispatched) {
         s.pending_save.elapsed_sec += dt;
-        // For autosave, capture the clean frame once ready.
         if (!s.pending_save.thumb_ready) {
             capture_thumb_into_job(s.pending_save);
         }
@@ -1293,71 +1715,65 @@ void on_tick_module(float dt_sec, bool hub_open) {
             bool commit_busy = false, dirty_work = false;
             logic::probe_save_dir_activity(s.save_root, &commit_busy, &dirty_work);
             if (!commit_busy && !dirty_work) {
-                std::string err;
-                const bool ok = finalize_slot_snapshot_locked(
-                    s, s.pending_save.slot_id, s.pending_save.label, s.pending_save.is_autosave,
-                    s.pending_save.trigger_reason,
-                    s.pending_save.thumb_ready ? &s.pending_save.thumb_rgba : nullptr, &err);
-                const std::string lbl = s.pending_save.label;
-                const std::string reason = s.pending_save.trigger_reason;
-                const bool was_auto = s.pending_save.is_autosave;
-                s.pending_save = {};
-                bridge().native_save_phase.store(static_cast<int>(NativeSavePhase::Idle), std::memory_order_release);
-                if (ok) {
-                    if (was_auto) {
-                        xc2::ui::push_toast("自动保存完成", reason + " · " + lbl, 0x38BDF8FFu, 2.8f);
-                    } else {
-                        xc2::ui::push_toast("保存成功", lbl + "（原生存档 + 场景缩略图）", 0x34D399FFu, 3.0f);
-                    }
+                // Give async GPU thumbnail capture up to 0.35s to arrive (normally 1-2 frames = 16-33 ms) before falling back.
+                if (!s.pending_save.thumb_ready && s.pending_save.thumb_wait_sec < 0.35f) {
+                    s.pending_save.thumb_wait_sec += dt;
                 } else {
-                    xc2::ui::push_toast("快照写入失败", err, 0xFF6B6BFFu, 4.0f);
+                    launch_async_slot_snapshot_locked(s);
                 }
             }
         } else if (ph == static_cast<int>(NativeSavePhase::Failed) || s.pending_save.elapsed_sec > 15.0f) {
             const bool was_auto = s.pending_save.is_autosave;
+            const bool was_ret = s.pending_save.return_to_title_after;
             s.pending_save = {};
             bridge().native_save_phase.store(static_cast<int>(NativeSavePhase::Idle), std::memory_order_release);
-            if (!was_auto) {
+            if (!was_auto || was_ret) {
                 xc2::ui::push_toast("原生保存失败", "当前游戏状态拒绝存盘或等待超时", 0xFF6B6BFFu, 3.8f);
             }
         }
     }
 
-    // 2. Poll Hot-Load completion / failure feedback.
+    // 2. Poll Hot-Load / Return-to-Title completion / failure feedback.
     const int lph = bridge().hotload_phase.load(std::memory_order_acquire);
     if (lph == static_cast<int>(HotLoadPhase::Completed)) {
         bridge().hotload_phase.store(static_cast<int>(HotLoadPhase::Idle), std::memory_order_release);
         s.hotload_wait_sec = 0.f;
-        s.autosave_sched.notify_saved();  // avoid triggering autosave immediately after loading
+        s.autosave_sched.reset_anchor();  // avoid misclassifying loaded map as an in-session MapChange
+    } else if (lph == static_cast<int>(HotLoadPhase::ReturnTitleCompleted)) {
+        bridge().hotload_phase.store(static_cast<int>(HotLoadPhase::Idle), std::memory_order_release);
+        s.hotload_wait_sec = 0.f;
+        s.autosave_sched.reset_anchor();
     } else if (lph == static_cast<int>(HotLoadPhase::Failed)) {
         bridge().hotload_phase.store(static_cast<int>(HotLoadPhase::Idle), std::memory_order_release);
         s.hotload_wait_sec = 0.f;
-        xc2::ui::push_toast("存档已写回磁盘", "未能自动跳转，请手动返回标题界面点击「继续」", 0xF5B942FFu, 5.0f);
+        xc2::ui::push_toast("跳转未能自动完成", "如已读档请手动返回标题点击「继续」", 0xF5B942FFu, 5.0f);
     } else if (lph != static_cast<int>(HotLoadPhase::Idle)) {
         s.hotload_wait_sec += dt;
         if (s.hotload_wait_sec > 25.0f) {
             bridge().hotload_phase.store(static_cast<int>(HotLoadPhase::Idle), std::memory_order_release);
             s.hotload_wait_sec = 0.f;
-            xc2::ui::push_toast("读档等待超时", "目标存档已写入磁盘，返回标题后即可继续", 0xF5B942FFu, 4.5f);
+            xc2::ui::push_toast("跳转等待超时", "请检查游戏状态，必要时手动返回标题画面", 0xF5B942FFu, 4.5f);
         }
     }
 
     // 3. Background Auto-Save scheduler (only while Hub closed, game idle & armed).
-    if (!hub_open && !s.pending_save.active &&
+    if (!hub_open && !s.pending_save.active && !s.io_in_flight &&
         lph == static_cast<int>(HotLoadPhase::Idle) &&
         bridge().armed.load(std::memory_order_acquire)) {
         const auto& g = bridge();
         const uint32_t map_id = g.live_map_id.load(std::memory_order_relaxed);
+        const bool on_title = g.in_title_screen.load(std::memory_order_acquire);
         logic::NativeSaveEnv nenv{};
         nenv.field_ready = g.field_ready.load(std::memory_order_relaxed);
         nenv.has_map = (map_id != 0u);
         nenv.in_battle = g.in_battle.load(std::memory_order_relaxed);
         nenv.in_event = g.in_event.load(std::memory_order_relaxed);
-        nenv.on_title_screen = g.in_title_screen.load(std::memory_order_acquire);
+        nenv.on_title_screen = on_title;
         nenv.save_task_busy = g.save_task_busy.load(std::memory_order_relaxed);
         const bool safe_now = logic::evaluate_native_save_gate(nenv).allowed;
+        const bool in_gameplay = !on_title && (map_id != 0u);
 
-        const logic::AutoSaveReason reason = s.autosave_sched.update(safe_now, nenv.in_battle, map_id, dt);
+        const logic::AutoSaveReason reason = s.autosave_sched.update(safe_now, nenv.in_battle, in_gameplay, map_id, dt);
         if (reason != logic::AutoSaveReason::None) {
             const std::string slot_id = pick_next_autosave_slot_locked(s);
             if (!slot_id.empty()) {
@@ -1369,6 +1785,9 @@ void on_tick_module(float dt_sec, bool hub_open) {
                     }
                 }
                 start_save_to_slot_locked(s, slot_id, label, true, logic::autosave_reason_label(reason));
+            } else if (s.all_locked_toast_cd <= 0.f) {
+                s.all_locked_toast_cd = 60.f;
+                xc2::ui::push_toast("自动保存已跳过", "5 个自动槽位均已锁定，请解锁至少 1 个", 0xF5B942FFu, 3.5f);
             }
         }
     }
@@ -1387,13 +1806,78 @@ void on_tick_module(float dt_sec, bool hub_open) {
 bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& body_rect, float scale) {
     auto& s = mod();
     std::lock_guard<std::mutex> lk(s.mu);
-    const ModuleLayout L = compute_layout(body_rect, scale);
+    const bool show_ret = !s.env.on_title_screen;
+    const bool show_auto_bar = (s.pane == SubPane::AutoSave);
+    const ModuleLayout L = compute_layout(body_rect, scale, show_ret, show_auto_bar);
 
     // 1. Confirmation dialog modal intercepts all input first.
     if (s.confirm != ConfirmKind::None) {
         s.dragging_scrollbar = false;
         s.hovered_scrollbar = false;
+        s.hovered_return_title = false;
+        s.hovered_autosave_chip = -1;
         s.hovered_dialog_btn = -1;
+
+        if (s.confirm == ConfirmKind::ReturnToTitle) {
+            const bool can_autosave = s.save_gate.allowed && !pick_next_autosave_slot_locked(s).empty();
+            if (ev.left) s.dialog_focus_idx = (s.dialog_focus_idx + 2) % 3;
+            else if (ev.right) s.dialog_focus_idx = (s.dialog_focus_idx + 1) % 3;
+            if (ev.mouse_in_safe) {
+                for (int i = 0; i < 3; ++i) {
+                    if (nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.dialog3_btn[i])) {
+                        s.hovered_dialog_btn = i;
+                        s.dialog_focus_idx = i;
+                    }
+                }
+            }
+            if (ev.cancel) {
+                s.confirm = ConfirmKind::None;
+                s.hovered_dialog_btn = -1;
+                return true;
+            }
+            int chosen = -1;
+            if (ev.confirm) chosen = s.dialog_focus_idx;
+            if (ev.mouse_click && ev.mouse_in_safe) {
+                if (!nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.dialog3_box)) {
+                    s.confirm = ConfirmKind::None;
+                    s.hovered_dialog_btn = -1;
+                    return true;
+                }
+                for (int i = 0; i < 3; ++i) {
+                    if (nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.dialog3_btn[i])) {
+                        chosen = i;
+                    }
+                }
+            }
+            if (chosen == 2) {
+                s.confirm = ConfirmKind::None;
+                s.hovered_dialog_btn = -1;
+                return true;
+            } else if (chosen == 0) {
+                if (!can_autosave) {
+                    xc2::ui::push_toast("无法保存至自动槽",
+                                        !s.save_gate.allowed ? s.save_gate.reason : "5 个自动槽位均已锁定",
+                                        0xF5B942FFu, 3.2f);
+                    return true;
+                }
+                const std::string slot_id = pick_next_autosave_slot_locked(s);
+                std::string label = "自动保存";
+                for (const auto& e : s.auto_slots) {
+                    if (e.id == slot_id) { label = e.label; break; }
+                }
+                s.confirm = ConfirmKind::None;
+                s.hovered_dialog_btn = -1;
+                start_save_to_slot_locked(s, slot_id, label, true, "返回标题前保存", /*return_to_title_after=*/true);
+                return true;
+            } else if (chosen == 1) {
+                s.confirm = ConfirmKind::None;
+                s.hovered_dialog_btn = -1;
+                execute_return_to_title_locked(s, /*already_saved=*/false);
+                return true;
+            }
+            return false;
+        }
+
         if (ev.mouse_in_safe) {
             if (nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.dialog_confirm_btn)) {
                 s.hovered_dialog_btn = 0;
@@ -1435,6 +1919,8 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
                 execute_hot_load_locked(s, tid, tlbl, is_bak, target_is_torna);
             } else if (kind == ConfirmKind::DeleteSlot) {
                 delete_slot_locked(s, tid, is_auto);
+            } else if (kind == ConfirmKind::DeleteBackup) {
+                delete_backup_locked(s, tid);
             }
             return true;
         }
@@ -1482,9 +1968,33 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
     s.hovered_card = -1;
     s.hovered_action = -1;
     s.hovered_scrollbar = false;
+    s.hovered_return_title = false;
+    s.hovered_autosave_chip = -1;
     if (!ev.mouse_down) s.dragging_scrollbar = false;
 
     if (ev.mouse_in_safe) {
+        if (show_ret && nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.return_title_btn)) {
+            s.hovered_return_title = true;
+            if (ev.mouse_click) {
+                open_return_title_dialog_locked(s);
+                return false;
+            }
+        }
+        if (show_auto_bar) {
+            for (int i = 0; i < 4; ++i) {
+                if (nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.autosave_chip[i])) {
+                    s.hovered_autosave_chip = i;
+                    if (ev.mouse_click) {
+                        if (i == 0) s.autosave_cfg.enabled = !s.autosave_cfg.enabled;
+                        else if (i == 1) s.autosave_cfg.on_post_battle = !s.autosave_cfg.on_post_battle;
+                        else if (i == 2) s.autosave_cfg.on_map_change = !s.autosave_cfg.on_map_change;
+                        else if (i == 3) s.autosave_cfg.periodic_min = logic::next_autosave_interval_min(s.autosave_cfg.periodic_min);
+                        persist_autosave_config_locked(s);
+                        return false;
+                    }
+                }
+            }
+        }
         if (n > kVisibleCards) {
             if (nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.scrollbar_hit_rect)) {
                 s.hovered_scrollbar = true;
@@ -1528,15 +2038,15 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
                             s.confirm = ConfirmKind::LoadSlot;
                             s.confirm_target_id = slot.id;
                             s.confirm_target_label = slot.label;
-                        } else if (s.pane == SubPane::Manual) {
-                            // Double-click empty manual slot -> direct new save!
+                        } else if (s.pane == SubPane::Manual && !s.env.on_title_screen) {
+                            // Double-click empty manual slot -> direct new save (in-game only).
                             start_save_to_slot_locked(s, slot.id, slot.label, false, "");
                         }
                     }
                 }
             }
         }
-        const int act_count = (s.pane == SubPane::Manual) ? 4 : (s.pane == SubPane::AutoSave ? 3 : 2);
+        const int act_count = 4;
         for (int i = 0; i < act_count; ++i) {
             if (nxrt::gfx::point_in_rect(ev.mouse_x, ev.mouse_y, L.action_btn[i])) {
                 s.hovered_action = i;
@@ -1556,21 +2066,25 @@ bool on_input_module(const xc2::ui::HubInputEvent& ev, const nxrt::gfx::RectF& b
                 s.confirm = ConfirmKind::LoadSlot;
                 s.confirm_target_id = slot.id;
                 s.confirm_target_label = slot.label;
-            } else if (s.pane == SubPane::Manual) {
+            } else if (s.pane == SubPane::Manual && !s.env.on_title_screen) {
                 start_save_to_slot_locked(s, slot.id, slot.label, false, "");
             }
         }
     } else if (ev.action_x) {
         if (s.pane == SubPane::Manual) {
             trigger_action_for_selected_locked(s, 0);
+        } else if (s.pane == SubPane::AutoSave) {
+            trigger_action_for_selected_locked(s, 3);
         } else if (s.pane == SubPane::Backups) {
             trigger_action_for_selected_locked(s, 1);
         }
     } else if (ev.action_l) {
-        toggle_lock_locked(s);
+        if (s.pane == SubPane::Backups) trigger_action_for_selected_locked(s, 3);
+        else toggle_lock_locked(s);
     } else if (ev.action_y) {
         if (s.pane == SubPane::Manual) trigger_action_for_selected_locked(s, 3);
         else if (s.pane == SubPane::AutoSave) trigger_action_for_selected_locked(s, 2);
+        else if (s.pane == SubPane::Backups) trigger_action_for_selected_locked(s, 2);
     }
     return false;
 }
@@ -1581,12 +2095,16 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
     SubPane pane;
     std::vector<logic::SlotEntry> vec;
     int manual_occ = 0, auto_occ = 0, backup_cnt = 0;
-    int sel_idx = 0, scroll_top = 0, hov_card = -1, hov_act = -1, hov_dlg_btn = -1;
-    bool hov_sb = false, drag_sb = false;
+    int sel_idx = 0, scroll_top = 0, hov_card = -1, hov_act = -1, hov_dlg_btn = -1, dlg_focus = 0;
+    int hov_auto_chip = -1;
+    bool hov_sb = false, drag_sb = false, hov_ret = false;
     ConfirmKind confirm = ConfirmKind::None;
     std::string confirm_label;
     logic::RestoreGateResult load_gate{};
     logic::NativeSaveGateResult save_gate{};
+    logic::ReturnTitleGateResult ret_gate{};
+    logic::AutoSaveConfig auto_cfg{};
+    bool can_autosave_for_ret = false;
     bool save_busy = false;
     bool on_title = false;
     std::unordered_map<std::string, uint64_t> thumbs;
@@ -1604,19 +2122,27 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
         hov_card = s.hovered_card;
         hov_act = s.hovered_action;
         hov_dlg_btn = s.hovered_dialog_btn;
+        dlg_focus = s.dialog_focus_idx;
         hov_sb = s.hovered_scrollbar;
         drag_sb = s.dragging_scrollbar;
+        hov_ret = s.hovered_return_title;
+        hov_auto_chip = s.hovered_autosave_chip;
         confirm = s.confirm;
         confirm_label = s.confirm_target_label;
         load_gate = s.load_gate;
         save_gate = s.save_gate;
-        save_busy = s.pending_save.active;
+        ret_gate = s.return_title_gate;
+        auto_cfg = s.autosave_cfg;
+        can_autosave_for_ret = s.save_gate.allowed && !pick_next_autosave_slot_locked(s).empty();
+        save_busy = s.pending_save.active || s.io_in_flight;
         on_title = s.env.on_title_screen;
         thumbs = s.draw_thumbs;
     }
 
     const float sc = ctx.scale;
-    const ModuleLayout L = compute_layout(body_rect, sc);
+    const bool show_ret = !on_title;
+    const bool show_auto_bar = (pane == SubPane::AutoSave);
+    const ModuleLayout L = compute_layout(body_rect, sc, show_ret, show_auto_bar);
     const xc2::ui::WilayAtlas* face_atlas = nullptr;
     const xc2::ui::WilayAtlas* mnu_face_atlas = nullptr;
     const xc2::ui::WilayAtlas* ira_face_atlas = nullptr;
@@ -1673,7 +2199,7 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                           active ? 0xF0FBFFFFu : 0x94A3B8EEu, 0x020610CCu, pill_txt[i]);
     }
 
-    // 2. Status & live gate bar.
+    // 2. Status & live gate bar (+ One-Click Return-to-Title button when in-game).
     {
         const bool ok_green = save_busy ? false : (load_gate.allowed && (save_gate.allowed || on_title));
         const uint32_t accent = save_busy ? 0x62E2F5FFu : (ok_green ? 0x34D399FFu : 0xF5B942FFu);
@@ -1696,6 +2222,69 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                                              : (save_gate.allowed ? load_gate.reason : save_gate.reason))
                                  : load_gate.reason);
         ctx.text(sb.x + 12.f * sc, sb.y + 5.f * sc, 15.f * sc, accent, status_msg);
+
+        if (show_ret) {
+            const bool ret_en = ret_gate.allowed && !save_busy;
+            nxrt::gfx::SdfDrawParams rb{};
+            rb.x = L.return_title_btn.x;
+            rb.y = L.return_title_btn.y;
+            rb.w = L.return_title_btn.w;
+            rb.h = L.return_title_btn.h;
+            rb.bevel_px = 5.f * sc;
+            rb.border_px = (ret_en && hov_ret) ? 1.6f * sc : 1.0f * sc;
+            rb.alpha = alpha;
+            rb.fill_rgba0 = ret_en ? (hov_ret ? 0x2B2412EEu : 0x1A1810DDu) : 0x08101A99u;
+            rb.fill_rgba1 = ret_en ? 0x12100CDDu : 0x060B1299u;
+            rb.border_rgba = ret_en ? (hov_ret ? 0xFFD97AFFu : 0xF5B942CCu) : 0x2A3B4D66u;
+            ctx.emit_sdf(rb);
+
+            const char* rtxt = "返回主标题";
+            float rw = 0.f, rh = 0.f;
+            ctx.measure_text(14.5f * sc, rtxt, &rw, &rh);
+            ctx.text(rb.x + (rb.w - rw) * 0.5f, rb.y + (rb.h - rh) * 0.5f,
+                     14.5f * sc, ret_en ? 0xFFE8A3FFu : 0x5A6F8588u, rtxt);
+        }
+    }
+
+    // 2b. Inline Auto-Save toggle chips on AutoSave pane (live-persisted to nxrt.ini).
+    if (show_auto_bar) {
+        char iv_buf[32];
+        if (auto_cfg.periodic_min > 0) std::snprintf(iv_buf, sizeof iv_buf, "定时: %d分钟", auto_cfg.periodic_min);
+        else std::snprintf(iv_buf, sizeof iv_buf, "定时: 关");
+
+        const char* chip_lbl[4] = {
+            auto_cfg.enabled ? "自动保存: 开" : "自动保存: 关",
+            auto_cfg.on_post_battle ? "脱战触发: 开" : "脱战触发: 关",
+            auto_cfg.on_map_change ? "切图触发: 开" : "切图触发: 关",
+            iv_buf,
+        };
+        const bool chip_on[4] = {
+            auto_cfg.enabled,
+            auto_cfg.enabled && auto_cfg.on_post_battle,
+            auto_cfg.enabled && auto_cfg.on_map_change,
+            auto_cfg.enabled && auto_cfg.periodic_min > 0,
+        };
+        for (int i = 0; i < 4; ++i) {
+            const bool hov = (hov_auto_chip == i);
+            const bool on = chip_on[i];
+            nxrt::gfx::SdfDrawParams cp{};
+            cp.x = L.autosave_chip[i].x;
+            cp.y = L.autosave_chip[i].y;
+            cp.w = L.autosave_chip[i].w;
+            cp.h = L.autosave_chip[i].h;
+            cp.bevel_px = 5.f * sc;
+            cp.border_px = hov ? 1.5f * sc : 1.0f * sc;
+            cp.alpha = alpha;
+            cp.fill_rgba0 = on ? (hov ? 0x13384CEEu : 0x0C2636DDu) : (hov ? 0x132030DDu : 0x08111CCCu);
+            cp.fill_rgba1 = on ? 0x081A26DDu : 0x060B12CCu;
+            cp.border_rgba = on ? (hov ? 0x7CEEFFFFu : 0x38BDF8BBu) : (hov ? 0x647B94CCu : 0x2B3F5488u);
+            ctx.emit_sdf(cp);
+
+            float cw = 0.f, ch = 0.f;
+            ctx.measure_text(14.f * sc, chip_lbl[i], &cw, &ch);
+            ctx.text(cp.x + (cp.w - cw) * 0.5f, cp.y + (cp.h - ch) * 0.5f,
+                     14.f * sc, on ? 0xE6F8FFFFu : 0x8BA2B8CCu, chip_lbl[i]);
+        }
     }
 
     // 3. Modern Save Cards (4 visible at once, scrollable).
@@ -1838,9 +2427,12 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
                 ctx.measure_text(17.f * sc, scene.c_str(), &sw, &sh);
                 r2_end_x = mid_x + sw;
             } else {
-                ctx.text(mid_x, r2_y, 15.f * sc, 0x647B94CCu,
-                         pane == SubPane::Manual ? "双击或按 [N / X] 直接触发原生保存并写入此槽位"
-                                                 : "等待脱战 / 切图 / 定时自动保存触发");
+                const char* empty_hint = (pane == SubPane::Manual)
+                    ? (on_title ? "标题画面仅支持载入已有槽位（进入游戏后可新建保存）"
+                                : "双击或按 [N / X] 直接触发原生保存并写入此槽位")
+                    : (auto_cfg.enabled ? "等待脱战 / 切图 / 定时自动保存触发"
+                                        : "自动保存已关闭（点击上方「自动保存」可随时开启）");
+                ctx.text(mid_x, r2_y, 15.f * sc, 0x647B94CCu, empty_hint);
             }
 
             // Row 3: Play time + Lead Level + Gold (Base Game, or Torna DLC when cached).
@@ -2054,7 +2646,7 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
     std::vector<ActBtn> acts;
     if (pane == SubPane::Manual) {
         acts.push_back({sel_occ ? "[N/X] 覆盖保存" : "[N/X] 新建存档",
-                        has_sel && !sel_locked && !save_busy && (save_gate.allowed || on_title), 0x34D399FFu});
+                        has_sel && !sel_locked && !save_busy && save_gate.allowed && !on_title, 0x34D399FFu});
         acts.push_back({"[A/双击] 直接载入", sel_occ && load_gate.allowed, 0x62E2F5FFu});
         acts.push_back({sel_locked ? "[L] 解锁槽位" : "[L] 锁定保护", sel_occ, 0xF5B942FFu});
         acts.push_back({"[Del/Y] 删除槽位", sel_occ && !sel_locked, 0xF87171FFu});
@@ -2062,9 +2654,12 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
         acts.push_back({"[A/双击] 直接载入", sel_occ && load_gate.allowed, 0x62E2F5FFu});
         acts.push_back({sel_locked ? "[L] 解锁槽位" : "[L] 锁定保护", sel_occ, 0xF5B942FFu});
         acts.push_back({"[Del/Y] 删除槽位", sel_occ && !sel_locked, 0xF87171FFu});
+        acts.push_back({auto_cfg.enabled ? "[N/X] 关闭自动存" : "[N/X] 开启自动存", true, 0x38BDF8FFu});
     } else {
         acts.push_back({"[A/双击] 直接载入", sel_occ && load_gate.allowed, 0x62E2F5FFu});
-        acts.push_back({"[N/X] 刷新列表", true, 0x5CE1E6FFu});
+        acts.push_back({"[N/X] 立即备份", !save_busy, 0x34D399FFu});
+        acts.push_back({"[Del/Y] 删除备份", sel_occ, 0xF87171FFu});
+        acts.push_back({"[L] 刷新列表", true, 0x5CE1E6FFu});
     }
 
     for (size_t i = 0; i < acts.size() && i < 4; ++i) {
@@ -2105,14 +2700,17 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
         scrim.fill_rgba1 = 0x02050CDCu;
         ctx.emit_sdf(scrim);
 
-        const uint32_t modal_accent = (confirm == ConfirmKind::DeleteSlot) ? 0xF87171FFu : 0x62E2F5FFu;
-        const uint32_t modal_glow = (confirm == ConfirmKind::DeleteSlot) ? 0xF8717155u : 0x38BDF855u;
+        const bool is_return_modal = (confirm == ConfirmKind::ReturnToTitle);
+        const bool is_danger = (confirm == ConfirmKind::DeleteSlot || confirm == ConfirmKind::DeleteBackup);
+        const uint32_t modal_accent = is_danger ? 0xF87171FFu : (is_return_modal ? 0xF5B942FFu : 0x62E2F5FFu);
+        const uint32_t modal_glow = is_danger ? 0xF8717155u : (is_return_modal ? 0xF5B94255u : 0x38BDF855u);
+        const nxrt::gfx::RectF& dbox = is_return_modal ? L.dialog3_box : L.dialog_box;
 
         nxrt::gfx::SdfDrawParams dlg{};
-        dlg.x = L.dialog_box.x;
-        dlg.y = L.dialog_box.y;
-        dlg.w = L.dialog_box.w;
-        dlg.h = L.dialog_box.h;
+        dlg.x = dbox.x;
+        dlg.y = dbox.y;
+        dlg.w = dbox.w;
+        dlg.h = dbox.h;
         dlg.bevel_px = 14.f * sc;
         dlg.border_px = 2.0f * sc;
         dlg.glow_softness_px = 14.f * sc;
@@ -2138,40 +2736,59 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
         accent_bar.mode = nxrt::gfx::SdfMode::RoundBox;
         ctx.emit_sdf(accent_bar);
 
-        const char* heading = (confirm == ConfirmKind::OverwriteManual) ? "确认覆盖存档？"
-                            : (confirm == ConfirmKind::LoadSlot)        ? "确认载入此存档？"
-                                                                        : "确认删除此槽位？";
-        const std::string detail = (confirm == ConfirmKind::OverwriteManual)
-            ? ("将触发游戏原生保存并覆盖：「" + confirm_label + "」")
-            : (confirm == ConfirmKind::LoadSlot)
-            ? ("将自动备份当前进度，然后无缝载入：「" + confirm_label + "」")
-            : ("将永久删除槽位快照及缩略图：「" + confirm_label + "」");
-
-        ctx.text_outlined(dlg.x + 22.f * sc, dlg.y + 18.f * sc, 21.f * sc, 0xF2FBFFFFu, 0x020610DDu, heading);
-        ctx.text(dlg.x + 22.f * sc, dlg.y + 66.f * sc, 16.f * sc, 0xDCEAF5F5u, detail.c_str());
-
-        auto draw_dbtn = [&](const nxrt::gfx::RectF& r, const char* txt, uint32_t border, bool hovered) {
+        auto draw_dbtn = [&](const nxrt::gfx::RectF& r, const char* txt, uint32_t border, bool active_hi, bool enabled) {
             nxrt::gfx::SdfDrawParams b{};
             b.x = r.x; b.y = r.y; b.w = r.w; b.h = r.h;
             b.bevel_px = 7.f * sc;
-            b.border_px = hovered ? 2.0f * sc : 1.5f * sc;
-            b.glow_softness_px = hovered ? 6.f * sc : 0.f;
-            b.focus_t = hovered ? 0.35f : 0.f;
+            b.border_px = (enabled && active_hi) ? 2.0f * sc : 1.4f * sc;
+            b.glow_softness_px = (enabled && active_hi) ? 6.f * sc : 0.f;
+            b.focus_t = (enabled && active_hi) ? 0.35f : 0.f;
             b.alpha = alpha;
-            b.fill_rgba0 = hovered ? 0x1A4264F5u : 0x112C45F0u;
-            b.fill_rgba1 = hovered ? 0x0E2840F5u : 0x081828F0u;
-            b.border_rgba = border;
-            b.glow_rgba = hovered ? ((border & 0xFFFFFF00u) | 0x55u) : 0u;
+            b.fill_rgba0 = enabled ? (active_hi ? 0x1A4264F5u : 0x112C45F0u) : 0x0A141FD0u;
+            b.fill_rgba1 = enabled ? (active_hi ? 0x0E2840F5u : 0x081828F0u) : 0x060C14D0u;
+            b.border_rgba = enabled ? border : 0x2E415588u;
+            b.glow_rgba = (enabled && active_hi) ? ((border & 0xFFFFFF00u) | 0x55u) : 0u;
             ctx.emit_sdf(b);
             float tw = 0.f, th = 0.f;
-            ctx.measure_text(16.f * sc, txt, &tw, &th);
+            ctx.measure_text(15.5f * sc, txt, &tw, &th);
             ctx.text_outlined(r.x + (r.w - tw) * 0.5f, r.y + (r.h - th) * 0.5f,
-                              16.f * sc, 0xF8FAFCFFu, 0x020610CCu, txt);
+                              15.5f * sc, enabled ? 0xF8FAFCFFu : 0x62788E99u, 0x020610CCu, txt);
         };
-        draw_dbtn(L.dialog_confirm_btn, "[A / Enter] 确认",
-                  (confirm == ConfirmKind::DeleteSlot) ? 0xF87171FFu : 0x34D399FFu, hov_dlg_btn == 0);
-        draw_dbtn(L.dialog_cancel_btn, "[B / Esc] 取消",
-                  hov_dlg_btn == 1 ? 0x94A3B8FFu : 0x64748BDDu, hov_dlg_btn == 1);
+
+        if (is_return_modal) {
+            ctx.text_outlined(dlg.x + 22.f * sc, dlg.y + 18.f * sc, 21.f * sc, 0xFFE8A3FFu, 0x020610DDu, "确认返回标题画面？");
+            ctx.text(dlg.x + 22.f * sc, dlg.y + 66.f * sc, 15.5f * sc, 0xDCEAF5F5u,
+                     "可先将当前进度写入自动存档槽再返回；直接返回将丢失未保存进度。");
+            ctx.text(dlg.x + 22.f * sc, dlg.y + 94.f * sc, 13.5f * sc, 0x8BA8BCFFu,
+                     "[←/→] 切换选项   [A / Enter] 确认   [B / Esc] 取消");
+            draw_dbtn(L.dialog3_btn[0], "保存至自动槽并返回", 0x34D399FFu,
+                      (hov_dlg_btn == 0 || dlg_focus == 0), can_autosave_for_ret);
+            draw_dbtn(L.dialog3_btn[1], "直接返回标题", 0xF5B942FFu,
+                      (hov_dlg_btn == 1 || dlg_focus == 1), ret_gate.allowed);
+            draw_dbtn(L.dialog3_btn[2], "[B/Esc] 取消",
+                      (hov_dlg_btn == 2 || dlg_focus == 2) ? 0x94A3B8FFu : 0x64748BDDu,
+                      (hov_dlg_btn == 2 || dlg_focus == 2), true);
+        } else {
+            const char* heading = (confirm == ConfirmKind::OverwriteManual) ? "确认覆盖存档？"
+                                : (confirm == ConfirmKind::LoadSlot)        ? "确认载入此存档？"
+                                : (confirm == ConfirmKind::DeleteBackup)    ? "确认删除此历史备份？"
+                                                                            : "确认删除此槽位？";
+            const std::string detail = (confirm == ConfirmKind::OverwriteManual)
+                ? ("将触发游戏原生保存并覆盖：「" + confirm_label + "」")
+                : (confirm == ConfirmKind::LoadSlot)
+                ? ("将自动备份当前进度，然后无缝载入：「" + confirm_label + "」")
+                : (confirm == ConfirmKind::DeleteBackup)
+                ? ("将永久删除该历史备份文件夹：「" + confirm_label + "」")
+                : ("将永久删除槽位快照及缩略图：「" + confirm_label + "」");
+
+            ctx.text_outlined(dlg.x + 22.f * sc, dlg.y + 18.f * sc, 21.f * sc, 0xF2FBFFFFu, 0x020610DDu, heading);
+            ctx.text(dlg.x + 22.f * sc, dlg.y + 66.f * sc, 16.f * sc, 0xDCEAF5F5u, detail.c_str());
+
+            draw_dbtn(L.dialog_confirm_btn, "[A / Enter] 确认",
+                      is_danger ? 0xF87171FFu : 0x34D399FFu, hov_dlg_btn == 0, true);
+            draw_dbtn(L.dialog_cancel_btn, "[B / Esc] 取消",
+                      hov_dlg_btn == 1 ? 0x94A3B8FFu : 0x64748BDDu, hov_dlg_btn == 1, true);
+        }
     }
 }
 
@@ -2191,7 +2808,7 @@ void init(SaveInitDeps deps) {
     desc.id = "save_slots";
     desc.title = "存档管理";
     desc.subtitle = "原生多槽位存盘 · 脱战/切图自动保存 · 双击无缝载入";
-    desc.footer_hint = "[↑↓] 选槽  [←→] 切分页  [A/Enter/双击] 直接载入  [N/X] 新建/覆盖  [L] 锁定  [Del/Y] 删除";
+    desc.footer_hint = "[↑↓] 选槽  [←→] 切分页  [A/Enter/双击] 载入  [N/X] 新建/备份/开关  [L] 锁定/刷新  [Del/Y] 删除";
     desc.order = 10;
     desc.on_open = on_open_module;
     desc.on_close = on_close_module;
@@ -2223,8 +2840,14 @@ void arm_301(uint64_t main_base) {
 
 void shutdown() {
     auto& s = mod();
-    std::lock_guard<std::mutex> lk(s.mu);
-    destroy_all_thumbs_locked(s);
+    std::thread to_join;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        to_join = std::move(s.io_thread);
+        s.io_in_flight = false;
+        destroy_all_thumbs_locked(s);
+    }
+    if (to_join.joinable()) to_join.join();
 }
 
 }  // namespace xc2::saves

@@ -35,6 +35,7 @@ constexpr uint32_t kThumbW = 320u;
 constexpr uint32_t kThumbH = 180u;
 constexpr int kMaxManualSlots = 32;
 constexpr int kMaxAutoSlots = 5;
+constexpr int kMaxPreRestoreBackups = 15;
 
 inline std::string path_to_u8(const stdfs::path& p) {
     const auto s = p.u8string();
@@ -74,7 +75,8 @@ inline bool is_transient_name(const std::string& name) {
            ends_with(".partial") ||
            ends_with(".restore_tmp") ||
            ends_with(".tmp") ||
-           name == "thumb.png";
+           name == "thumb.png" ||
+           name == "backup_meta.json";
 }
 
 // Mirrors nxrt::services::fs::backup::backed_up: only player progress (account / device / device.meta).
@@ -119,6 +121,45 @@ inline bool is_backup_folder_name(const std::string& name) {
         return name.find(".partial") == std::string::npos;
     }
     return false;
+}
+
+inline bool is_pre_restore_backup_name(const std::string& name) {
+    return is_backup_folder_name(name) && name.find("_pre_restore") != std::string::npos;
+}
+
+// Pure rotation selector for *_pre_restore safety backups: keeps the newest `max_keep` and returns older ones to drop.
+inline std::vector<std::string> pre_restore_backups_to_prune(std::vector<std::string> names,
+                                                             int max_keep = kMaxPreRestoreBackups) {
+    std::vector<std::string> pre;
+    for (auto& n : names) {
+        if (is_pre_restore_backup_name(n)) pre.push_back(std::move(n));
+    }
+    std::sort(pre.begin(), pre.end(), std::greater<>());
+    pre.erase(std::unique(pre.begin(), pre.end()), pre.end());
+    std::vector<std::string> drop;
+    const size_t keep = (max_keep > 0) ? static_cast<size_t>(max_keep) : 0u;
+    for (size_t i = keep; i < pre.size(); ++i) {
+        drop.push_back(std::move(pre[i]));
+    }
+    return drop;
+}
+
+inline int prune_pre_restore_backups(const stdfs::path& backup_root, int max_keep = kMaxPreRestoreBackups) {
+    std::error_code ec;
+    if (!stdfs::is_directory(backup_root, ec)) return 0;
+    std::vector<std::string> names;
+    for (const auto& ent : stdfs::directory_iterator(backup_root, ec)) {
+        std::error_code e2;
+        if (!ent.is_directory(e2)) continue;
+        names.push_back(path_to_u8(ent.path().filename()));
+    }
+    int removed = 0;
+    for (const auto& old_name : pre_restore_backups_to_prune(std::move(names), max_keep)) {
+        std::error_code e2;
+        stdfs::remove_all(backup_root / u8_to_path(old_name), e2);
+        if (!e2) ++removed;
+    }
+    return removed;
 }
 
 inline bool paths_overlap(const stdfs::path& a_in, const stdfs::path& b_in) {
@@ -189,6 +230,8 @@ struct SavePreview {
     bool has_base = false;
     bool has_torna = false;
     bool base_header_valid = false;
+    int64_t base_mtime = 0;
+    int64_t torna_mtime = 0;
     uint32_t gold = 0;
     uint32_t map_id = 0;
     uint32_t landmark_id = 0;
@@ -201,6 +244,19 @@ struct SavePreview {
     std::array<PartyGroup, 3> party_groups{};
     uint64_t total_bytes = 0;
 };
+
+// Resolves whether a backup folder represents a Torna DLC or Base Game save, handling dual-save directories
+// deterministically: explicit sidecar metadata wins when valid; otherwise newer mtime breaks ties between both files.
+inline bool infer_backup_is_torna(const SavePreview& p, bool has_meta, bool meta_is_torna) {
+    if (has_meta) {
+        if (meta_is_torna && p.has_torna) return true;
+        if (!meta_is_torna && p.has_base) return false;
+    }
+    if (p.has_torna && !p.has_base) return true;
+    if (p.has_base && !p.has_torna) return false;
+    if (p.has_base && p.has_torna) return p.torna_mtime > p.base_mtime;
+    return false;
+}
 
 inline bool parse_bf2_save_header(const uint8_t* data, size_t size, uint32_t* out_gold, uint32_t* out_map_id) {
     if (!data || size < 0x40u) return false;
@@ -355,11 +411,18 @@ inline SavePreview inspect_save_tree(const stdfs::path& tree_root) {
 
         const uint64_t fsz = it->file_size(e2);
         if (!e2) p.total_bytes += fsz;
+        auto file_mtime_ticks = [&]() -> int64_t {
+            std::error_code e3;
+            const auto ft = stdfs::last_write_time(it->path(), e3);
+            return e3 ? 0 : static_cast<int64_t>(ft.time_since_epoch().count());
+        };
         if (name == "bf2savefile.sav") {
             p.has_base = true;
+            p.base_mtime = file_mtime_ticks();
             inspect_bf2_save_file(it->path(), &p);
         } else if (name == "irasavefile.sav") {
             p.has_torna = true;
+            p.torna_mtime = file_mtime_ticks();
         }
     }
     return p;
@@ -419,6 +482,8 @@ inline bool downsample_rgba8_16x9(const uint8_t* src, uint32_t sw, uint32_t sh,
 }
 
 struct RestoreEnv {
+    bool field_ready = false;       // field_state().block == None (in-game free exploration)
+    bool has_map = false;           // live_map_id != 0
     bool in_battle = false;
     bool in_event = false;
     bool merc_assault = false;
@@ -442,9 +507,12 @@ inline RestoreGateResult evaluate_restore_gate(const RestoreEnv& env) {
     if (env.has_commit_or_journal) return {false, false, "检测到存档正在提交，请稍候再试"};
     if (env.has_dirty_work_files) return {false, false, "检测到未提交的存档写入缓存，请等待保存完成"};
     if (env.on_title_screen) {
-        return {true, true, "双击或按 [A/Enter] 直接载入存档"};
+        return {true, true, "标题画面（仅读档模式）：双击或按 [A/Enter] 直接载入存档"};
     }
-    return {true, false, "支持直接新建/覆盖保存与双击载入（载入前自动备份当前进度）"};
+    if (!env.field_ready || !env.has_map) {
+        return {false, false, "当前界面不支持读档（请在主标题画面或自由探索时操作）"};
+    }
+    return {true, false, "支持新建/覆盖保存、双击无缝载入与一键返回标题"};
 }
 
 // Pure gate for triggering a native Guest background save (f_710063cbc0(0x16)).
@@ -463,7 +531,7 @@ struct NativeSaveGateResult {
 };
 
 inline NativeSaveGateResult evaluate_native_save_gate(const NativeSaveEnv& env) {
-    if (env.on_title_screen) return {false, "标题画面无法新建存盘（仅可读取或备份磁盘存档）"};
+    if (env.on_title_screen) return {false, "标题画面仅支持读档与管理槽位（无法新建或覆盖存盘）"};
     if (env.save_task_busy) return {false, "后台保存任务进行中，请稍候"};
     if (env.in_battle) return {false, "战斗中无法保存"};
     if (env.in_event) return {false, "剧情/过场中无法保存"};
@@ -473,7 +541,42 @@ inline NativeSaveGateResult evaluate_native_save_gate(const NativeSaveEnv& env) 
     return {true, "可直接触发游戏原生保存并写入槽位"};
 }
 
-// Pure Auto-Save scheduler state machine (Post-Battle / Map-Change / Periodic).
+struct ReturnTitleGateResult {
+    bool allowed = false;
+    const char* reason = "";
+};
+
+inline ReturnTitleGateResult evaluate_return_title_gate(const RestoreEnv& env) {
+    if (env.on_title_screen) return {false, "当前已在主标题画面"};
+    if (env.save_task_busy || env.has_commit_or_journal || env.has_dirty_work_files) {
+        return {false, "存档正在写入，请稍候再返回标题"};
+    }
+    if (env.in_battle) return {false, "战斗中无法返回标题画面"};
+    if (env.in_event) return {false, "剧情或过场演出中无法返回标题画面"};
+    if (env.merc_assault) return {false, "佣兵团演出中无法返回标题画面"};
+    if (!env.field_ready || !env.has_map) {
+        return {false, "当前场景状态不允许返回标题画面"};
+    }
+    return {true, "可安全返回主标题画面"};
+}
+
+// Pure Auto-Save configuration & scheduler state machine (Post-Battle / Map-Change / Periodic).
+struct AutoSaveConfig {
+    bool enabled = true;
+    bool on_post_battle = true;
+    bool on_map_change = true;
+    int periodic_min = 5;  // 0 = disabled, else minutes (1..120)
+};
+
+inline int next_autosave_interval_min(int cur_min) {
+    if (cur_min <= 0) return 3;
+    if (cur_min < 5) return 5;
+    if (cur_min < 10) return 10;
+    if (cur_min < 15) return 15;
+    if (cur_min < 30) return 30;
+    return 0;
+}
+
 enum class AutoSaveReason : uint8_t {
     None = 0,
     PostBattle = 1,
@@ -492,11 +595,10 @@ inline const char* autosave_reason_label(AutoSaveReason r) {
 
 struct AutoSaveScheduler {
     static constexpr float kMinCooldownSec = 20.0f;
-    static constexpr float kPeriodicSec = 300.0f;      // 5 min periodic safe auto-save
     static constexpr float kPostBattleDelay = 2.0f;
     static constexpr float kMapChangeDelay = 3.0f;
 
-    bool enabled = true;
+    AutoSaveConfig cfg{};
     bool initialized = false;
     bool prev_battle = false;
     uint32_t prev_map_id = 0;
@@ -505,16 +607,48 @@ struct AutoSaveScheduler {
     float pending_delay = 0.f;
     float since_last_save = 0.f;
 
+    void apply_config(const AutoSaveConfig& c) {
+        cfg = c;
+        if (cfg.periodic_min < 0) cfg.periodic_min = 0;
+        if (cfg.periodic_min > 120) cfg.periodic_min = 120;
+        if (!cfg.enabled) {
+            pending_reason = AutoSaveReason::None;
+            pending_delay = 0.f;
+        } else if (pending_reason == AutoSaveReason::PostBattle && !cfg.on_post_battle) {
+            pending_reason = AutoSaveReason::None;
+            pending_delay = 0.f;
+        } else if (pending_reason == AutoSaveReason::MapChange && !cfg.on_map_change) {
+            pending_reason = AutoSaveReason::None;
+            pending_delay = 0.f;
+        }
+    }
+
     void notify_saved() {
         since_last_save = 0.f;
         pending_reason = AutoSaveReason::None;
         pending_delay = 0.f;
     }
 
-    AutoSaveReason update(bool safe_now, bool in_battle, uint32_t map_id, float dt_sec) {
-        if (!enabled) return AutoSaveReason::None;
+    // Resets gameplay anchor (called on Title Screen, Hot-Load completion, and Return-to-Title)
+    // so landing on a new map is never misclassified as an in-session MapChange.
+    void reset_anchor() {
+        initialized = false;
+        prev_battle = false;
+        prev_map_id = 0;
+        pending_reason = AutoSaveReason::None;
+        pending_delay = 0.f;
+        since_last_save = 0.f;
+    }
+
+    // `in_gameplay` is true iff !on_title_screen && map_id != 0.
+    // Timer only counts active gameplay (`safe_now || in_battle`), pausing cleanly during cutscenes/menus/loading.
+    AutoSaveReason update(bool safe_now, bool in_battle, bool in_gameplay, uint32_t map_id, float dt_sec) {
+        if (!cfg.enabled) return AutoSaveReason::None;
+        if (!in_gameplay) {
+            reset_anchor();
+            return AutoSaveReason::None;
+        }
         const float dt = std::clamp(dt_sec, 0.f, 1.0f);
-        since_last_save += dt;
 
         if (!initialized) {
             if (safe_now && map_id != 0u) {
@@ -525,15 +659,19 @@ struct AutoSaveScheduler {
             return AutoSaveReason::None;
         }
 
+        if (safe_now || in_battle) {
+            since_last_save += dt;
+        }
+
         // Detect combat exit.
-        if (prev_battle && !in_battle) {
+        if (prev_battle && !in_battle && cfg.on_post_battle) {
             pending_reason = AutoSaveReason::PostBattle;
             pending_delay = kPostBattleDelay;
         }
         prev_battle = in_battle;
 
         // Detect map change (teleport / area transition).
-        if (map_id != 0u && prev_map_id != 0u && map_id != prev_map_id) {
+        if (map_id != 0u && prev_map_id != 0u && map_id != prev_map_id && cfg.on_map_change) {
             pending_reason = AutoSaveReason::MapChange;
             pending_delay = kMapChangeDelay;
         }
@@ -551,12 +689,11 @@ struct AutoSaveScheduler {
                 notify_saved();
                 return r;
             }
-            // Cooldown still active: drop stale trigger so we don't fire minutes later unexpectedly.
-            pending_reason = AutoSaveReason::None;
+            // Keep high-priority event pending until cooldown expires (cancelled automatically if user saves manually).
             return AutoSaveReason::None;
         }
 
-        if (since_last_save >= kPeriodicSec) {
+        if (cfg.periodic_min > 0 && since_last_save >= static_cast<float>(cfg.periodic_min) * 60.0f) {
             notify_saved();
             return AutoSaveReason::Periodic;
         }
@@ -967,6 +1104,31 @@ inline std::vector<ParsedSlotMeta> parse_slots_index_json(const std::string& jso
     return out;
 }
 
+// Sidecar metadata for backup folders (`backup_meta.json`, ignored during restore via is_transient_name).
+// Reuses ParsedSlotMeta format inside a single-element `"slots": [ ... ]` wrapper for zero parser duplication.
+inline bool write_backup_meta_file(const stdfs::path& backup_dir, const SlotEntry& meta) {
+    SlotEntry tmp_entry = meta;
+    if (tmp_entry.id.empty() || !is_valid_slot_id(tmp_entry.id)) tmp_entry.id = "backup_meta";
+    tmp_entry.occupied = true;
+    tmp_entry.is_backup = false;
+    const std::string body = serialize_slots_index_json({tmp_entry});
+    std::ofstream out(backup_dir / "backup_meta.json", std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(body.data(), static_cast<std::streamsize>(body.size()));
+    return static_cast<bool>(out);
+}
+
+inline bool read_backup_meta_file(const stdfs::path& backup_dir, ParsedSlotMeta* out_meta) {
+    if (!out_meta) return false;
+    std::ifstream in(backup_dir / "backup_meta.json", std::ios::binary);
+    if (!in) return false;
+    std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto parsed = parse_slots_index_json(json);
+    if (parsed.empty()) return false;
+    *out_meta = std::move(parsed[0]);
+    return true;
+}
+
 inline bool copy_filtered_save_tree(const stdfs::path& src_tree, const stdfs::path& dst_tree,
                                     std::string* out_err = nullptr) {
     std::error_code ec;
@@ -1095,7 +1257,8 @@ inline bool atomic_replace_file(const stdfs::path& src_file, const stdfs::path& 
 
 inline bool restore_save_tree_safe(const stdfs::path& src_slot_dir, const stdfs::path& active_save_root,
                                    const stdfs::path& backup_root, const std::string& safety_stamp,
-                                   std::string* out_safety_name = nullptr, std::string* out_err = nullptr) {
+                                   std::string* out_safety_name = nullptr, std::string* out_err = nullptr,
+                                   const SlotEntry* opt_safety_meta = nullptr) {
     if (paths_overlap(src_slot_dir, active_save_root) || paths_overlap(backup_root, active_save_root)) {
         if (out_err) *out_err = "目录路径重叠，已拒绝恢复";
         return false;
@@ -1126,6 +1289,10 @@ inline bool restore_save_tree_safe(const stdfs::path& src_slot_dir, const stdfs:
             if (out_err) *out_err = "恢复前安全备份失败，已中止恢复: " + bak_err;
             return false;
         }
+        if (opt_safety_meta) {
+            write_backup_meta_file(safety_dir, *opt_safety_meta);
+        }
+        prune_pre_restore_backups(backup_root, kMaxPreRestoreBackups);
         if (out_safety_name) *out_safety_name = safety_name;
     }
 
@@ -1224,6 +1391,8 @@ inline std::string format_stamp_pretty(const std::string& stamp) {
     pretty[16] = ':';
     if (stamp.find("_pre_restore") != std::string::npos) {
         pretty += " [载入前备份]";
+    } else if (stamp.find("_manual") != std::string::npos) {
+        pretty += " [手动备份]";
     }
     return pretty;
 }

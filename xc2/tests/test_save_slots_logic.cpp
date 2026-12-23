@@ -103,7 +103,35 @@ void test_path_and_id_rules() {
     EXPECT_TRUE(is_transient_name("0100.journal.1234"));
     EXPECT_TRUE(is_transient_name("0100.commit"));
     EXPECT_TRUE(is_transient_name("thumb.png"));
+    EXPECT_TRUE(is_transient_name("backup_meta.json"));
     EXPECT_TRUE(!is_transient_name("bf2savefile.sav"));
+
+    // Pre-restore backup rotation (max 15 kept, native backups & manual backups untouched).
+    std::vector<std::string> names;
+    for (int i = 1; i <= 20; ++i) {
+        char buf[48];
+        std::snprintf(buf, sizeof buf, "2026-12-%02d_12-00-00_pre_restore", i);
+        names.push_back(buf);
+    }
+    names.push_back("2026-12-01_00-00-00");
+    names.push_back("2026-12-01_00-00-01_manual");
+    const auto dropped = pre_restore_backups_to_prune(names, 15);
+    EXPECT_EQ(dropped.size(), 5u);
+    EXPECT_TRUE(dropped[0] == "2026-12-05_12-00-00_pre_restore");
+    EXPECT_TRUE(dropped[4] == "2026-12-01_12-00-00_pre_restore");
+    EXPECT_TRUE(format_stamp_pretty("2026-12-23_09-00-00_manual") == "2026-12-23 09:00:00 [手动备份]");
+
+    // Dual-save backup mode inference: explicit metadata wins, otherwise newer mtime breaks ties.
+    SavePreview dual{};
+    dual.has_base = true;
+    dual.has_torna = true;
+    dual.base_mtime = 100;
+    dual.torna_mtime = 200;
+    EXPECT_TRUE(infer_backup_is_torna(dual, false, false));
+    EXPECT_TRUE(!infer_backup_is_torna(dual, true, false));
+    EXPECT_TRUE(infer_backup_is_torna(dual, true, true));
+    dual.base_mtime = 300;
+    EXPECT_TRUE(!infer_backup_is_torna(dual, false, false));
 }
 
 void test_full_bf2_parser_and_json_v2() {
@@ -263,22 +291,41 @@ void test_downsample_16x9() {
 
 void test_gates_autosave_and_double_click() {
     RestoreEnv re{};
+    re.field_ready = true;
+    re.has_map = true;
     re.save_task_busy = true;
     EXPECT_TRUE(!evaluate_restore_gate(re).allowed);
     re = {};
+    re.field_ready = true;
+    re.has_map = true;
     re.in_battle = true;
     EXPECT_TRUE(!evaluate_restore_gate(re).allowed);
+    EXPECT_TRUE(!evaluate_return_title_gate(re).allowed);
     re = {};
+    re.field_ready = true;
+    re.has_map = true;
     re.in_event = true;
     EXPECT_TRUE(!evaluate_restore_gate(re).allowed);
     re = {};
+    re.field_ready = true;
+    re.has_map = true;
     re.has_dirty_work_files = true;
     EXPECT_TRUE(!evaluate_restore_gate(re).allowed);
+    // Boot logo / loading screen / title submenu (neither on_title_screen nor in-game field): MUST be blocked!
+    re = {};
+    EXPECT_TRUE(!evaluate_restore_gate(re).allowed);
+    EXPECT_TRUE(!evaluate_return_title_gate(re).allowed);
+    // Title screen: load allowed (immediate_load=true), return-to-title disabled.
     re = {};
     re.on_title_screen = true;
     EXPECT_TRUE(evaluate_restore_gate(re).allowed && evaluate_restore_gate(re).immediate_load);
+    EXPECT_TRUE(!evaluate_return_title_gate(re).allowed);
+    // In-game free exploration: both load and return-to-title allowed.
     re = {};
+    re.field_ready = true;
+    re.has_map = true;
     EXPECT_TRUE(evaluate_restore_gate(re).allowed && !evaluate_restore_gate(re).immediate_load);
+    EXPECT_TRUE(evaluate_return_title_gate(re).allowed);
 
     NativeSaveEnv ne{};
     ne.field_ready = true;
@@ -293,32 +340,57 @@ void test_gates_autosave_and_double_click() {
     ne.has_map = false;
     EXPECT_TRUE(!evaluate_native_save_gate(ne).allowed);
 
+    // Interval cycling helper.
+    EXPECT_EQ(next_autosave_interval_min(0), 3);
+    EXPECT_EQ(next_autosave_interval_min(3), 5);
+    EXPECT_EQ(next_autosave_interval_min(5), 10);
+    EXPECT_EQ(next_autosave_interval_min(10), 15);
+    EXPECT_EQ(next_autosave_interval_min(15), 30);
+    EXPECT_EQ(next_autosave_interval_min(30), 0);
+
     // AutoSaveScheduler: initialize -> battle exit -> 2s delay -> PostBattle (after 20s cooldown).
     AutoSaveScheduler sched{};
-    EXPECT_EQ(static_cast<int>(sched.update(true, false, 5u, 1.0f)), static_cast<int>(AutoSaveReason::None));
+    EXPECT_EQ(static_cast<int>(sched.update(true, false, true, 5u, 1.0f)), static_cast<int>(AutoSaveReason::None));
+    // Cutscene / pause (!safe_now && !in_battle) must NOT accumulate periodic timer.
+    for (int i = 0; i < 400; ++i) {
+        EXPECT_EQ(static_cast<int>(sched.update(false, false, true, 5u, 1.0f)), static_cast<int>(AutoSaveReason::None));
+    }
+    EXPECT_TRUE(sched.since_last_save < 1.0f);
     // Advance 25s in safe state (past 20s cooldown, well below 300s periodic).
     for (int i = 0; i < 25; ++i) {
-        EXPECT_EQ(static_cast<int>(sched.update(true, false, 5u, 1.0f)), static_cast<int>(AutoSaveReason::None));
+        EXPECT_EQ(static_cast<int>(sched.update(true, false, true, 5u, 1.0f)), static_cast<int>(AutoSaveReason::None));
     }
     // Enter and exit battle.
-    EXPECT_EQ(static_cast<int>(sched.update(false, true, 5u, 1.0f)), static_cast<int>(AutoSaveReason::None));
-    EXPECT_EQ(static_cast<int>(sched.update(true, false, 5u, 1.0f)), static_cast<int>(AutoSaveReason::None));
-    EXPECT_EQ(static_cast<int>(sched.update(true, false, 5u, 1.0f)), static_cast<int>(AutoSaveReason::None));
-    EXPECT_EQ(static_cast<int>(sched.update(true, false, 5u, 1.0f)), static_cast<int>(AutoSaveReason::PostBattle));
+    EXPECT_EQ(static_cast<int>(sched.update(false, true, true, 5u, 1.0f)), static_cast<int>(AutoSaveReason::None));
+    EXPECT_EQ(static_cast<int>(sched.update(true, false, true, 5u, 1.0f)), static_cast<int>(AutoSaveReason::None));
+    EXPECT_EQ(static_cast<int>(sched.update(true, false, true, 5u, 1.0f)), static_cast<int>(AutoSaveReason::None));
+    EXPECT_EQ(static_cast<int>(sched.update(true, false, true, 5u, 1.0f)), static_cast<int>(AutoSaveReason::PostBattle));
 
-    // Immediate map change inside 20s cooldown must be suppressed (not spammed).
-    EXPECT_EQ(static_cast<int>(sched.update(true, false, 9u, 1.0f)), static_cast<int>(AutoSaveReason::None));
-    for (int i = 0; i < 5; ++i) {
-        EXPECT_EQ(static_cast<int>(sched.update(true, false, 9u, 1.0f)), static_cast<int>(AutoSaveReason::None));
+    // Map change inside 20s cooldown is queued (not dropped) and fires cleanly once 20s cooldown completes.
+    EXPECT_EQ(static_cast<int>(sched.update(true, false, true, 9u, 1.0f)), static_cast<int>(AutoSaveReason::None));
+    for (int i = 0; i < 18; ++i) {
+        EXPECT_EQ(static_cast<int>(sched.update(true, false, true, 9u, 1.0f)), static_cast<int>(AutoSaveReason::None));
     }
-    // Advance 25s, then change map -> fires MapChange after 3s.
+    EXPECT_EQ(static_cast<int>(sched.update(true, false, true, 9u, 1.0f)), static_cast<int>(AutoSaveReason::MapChange));
+
+    // Leaving gameplay (e.g. Title Screen / Hot-Load) resets anchor so landing on map 12 is NOT treated as MapChange.
+    EXPECT_EQ(static_cast<int>(sched.update(false, false, false, 0u, 1.0f)), static_cast<int>(AutoSaveReason::None));
+    EXPECT_TRUE(!sched.initialized);
     for (int i = 0; i < 25; ++i) {
-        EXPECT_EQ(static_cast<int>(sched.update(true, false, 9u, 1.0f)), static_cast<int>(AutoSaveReason::None));
+        EXPECT_EQ(static_cast<int>(sched.update(true, false, true, 12u, 1.0f)), static_cast<int>(AutoSaveReason::None));
     }
-    EXPECT_EQ(static_cast<int>(sched.update(true, false, 12u, 1.0f)), static_cast<int>(AutoSaveReason::None));
-    EXPECT_EQ(static_cast<int>(sched.update(true, false, 12u, 1.0f)), static_cast<int>(AutoSaveReason::None));
-    EXPECT_EQ(static_cast<int>(sched.update(true, false, 12u, 1.0f)), static_cast<int>(AutoSaveReason::None));
-    EXPECT_EQ(static_cast<int>(sched.update(true, false, 12u, 1.0f)), static_cast<int>(AutoSaveReason::MapChange));
+
+    // Disabling post-battle or master toggle suppresses triggers immediately.
+    AutoSaveConfig cfg{};
+    cfg.enabled = true;
+    cfg.on_post_battle = false;
+    cfg.on_map_change = true;
+    cfg.periodic_min = 0;
+    sched.apply_config(cfg);
+    EXPECT_EQ(static_cast<int>(sched.update(false, true, true, 12u, 1.0f)), static_cast<int>(AutoSaveReason::None));
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(static_cast<int>(sched.update(true, false, true, 12u, 1.0f)), static_cast<int>(AutoSaveReason::None));
+    }
 
     // DoubleClickTracker.
     DoubleClickTracker dc{};
@@ -373,9 +445,33 @@ void test_snapshot_restore_and_safety_backup_roundtrip() {
     stdfs::remove(dirty_file, ec);
 
     std::string safety_name;
-    EXPECT_TRUE(restore_save_tree_safe(slot1, save_root, backups_root, "2026-12-22_20-15-00", &safety_name, &err));
+    SlotEntry smeta{};
+    smeta.is_torna = true;
+    smeta.area_name = "伊拉王国";
+    smeta.preview.lead_level = 42u;
+    EXPECT_TRUE(restore_save_tree_safe(slot1, save_root, backups_root, "2026-12-22_20-15-00",
+                                       &safety_name, &err, &smeta));
     EXPECT_TRUE(safety_name == "2026-12-22_20-15-00_pre_restore");
     EXPECT_TRUE(!stdfs::exists(save_root / "thumb.png"));
+    EXPECT_TRUE(!stdfs::exists(save_root / "backup_meta.json"));
+
+    ParsedSlotMeta read_smeta{};
+    EXPECT_TRUE(read_backup_meta_file(backups_root / u8_to_path(safety_name), &read_smeta));
+    EXPECT_TRUE(read_smeta.is_torna);
+    EXPECT_TRUE(read_smeta.area_name == "伊拉王国");
+    EXPECT_EQ(read_smeta.lead_level, 42u);
+
+    // Pre-restore automatic rotation keeps newest 15 folders on disk.
+    for (int i = 1; i <= 18; ++i) {
+        char st[32];
+        std::snprintf(st, sizeof st, "2026-12-%02d_10-00-00", i);
+        EXPECT_TRUE(restore_save_tree_safe(slot1, save_root, backups_root, st, nullptr, &err));
+    }
+    int pre_cnt = 0;
+    for (const auto& ent : stdfs::directory_iterator(backups_root, ec)) {
+        if (ent.is_directory() && is_pre_restore_backup_name(path_to_u8(ent.path().filename()))) ++pre_cnt;
+    }
+    EXPECT_EQ(pre_cnt, kMaxPreRestoreBackups);
 
     const SavePreview active_after = inspect_save_tree(save_root);
     EXPECT_EQ(active_after.gold, 100u);

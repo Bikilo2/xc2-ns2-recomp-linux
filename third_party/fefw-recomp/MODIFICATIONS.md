@@ -669,3 +669,8 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 ## retain contact shadows behind character blockers
 
 - Use bounded character thickness for point-light contact shadows on scene surfaces. Regenerate the contact-shadow shader.
+
+## 2026-12-23 - Fence-deferred async scaled frame capture (`vk_renderer.cpp`)
+
+- `runtime/src/gfx/vk_renderer.cpp`: defer GPU readback of small `capture_next_frame_scaled()` captures (windowed, memory-only) onto the submitting frame slot's existing fence (`AsyncCap` / `harvest_async_cap()` in `begin_frame()`, cleaned up on swapchain recreate and `destroy_all()`), eliminating the ~85 ms `vkWaitForFences` present hitch during Quick Hub open and background Auto-Save.
+
