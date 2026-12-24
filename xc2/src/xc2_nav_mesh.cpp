@@ -202,7 +202,8 @@ bool load_arh_index(const std::filesystem::path& romfs_dir, ArhIndex& out) {
         // without maintaining a hardcoded path list inside xc2_nav_mesh.
         const bool is_menu_wilay = (full.rfind("/menu/image/", 0) == 0 && full.size() > 6 &&
                                     full.compare(full.size() - 6, 6, ".wilay") == 0);
-        const bool guide = full == "/gmk/ma40a_map_gimmick.lvb" ||
+        const bool guide = full.ends_with("_map_gimmick.lvb") || full.ends_with("_jump.lvb") ||
+                           full.ends_with("_warp.lvb") ||
                            full.ends_with("_enemy.lvb") || full.ends_with("_grave.lvb") ||
                            full.ends_with("_collection.lvb") || full == "/bdat/common.bdat" ||
                            (full.starts_with("/bdat/") && full.ends_with("/common_ms.bdat")) ||
@@ -288,7 +289,14 @@ struct Crossing {
     int32_t approach = -1;
 };
 
+struct NativeEdge {
+    uint32_t tile, pid, local, index;
+    uint16_t adj, flag;
+};
+
 struct MapNavMesh {
+    std::vector<std::vector<NativeEdge>> native;
+    std::unordered_map<uint32_t,uint32_t> tileStart;
     Crossing crossing;
     std::string map_res;
     std::vector<PolyNode> polys;
@@ -645,6 +653,8 @@ bool build_map_navmesh(const ArhIndex& arh, const std::string& map_res, MapNavMe
         if (vert_off + static_cast<uint64_t>(vert_cnt) * 6ull > tile_raw.size()) continue;
         if (poly_off + static_cast<uint64_t>(poly_cnt) * 8ull > tile_raw.size()) continue;
 
+        const uint32_t tile = rd_u32(tile_raw.data()+8);
+        out.tileStart.emplace(tile, static_cast<uint32_t>(out.polys.size()));
         verts.resize(vert_cnt);
         for (uint32_t vi = 0; vi < vert_cnt; ++vi) {
             const uint8_t* vp = tile_raw.data() + vert_off + static_cast<size_t>(vi) * 6;
@@ -678,6 +688,13 @@ bool build_map_navmesh(const ArhIndex& arh, const std::string& map_res, MapNavMe
             node.vert_count = static_cast<uint8_t>(npts);
             for (uint32_t k = 0; k < npts; ++k) out.poly_verts.push_back(pts[k]);
             out.polys.push_back(node);
+            // Preserve original NVPT edge ordinals, including sub-quantization edges.
+            auto& native = out.native.emplace_back();
+            if (uint64_t(idx_off) + 8u*npts - 4u <= tile_raw.size()) {
+                const auto* edges = tile_raw.data() + idx_off + 4u*npts - 4u;
+                for (uint32_t k = 0; k < npts; ++k)
+                    native.push_back({tile, pid, pi, k, rd_u16(edges+4*k), rd_u16(edges+4*k+2)});
+            }
 
             const int32_t gx = static_cast<int32_t>(std::floor(node.center.x / MapNavMesh::kCellSize));
             const int32_t gz = static_cast<int32_t>(std::floor(node.center.z / MapNavMesh::kCellSize));
@@ -1144,51 +1161,16 @@ void resample_polyline(const std::vector<NavVec3>& corners, std::vector<NavVec3>
 void ground_and_smooth_segment(const MapNavMesh& mesh, const std::vector<uint32_t>& cand_polys,
                                std::vector<NavVec3>& pts) {
     if (pts.size() < 2) return;
-    std::vector<uint8_t> grounded(pts.size(), 0);
-    float ref_y = pts[0].y;
-
-    for (size_t i = 0; i < pts.size(); ++i) {
+    // This fallback is only a display aid. Never interpolate across
+    // missing ground or keep the previous floor through an unverified gap.
+    float ref_y = pts.front().y;
+    for (auto& point : pts) {
         float gy = ref_y;
-        if (mesh.sample_ground_y_in_polys(pts[i].x, pts[i].z, ref_y, cand_polys, 3.5f, gy)) {
-            pts[i].y = gy;
-            grounded[i] = 1;
-            ref_y = gy;
+        if (!mesh.sample_ground_y_in_polys(point.x, point.z, ref_y, cand_polys, 3.5f, gy)) {
+            pts.clear();
+            return;
         }
-    }
-
-    // Interpolate across any ungrounded gaps so stale linear-chord orig_y never mixes with grounded points.
-    size_t i = 0;
-    while (i < pts.size()) {
-        if (grounded[i]) {
-            ++i;
-            continue;
-        }
-        const size_t a = i;
-        size_t b = i;
-        while (b + 1 < pts.size() && !grounded[b + 1]) ++b;
-
-        if (a > 0 && b + 1 < pts.size()) {
-            const size_t span_n = (b + 1) - (a - 1) + 1;
-            std::vector<float> cum_xz(span_n, 0.0f);
-            for (size_t k = 1; k < span_n; ++k) {
-                const size_t idx0 = (a - 1) + k - 1;
-                const size_t idx1 = (a - 1) + k;
-                cum_xz[k] = cum_xz[k - 1] + std::hypot(pts[idx1].x - pts[idx0].x, pts[idx1].z - pts[idx0].z);
-            }
-            const float xz_tot = cum_xz.back();
-            const float y0 = pts[a - 1].y;
-            const float y1 = pts[b + 1].y;
-            for (size_t k = a; k <= b; ++k) {
-                const float frac = (xz_tot > 1e-4f) ? (cum_xz[k - (a - 1)] / xz_tot)
-                                                    : static_cast<float>(k - (a - 1)) / static_cast<float>(span_n - 1);
-                pts[k].y = y0 + (y1 - y0) * frac;
-            }
-        } else if (b + 1 < pts.size()) {
-            for (size_t k = a; k <= b; ++k) pts[k].y = pts[b + 1].y;
-        } else if (a > 0) {
-            for (size_t k = a; k <= b; ++k) pts[k].y = pts[a - 1].y;
-        }
-        i = b + 1;
+        point.y = ref_y = gy;
     }
 
     // Slope clamp to prohibit vertical spikes inside continuous walkable segments
@@ -1462,22 +1444,10 @@ bool solve_astar(const MapNavMesh& mesh, NavVec3 start_p, NavVec3 goal_p,
 
     for (const auto& step : corridor) {
         const PolyEdge& e = mesh.edges[step.edge_idx];
-        if (e.is_offmesh) {
-            float ey = mesh.polys[step.from].center.y;
-            float xy = mesh.polys[step.to].center.y;
-            mesh.sample_ground_y(e.p0.x, e.p0.z, ey, ey);
-            mesh.sample_ground_y(e.p1.x, e.p1.z, xy, xy);
-            const NavVec3 entry{e.p0.x, ey, e.p0.z};
-            const NavVec3 exit{e.p1.x, xy, e.p1.z};
-            emit_walkable_segment(seg_start, entry);
-            if (out_pts.size() < 960u) out_pts.push_back(exit);
-            seg_start = exit;
-            seg_polys.push_back(step.to);
-        } else {
-            seg_polys.push_back(step.from);
-            seg_polys.push_back(step.to);
-            orient_and_push_portal(step.from, step.to, e);
-        }
+        if (e.is_offmesh || vequal_xz(e.p0, e.p1)) return false;
+        seg_polys.push_back(step.from);
+        seg_polys.push_back(step.to);
+        orient_and_push_portal(step.from, step.to, e);
     }
     emit_walkable_segment(seg_start, g_ground);
     if (out_pts.size() < 2) return false;
@@ -1493,6 +1463,8 @@ bool solve_astar(const MapNavMesh& mesh, NavVec3 start_p, NavVec3 goal_p,
     return true;
 }
 
+#include "xc2_nav_surface.h"
+
 // ---- Background worker singleton ----
 struct WorkerState {
     std::mutex mu;
@@ -1505,7 +1477,9 @@ struct WorkerState {
     std::string req_map;
     NavVec3 req_start{};
     NavVec3 req_goal{};
-    uint64_t req_gen = 0;
+    uint64_t req_gen = 0, visit = 0;
+    uint32_t map_id = 0;
+    bool codex = false;
 
     uint64_t patrol_ticket = 0, patrol_done = 0;
     int patrol_choice = -1;
@@ -1539,6 +1513,7 @@ WorkerState& ws() {
 void worker_loop() {
     ArhIndex arh;
     MapNavMesh mesh;
+    surface::Planner planner;
     std::string failed_map;
     uint64_t done_gen = 0;
 
@@ -1547,6 +1522,8 @@ void worker_loop() {
         NavVec3 start_p{}, goal_p{};
         std::filesystem::path romfs;
         uint64_t patrol = 0;
+        uint32_t map_id = 0;
+        bool codex = false;
         std::vector<NavVec3> goals;
         {
             std::unique_lock<std::mutex> lk(ws().mu);
@@ -1564,6 +1541,8 @@ void worker_loop() {
                 map_res = ws().req_map;
                 start_p = ws().req_start;
                 goal_p = ws().req_goal;
+                map_id = ws().map_id;
+                codex = ws().codex;
             }
             romfs = ws().romfs_dir;
         }
@@ -1575,69 +1554,90 @@ void worker_loop() {
         }
 
         if (mesh.map_res != map_res && failed_map != map_res) {
+            planner = {};
             if (!build_map_navmesh(arh, map_res, mesh)) {
                 failed_map = map_res;
                 mesh = MapNavMesh{};
-                if (!patrol) {
-                    std::lock_guard<std::mutex> lk(ws().mu);
-                    ws().result = PathResult{};
-                    ws().result.map_res = map_res;
-                    ws().result.loaded = true;
-                    continue;
-                }
             } else {
                 failed_map.clear();
+                planner.build(mesh);
+                mesh.native.clear();
+                mesh.tileStart.clear();
             }
         }
 
         if (patrol) {
-            int choice = -1;
-            if (mesh.map_res == map_res && !mesh.comp_id.empty()) {
-                auto start = mesh.find_nearest(start_p, 8u, UINT32_MAX, 10.f, 4.5f);
-                if (start < 0) start = mesh.find_nearest(start_p, 1u, UINT32_MAX, 16.f, 8.f);
-                if (start >= 0) {
-                    const auto component = mesh.comp_id[start];
-                    for (size_t i = 0; i < goals.size(); ++i) {
-                        const auto goal = mesh.find_nearest(goals[i], 1u, component, 6.f, 3.5f);
-                        if (goal >= 0 && mesh.comp_id[goal] == component) {
-                            choice = static_cast<int>(i);
-                            break;
-                        }
-                    }
-                }
-            }
+            const int choice = mesh.map_res == map_res ? planner.patrol(start_p, goals) : -1;
             std::lock_guard<std::mutex> lk(ws().mu);
             ws().patrol_done = patrol;
             ws().patrol_choice = choice;
             continue;
         }
-        if (mesh.map_res != map_res || mesh.polys.empty()) continue;
+        if (mesh.map_res != map_res || mesh.polys.empty()) {
+            std::lock_guard<std::mutex> lk(ws().mu);
+            if (done_gen == ws().req_gen) {
+                ws().result = {};
+                ws().result.map_res = map_res;
+                ws().result.goal = goal_p;
+                ws().result.loaded = true;
+            }
+            continue;
+        }
 
         PathResult pr;
         pr.map_res = map_res;
         pr.goal = goal_p;
         pr.loaded = true;
         pr.poly_count = mesh.polys.size();
-        pr.reachable = solve_astar(mesh, start_p, goal_p, pr.points, pr.path_len, pr.partial);
+        planner.bind(mesh, map_id);
+        pr.reachable = planner.route(start_p, goal_p, pr);
+        // Preserve the pre-existing forest approach and ordinary non-codex
+        // positioning. A legacy route may not draw through an action or end
+        // on another floor. Never use a truncated fallback as a full path.
+        const bool forest = map_id && mesh.crossing.approach >= 0 &&
+            std::any_of(planner.actions.begin(), planner.actions.end(),
+                        [](const auto& a) { return a.kind == Stage::Shortcut; });
+        if (!pr.reachable && (!codex || forest)) {
+            bool partial = false;
+            std::vector<NavVec3> path;
+            float length = 0;
+            if (solve_astar(mesh, start_p, goal_p, path, length, partial) && path.size() >= 2 &&
+                path.size() < 960 && (!codex || partial) && (!partial || forest) &&
+                surface::len(path.back(), partial ? mesh.polys[mesh.crossing.approach].center : goal_p) < 4.5) {
+                pr.points = std::move(path);
+                pr.path_len = length;
+                pr.reachable = true;
+                pr.partial = partial;
+                if (partial) {
+                    pr.stage = Stage::Shortcut;
+                    pr.entry = pr.points.back();
+                }
+            }
+        }
 
         static NavVec3 last_logged_goal{};
         static std::string s_last_logged_map;
         static int s_last_logged_state = -1;
-        const int cur_state = !pr.reachable ? 0 : (pr.partial ? 1 : 2);
+        const int cur_state = pr.reachable ? static_cast<int>(pr.stage) : -1;
         if (s_last_logged_map != map_res || s_last_logged_state != cur_state ||
-            (map_res == "ma40a" && std::hypot(last_logged_goal.x - goal_p.x, last_logged_goal.y - goal_p.y,
-                                              last_logged_goal.z - goal_p.z) > 5.f)) {
+            surface::len(last_logged_goal, goal_p) > 5.) {
             last_logged_goal = goal_p;
             s_last_logged_map = map_res;
             s_last_logged_state = cur_state;
-            NXLOG_I(kTag, "path %s: %s (len=%.1fm, pts=%zu)",
-                    map_res.c_str(),
-                    cur_state == 2 ? "full" : (cur_state == 1 ? "field-action" : "none"),
-                    pr.path_len, pr.points.size());
+            const char* label = !pr.reachable ? "none" : "full";
+            switch (pr.stage) {
+            case Stage::Shortcut: label = "shortcut"; break;
+            case Stage::Climb: label = "climb"; break;
+            case Stage::Jump: label = "jump"; break;
+            case Stage::Warp: label = "warp"; break;
+            default: break;
+            }
+            NXLOG_I(kTag, "path %s: %s (len=%.1fm, pts=%zu, clipped=%d)",
+                    map_res.c_str(), label, pr.path_len, pr.points.size(), int(pr.truncated));
         }
 
         std::lock_guard<std::mutex> lk(ws().mu);
-        ws().result = std::move(pr);
+        if (done_gen == ws().req_gen) ws().result = std::move(pr);
     }
 }
 
@@ -1706,7 +1706,8 @@ bool poll_patrol(uint64_t ticket, int& choice) {
     return true;
 }
 
-void mesh_update_and_get(const std::string& map_res, NavVec3 player, NavVec3 goal, PathResult& out) {
+void mesh_update_and_get(const std::string& map_res, NavVec3 player, NavVec3 goal, PathResult& out,
+                         uint32_t map_id, uint64_t visit, bool codex) {
     const auto now = std::chrono::steady_clock::now();
     bool wake = false;
     {
@@ -1720,21 +1721,29 @@ void mesh_update_and_get(const std::string& map_res, NavVec3 player, NavVec3 goa
                                        (goal.z - ws().last_sub_goal.z) * (goal.z - ws().last_sub_goal.z));
             const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - ws().last_sub_time).count();
             const auto& old = ws().result.goal;
-            const bool same_goal = std::hypot(old.x - goal.x, old.y - goal.y, old.z - goal.z) <= 2.f;
+            const bool context = ws().map_id == map_id && ws().visit == visit && ws().codex == codex;
+            const float tolerance = codex ? 0.01f : 2.f;
+            const bool same_goal = context && std::hypot(old.x - goal.x, old.y - goal.y, old.z - goal.z) <= tolerance;
             const bool has_valid_path = same_goal && ws().result.loaded && ws().result.reachable &&
-                                        ws().result.map_res == map_res && ws().result.points.size() >= 2;
+                                        ws().result.map_res == map_res && (ws().result.partial || ws().result.points.size() >= 2);
             bool off_path = false;
-            if (has_valid_path) {
+            if (has_valid_path && ws().result.points.size() >= 2) {
                 const float off_d = dist_point_to_polyline(ws().result.points, player);
-                off_path = (off_d > 25.0f) || (off_d > 4.0f && dt_ms >= 300);
+                off_path = (off_d > 4.f && dt_ms >= 300) ||
+                           (ws().result.truncated && dp > 60.f && dt_ms >= 300 &&
+                            surface::len(player, ws().result.points.back()) < 90.);
             }
-            const bool retry_unreach = (!has_valid_path && ws().result.map_res == map_res && dp > 3.0f && dt_ms >= 400);
+            const bool retry_unreach = (!has_valid_path && ws().result.map_res == map_res && dp > 1.0f && dt_ms >= 400);
             // A staged route must be reconsidered once the player crosses,
             // even when the old line still ends within the corridor tolerance.
-            const bool retry_stage = has_valid_path && ws().result.partial && dp > 3.f && dt_ms >= 300;
-            const bool changed = (map_res != ws().last_sub_map) || (dg > 2.0f) || off_path ||
+            const bool retry_stage = has_valid_path && ws().result.partial && dp > 1.f && dt_ms >= 300;
+            const bool changed = !context || (map_res != ws().last_sub_map) || (dg > tolerance) || off_path ||
                                  retry_unreach || retry_stage;
             if (changed) {
+                if (!same_goal || off_path || ws().result.map_res != map_res) ws().result = {};
+                ws().visit = visit;
+                ws().map_id = map_id;
+                ws().codex = codex;
                 ws().req_map = map_res;
                 ws().req_start = player;
                 ws().req_goal = goal;
@@ -1746,7 +1755,7 @@ void mesh_update_and_get(const std::string& map_res, NavVec3 player, NavVec3 goa
                 wake = true;
             }
             // Do not show a previous pin's ribbon while the worker catches up.
-            if (same_goal && ws().result.map_res == map_res) out = ws().result;
+            if (same_goal && ws().result.map_res == map_res && !off_path) out = ws().result;
             else out = {};
         } else {
             out = {};

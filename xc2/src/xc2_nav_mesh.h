@@ -14,7 +14,12 @@ struct NavVec3 {
     float z = 0.f;
 };
 
+enum class Stage { None, Shortcut, Climb, Jump, Warp };
+
 struct PathResult {
+    Stage stage = Stage::None;
+    NavVec3 entry{};
+    bool truncated = false;
     std::string map_res;
     NavVec3 goal{};  // Original request, also for a staged route
     std::vector<NavVec3> points;  // 3D world-space walkable path from player -> primary objective
@@ -45,10 +50,11 @@ void mesh_shutdown();
 
 // Non-blocking: submits the latest (map_res, player_pos, goal_pos) to the background worker if moved enough,
 // and copies the latest completed PathResult snapshot for the render thread.
-void mesh_update_and_get(const std::string& map_res, NavVec3 player, NavVec3 goal, PathResult& out);
+void mesh_update_and_get(const std::string& map_res, NavVec3 player, NavVec3 goal, PathResult& out,
+                         uint32_t map_id, uint64_t visit, bool codex);
 
 // Separate, latest-only request on the mesh worker. Does not replace the HUD path.
-// Goals are in preference order. A negative result means no connected sample.
+// Prefer the shortest confirmed walk. A negative result means no connected sample.
 uint64_t request_patrol(const std::string& map, NavVec3 player, std::vector<NavVec3> goals);
 bool poll_patrol(uint64_t ticket, int& choice);
 

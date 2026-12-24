@@ -2194,7 +2194,7 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     OffMapTarget offmap;
     bool using_custom_pin = false;
     bool is_custom_chest = false;
-    bool is_world_pin = false;
+    bool codex_pin = false;
     std::string custom_pin_name;
     {
         std::lock_guard<std::mutex> lk(custom_pin().mu);
@@ -2219,7 +2219,7 @@ void draw(const nxrt::gfx::HudCanvas& c) {
                     markers.push_back(nm);
                     using_custom_pin = true;
                     is_custom_chest = (custom_pin().group == 2);
-                    is_world_pin = custom_pin().group == kWorldGroup;
+                    codex_pin = custom_pin().from_codex();
                     custom_pin_name = custom_pin().label();
                 }
             }
@@ -2287,10 +2287,13 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     PathResult nav_path;
     char map_res[32] = {};
     if (mode >= 2 && s_vis_alpha > 0.01f && !markers.empty() && read_map_resource_name(mb, map_id, map_res, sizeof map_res)) {
+        char selected[64]{};
+        const bool bound = read_map_resource_name(mb, map_id, selected, sizeof selected, "select") &&
+                           std::strcmp(selected, map_res) == 0;
         mesh_update_and_get(map_res,
                             {player.x, player.y, player.z},
                             {markers[0].pos.x, markers[0].pos.y, markers[0].pos.z},
-                            nav_path);
+                            nav_path, bound ? map_id : 0, saves::codex_field().token, codex_pin);
         if (nav_path.reachable && nav_path.map_res == map_res && nav_path.points.size() >= 2) {
             const uint32_t col = resolve_ribbon_color(markers[0].kind, is_custom_chest);
             submit_ground_ribbon(c, vp, nav_path.points, player, col, s_vis_alpha);
@@ -2312,14 +2315,32 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     char cross_map_name[96] = {};
     char cross_sub_name[96] = {};
     char cross_lm_name[96] = {};
+    const char* action = nullptr;
+    switch (nav_path.stage) {
+    case Stage::Shortcut: action = ui::tr("前往捷径，过桥后自动续线", "Check the shortcut. Cross to resume."); break;
+    case Stage::Climb: action = ui::tr("前往攀爬点，攀爬后自动续线", "Check the climb. Climb to resume."); break;
+    case Stage::Jump: action = ui::tr("前往跳跃点，落地后自动续线", "Check the jump. Land to resume."); break;
+    case Stage::Warp: action = ui::tr("前往传送机关，传送后自动续线", "Check the warp. Travel to resume."); break;
+    default: break;
+    }
+    if (action && !markers.empty()) {
+        // Only redirect the displayed beacon. The pin and worker goal stay intact.
+        const auto& e = nav_path.entry;
+        auto& marker = markers.front();
+        marker.pos = {e.x, e.y, e.z};
+        marker.dy = e.y - player.y;
+        marker.dist = std::hypot(e.x-player.x, marker.dy, e.z-player.z);
+        lm_hint[0] = 0;
+        best_lm = nullptr;
+    }
     if (using_custom_pin && s_vis_alpha > 0.02f) {
-        const char* hint = nav_key_hint;
-        if (nav_path.partial)
-            hint = ui::tr("先到枯树处，过桥后继续导航", "Reach the tree, then cross to resume");
-        else if (is_world_pin && nav_path.loaded && !nav_path.reachable)
-            hint = ui::tr("暂无连通路线，请参考附近地标", "No connected path. Check nearby landmarks.");
+        const char* hint = action ? action : nav_key_hint;
+        if (codex_pin && nav_path.loaded && !nav_path.reachable)
+            hint = ui::tr("路线未确认，保留目标方向", "Route unconfirmed. Showing direction.");
         draw_cross_map_banner(c, scale, s_vis_alpha, lbl_custom,
                               custom_pin_name.c_str(), "", "", hint, 0x56C8FA00u);
+    } else if (action && s_vis_alpha > 0.02f) {
+        draw_cross_map_banner(c, scale, s_vis_alpha, lbl_nav, action, "", "", nav_key_hint, 0x56C8FA00u);
     } else if (markers.empty() && offmap.valid && s_vis_alpha > 0.02f) {
         resolve_cross_map_hint(mb, offmap,
                                cross_map_name, sizeof cross_map_name,
