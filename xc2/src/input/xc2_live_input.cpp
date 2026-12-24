@@ -712,6 +712,11 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             hp.pad_b_down = (pb & btn(kBtnB)) != 0;
             hp.stick_lx = static_cast<int16_t>(std::clamp(px, -32767, 32767));
             hp.stick_ly = static_cast<int16_t>(std::clamp(py, -32767, 32767));
+            hp.stick_rx = static_cast<int16_t>(std::clamp(rx, -32767, 32767));
+            hp.stick_ry = static_cast<int16_t>(std::clamp(ry, -32767, 32767));
+            hp.pad_zl_down = (pb & btn(kBtnZL)) != 0;
+            hp.pad_zr_down = (pb & btn(kBtnZR)) != 0;
+            hp.reset_view_down = down('R');
             if (own) {
                 POINT pt{};
                 RECT rc{};

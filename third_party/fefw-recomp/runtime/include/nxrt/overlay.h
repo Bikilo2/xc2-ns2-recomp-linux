@@ -191,6 +191,9 @@ public:
     uint64_t create_hud_texture_bc7(uint32_t w, uint32_t h, const void* bc7_linear, size_t bytes);
     // Upload a tightly-packed sRGB RGBA8 texture (e.g. UI thumbnails) and optionally release it later.
     uint64_t create_hud_texture_rgba8(uint32_t w, uint32_t h, const void* rgba8, size_t bytes);
+    // Wrap a caller-owned VkImageView (in SHADER_READ_ONLY_OPTIMAL when sampled) as an opaque HUD texture handle.
+    // Caller retains image ownership; release the descriptor with destroy_hud_texture().
+    uint64_t register_external_hud_texture(uint64_t vk_image_view);
     void destroy_hud_texture(uint64_t handle);
 
     // Optional searchable destination picker window (toggled independently of F1, e.g. F4).

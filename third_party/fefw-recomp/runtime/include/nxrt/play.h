@@ -61,6 +61,7 @@ void set_hud_callback(std::function<void(const gfx::HudCanvas&)> fn);   // optio
 uint64_t create_hud_texture_bc3(uint32_t w, uint32_t h, const void* bc3_linear, size_t bytes);  // upload BC3 texture for HudCanvas::image
 uint64_t create_hud_texture_bc7(uint32_t w, uint32_t h, const void* bc7_linear, size_t bytes);  // upload BC7 texture (menu face atlas)
 uint64_t create_hud_texture_rgba8(uint32_t w, uint32_t h, const void* rgba8, size_t bytes);     // upload RGBA8 texture (UI thumbnails)
+uint64_t register_external_hud_texture(uint64_t vk_image_view);                                 // wrap external VkImageView as HUD texture
 void destroy_hud_texture(uint64_t handle);                                                      // release a HUD texture handle
 void set_picker(gfx::PickerCallbacks cb);                                // optional searchable destination picker window (e.g. F4)
 void toggle_picker();                                                    // toggle destination picker window

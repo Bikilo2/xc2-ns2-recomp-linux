@@ -1896,6 +1896,11 @@ uint64_t create_hud_texture_rgba8(uint32_t w, uint32_t h, const void* rgba8, siz
     return st.overlay ? st.overlay->create_hud_texture_rgba8(w, h, rgba8, bytes) : 0;
 }
 
+uint64_t register_external_hud_texture(uint64_t vk_image_view) {
+    G& st = g();
+    return st.overlay ? st.overlay->register_external_hud_texture(vk_image_view) : 0;
+}
+
 void destroy_hud_texture(uint64_t handle) {
     G& st = g();
     if (st.overlay) st.overlay->destroy_hud_texture(handle);

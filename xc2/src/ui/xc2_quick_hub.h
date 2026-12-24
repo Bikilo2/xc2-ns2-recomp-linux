@@ -33,7 +33,13 @@ struct HubInputEvent {
     bool mouse_click = false;
     bool mouse_down = false;
     float mouse_wheel_y = 0.f;  // positive = scroll up, negative = scroll down
-    float now_sec = 0.f;    // monotonic UI clock for double-click detection
+    float stick_rx = 0.f;       // right stick [-1..1] for 3D model orbit
+    float stick_ry = 0.f;
+    bool zoom_in = false;       // Pad ZR
+    bool zoom_out = false;      // Pad ZL
+    bool reset_view = false;    // Keyboard R
+    float dt_sec = 0.016f;
+    float now_sec = 0.f;        // monotonic UI clock for double-click detection
 };
 
 struct HubModuleDesc {
@@ -75,6 +81,11 @@ struct RawHubPoll {
     bool pad_b_down = false;
     int16_t stick_lx = 0;
     int16_t stick_ly = 0;
+    int16_t stick_rx = 0;
+    int16_t stick_ry = 0;
+    bool pad_zl_down = false;
+    bool pad_zr_down = false;
+    bool reset_view_down = false;
     bool mouse_valid = false;
     float mouse_nx = -1.f;
     float mouse_ny = -1.f;

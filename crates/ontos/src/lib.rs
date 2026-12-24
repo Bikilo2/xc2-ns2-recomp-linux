@@ -1,0 +1,479 @@
+//! Conduit Ontos — Cross-title Xenoblade (XC1DE / XC2 / XC3) native asset parser & pose evaluator.
+
+use std::cell::RefCell;
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+use std::ptr;
+use std::slice;
+
+use glam::Mat4;
+use xc3_model::{animation::Animation, Skeleton};
+
+pub mod xc2;
+
+const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
+}
+
+fn set_last_error(msg: impl Into<String>) {
+    let s = msg.into().replace('\0', " ");
+    LAST_ERROR.with(|slot| {
+        *slot.borrow_mut() = CString::new(s).unwrap_or_else(|_| CString::new("ontos error").unwrap());
+    });
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OntosResult {
+    Ok = 0,
+    ErrInvalidArg = 1,
+    ErrParse = 2,
+    ErrUnsupported = 3,
+    ErrOutOfRange = 4,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OntosPixelFormat {
+    Unknown = 0,
+    Rgba8Unorm = 1,
+    Bc1Unorm = 2,
+    Bc3Unorm = 3,
+    Bc4Unorm = 4,
+    Bc5Unorm = 5,
+    Bc7Unorm = 6,
+    Bc6hUfloat = 7,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OntosTexUsage {
+    Unknown = 0,
+    Albedo = 1,
+    Normal = 2,
+    Orm = 3,
+    Emissive = 4,
+    Mask = 5,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OntosVertex {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv0: [f32; 2],
+    pub bone_indices: [u16; 4],
+    pub bone_weights: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OntosSubmesh {
+    pub vertex_offset: u32,
+    pub vertex_count: u32,
+    pub index_offset: u32,
+    pub index_count: u32,
+    pub material_index: u32,
+    pub lod_index: u16,
+    pub is_base_lod: u8,
+    pub reserved: u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OntosMaterial {
+    pub name: *const c_char,
+    pub albedo_tex: i32,
+    pub normal_tex: i32,
+    pub orm_tex: i32,
+    pub base_color: [f32; 4],
+    pub alpha_test_ref: f32,
+    pub has_alpha_test: u8,
+    pub alpha_blend: u8,
+    pub double_sided: u8,
+    pub is_outline: u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OntosTexture {
+    pub name: *const c_char,
+    pub width: u32,
+    pub height: u32,
+    pub format: OntosPixelFormat,
+    pub usage: OntosTexUsage,
+    pub data: *const u8,
+    pub data_size: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OntosBone {
+    pub name: *const c_char,
+    pub parent_index: i32,
+    pub inv_bind_mat: [f32; 16],
+    pub rest_model_mat: [f32; 16],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OntosAssetInfo {
+    pub vertices: *const OntosVertex,
+    pub vertex_count: u32,
+    pub indices: *const u32,
+    pub index_count: u32,
+    pub submeshes: *const OntosSubmesh,
+    pub submesh_count: u32,
+    pub materials: *const OntosMaterial,
+    pub material_count: u32,
+    pub textures: *const OntosTexture,
+    pub texture_count: u32,
+    pub bones: *const OntosBone,
+    pub bone_count: u32,
+    pub clip_count: u32,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+}
+
+pub struct OwnedTexture {
+    pub name: CString,
+    pub width: u32,
+    pub height: u32,
+    pub format: OntosPixelFormat,
+    pub usage: OntosTexUsage,
+    pub data: Vec<u8>,
+}
+
+pub struct OwnedMaterial {
+    pub name: CString,
+    pub albedo_tex: i32,
+    pub normal_tex: i32,
+    pub orm_tex: i32,
+    pub base_color: [f32; 4],
+    pub alpha_test_ref: f32,
+    pub has_alpha_test: bool,
+    pub alpha_blend: bool,
+    pub double_sided: bool,
+    pub is_outline: bool,
+}
+
+pub struct OwnedBone {
+    pub name: CString,
+    pub parent_index: i32,
+    pub inv_bind_mat: Mat4,
+    pub rest_model_mat: Mat4,
+}
+
+pub struct OntosAsset {
+    pub vertices: Vec<OntosVertex>,
+    pub indices: Vec<u32>,
+    pub submeshes: Vec<OntosSubmesh>,
+    pub owned_materials: Vec<OwnedMaterial>,
+    pub c_materials: Vec<OntosMaterial>,
+    pub owned_textures: Vec<OwnedTexture>,
+    pub c_textures: Vec<OntosTexture>,
+    pub owned_bones: Vec<OwnedBone>,
+    pub c_bones: Vec<OntosBone>,
+    pub skeleton: Option<Skeleton>,
+    pub animations: Vec<Animation>,
+    pub clip_names: Vec<CString>,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+}
+
+impl OntosAsset {
+    pub fn finalize_c_views(&mut self) {
+        self.c_materials = self
+            .owned_materials
+            .iter()
+            .map(|m| OntosMaterial {
+                name: m.name.as_ptr(),
+                albedo_tex: m.albedo_tex,
+                normal_tex: m.normal_tex,
+                orm_tex: m.orm_tex,
+                base_color: m.base_color,
+                alpha_test_ref: m.alpha_test_ref,
+                has_alpha_test: u8::from(m.has_alpha_test),
+                alpha_blend: u8::from(m.alpha_blend),
+                double_sided: u8::from(m.double_sided),
+                is_outline: u8::from(m.is_outline),
+            })
+            .collect();
+
+        self.c_textures = self
+            .owned_textures
+            .iter()
+            .map(|t| OntosTexture {
+                name: t.name.as_ptr(),
+                width: t.width,
+                height: t.height,
+                format: t.format,
+                usage: t.usage,
+                data: if t.data.is_empty() { ptr::null() } else { t.data.as_ptr() },
+                data_size: t.data.len(),
+            })
+            .collect();
+
+        self.c_bones = self
+            .owned_bones
+            .iter()
+            .map(|b| OntosBone {
+                name: b.name.as_ptr(),
+                parent_index: b.parent_index,
+                inv_bind_mat: b.inv_bind_mat.to_cols_array(),
+                rest_model_mat: b.rest_model_mat.to_cols_array(),
+            })
+            .collect();
+    }
+
+    pub fn find_bone(&self, name: &str) -> Option<usize> {
+        self.owned_bones.iter().position(|b| b.name.to_str().ok() == Some(name))
+    }
+
+    pub fn find_clip_by_suffix(&self, suffix: &str) -> Option<usize> {
+        let lower = suffix.to_ascii_lowercase();
+        self.animations.iter().position(|a| {
+            let stem = a.name.split('.').next().unwrap_or(&a.name);
+            let tail = stem.rsplit('_').next().unwrap_or(stem);
+            tail.eq_ignore_ascii_case(&lower) || stem.eq_ignore_ascii_case(&lower)
+        })
+    }
+
+    pub fn eval_pose(
+        &self,
+        clip_index: Option<usize>,
+        time_sec: f32,
+    ) -> Result<(Vec<Mat4>, Vec<Mat4>), String> {
+        let bone_count = self.owned_bones.len();
+        if bone_count == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let Some(idx) = clip_index else {
+            let skins = vec![Mat4::IDENTITY; bone_count];
+            let models = self.owned_bones.iter().map(|b| b.rest_model_mat).collect();
+            return Ok((skins, models));
+        };
+
+        let anim = self
+            .animations
+            .get(idx)
+            .ok_or_else(|| format!("clip_index {idx} out of range ({})", self.animations.len()))?;
+        let skel = self
+            .skeleton
+            .as_ref()
+            .ok_or_else(|| "asset has no skeleton".to_string())?;
+
+        let frame = if anim.frame_count <= 1 || anim.frames_per_second <= 0.0 {
+            0.0
+        } else {
+            anim.current_frame(time_sec.max(0.0))
+        };
+
+        let model_xforms = anim.model_space_transforms(skel, frame);
+        let mut model_mats = Vec::with_capacity(bone_count);
+        let mut skin_mats = Vec::with_capacity(bone_count);
+        for (i, bone) in self.owned_bones.iter().enumerate() {
+            let m = model_xforms
+                .get(i)
+                .map(|t| t.to_matrix())
+                .unwrap_or(bone.rest_model_mat);
+            skin_mats.push(m * bone.inv_bind_mat);
+            model_mats.push(m);
+        }
+        Ok((skin_mats, model_mats))
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ontos_version() -> *const c_char {
+    VERSION_CSTR.as_ptr() as *const c_char
+}
+
+#[no_mangle]
+pub extern "C" fn ontos_last_error() -> *const c_char {
+    LAST_ERROR.with(|slot| slot.borrow().as_ptr())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ontos_load_xc2_memory(
+    wimdo: *const u8,
+    wimdo_len: usize,
+    wismt: *const u8,
+    wismt_len: usize,
+    arc: *const u8,
+    arc_len: usize,
+    mot: *const u8,
+    mot_len: usize,
+) -> *mut OntosAsset {
+    if wimdo.is_null() || wimdo_len == 0 {
+        set_last_error("wimdo buffer is null or empty");
+        return ptr::null_mut();
+    }
+    let wimdo_slice = slice::from_raw_parts(wimdo, wimdo_len);
+    let wismt_slice = if !wismt.is_null() && wismt_len > 0 {
+        Some(slice::from_raw_parts(wismt, wismt_len))
+    } else {
+        None
+    };
+    let arc_slice = if !arc.is_null() && arc_len > 0 {
+        Some(slice::from_raw_parts(arc, arc_len))
+    } else {
+        None
+    };
+    let mot_slice = if !mot.is_null() && mot_len > 0 {
+        Some(slice::from_raw_parts(mot, mot_len))
+    } else {
+        None
+    };
+
+    match xc2::load_xc2_memory(wimdo_slice, wismt_slice, arc_slice, mot_slice) {
+        Ok(mut asset) => {
+            asset.finalize_c_views();
+            set_last_error("");
+            Box::into_raw(Box::new(asset))
+        }
+        Err(e) => {
+            set_last_error(e);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ontos_free(asset: *mut OntosAsset) {
+    if !asset.is_null() {
+        drop(Box::from_raw(asset));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ontos_get_info(
+    asset: *const OntosAsset,
+    out_info: *mut OntosAssetInfo,
+) -> OntosResult {
+    if asset.is_null() || out_info.is_null() {
+        set_last_error("null pointer passed to ontos_get_info");
+        return OntosResult::ErrInvalidArg;
+    }
+    let a = &*asset;
+    *out_info = OntosAssetInfo {
+        vertices: if a.vertices.is_empty() { ptr::null() } else { a.vertices.as_ptr() },
+        vertex_count: a.vertices.len() as u32,
+        indices: if a.indices.is_empty() { ptr::null() } else { a.indices.as_ptr() },
+        index_count: a.indices.len() as u32,
+        submeshes: if a.submeshes.is_empty() { ptr::null() } else { a.submeshes.as_ptr() },
+        submesh_count: a.submeshes.len() as u32,
+        materials: if a.c_materials.is_empty() { ptr::null() } else { a.c_materials.as_ptr() },
+        material_count: a.c_materials.len() as u32,
+        textures: if a.c_textures.is_empty() { ptr::null() } else { a.c_textures.as_ptr() },
+        texture_count: a.c_textures.len() as u32,
+        bones: if a.c_bones.is_empty() { ptr::null() } else { a.c_bones.as_ptr() },
+        bone_count: a.c_bones.len() as u32,
+        clip_count: a.animations.len() as u32,
+        bounds_min: a.bounds_min,
+        bounds_max: a.bounds_max,
+    };
+    OntosResult::Ok
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ontos_find_bone(asset: *const OntosAsset, name: *const c_char) -> i32 {
+    if asset.is_null() || name.is_null() {
+        return -1;
+    }
+    let Ok(s) = CStr::from_ptr(name).to_str() else {
+        return -1;
+    };
+    (*asset).find_bone(s).map(|i| i as i32).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ontos_clip_name(
+    asset: *const OntosAsset,
+    clip_index: u32,
+) -> *const c_char {
+    if asset.is_null() {
+        return ptr::null();
+    }
+    let a = &*asset;
+    a.clip_names
+        .get(clip_index as usize)
+        .map(|s| s.as_ptr())
+        .unwrap_or(ptr::null())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ontos_clip_duration(
+    asset: *const OntosAsset,
+    clip_index: u32,
+) -> f32 {
+    if asset.is_null() {
+        return 0.0;
+    }
+    let asset_ref = &*asset;
+    let Some(a) = asset_ref.animations.get(clip_index as usize) else {
+        return 0.0;
+    };
+    if a.frames_per_second > 0.0 && a.frame_count > 1 {
+        (a.frame_count - 1) as f32 / a.frames_per_second
+    } else {
+        0.0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ontos_find_clip(asset: *const OntosAsset, suffix: *const c_char) -> i32 {
+    if asset.is_null() || suffix.is_null() {
+        return -1;
+    }
+    let Ok(s) = CStr::from_ptr(suffix).to_str() else {
+        return -1;
+    };
+    (*asset).find_clip_by_suffix(s).map(|i| i as i32).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ontos_eval_pose(
+    asset: *const OntosAsset,
+    clip_index: i32,
+    time_sec: f32,
+    out_skin_mats_4x4: *mut f32,
+    out_model_mats_4x4: *mut f32,
+    max_bones: u32,
+) -> OntosResult {
+    if asset.is_null() {
+        set_last_error("null asset passed to ontos_eval_pose");
+        return OntosResult::ErrInvalidArg;
+    }
+    let a = &*asset;
+    let clip = if clip_index < 0 {
+        None
+    } else {
+        Some(clip_index as usize)
+    };
+    match a.eval_pose(clip, time_sec) {
+        Ok((skins, models)) => {
+            let n = skins.len().min(max_bones as usize);
+            if !out_skin_mats_4x4.is_null() {
+                let dst = slice::from_raw_parts_mut(out_skin_mats_4x4, n * 16);
+                for (i, m) in skins.iter().take(n).enumerate() {
+                    dst[i * 16..(i + 1) * 16].copy_from_slice(&m.to_cols_array());
+                }
+            }
+            if !out_model_mats_4x4.is_null() {
+                let dst = slice::from_raw_parts_mut(out_model_mats_4x4, n * 16);
+                for (i, m) in models.iter().take(n).enumerate() {
+                    dst[i * 16..(i + 1) * 16].copy_from_slice(&m.to_cols_array());
+                }
+            }
+            OntosResult::Ok
+        }
+        Err(e) => {
+            set_last_error(e);
+            OntosResult::ErrOutOfRange
+        }
+    }
+}

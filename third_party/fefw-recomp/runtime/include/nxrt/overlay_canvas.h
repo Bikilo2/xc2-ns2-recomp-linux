@@ -17,6 +17,8 @@
 
 namespace nxrt::gfx {
 
+class Device;
+
 enum class CanvasLayerId : uint8_t {
     HudBase  = 0,  // persistent lightweight HUD (e.g., combat cooldown pips)
     ModalHub = 1,  // modal interactive hub (zero allocation & zero draw while inactive)
@@ -102,6 +104,12 @@ bool has_registered_canvases();
 
 // Returns the most recently rendered ready CanvasView for `layer` (for 2D/SBS/future XR consumers).
 CanvasView latest_canvas_view(CanvasLayerId layer);
+
+// Optional pre-canvas GPU render hook invoked on the presenting thread inside the frame's VkCommandBuffer
+// right before registered canvases are rasterized (e.g. offscreen 3D model viewports).
+using PreCanvasRenderFn = std::function<void(Device& dev, void* vk_cmd, uint32_t frame_slot)>;
+uint32_t register_pre_canvas_render_hook(PreCanvasRenderFn fn);
+void unregister_pre_canvas_render_hook(uint32_t token);
 
 // Helper: computes centered 16:9 safe rect for any viewport extent and checks whether a screen point
 // falls inside it (rejecting 21:9 letterbox bars for mouse hit-testing).

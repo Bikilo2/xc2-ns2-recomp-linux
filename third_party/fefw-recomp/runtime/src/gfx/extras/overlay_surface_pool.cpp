@@ -23,10 +23,16 @@ struct RegisteredCanvas {
     CanvasBuildFn fn;
 };
 
+struct RegisteredPreHook {
+    uint32_t token = 0;
+    PreCanvasRenderFn fn;
+};
+
 struct CanvasRegistry {
     std::mutex mu;
     uint32_t next_token = 1;
     std::vector<RegisteredCanvas> items;
+    std::vector<RegisteredPreHook> pre_hooks;
     std::array<CanvasView, kMaxCanvasLayers> latest_views{};
 };
 
@@ -151,7 +157,38 @@ CanvasView latest_canvas_view(CanvasLayerId layer) {
     return r.latest_views[idx];
 }
 
+uint32_t register_pre_canvas_render_hook(PreCanvasRenderFn fn) {
+    if (!fn) return 0;
+    auto& r = registry();
+    std::lock_guard<std::mutex> lk(r.mu);
+    const uint32_t tok = r.next_token++;
+    r.pre_hooks.push_back({tok, std::move(fn)});
+    return tok;
+}
+
+void unregister_pre_canvas_render_hook(uint32_t token) {
+    if (!token) return;
+    auto& r = registry();
+    std::lock_guard<std::mutex> lk(r.mu);
+    r.pre_hooks.erase(std::remove_if(r.pre_hooks.begin(), r.pre_hooks.end(),
+                                     [token](const RegisteredPreHook& h) { return h.token == token; }),
+                      r.pre_hooks.end());
+}
+
 namespace detail {
+void invoke_pre_canvas_render_hooks(Device& dev, VkCommandBuffer cb, uint32_t slot) {
+    std::vector<PreCanvasRenderFn> fns;
+    {
+        auto& r = registry();
+        std::lock_guard<std::mutex> lk(r.mu);
+        if (r.pre_hooks.empty()) return;
+        fns.reserve(r.pre_hooks.size());
+        for (const auto& h : r.pre_hooks) fns.push_back(h.fn);
+    }
+    for (const auto& fn : fns) {
+        if (fn) fn(dev, static_cast<void*>(cb), slot);
+    }
+}
 void publish_canvas_view(CanvasLayerId layer, const CanvasView& view) {
     const uint32_t idx = static_cast<uint32_t>(layer);
     if (idx >= kMaxCanvasLayers) return;
@@ -755,6 +792,7 @@ void OverlaySurfacePool::render_and_composite(VkCommandBuffer cb,
     if (cbs.empty()) return;
 
     const uint32_t sl = slot % kMaxSlots;
+    gfx::detail::invoke_pre_canvas_render_hooks(*dev_, cb, sl);
     const gfx::RectF out_rect{0.f, 0.f, static_cast<float>(dst_extent.width), static_cast<float>(dst_extent.height)};
     const gfx::RectF safe_rect = gfx::compute_safe_rect_16x9(dst_extent.width, dst_extent.height);
     const float scale = std::max(0.5f, safe_rect.h / 1080.0f);

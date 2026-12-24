@@ -74,6 +74,7 @@ struct QueuedAction {
     bool action_x = false;
     bool action_y = false;
     bool action_l = false;
+    bool reset_view = false;
     bool mouse_click = false;
     bool mouse_down = false;
     float mouse_nx = -1.f;
@@ -120,6 +121,10 @@ struct HubState {
     float latest_mouse_ny = -1.f;
     bool latest_mouse_valid = false;
     bool latest_mouse_down = false;
+    float latest_stick_rx = 0.f;
+    float latest_stick_ry = 0.f;
+    bool latest_zoom_in = false;
+    bool latest_zoom_out = false;
 
     // HID-thread-only edge/repeat trackers.
     bool prev_f2 = false;
@@ -131,6 +136,7 @@ struct HubState {
     bool prev_x = false;
     bool prev_y = false;
     bool prev_l = false;
+    bool prev_r = false;
     bool prev_a = false;
     bool prev_b = false;
     bool prev_lmb = false;
@@ -523,7 +529,7 @@ void poll_quick_hub_input(const RawHubPoll& raw) {
 
     if (!raw.focused) {
         s.prev_language = s.prev_f2 = s.prev_esc = s.prev_enter = s.prev_tab_prev = s.prev_tab_next = false;
-        s.prev_x = s.prev_y = s.prev_l = s.prev_a = s.prev_b = s.prev_lmb = false;
+        s.prev_x = s.prev_y = s.prev_l = s.prev_r = s.prev_a = s.prev_b = s.prev_lmb = false;
         s.stick_x_gate.reset(); s.stick_y_gate.reset();
         s.rep_up.reset(); s.rep_down.reset(); s.rep_left.reset(); s.rep_right.reset();
         return;
@@ -539,6 +545,7 @@ void poll_quick_hub_input(const RawHubPoll& raw) {
     const bool x_edge = raw.action_x_down && !s.prev_x;
     const bool y_edge = raw.action_y_down && !s.prev_y;
     const bool l_edge = raw.action_l_down && !s.prev_l;
+    const bool r_edge = raw.reset_view_down && !s.prev_r;
     const bool a_edge = raw.pad_a_down && !s.prev_a;
     const bool b_edge = raw.pad_b_down && !s.prev_b;
     const bool lmb_edge = raw.mouse_left_down && !s.prev_lmb;
@@ -551,6 +558,7 @@ void poll_quick_hub_input(const RawHubPoll& raw) {
     s.prev_x = raw.action_x_down;
     s.prev_y = raw.action_y_down;
     s.prev_l = raw.action_l_down;
+    s.prev_r = raw.reset_view_down;
     s.prev_a = raw.pad_a_down;
     s.prev_b = raw.pad_b_down;
     s.prev_lmb = raw.mouse_left_down;
@@ -585,14 +593,23 @@ void poll_quick_hub_input(const RawHubPoll& raw) {
 
     const bool wheel_evt = std::fabs(raw.mouse_wheel_y) > 0.001f;
     const bool any_event = language_edge || tab_prev_edge || tab_next_edge || up_edge || down_edge || left_edge || right_edge ||
-                           enter_edge || a_edge || esc_edge || b_edge || x_edge || y_edge || l_edge || lmb_edge ||
+                           enter_edge || a_edge || esc_edge || b_edge || x_edge || y_edge || l_edge || r_edge || lmb_edge ||
                            wheel_evt;
+
+    auto norm_stick = [](int16_t v) -> float {
+        const float f = static_cast<float>(v) / 32767.0f;
+        return std::fabs(f) < 0.16f ? 0.f : f;
+    };
 
     std::lock_guard<std::mutex> lk(s.input_mu);
     s.latest_mouse_valid = raw.mouse_valid;
     s.latest_mouse_nx = raw.mouse_nx;
     s.latest_mouse_ny = raw.mouse_ny;
     s.latest_mouse_down = raw.mouse_left_down;
+    s.latest_stick_rx = norm_stick(raw.stick_rx);
+    s.latest_stick_ry = norm_stick(raw.stick_ry);
+    s.latest_zoom_in = raw.pad_zr_down;
+    s.latest_zoom_out = raw.pad_zl_down;
     if (any_event) {
         QueuedAction qa{};
         qa.language = language_edge;
@@ -607,6 +624,7 @@ void poll_quick_hub_input(const RawHubPoll& raw) {
         qa.action_x = x_edge;
         qa.action_y = y_edge;
         qa.action_l = l_edge;
+        qa.reset_view = r_edge;
         qa.mouse_click = lmb_edge;
         qa.mouse_down = raw.mouse_left_down;
         qa.mouse_valid = raw.mouse_valid;
@@ -664,6 +682,8 @@ void tick_quick_hub(float dt_sec) {
     float hover_nx = -1.f, hover_ny = -1.f;
     bool hover_valid = false;
     bool hover_down = false;
+    float stick_rx = 0.f, stick_ry = 0.f;
+    bool zoom_in = false, zoom_out = false;
     {
         std::lock_guard<std::mutex> lk(s.input_mu);
         actions.swap(s.queued);
@@ -671,6 +691,10 @@ void tick_quick_hub(float dt_sec) {
         hover_ny = s.latest_mouse_ny;
         hover_valid = s.latest_mouse_valid;
         hover_down = s.latest_mouse_down;
+        stick_rx = s.latest_stick_rx;
+        stick_ry = s.latest_stick_ry;
+        zoom_in = s.latest_zoom_in;
+        zoom_out = s.latest_zoom_out;
     }
 
     // Lifecycle transitions (on_open / on_close) fire once clean capture completes.
@@ -726,10 +750,13 @@ void tick_quick_hub(float dt_sec) {
             if (open_cb) open_cb();
         };
 
-        if (actions.empty() && hover_valid) {
+        const bool has_analog = (std::fabs(stick_rx) > 0.001f) || (std::fabs(stick_ry) > 0.001f) || zoom_in || zoom_out;
+        if (actions.empty() && (hover_valid || has_analog)) {
             float mx = -1.f, my = -1.f;
-            if (logic::map_mouse_in_safe_rect(hover_nx, hover_ny, static_cast<float>(vp_w),
-                                              static_cast<float>(vp_h), safe_rect, &mx, &my)) {
+            const bool in_safe = hover_valid &&
+                logic::map_mouse_in_safe_rect(hover_nx, hover_ny, static_cast<float>(vp_w),
+                                              static_cast<float>(vp_h), safe_rect, &mx, &my);
+            if (in_safe || !hover_down || has_analog) {
                 std::function<bool(const HubInputEvent&, const nxrt::gfx::RectF&, float)> input_cb;
                 {
                     std::lock_guard<std::mutex> lk(s.mu);
@@ -737,23 +764,15 @@ void tick_quick_hub(float dt_sec) {
                 }
                 if (input_cb) {
                     HubInputEvent ev{};
-                    ev.mouse_in_safe = true;
+                    ev.mouse_in_safe = in_safe;
                     ev.mouse_x = mx;
                     ev.mouse_y = my;
-                    ev.mouse_down = hover_down;
-                    ev.now_sec = now_t;
-                    input_cb(ev, to_gfx_rect(L.body), sc);
-                }
-            } else if (!hover_down) {
-                std::function<bool(const HubInputEvent&, const nxrt::gfx::RectF&, float)> input_cb;
-                {
-                    std::lock_guard<std::mutex> lk(s.mu);
-                    if (!s.modules.empty()) input_cb = s.modules[static_cast<size_t>(s.active_tab)].on_input;
-                }
-                if (input_cb) {
-                    HubInputEvent ev{};
-                    ev.mouse_in_safe = false;
-                    ev.mouse_down = false;
+                    ev.mouse_down = in_safe && hover_down;
+                    ev.stick_rx = stick_rx;
+                    ev.stick_ry = stick_ry;
+                    ev.zoom_in = zoom_in;
+                    ev.zoom_out = zoom_out;
+                    ev.dt_sec = dt;
                     ev.now_sec = now_t;
                     input_cb(ev, to_gfx_rect(L.body), sc);
                 }
@@ -820,12 +839,18 @@ void tick_quick_hub(float dt_sec) {
             ev.action_x = qa.action_x;
             ev.action_y = qa.action_y;
             ev.action_l = qa.action_l;
+            ev.reset_view = qa.reset_view;
             ev.mouse_in_safe = in_safe;
             ev.mouse_x = mx;
             ev.mouse_y = my;
             ev.mouse_click = qa.mouse_click && in_safe;
             ev.mouse_down = qa.mouse_down;
             ev.mouse_wheel_y = qa.mouse_wheel_y;
+            ev.stick_rx = stick_rx;
+            ev.stick_ry = stick_ry;
+            ev.zoom_in = zoom_in;
+            ev.zoom_out = zoom_out;
+            ev.dt_sec = dt;
             ev.now_sec = now_t;
 
             const bool consumed_cancel = input_cb ? input_cb(ev, to_gfx_rect(L.body), sc) : false;

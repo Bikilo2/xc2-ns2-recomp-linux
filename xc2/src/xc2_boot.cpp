@@ -78,6 +78,7 @@ struct Xc2PgoFlushArm {
 #include "boot/xc2_shader_prepare.h"
 #include "camera/xc2_freecam.h"
 #include "saves/xc2_save_slots.h"
+#include "studio/xc2_model_studio.h"
 #include "ui/xc2_quick_hub.h"
 #include "ui/xc2_guide.h"
 #include "diag/xc2_probes.h"
@@ -413,6 +414,7 @@ int main(int argc, char **argv) {
                     return {};
                 };
                 xc2::saves::init(std::move(sdeps));
+                xc2::studio::init();
                 xc2::guide::init();
             }
             nxrt::play::set_hud_callback([](const nxrt::gfx::HudCanvas& c) {
@@ -687,6 +689,7 @@ int main(int argc, char **argv) {
     NXLOG_I("boot", "the entry function returned (x0 = 0x%llx)", static_cast<unsigned long long>(ctx->x[0]));
     nxrt::kernel::main_thread_release();
     xc2::saves::shutdown();
+    xc2::studio::shutdown();
     xc2::ui::shutdown_quick_hub();
     xc2::prompts::shutdown();
     nxrt::shutdown();

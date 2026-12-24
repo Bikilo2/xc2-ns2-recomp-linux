@@ -2573,6 +2573,31 @@ uint64_t Overlay::create_hud_texture_rgba8(uint32_t w, uint32_t h, const void* r
     return reinterpret_cast<uint64_t>(ds);
 }
 
+uint64_t Overlay::register_external_hud_texture(uint64_t vk_image_view) {
+    if (!vk_image_view || !impl_ || !impl_->backend_ready || !impl_->ctx.device) return 0;
+    Impl& s = *impl_;
+    Device& dev = *s.ctx.device;
+    std::lock_guard<std::mutex> tlk(s.hud_tex_mu);
+
+    if (!s.hud_tex_sampler) {
+        VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.maxLod = 0.0f;
+        if (vkCreateSampler(dev.device(), &sci, nullptr, &s.hud_tex_sampler) != VK_SUCCESS) {
+            return 0;
+        }
+    }
+
+    VkImageView view = reinterpret_cast<VkImageView>(vk_image_view);
+    VkDescriptorSet ds = ImGui_ImplVulkan_AddTexture(s.hud_tex_sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!ds) return 0;
+    s.hud_textures.push_back({gfx::Image{}, ds});
+    return reinterpret_cast<uint64_t>(ds);
+}
+
 void Overlay::destroy_hud_texture(uint64_t handle) {
     if (!handle || !impl_ || !impl_->ctx.device) return;
     Impl& s = *impl_;
@@ -2583,7 +2608,7 @@ void Overlay::destroy_hud_texture(uint64_t handle) {
         if (it->ds == target) {
             dev.wait_idle();
             ImGui_ImplVulkan_RemoveTexture(it->ds);
-            dev.destroy_image(it->img);
+            if (it->img) dev.destroy_image(it->img);
             s.hud_textures.erase(it);
             return;
         }

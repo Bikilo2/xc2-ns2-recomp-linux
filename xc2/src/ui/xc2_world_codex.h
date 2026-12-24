@@ -27,6 +27,7 @@ struct Entry {
     uint32_t fieldHash{}, graveHash{};
     std::string fieldKey, graveKey;
     std::string resource;
+    std::string model, motion, headBone, centerBone;
     std::optional<Point> spawn, tomb;
     std::vector<Point> route;
 };
@@ -246,13 +247,15 @@ inline Objects objects(const Bytes &b, bool graves, std::map<std::string, Eviden
 inline Index load_index() {
     Index index;
     Bytes common, gmk, blob;
-    Table configs, maps, graves, cn, en, areas_cn, areas_en, lm_cn, lm_en;
+    Table configs, params, rsc_en, maps, graves, cn, en, areas_cn, areas_en, lm_cn, lm_en;
     if (!nav::read_archive_file("/bdat/common.bdat", common) ||
         !nav::read_archive_file("/bdat/common_gmk.bdat", gmk) || !configs.load(common, "CHR_EnArrange") ||
         !maps.load(common, "FLD_maplist") || !graves.load(gmk, "FLD_GravePopList") ||
         !nav::read_archive_file("/bdat/cn/common_ms.bdat", blob) || !cn.load(blob, "fld_enemyname") ||
         !areas_cn.load(blob, "fld_mapinfo"))
         return {};
+    params.load(common, "CHR_EnParam");
+    rsc_en.load(common, "RSC_En");
     lm_cn.load(blob, "fld_landmark");
     if (!nav::read_archive_file("/bdat/gb/common_ms.bdat", blob) || !en.load(blob, "fld_enemyname") ||
         !areas_en.load(blob, "fld_mapinfo"))
@@ -287,6 +290,19 @@ inline Index load_index() {
             e.resource = index.resources.at(e.map);
             e.level = configs.number(row, "Lv");
             e.book = configs.number(row, "BookID");
+            if (params.count && rsc_en.count) {
+                const auto pid = configs.number(row, "ParamID");
+                if (pid >= params.first && pid - params.first < params.count) {
+                    const auto rid = params.number(pid - params.first, "ResourceID");
+                    if (rid >= rsc_en.first && rid - rsc_en.first < rsc_en.count) {
+                        const auto rrow = rid - rsc_en.first;
+                        e.model = rsc_en.text(rrow, "Model");
+                        e.motion = rsc_en.text(rrow, "Motion");
+                        e.headBone = rsc_en.text(rrow, "SearchBaseBone");
+                        e.centerBone = rsc_en.text(rrow, "CenterBone");
+                    }
+                }
+            }
             const auto msg = configs.number(row, "Name"), area = maps.number(e.map - maps.first, "nameID");
             e.name = {plain(cn.text(msg - cn.first, "name")), plain(en.text(msg - en.first, "name"))};
             e.area = {plain(areas_cn.text(area - areas_cn.first, "name")),
