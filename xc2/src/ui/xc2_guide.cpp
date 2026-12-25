@@ -899,6 +899,7 @@ studio::ModelRequest build_blade_request(const world::BladeEntry &b, int outfit_
 
 studio::ModelRequest build_weapon_request(const world::WeaponEntry &we) {
     studio::ModelRequest req{};
+    req.hover_on_stage = true;
     if (we.is_dual && !we.model_r.empty() && !we.model_l.empty()) {
         req.model_path = we.model_r;
         req.motion_path = we.motion_r;
@@ -952,8 +953,10 @@ struct WorldPanel {
     int blade_outfit = 0;
     studio::WeaponStance blade_stance = studio::WeaponStance::Drawn;
 
-    int weapon_kind_filter = 0; // 0=All, 1=Exclusive, 2=Core Chip
+    int weapon_browse_mode = 0;  // 0=By Weapon Type, 1=By Owner Blade (aligned with transmog)
+    int weapon_kind_filter = 0;  // 0=All, 1=Exclusive, 2=Core Chip
     int weapon_type_filter = -1; // -1=All, 0..N-1 index into index.showcase.weapon_types
+    int weapon_owner_filter = -1;// -1=All, 0..M-1 index into index.showcase.weapon_owners
     std::vector<size_t> visible_weapons;
     int weapon_selected = 0;
 
@@ -1040,8 +1043,12 @@ struct WorldPanel {
                                          uint32_t(index.showcase.weapons[visible_weapons[weapon_selected]].rsc_r))
                                       : 0u;
         visible_weapons.clear();
-        int match = 0;
-        const uint8_t want_wt = (weapon_type_filter >= 0 &&
+        const world::WeaponOwnerRef *active_owner =
+            (weapon_browse_mode == 1 && weapon_owner_filter >= 0 &&
+             weapon_owner_filter < static_cast<int>(index.showcase.weapon_owners.size()))
+                ? &index.showcase.weapon_owners[weapon_owner_filter]
+                : nullptr;
+        const uint8_t want_wt = (weapon_browse_mode == 0 && weapon_type_filter >= 0 &&
                                  weapon_type_filter < static_cast<int>(index.showcase.weapon_types.size()))
                                     ? index.showcase.weapon_types[weapon_type_filter].id
                                     : 0u;
@@ -1049,12 +1056,82 @@ struct WorldPanel {
             const auto &we = index.showcase.weapons[i];
             if (weapon_kind_filter == 1 && !we.is_exclusive) continue;
             if (weapon_kind_filter == 2 && we.is_exclusive) continue;
-            if (want_wt && we.wpn_type != want_wt) continue;
-            const uint32_t k = (uint32_t(we.wpn_type) << 16) | uint32_t(we.rsc_r);
-            if (keep_key && k == keep_key) match = static_cast<int>(visible_weapons.size());
+            if (active_owner) {
+                if (!world::weapon_matches_owner(we, *active_owner)) continue;
+            } else if (want_wt && we.wpn_type != want_wt) {
+                continue;
+            }
             visible_weapons.push_back(i);
         }
+        if (active_owner) {
+            // Pin this Blade's signature weapon first, followed by Core Chip variants (matching transmog)
+            std::stable_sort(visible_weapons.begin(), visible_weapons.end(), [&](size_t a, size_t b) {
+                const bool sa = world::weapon_is_owner_signature(index.showcase.weapons[a], *active_owner);
+                const bool sb = world::weapon_is_owner_signature(index.showcase.weapons[b], *active_owner);
+                return sa > sb;
+            });
+        }
+        int match = 0;
+        if (keep_key) {
+            for (size_t vi = 0; vi < visible_weapons.size(); ++vi) {
+                const auto &we = index.showcase.weapons[visible_weapons[vi]];
+                const uint32_t k = (uint32_t(we.wpn_type) << 16) | uint32_t(we.rsc_r);
+                if (k == keep_key) {
+                    match = static_cast<int>(vi);
+                    break;
+                }
+            }
+        }
         weapon_selected = visible_weapons.empty() ? 0 : std::clamp(match, 0, static_cast<int>(visible_weapons.size()) - 1);
+    }
+
+    const world::WeaponOwnerRef *resolve_weapon_jump_owner(const world::WeaponEntry &we) const {
+        if (weapon_browse_mode == 1 && weapon_owner_filter >= 0 &&
+            weapon_owner_filter < static_cast<int>(index.showcase.weapon_owners.size())) {
+            return &index.showcase.weapon_owners[weapon_owner_filter];
+        }
+        if (we.exclusive_owner_id != 0u) {
+            for (const auto &o : index.showcase.weapon_owners) {
+                if (o.id == we.exclusive_owner_id && o.is_driver == we.owner_is_driver) return &o;
+            }
+        }
+        const world::WeaponOwnerRef *sole = nullptr;
+        int cnt = 0;
+        for (const auto &o : index.showcase.weapon_owners) {
+            if (o.wpn_type == we.wpn_type) {
+                sole = &o;
+                if (++cnt > 1) break;
+            }
+        }
+        return (cnt == 1) ? sole : nullptr;
+    }
+
+    void jump_to_owner_showcase(const world::WeaponOwnerRef &owner) {
+        if (owner.is_driver) {
+            mode = 3;
+            driver_scope = 0;
+            filter_drivers();
+            for (size_t i = 0; i < visible_drivers.size(); ++i) {
+                if (index.showcase.drivers[visible_drivers[i]].id == owner.id) {
+                    driver_selected = static_cast<int>(i);
+                    driver_outfit = 0;
+                    break;
+                }
+            }
+        } else {
+            mode = 4;
+            blade_role_filter = 0;
+            blade_group_filter = -1;
+            filter_blades();
+            for (size_t i = 0; i < visible_blades.size(); ++i) {
+                if (index.showcase.blades[visible_blades[i]].id == owner.id) {
+                    blade_selected = static_cast<int>(i);
+                    blade_outfit = 0;
+                    break;
+                }
+            }
+        }
+        sync_studio_selection();
     }
 
     void rebuild_ordered_sites() {
@@ -1886,28 +1963,72 @@ struct WorldPanel {
             return false;
         }
 
-        // Mode 5: Full Weapons Showcase (~310 Skins across 36 Weapon Types, Dual-Wield Pairs, Core Chips)
+        // Mode 5: Full Weapons Showcase (2B Dual-View: By Weapon Type / By Owner Blade + Signature/Chip filters)
         if (mode == 5) {
             if (!loaded) return false;
-            for (int i = 0; i < 3; ++i) {
-                if (clicked(w.roster[i])) {
-                    if (weapon_kind_filter != i) {
-                        weapon_kind_filter = i;
-                        filter_weapons();
-                        sync_studio_selection();
-                    }
-                    return false;
+            if (clicked(w.role_btns[0])) {
+                if (weapon_browse_mode != 0) {
+                    weapon_browse_mode = 0;
+                    filter_weapons();
+                    sync_studio_selection();
                 }
+                return false;
             }
-            const int nwt = static_cast<int>(index.showcase.weapon_types.size());
-            if (nwt > 0 && (clicked(w.cat_prev) || clicked(w.cat_next) || clicked(w.cat_box))) {
-                const int dir = clicked(w.cat_prev) ? -1 : 1;
-                weapon_type_filter = ((weapon_type_filter + 1 + dir + (nwt + 1)) % (nwt + 1)) - 1;
+            if (clicked(w.role_btns[1])) {
+                if (weapon_browse_mode != 1) {
+                    weapon_browse_mode = 1;
+                    if (weapon_owner_filter < 0 && !index.showcase.weapon_owners.empty())
+                        weapon_owner_filter = 0;
+                    filter_weapons();
+                    sync_studio_selection();
+                }
+                return false;
+            }
+            if (clicked(w.role_btns[2])) {
+                weapon_kind_filter = (weapon_kind_filter == 1) ? 0 : 1;
                 filter_weapons();
                 sync_studio_selection();
                 return false;
             }
+            if (clicked(w.role_btns[3])) {
+                weapon_kind_filter = (weapon_kind_filter == 2) ? 0 : 2;
+                filter_weapons();
+                sync_studio_selection();
+                return false;
+            }
+
+            const bool on_cat_row = in_rect(w.cat_prev) || in_rect(w.cat_box) || in_rect(w.cat_next);
+            const int cat_wheel = (on_cat_row && std::fabs(e.mouse_wheel_y) > 0.001f)
+                                      ? ((e.mouse_wheel_y < 0.f) ? 1 : -1)
+                                      : 0;
+            const int cat_dir = clicked(w.cat_prev) ? -1
+                              : (clicked(w.cat_next) || clicked(w.cat_box)) ? 1
+                              : cat_wheel;
+            if (cat_dir != 0) {
+                if (weapon_browse_mode == 0) {
+                    const int nwt = static_cast<int>(index.showcase.weapon_types.size());
+                    if (nwt > 0) {
+                        weapon_type_filter = ((weapon_type_filter + 1 + cat_dir + (nwt + 1)) % (nwt + 1)) - 1;
+                        filter_weapons();
+                        sync_studio_selection();
+                    }
+                } else {
+                    const int now = static_cast<int>(index.showcase.weapon_owners.size());
+                    if (now > 0) {
+                        weapon_owner_filter = ((weapon_owner_filter + 1 + cat_dir + (now + 1)) % (now + 1)) - 1;
+                        filter_weapons();
+                        sync_studio_selection();
+                    }
+                }
+                return false;
+            }
             if (visible_weapons.empty()) return false;
+            const auto &cur = index.showcase.weapons[visible_weapons[weapon_selected]];
+            const Rect jump_owner_btn{l.detail.x + l.detail.w - 178 * s, w.stance_btns[0].y, 168 * s, 28 * s};
+            if (const auto *jowner = resolve_weapon_jump_owner(cur); jowner && clicked(jump_owner_btn)) {
+                jump_to_owner_showcase(*jowner);
+                return false;
+            }
             const int n = static_cast<int>(visible_weapons.size());
             int next_w = std::clamp(weapon_selected + int(e.down) - int(e.up) + (in_detail_col ? 0 : list_wheel), 0, n - 1);
             const int base = list_first(weapon_selected, n, w.monster_visible);
@@ -2522,29 +2643,52 @@ struct WorldPanel {
                 return;
             }
 
-            // Mode 5: Full Weapons Showcase
-            button(w.roster[0], tr("全部", "All"),       weapon_kind_filter == 0, 12.5f);
-            button(w.roster[1], tr("专属", "Signature"), weapon_kind_filter == 1, 12.5f);
-            button(w.roster[2], tr("晶片", "Core Chip"), weapon_kind_filter == 2, 12.5f);
+            // Mode 5: Full Weapons Showcase (2B Dual-View: By Weapon Type / By Owner Blade)
+            button(w.role_btns[0], tr("按类型", "Type"),  weapon_browse_mode == 0, 12.f);
+            button(w.role_btns[1], tr("按异刃", "Blade"), weapon_browse_mode == 1, 12.f);
+            button(w.role_btns[2], tr("仅专属", "Sign."), weapon_kind_filter == 1, 12.f);
+            button(w.role_btns[3], tr("仅晶片", "Chip"),  weapon_kind_filter == 2, 12.f);
 
             button(w.cat_prev, "‹", false, 14.f);
             button(w.cat_next, "›", false, 14.f);
             std::string wtlbl;
-            if (weapon_type_filter < 0 || weapon_type_filter >= static_cast<int>(index.showcase.weapon_types.size())) {
-                wtlbl = std::string(tr("武器类别：全部  ", "Type: All  ")) + std::to_string(visible_weapons.size());
+            bool cat_active = false;
+            uint32_t cat_col = cyan;
+            if (weapon_browse_mode == 0) {
+                if (weapon_type_filter < 0 || weapon_type_filter >= static_cast<int>(index.showcase.weapon_types.size())) {
+                    wtlbl = std::string(tr("武器类型：全部  ", "Type: All  ")) + std::to_string(visible_weapons.size());
+                } else {
+                    const auto &wt = index.showcase.weapon_types[weapon_type_filter];
+                    wtlbl = "[" + std::string(role_name(wt.role, en)) + "] " + wt.name.get(en) +
+                            " (" + std::to_string(visible_weapons.size()) + ")";
+                    cat_active = true;
+                    cat_col = role_color(wt.role);
+                }
             } else {
-                wtlbl = index.showcase.weapon_types[weapon_type_filter].name.get(en) +
-                        "  (" + std::to_string(visible_weapons.size()) + ")";
+                if (weapon_owner_filter < 0 || weapon_owner_filter >= static_cast<int>(index.showcase.weapon_owners.size())) {
+                    wtlbl = std::string(tr("归属异刃：全部  ", "Blade: All  ")) + std::to_string(visible_weapons.size());
+                } else {
+                    const auto &ow = index.showcase.weapon_owners[weapon_owner_filter];
+                    wtlbl = ow.name.get(en) + " · " + ow.wpn_type_name.get(en) +
+                            " (" + std::to_string(visible_weapons.size()) + ")";
+                    cat_active = true;
+                    cat_col = ow.element ? element_color(ow.element) : gold;
+                }
             }
-            box(c, w.cat_box, weapon_type_filter >= 0, alpha);
-            label(c, w.cat_box.x + 8 * s, w.cat_box.y + 6 * s, 12.5f,
-                  weapon_type_filter >= 0 ? gold : cyan, wtlbl, w.cat_box.w - 16 * s);
+            box(c, w.cat_box, cat_active, alpha);
+            label(c, w.cat_box.x + 8 * s, w.cat_box.y + 6 * s, 12.5f, cat_col, wtlbl, w.cat_box.w - 16 * s);
 
             if (visible_weapons.empty()) {
                 flat_panel(c, l.detail, alpha);
                 label(c, dx, l.detail.y + 48 * s, 18, gold, tr("当前筛选下暂无武器", "No weapons match this filter"), dw);
                 return;
             }
+            const world::WeaponOwnerRef *cur_filter_owner =
+                (weapon_browse_mode == 1 && weapon_owner_filter >= 0 &&
+                 weapon_owner_filter < static_cast<int>(index.showcase.weapon_owners.size()))
+                    ? &index.showcase.weapon_owners[weapon_owner_filter]
+                    : nullptr;
+
             const int n = static_cast<int>(visible_weapons.size());
             const int base = list_first(weapon_selected, n, w.monster_visible);
             for (int j = 0; j < w.monster_visible && base + j < n; ++j) {
@@ -2556,13 +2700,24 @@ struct WorldPanel {
                 const auto pkey = we.is_dual ? studio::make_key(we.model_r, we.model_l + "#pair")
                                              : studio::make_key(!we.model_r.empty() ? we.model_r : we.model_l);
                 const studio::PortraitTex ptex = studio::portrait_texture(pkey);
-                draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, we.is_exclusive);
+                const bool is_sig = cur_filter_owner ? world::weapon_is_owner_signature(we, *cur_filter_owner) : we.is_exclusive;
+                draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, is_sig);
                 const float tx = a.x + psz + 12 * s;
                 label(c, tx, a.y + 5 * s, 14, i == weapon_selected ? gold : white, we.name.get(en), a.w - (tx - a.x) - 8 * s);
-                std::string sub = we.wpn_type_name.get(en);
-                if (we.is_dual) sub += tr(" · 双持", " · Dual");
-                if (!we.source_tag.get(en).empty()) sub += " · " + we.source_tag.get(en);
-                label(c, tx, a.y + 25 * s, 12, we.is_exclusive ? amber : cyan, sub, a.w - (tx - a.x) - 8 * s);
+                std::string sub;
+                if (is_sig) {
+                    const std::string &oname = !we.owner_name.get(en).empty()
+                                                   ? we.owner_name.get(en)
+                                                   : (cur_filter_owner ? cur_filter_owner->name.get(en) : std::string{});
+                    sub = std::string(tr("★ 归属 ", "★ ")) + (!oname.empty() ? oname : std::string(tr("专属", "Sign."))) +
+                          " · " + we.wpn_type_name.get(en);
+                    if (we.is_dual) sub += tr(" · 双持", " · Dual");
+                } else {
+                    sub = "[" + we.wpn_type_name.get(en) + "]";
+                    if (we.is_dual) sub += tr(" 双持", " Dual");
+                    if (!we.source_tag.get(en).empty()) sub += " · " + we.source_tag.get(en);
+                }
+                label(c, tx, a.y + 25 * s, 12, is_sig ? amber : cyan, sub, a.w - (tx - a.x) - 8 * s);
             }
 
             flat_panel(c, l.detail, alpha);
@@ -2581,9 +2736,28 @@ struct WorldPanel {
             float px = dx;
             if (cur.role) draw_badge_pill(px, meta_y1, role_name(cur.role, en), role_color(cur.role));
             draw_badge_pill(px, meta_y1, cur.wpn_type_name.get(en), white);
-            if (cur.is_dual) draw_badge_pill(px, meta_y1, tr("双持武器", "Dual Wield"), cyan);
-            if (!cur.source_tag.get(en).empty())
-                draw_badge_pill(px, meta_y1, cur.source_tag.get(en), cur.is_exclusive ? gold : mint);
+            if (cur.is_exclusive && !cur.owner_name.get(en).empty()) {
+                draw_badge_pill(px, meta_y1, std::string(tr("归属：", "Blade: ")) + cur.owner_name.get(en), gold);
+            } else {
+                std::vector<std::string> compat;
+                for (const auto &o : index.showcase.weapon_owners) {
+                    if (o.wpn_type == cur.wpn_type) compat.push_back(o.name.get(en));
+                }
+                if (compat.size() == 1) {
+                    draw_badge_pill(px, meta_y1, std::string(tr("归属：", "Blade: ")) + compat[0], gold);
+                } else if (compat.size() > 1) {
+                    std::string clbl = std::string(tr("适用：", "For: ")) + compat[0] + " / " + compat[1];
+                    if (compat.size() > 2) {
+                        clbl += en ? (" +" + std::to_string(compat.size() - 2))
+                                   : (" 等" + std::to_string(compat.size()) + "位");
+                    }
+                    draw_badge_pill(px, meta_y1, clbl, cyan);
+                }
+            }
+            if (cur.is_dual) draw_badge_pill(px, meta_y1, tr("双持", "Dual"), cyan);
+            if (!cur.is_exclusive && !cur.source_tag.get(en).empty() && px + 70 * s < dx + dw) {
+                draw_badge_pill(px, meta_y1, cur.source_tag.get(en), mint);
+            }
 
             char wstat[180]{};
             std::snprintf(wstat, sizeof wstat, "%s %u   ·   %s %u%%   ·   %s %u%%   ·   Rsc #%u%s",
@@ -2593,10 +2767,19 @@ struct WorldPanel {
                           cur.rsc_r ? cur.rsc_r : cur.rsc_l,
                           cur.is_dual ? ("/" + std::to_string(cur.rsc_l)).c_str() : "");
             label(c, dx, meta_y2, 12.5f, gold, wstat, dw);
+
+            const auto *jowner = resolve_weapon_jump_owner(cur);
+            const Rect jump_owner_btn{l.detail.x + l.detail.w - 178 * s, w.stance_btns[0].y, 168 * s, 28 * s};
+            const float hint_w = jowner ? (jump_owner_btn.x - dx - 10 * s) : dw;
             label(c, dx, w.stance_btns[0].y + 6 * s, 12, dim,
-                  tr("[←→] 展开/折叠姿态   [左键/右摇杆] 旋转   [右/中键] 平移   [滚轮/ZL·ZR] 缩放   [H] 纯享",
-                     "[←→] Clips   [LMB/R-Stick] Orbit   [RMB/MMB] Pan   [Wheel/ZL·ZR] Zoom   [H] Pure"),
-                  dw);
+                  tr("[←→] 姿态   [左键/右摇杆] 旋转   [滚轮] 筛选/缩放   [H] 纯享",
+                     "[←→] Clips   [LMB/R-Stick] Orbit   [Wheel] Filter/Zoom   [H] Pure"),
+                  hint_w);
+            if (jowner) {
+                std::string jlbl = std::string(jowner->is_driver ? tr("御刃者：", "Driver: ") : tr("查看异刃：", "Blade: ")) +
+                                   jowner->name.get(en) + " ›";
+                pill_btn(jump_owner_btn, jlbl, false, 12.f);
+            }
             return;
         }
 

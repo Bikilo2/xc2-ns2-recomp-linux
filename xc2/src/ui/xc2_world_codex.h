@@ -159,14 +159,29 @@ struct WeaponEntry {
     uint16_t rsc_l = 0;
     bool is_exclusive = false;
     bool is_dual = false;
+    uint32_t exclusive_owner_id = 0; // CHR_Bl id or Torna CHR_Dr id when signature
+    bool owner_is_driver = false;
     uint16_t damage = 0;
     uint16_t crit_rate = 0;
     uint16_t guard_rate = 0;
     Text name;
     Text wpn_type_name;
-    Text source_tag; // Exclusive Blade name or Core Chip name(s)
+    Text owner_name; // Signature Blade/Driver name (empty for shared Core Chip weapons)
+    Text source_tag; // Exclusive Blade tag or Core Chip name(s)
     std::string model_r, motion_r;
     std::string model_l, motion_l;
+};
+
+struct WeaponOwnerRef {
+    uint32_t id = 0; // CHR_Bl id (or CHR_Dr id when is_driver)
+    bool is_driver = false;
+    uint8_t wpn_type = 0;
+    uint8_t role = 0;
+    uint8_t element = 0;
+    uint16_t def_rsc_r = 0;
+    uint16_t def_rsc_l = 0;
+    Text name;
+    Text wpn_type_name;
 };
 
 struct WeaponTypeInfo {
@@ -180,7 +195,23 @@ struct ShowcaseIndex {
     std::vector<BladeEntry> blades;
     std::vector<WeaponEntry> weapons;
     std::vector<WeaponTypeInfo> weapon_types;
+    std::vector<WeaponOwnerRef> weapon_owners;
 };
+
+inline bool weapon_is_owner_signature(const WeaponEntry &we, const WeaponOwnerRef &owner) {
+    if (we.exclusive_owner_id != 0u && we.exclusive_owner_id == owner.id && we.owner_is_driver == owner.is_driver)
+        return true;
+    if (we.wpn_type == owner.wpn_type &&
+        (owner.def_rsc_r != 0u || owner.def_rsc_l != 0u) &&
+        we.rsc_r == owner.def_rsc_r && we.rsc_l == owner.def_rsc_l)
+        return true;
+    return false;
+}
+
+inline bool weapon_matches_owner(const WeaponEntry &we, const WeaponOwnerRef &owner) {
+    if (weapon_is_owner_signature(we, owner)) return true;
+    return !we.is_exclusive && we.wpn_type == owner.wpn_type;
+}
 
 struct Index {
     std::vector<Entry> entries;
@@ -1297,6 +1328,7 @@ inline Index load_index() {
             std::map<WpnKey, WeaponEntry> wpn_map;
 
             auto add_weapon_skin = [&](uint8_t wt, uint16_t rr, uint16_t rl, bool excl,
+                                       uint32_t excl_owner_id, bool owner_is_driver, const Text &owner_nm,
                                        uint16_t dmg, uint16_t crit, uint16_t grd,
                                        const Text &name, const Text &src_tag) {
                 std::string mr, motr, ml, motl;
@@ -1314,6 +1346,9 @@ inline Index load_index() {
                     we.rsc_l = ok_l ? rl : 0u;
                     we.is_exclusive = excl;
                     we.is_dual = ok_r && ok_l;
+                    we.exclusive_owner_id = excl ? excl_owner_id : 0u;
+                    we.owner_is_driver = excl && owner_is_driver;
+                    if (excl) we.owner_name = owner_nm;
                     we.damage = dmg;
                     we.crit_rate = crit;
                     we.guard_rate = grd;
@@ -1326,7 +1361,14 @@ inline Index load_index() {
                     wpn_map.emplace(key, std::move(we));
                 } else {
                     auto &ex = it->second;
-                    if (excl) ex.is_exclusive = true;
+                    if (excl) {
+                        ex.is_exclusive = true;
+                        if (!ex.exclusive_owner_id && excl_owner_id) {
+                            ex.exclusive_owner_id = excl_owner_id;
+                            ex.owner_is_driver = owner_is_driver;
+                            ex.owner_name = owner_nm;
+                        }
+                    }
                     if (dmg > ex.damage) {
                         ex.damage = dmg;
                         ex.crit_rate = crit;
@@ -1337,8 +1379,33 @@ inline Index load_index() {
                 }
             };
 
-            // 3a. Exclusive Blade & Torna Driver private weapons first (guaranteed proper ownership tags)
-            auto add_exclusive_from_blade = [&](uint32_t bl_id, const Text &owner, bool is_rare_generic_dw) {
+            // Count how many named Blades/Torna Drivers share each default (WpnType, RscR, RscL)
+            // so signature Story/DLC/Torna Blades with PrivateWpn==0 (Pyra/Mythra/Pneuma/Poppi/Brighid/etc.)
+            // receive proper ownership tags just like PrivateWpn Rare Blades.
+            std::map<WpnKey, int> def_wpn_key_owners;
+            std::map<uint8_t, int> wt_named_owner_cnt;
+            for (const auto &b : sc.blades) {
+                if (b.group == BladeGroup::Common) continue;
+                uint32_t bwt = 0; uint16_t rr = 0, rl = 0;
+                resolve_blade_wpns(b.id, bwt, rr, rl);
+                if (!bwt || (!rr && !rl)) continue;
+                ++wt_named_owner_cnt[static_cast<uint8_t>(bwt)];
+                ++def_wpn_key_owners[{static_cast<uint8_t>(bwt), rr, rl}];
+            }
+            for (const auto &d : sc.drivers) {
+                if (!d.torna && d.id != 7u) continue;
+                if (d.id < chr_dr.first || d.id - chr_dr.first >= chr_dr.count) continue;
+                const uint32_t db1 = chr_dr.number(d.id - chr_dr.first, "DefBlade1");
+                uint32_t bwt = 0; uint16_t rr = 0, rl = 0;
+                resolve_blade_wpns(db1, bwt, rr, rl);
+                if (!bwt || (!rr && !rl)) continue;
+                ++wt_named_owner_cnt[static_cast<uint8_t>(bwt)];
+                ++def_wpn_key_owners[{static_cast<uint8_t>(bwt), rr, rl}];
+            }
+
+            // 3a. Exclusive Blade & Torna Driver signature weapons first (guaranteed proper ownership tags)
+            auto add_exclusive_from_blade = [&](uint32_t bl_id, uint32_t owner_id, bool is_driver,
+                                                const Text &owner, bool is_rare_generic_dw) {
                 if (bl_id < chr_bl.first || bl_id - chr_bl.first >= chr_bl.count) return;
                 const uint32_t br = bl_id - chr_bl.first;
                 const uint8_t wt = static_cast<uint8_t>(chr_bl.number(br, "WeaponType"));
@@ -1365,23 +1432,29 @@ inline Index load_index() {
                 if (is_rare_generic_dw && !owner.cn.empty() && !dw_name.cn.empty()) {
                     wname = {owner.cn + "的专属武器", owner.en + "'s Signature"};
                 }
-                add_weapon_skin(wt, rr, rl, true, dmg, crit, grd, wname, tag);
+                add_weapon_skin(wt, rr, rl, true, owner_id, is_driver, owner, dmg, crit, grd, wname, tag);
             };
             for (const auto &sp : bspecs) {
                 if (sp.group == BladeGroup::Common || sp.id < chr_bl.first || sp.id - chr_bl.first >= chr_bl.count)
                     continue;
                 const uint32_t br = sp.id - chr_bl.first;
-                if (!chr_bl.number(br, "PrivateWpnR") && !chr_bl.number(br, "PrivateWpnL")) continue;
+                const bool has_priv = (chr_bl.number(br, "PrivateWpnR") != 0u || chr_bl.number(br, "PrivateWpnL") != 0u);
+                uint32_t bwt = 0; uint16_t rr = 0, rl = 0;
+                resolve_blade_wpns(sp.id, bwt, rr, rl);
+                const bool unique_def = !has_priv && bwt != 0u && (rr != 0u || rl != 0u) &&
+                                        (wt_named_owner_cnt[static_cast<uint8_t>(bwt)] <= 1 ||
+                                         def_wpn_key_owners[{static_cast<uint8_t>(bwt), rr, rl}] <= 1);
+                if (!has_priv && !unique_def) continue;
                 const auto bnit = blade_names_by_id.find(sp.id);
                 const Text owner = (bnit != blade_names_by_id.end()) ? bnit->second : Text{};
-                add_exclusive_from_blade(sp.id, owner, sp.id >= 1014u && sp.id <= 1041u);
+                add_exclusive_from_blade(sp.id, sp.id, false, owner, has_priv && sp.id >= 1014u && sp.id <= 1041u);
             }
             // Torna Drivers (Lora/Addam/Hugo -> DefBlade1 1124..1126) & Story Jin (1013)
             for (const auto &d : sc.drivers) {
                 if (!d.torna && d.id != 7u) continue;
                 if (d.id < chr_dr.first || d.id - chr_dr.first >= chr_dr.count) continue;
                 const uint32_t db1 = chr_dr.number(d.id - chr_dr.first, "DefBlade1");
-                if (db1) add_exclusive_from_blade(db1, d.name, false);
+                if (db1) add_exclusive_from_blade(db1, d.id, true, d.name, false);
             }
             // 3b. All Core Chip & Default Weapons from ITM_PcWpn
             for (uint32_t i = 0; i < itm_wpn.count; ++i) {
@@ -1408,7 +1481,7 @@ inline Index load_index() {
                 } else {
                     src = {"初始武器", "Default"};
                 }
-                add_weapon_skin(wt, rr, rl, false,
+                add_weapon_skin(wt, rr, rl, false, 0u, false, Text{},
                                 static_cast<uint16_t>(itm_wpn.number(i, "Damage")),
                                 static_cast<uint16_t>(itm_wpn.number(i, "CriRate")),
                                 static_cast<uint16_t>(itm_wpn.number(i, "GuardRate")),
@@ -1443,6 +1516,47 @@ inline Index load_index() {
                 Text nm = wt_info(wt, role, dummy_mot);
                 if (nm.cn.empty()) nm = {"类型 #" + std::to_string(wt), "Type #" + std::to_string(wt)};
                 sc.weapon_types.push_back({wt, role, std::move(nm)});
+            }
+
+            // 3c. Build ordered WeaponOwnerRef list (matching weapon transmog: named Blades + Torna Drivers/Jin)
+            auto push_owner_if_matched = [&](WeaponOwnerRef ref) {
+                if (!ref.wpn_type || ref.name.cn.empty()) return;
+                const bool any = std::any_of(sc.weapons.begin(), sc.weapons.end(),
+                                             [&](const WeaponEntry &we) { return weapon_matches_owner(we, ref); });
+                if (any) sc.weapon_owners.push_back(std::move(ref));
+            };
+            for (const auto &b : sc.blades) {
+                if (b.group == BladeGroup::Common) continue;
+                uint32_t bwt = 0; uint16_t rr = 0, rl = 0;
+                resolve_blade_wpns(b.id, bwt, rr, rl);
+                WeaponOwnerRef ref{};
+                ref.id = b.id;
+                ref.is_driver = false;
+                ref.wpn_type = static_cast<uint8_t>(bwt);
+                ref.role = b.role;
+                ref.element = b.element;
+                ref.def_rsc_r = rr;
+                ref.def_rsc_l = rl;
+                ref.name = b.name;
+                ref.wpn_type_name = b.wpn_type_name;
+                push_owner_if_matched(std::move(ref));
+            }
+            for (const auto &d : sc.drivers) {
+                if (!d.torna && d.id != 7u) continue;
+                if (d.id < chr_dr.first || d.id - chr_dr.first >= chr_dr.count) continue;
+                const uint32_t db1 = chr_dr.number(d.id - chr_dr.first, "DefBlade1");
+                uint32_t bwt = 0; uint16_t rr = 0, rl = 0;
+                resolve_blade_wpns(db1, bwt, rr, rl);
+                WeaponOwnerRef ref{};
+                ref.id = d.id;
+                ref.is_driver = true;
+                ref.wpn_type = static_cast<uint8_t>(bwt);
+                ref.role = d.role;
+                ref.def_rsc_r = rr;
+                ref.def_rsc_l = rl;
+                ref.name = d.name;
+                ref.wpn_type_name = d.wpn_type_name;
+                push_owner_if_matched(std::move(ref));
             }
         }
     }

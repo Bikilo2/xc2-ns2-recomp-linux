@@ -44,6 +44,7 @@ namespace {
 constexpr const char* kTag = "xc2.studio";
 constexpr uint32_t kViewportW = 1280;
 constexpr uint32_t kViewportH = 720;
+constexpr uint32_t kShadowDim = 1024;
 constexpr uint32_t kPortraitDim = 160;
 constexpr uint32_t kPortraitAtlasCols = 16;
 constexpr uint32_t kPortraitAtlasRows = 16;
@@ -126,22 +127,38 @@ Mat4 mat4_perspective_vk(float fovy_rad, float aspect, float znear, float zfar) 
     return m;
 }
 
+// Symmetric right-handed Vulkan orthographic projection (depth [0, 1], Y-flipped for Vulkan coords).
+Mat4 mat4_ortho_vk(float half_extent, float znear, float zfar) {
+    const float inv_r = 1.0f / std::max(0.05f, half_extent);
+    const float inv_d = 1.0f / std::max(0.01f, zfar - znear);
+    Mat4 m{};
+    m[0] = inv_r;
+    m[5] = -inv_r;
+    m[10] = -inv_d;
+    m[14] = -znear * inv_d;
+    m[15] = 1.0f;
+    return m;
+}
+
 struct StudioUbo {
     float view_proj[16];
+    float light_vp[16];
     float cam_pos[4];
     float key_dir[4];
     float fill_dir[4];
     float rim_dir[4];
+    float shadow_info[4]; // x=enabled, y=inv_res, z=normal_bias, w=depth_bias
 };
-static_assert(sizeof(StudioUbo) == 128);
+static_assert(sizeof(StudioUbo) == 208);
 
 struct StudioPush {
     float model_xform[16];
-    float mat_params[4];  // x=alpha_ref, y=has_normal, z=has_alpha_test, w=alpha_blend
-    float base_color[4];  // rgb=tint, a=portrait_mode
-    float pbr_params[4];  // x=has_orm, y=has_emissive, z=emissive_is_mask, w=emissive_boost
+    float mat_params[4];   // x=alpha_ref, y=has_normal, z=has_alpha_test, w=alpha_blend
+    float base_color[4];   // rgb=tint, a=translucent_alpha
+    float pbr_params[4];   // x=orm_mode, y=has_emissive, z=emissive_is_mask, w=emissive_boost
+    float style_params[4]; // x=mat_class (0=def,1=skin,2=hair,3=eye,4=cloth), y=is_character, z=0, w=0
 };
-static_assert(sizeof(StudioPush) == 112);
+static_assert(sizeof(StudioPush) == 128);
 
 struct StagePush {
     float center_rad[4];    // xyz = world center on floor, w = stage radius
@@ -253,6 +270,8 @@ struct DecodedBundle {
     Mat4 main_xform = mat4_identity();
     std::array<DecodedAttach, 2> attaches;
     bool lock_weapon_drawn_pose = false;
+    bool hover_on_stage = false;
+    bool is_character = false;
     Vec3 bounds_min{};
     Vec3 bounds_max{};
     Vec3 head_pos{};
@@ -278,6 +297,8 @@ struct GpuPart {
         float alpha_test_ref = 0.35f;
         bool has_normal = false;
         uint8_t orm_mode = 0; // 0 = none, 1 = 3-ch SPM/PRM (R=Metal,G=Gloss,B=AO), 2 = 1-ch *_MTL, 3 = 1-ch *_SPC
+        uint8_t mat_class = 0; // 0 = default/weapon/monster, 1 = skin/face, 2 = hair, 3 = eye, 4 = cloth
+        bool is_character = false;
         bool has_emissive = false;
         bool emissive_is_mask = false;
         bool has_alpha_test = false;
@@ -321,6 +342,9 @@ struct GpuBundle {
     Mat4 main_xform = mat4_identity();
     std::array<GpuAttach, 2> attaches;
     bool lock_weapon_drawn_pose = false;
+    bool hover_on_stage = false;
+    float hover_phase = 0.f;
+    float hover_drop = 0.f;
     Vec3 bounds_min{};
     Vec3 bounds_max{};
     Vec3 head_pos{};
@@ -915,6 +939,10 @@ public:
         auto it = gpu_cache_.find(active_gpu_key_);
         if (it == gpu_cache_.end()) return;
         GpuBundle& b = *it->second;
+        if (b.hover_on_stage) {
+            b.hover_phase = std::fmod(b.hover_phase + dt * 1.65f, 2.0f * kPi);
+            dirty_.store(true, std::memory_order_release);
+        }
         if (!b.anim_playing || b.active_entry < 0 || static_cast<size_t>(b.active_entry) >= b.entries.size() ||
             !b.main_part.asset)
             return;
@@ -1265,6 +1293,10 @@ private:
         bundle->key = req.key;
         bundle->req_gen = gen;
         bundle->lock_weapon_drawn_pose = req.lock_weapon_drawn_pose;
+        bundle->hover_on_stage = req.hover_on_stage;
+        bundle->is_character = (req.model_path.rfind("pc/", 0) == 0 ||
+                                req.model_path.rfind("bl/", 0) == 0 ||
+                                req.model_path.rfind("np/", 0) == 0);
         bundle->main_part = decode_single_part(req.model_path, req.motion_path, req.clip_suffix);
         if (bundle->main_part) {
             compute_skinned_bounds(*bundle->main_part, bundle->bounds_min, bundle->bounds_max);
@@ -1486,6 +1518,10 @@ private:
         const Vec3 center = (b.bounds_min + b.bounds_max) * 0.5f;
         model_radius_ = radius;
         base_center_ = {center.x, b.bounds_min.y + size.y * 0.48f, center.z};
+        if (b.hover_on_stage) {
+            // Frame both the levitating weapon and the Aether pedestal disc cleanly in view.
+            base_center_.y -= b.hover_drop * 0.22f;
+        }
         cam_min_dist_ = std::max(0.18f, radius * 0.28f);
         cam_max_dist_ = std::max(4.0f, radius * 6.0f);
 
@@ -1497,8 +1533,8 @@ private:
         } else {
             goal_target_ = base_center_;
             goal_yaw_ = -0.35f;
-            goal_pitch_ = 0.14f;
-            goal_dist_ = std::max(0.75f, radius * 2.38f);
+            goal_pitch_ = b.hover_on_stage ? 0.18f : 0.14f;
+            goal_dist_ = std::max(0.75f, radius * (b.hover_on_stage ? 2.52f : 2.38f));
         }
 
         if (snap) {
@@ -1545,16 +1581,32 @@ private:
         }
         sampler_ = samplers_[1 * 3 + 1];
 
-        // Mesh descriptor set layout (0=Dynamic UBO, 1=Dynamic Bone SSBO, 2=Albedo, 3=Normal, 4=ORM/SPM, 5=Emissive/GLO)
-        VkDescriptorSetLayoutBinding binds[6] = {};
+        // Hardware PCF comparison sampler for the 1024x1024 studio shadow map
+        {
+            VkSamplerCreateInfo ssci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            ssci.magFilter = VK_FILTER_LINEAR;
+            ssci.minFilter = VK_FILTER_LINEAR;
+            ssci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            ssci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+            ssci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+            ssci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+            ssci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+            ssci.compareEnable = VK_TRUE;
+            ssci.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+            if (vkCreateSampler(d, &ssci, nullptr, &shadow_sampler_) != VK_SUCCESS) return false;
+        }
+
+        // Mesh descriptor set layout (0=Dynamic UBO, 1=Dynamic Bone SSBO, 2=Albedo, 3=Normal, 4=ORM/SPM, 5=Emissive/GLO, 6=ShadowMap)
+        VkDescriptorSetLayoutBinding binds[7] = {};
         binds[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         binds[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
         binds[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         binds[3] = {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         binds[4] = {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         binds[5] = {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        binds[6] = {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo dsl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        dsl.bindingCount = 6;
+        dsl.bindingCount = 7;
         dsl.pBindings = binds;
         if (vkCreateDescriptorSetLayout(d, &dsl, nullptr, &ds_layout_) != VK_SUCCESS) return false;
 
@@ -1589,7 +1641,7 @@ private:
         VkDescriptorPoolSize pool_sizes[3] = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1024},
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1024},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6144},
         };
         VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
@@ -1608,11 +1660,13 @@ private:
         };
         vs_ = make_mod(kStudioMeshVertSpv, sizeof(kStudioMeshVertSpv));
         fs_ = make_mod(kStudioMeshFragSpv, sizeof(kStudioMeshFragSpv));
+        shadow_vs_ = make_mod(kStudioShadowVertSpv, sizeof(kStudioShadowVertSpv));
+        shadow_fs_ = make_mod(kStudioShadowFragSpv, sizeof(kStudioShadowFragSpv));
         bg_vs_ = make_mod(kStudioBgVertSpv, sizeof(kStudioBgVertSpv));
         bg_fs_ = make_mod(kStudioBgFragSpv, sizeof(kStudioBgFragSpv));
         stage_vs_ = make_mod(kStudioStageVertSpv, sizeof(kStudioStageVertSpv));
         stage_fs_ = make_mod(kStudioStageFragSpv, sizeof(kStudioStageFragSpv));
-        if (!vs_ || !fs_ || !bg_vs_ || !bg_fs_ || !stage_vs_ || !stage_fs_) return false;
+        if (!vs_ || !fs_ || !shadow_vs_ || !shadow_fs_ || !bg_vs_ || !bg_fs_ || !stage_vs_ || !stage_fs_) return false;
 
         auto make_mesh_pipe = [&](VkFormat color_fmt, VkSampleCountFlagBits samples,
                                   VkCullModeFlags cull, uint8_t blend_mode, bool depth_write) -> VkPipeline {
@@ -1776,15 +1830,84 @@ private:
             return vkCreateGraphicsPipelines(d, VK_NULL_HANDLE, 1, &pci, nullptr, &p) == VK_SUCCESS ? p : VK_NULL_HANDLE;
         };
 
+        auto make_shadow_pipe = [&](VkCullModeFlags cull) -> VkPipeline {
+            VkPipelineShaderStageCreateInfo stages[2] = {};
+            stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, shadow_vs_, "main", nullptr};
+            stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, shadow_fs_, "main", nullptr};
+
+            VkVertexInputBindingDescription vbind = {0, sizeof(OntosVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+            VkVertexInputAttributeDescription vattrs[5] = {
+                {0, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<uint32_t>(offsetof(OntosVertex, pos))},
+                {1, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<uint32_t>(offsetof(OntosVertex, normal))},
+                {2, 0, VK_FORMAT_R32G32_SFLOAT,    static_cast<uint32_t>(offsetof(OntosVertex, uv0))},
+                {3, 0, VK_FORMAT_R16G16B16A16_UINT, static_cast<uint32_t>(offsetof(OntosVertex, bone_indices))},
+                {4, 0, VK_FORMAT_R32G32B32A32_SFLOAT, static_cast<uint32_t>(offsetof(OntosVertex, bone_weights))},
+            };
+            VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+            vi.vertexBindingDescriptionCount = 1;
+            vi.pVertexBindingDescriptions = &vbind;
+            vi.vertexAttributeDescriptionCount = 5;
+            vi.pVertexAttributeDescriptions = vattrs;
+
+            VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+            ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+            vp.viewportCount = 1;
+            vp.scissorCount = 1;
+            VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+            rs.polygonMode = VK_POLYGON_MODE_FILL;
+            rs.cullMode = cull;
+            rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+            rs.depthBiasEnable = VK_TRUE;
+            rs.depthBiasConstantFactor = 1.25f;
+            rs.depthBiasSlopeFactor = 1.75f;
+            rs.lineWidth = 1.0f;
+            VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+            ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+            VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+            ds.depthTestEnable = VK_TRUE;
+            ds.depthWriteEnable = VK_TRUE;
+            ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+            VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+            cb.attachmentCount = 0;
+            VkDynamicState dyn_states[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+            VkPipelineDynamicStateCreateInfo dyn = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+            dyn.dynamicStateCount = 2;
+            dyn.pDynamicStates = dyn_states;
+            VkPipelineRenderingCreateInfo rend = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+            rend.colorAttachmentCount = 0;
+            rend.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+
+            VkGraphicsPipelineCreateInfo pci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+            pci.pNext = &rend;
+            pci.stageCount = 2;
+            pci.pStages = stages;
+            pci.pVertexInputState = &vi;
+            pci.pInputAssemblyState = &ia;
+            pci.pViewportState = &vp;
+            pci.pRasterizationState = &rs;
+            pci.pMultisampleState = &ms;
+            pci.pDepthStencilState = &ds;
+            pci.pColorBlendState = &cb;
+            pci.pDynamicState = &dyn;
+            pci.layout = pipe_layout_;
+
+            VkPipeline p = VK_NULL_HANDLE;
+            return vkCreateGraphicsPipelines(d, VK_NULL_HANDLE, 1, &pci, nullptr, &p) == VK_SUCCESS ? p : VK_NULL_HANDLE;
+        };
+
         pipe_bg_            = make_proc_pipe(bg_vs_, bg_fs_, bg_pipe_layout_, false, false);
         pipe_stage_         = make_proc_pipe(stage_vs_, stage_fs_, stage_pipe_layout_, true, true);
+        pipe_shadow_cull_   = make_shadow_pipe(VK_CULL_MODE_BACK_BIT);
+        pipe_shadow_nocull_ = make_shadow_pipe(VK_CULL_MODE_NONE);
         pipe_opaque_cull_   = make_mesh_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, msaa_samples_, VK_CULL_MODE_BACK_BIT, 0, true);
         pipe_opaque_nocull_ = make_mesh_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, msaa_samples_, VK_CULL_MODE_NONE,     0, true);
         pipe_blend_nocull_  = make_mesh_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, msaa_samples_, VK_CULL_MODE_NONE,     1, false);
         pipe_add_nocull_    = make_mesh_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, msaa_samples_, VK_CULL_MODE_NONE,     2, false);
         pipe_port_cull_     = make_mesh_pipe(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_CULL_MODE_BACK_BIT, 0, true);
         pipe_port_nocull_   = make_mesh_pipe(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_CULL_MODE_NONE,     0, true);
-        if (!pipe_bg_ || !pipe_stage_ || !pipe_opaque_cull_ || !pipe_opaque_nocull_ ||
+        if (!pipe_bg_ || !pipe_stage_ || !pipe_shadow_cull_ || !pipe_shadow_nocull_ ||
+            !pipe_opaque_cull_ || !pipe_opaque_nocull_ ||
             !pipe_blend_nocull_ || !pipe_add_nocull_ || !pipe_port_cull_ || !pipe_port_nocull_)
             return false;
 
@@ -1870,6 +1993,15 @@ private:
         did.name = "studio_rt_depth";
         if (dev.create_image(did, &rt_depth_) != VK_SUCCESS) return false;
 
+        // Lightweight 1024x1024 D32F key-light shadow map (rendered only on dirty frames -> 0.00 ms when static)
+        nxrt::gfx::ImageDesc sid;
+        sid.format = VK_FORMAT_D32_SFLOAT;
+        sid.width = kShadowDim; sid.height = kShadowDim;
+        sid.samples = VK_SAMPLE_COUNT_1_BIT;
+        sid.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        sid.name = "studio_shadow_depth";
+        if (dev.create_image(sid, &shadow_depth_) != VK_SUCCESS) return false;
+
         // Single shared Portrait Atlas (16x16 = 256 LRU tiles of 160x160 -> 2560x2560 RGBA8)
         // Uses EXACTLY ONE ImGui VkDescriptorSet forever so the 256-slot ImGui pool can never overflow.
         nxrt::gfx::ImageDesc paid;
@@ -1899,6 +2031,26 @@ private:
             img_barrier(cb, rt_color_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            // Initialize shadow map to 1.0 in DEPTH_STENCIL_READ_ONLY_OPTIMAL so portrait/mesh binds are always valid.
+            img_barrier(cb, shadow_depth_.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                        VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+            VkRenderingAttachmentInfo sda = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            sda.imageView = shadow_depth_.view;
+            sda.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            sda.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            sda.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            sda.clearValue.depthStencil = {1.0f, 0};
+            VkRenderingInfo sri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
+            sri.renderArea = {{0, 0}, {kShadowDim, kShadowDim}};
+            sri.layerCount = 1;
+            sri.pDepthAttachment = &sda;
+            vkCmdBeginRendering(cb, &sri);
+            vkCmdEndRendering(cb);
+            img_barrier(cb, shadow_depth_.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
             if (atlas_ok && portrait_atlas_) {
                 img_barrier(cb, portrait_atlas_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
@@ -2003,17 +2155,19 @@ private:
         if (rt_msaa_color_) dev.destroy_image(rt_msaa_color_);
         if (rt_color_) dev.destroy_image(rt_color_);
         if (rt_depth_) dev.destroy_image(rt_depth_);
+        if (shadow_depth_) dev.destroy_image(shadow_depth_);
         if (dummy_white_) dev.destroy_image(dummy_white_);
         if (dummy_normal_) dev.destroy_image(dummy_normal_);
         if (dummy_orm_) dev.destroy_image(dummy_orm_);
         if (dummy_black_) dev.destroy_image(dummy_black_);
         if (ubo_buf_) dev.destroy_buffer(ubo_buf_);
         VkDevice d = dev.device();
-        for (VkPipeline p : {pipe_bg_, pipe_stage_, pipe_opaque_cull_, pipe_opaque_nocull_,
+        for (VkPipeline p : {pipe_bg_, pipe_stage_, pipe_shadow_cull_, pipe_shadow_nocull_,
+                             pipe_opaque_cull_, pipe_opaque_nocull_,
                              pipe_blend_nocull_, pipe_add_nocull_, pipe_port_cull_, pipe_port_nocull_}) {
             if (p) vkDestroyPipeline(d, p, nullptr);
         }
-        for (VkShaderModule m : {vs_, fs_, bg_vs_, bg_fs_, stage_vs_, stage_fs_}) {
+        for (VkShaderModule m : {vs_, fs_, shadow_vs_, shadow_fs_, bg_vs_, bg_fs_, stage_vs_, stage_fs_}) {
             if (m) vkDestroyShaderModule(d, m, nullptr);
         }
         if (desc_pool_) vkDestroyDescriptorPool(d, desc_pool_, nullptr);
@@ -2022,6 +2176,10 @@ private:
         if (bg_pipe_layout_) vkDestroyPipelineLayout(d, bg_pipe_layout_, nullptr);
         if (ds_layout_) vkDestroyDescriptorSetLayout(d, ds_layout_, nullptr);
         if (stage_ds_layout_) vkDestroyDescriptorSetLayout(d, stage_ds_layout_, nullptr);
+        if (shadow_sampler_) {
+            vkDestroySampler(d, shadow_sampler_, nullptr);
+            shadow_sampler_ = VK_NULL_HANDLE;
+        }
         for (VkSampler& s : samplers_) {
             if (s) {
                 vkDestroySampler(d, s, nullptr);
@@ -2033,7 +2191,23 @@ private:
         gpu_ready_ = false;
     }
 
-    bool upload_gpu_part(nxrt::gfx::Device& dev, DecodedPart& src, GpuPart& dst, bool keep_asset) {
+    static uint8_t classify_m3_material(bool is_character, const char* mat_name, const char* alb_tex_name) {
+        if (!is_character) return 0u;
+        std::string m = mat_name ? to_lower_ascii(mat_name) : std::string{};
+        std::string t = alb_tex_name ? to_lower_ascii(alb_tex_name) : std::string{};
+        auto has = [&](const char* kw) {
+            return m.find(kw) != std::string::npos || t.find(kw) != std::string::npos;
+        };
+        // Eyebrows / eyelashes / eyeline belong to hair/line rather than eye jewel cornea
+        if (has("eyebrow") || has("eyelash") || has("eyeline") || has("mayu") || has("matsuge")) return 2u;
+        if (has("eye") || has("hitomi") || has("iris")) return 3u;
+        if (has("hair") || has("kami")) return 2u;
+        if (has("skin") || has("face") || has("hada") || has("mouth") || has("lip")) return 1u;
+        if (has("cloth") || has("skirt") || has("cape") || has("mant") || has("ribbon") || has("dress")) return 4u;
+        return 0u;
+    }
+
+    bool upload_gpu_part(nxrt::gfx::Device& dev, DecodedPart& src, GpuPart& dst, bool keep_asset, bool is_character) {
         const auto& info = src.info;
         if (!info.vertex_count || !info.index_count) return false;
         dst.vert_count = info.vertex_count;
@@ -2154,10 +2328,16 @@ private:
                 mm.double_sided = sm.double_sided != 0;
                 mm.is_outline = sm.is_outline != 0;
                 mm.emissive_is_mask = sm.emissive_is_mask != 0;
+                mm.is_character = is_character;
+                const char* alb_tname = nullptr;
                 if (sm.albedo_tex >= 0 && static_cast<uint32_t>(sm.albedo_tex) < dst.textures.size() &&
                     dst.textures[sm.albedo_tex]) {
                     alb_v = dst.textures[sm.albedo_tex].view;
+                    if (info.textures && static_cast<uint32_t>(sm.albedo_tex) < info.texture_count) {
+                        alb_tname = info.textures[sm.albedo_tex].name;
+                    }
                 }
+                mm.mat_class = classify_m3_material(is_character, sm.name, alb_tname);
                 if (sm.normal_tex >= 0 && static_cast<uint32_t>(sm.normal_tex) < dst.textures.size() &&
                     dst.textures[sm.normal_tex]) {
                     nrm_v = dst.textures[sm.normal_tex].view;
@@ -2195,14 +2375,16 @@ private:
             VkDescriptorImageInfo nrm_ii = {mat_sampler, nrm_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo orm_ii = {mat_sampler, orm_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo emi_ii = {mat_sampler, emi_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkWriteDescriptorSet writes[6] = {};
+            VkDescriptorImageInfo shd_ii = {shadow_sampler_, shadow_depth_.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet writes[7] = {};
             writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &ubo_bi, nullptr};
             writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, nullptr, &ssbo_bi, nullptr};
             writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &alb_ii, nullptr, nullptr};
             writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &nrm_ii, nullptr, nullptr};
             writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &orm_ii, nullptr, nullptr};
             writes[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &emi_ii, nullptr, nullptr};
-            vkUpdateDescriptorSets(dev.device(), 6, writes, 0, nullptr);
+            writes[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &shd_ii, nullptr, nullptr};
+            vkUpdateDescriptorSets(dev.device(), 7, writes, 0, nullptr);
         }
 
         dst.submeshes.assign(info.submeshes, info.submeshes + info.submesh_count);
@@ -2262,6 +2444,42 @@ private:
             pc.pbr_params[1] = mm.has_emissive ? 1.f : 0.f;
             pc.pbr_params[2] = mm.emissive_is_mask ? 1.f : 0.f;
             pc.pbr_params[3] = 1.45f;
+            pc.style_params[0] = static_cast<float>(mm.mat_class);
+            pc.style_params[1] = mm.is_character ? 1.f : 0.f;
+            pc.style_params[2] = 0.f;
+            pc.style_params[3] = 0.f;
+            vkCmdPushConstants(cb, pipe_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(pc), &pc);
+            vkCmdDrawIndexed(cb, sm.index_count, 1, sm.index_offset, static_cast<int32_t>(sm.vertex_offset), 0);
+        }
+    }
+
+    void draw_shadow_part(VkCommandBuffer cb, const GpuPart& p, const Mat4& xform,
+                          uint32_t ubo_dyn_offset, uint32_t bone_slot) {
+        if (!p.vbo || !p.ibo || p.mat_sets.empty() || !pipe_shadow_cull_ || !pipe_shadow_nocull_) return;
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(cb, 0, 1, &p.vbo.buffer, &off);
+        vkCmdBindIndexBuffer(cb, p.ibo.buffer, 0, VK_INDEX_TYPE_UINT32);
+        const uint32_t dyn_offsets[2] = {ubo_dyn_offset, static_cast<uint32_t>(bone_slot * p.bone_stride)};
+
+        VkPipeline cur_pipe = VK_NULL_HANDLE;
+        for (const auto& sm : p.submeshes) {
+            if (!sm.is_base_lod) continue;
+            const uint32_t mi = sm.material_index < p.materials.size() ? sm.material_index : 0u;
+            const auto& mm = p.materials[mi];
+            if (mm.is_outline || mm.alpha_blend != 0) continue;
+
+            VkPipeline want = mm.double_sided ? pipe_shadow_nocull_ : pipe_shadow_cull_;
+            if (want != cur_pipe) {
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, want);
+                cur_pipe = want;
+            }
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout_, 0, 1,
+                                    &p.mat_sets[mi], 2, dyn_offsets);
+            StudioPush pc{};
+            std::memcpy(pc.model_xform, xform.data(), 64);
+            pc.mat_params[0] = mm.alpha_test_ref;
+            pc.mat_params[2] = mm.has_alpha_test ? 1.f : 0.f;
             vkCmdPushConstants(cb, pipe_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(pc), &pc);
             vkCmdDrawIndexed(cb, sm.index_count, 1, sm.index_offset, static_cast<int32_t>(sm.vertex_offset), 0);
@@ -2275,16 +2493,18 @@ private:
         const float cz = (b.bounds_min.z + b.bounds_max.z) * 0.5f;
         const float horiz = std::max(size.x, size.z);
         const float stage_r = std::clamp(std::max(horiz * 1.15f, size.y * 0.65f), 0.55f, 18.0f);
+        const float bob_s = b.hover_on_stage ? std::sin(b.hover_phase) : 0.f;
 
         StagePush sp{};
         sp.center_rad[0] = cx;
-        sp.center_rad[1] = b.bounds_min.y - 0.004f;
+        sp.center_rad[1] = b.bounds_min.y - (b.hover_on_stage ? b.hover_drop : 0.004f);
         sp.center_rad[2] = cz;
         sp.center_rad[3] = stage_r;
-        sp.shadow_params[0] = std::max(0.18f, size.x * 0.44f);
-        sp.shadow_params[1] = std::max(0.18f, size.z * 0.44f);
-        sp.shadow_params[2] = 0.f;
-        sp.shadow_params[3] = 0.72f;
+        const float sh_scale = b.hover_on_stage ? (1.18f + 0.06f * bob_s) : 1.0f;
+        sp.shadow_params[0] = std::max(0.18f, size.x * 0.44f) * sh_scale;
+        sp.shadow_params[1] = std::max(0.18f, size.z * 0.44f) * sh_scale;
+        sp.shadow_params[2] = b.hover_on_stage ? (0.68f + 0.14f * bob_s) : 0.f;
+        sp.shadow_params[3] = b.hover_on_stage ? (0.42f - 0.06f * bob_s) : 0.72f;
 
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_stage_);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, stage_pipe_layout_, 0, 1,
@@ -2294,7 +2514,8 @@ private:
         vkCmdDraw(cb, 6, 1, 0, 0);
     }
 
-    void write_camera_ubo(nxrt::gfx::Device& dev, uint32_t ubo_slot, Vec3 target, float yaw, float pitch, float dist, float aspect) {
+    void write_camera_ubo(nxrt::gfx::Device& dev, uint32_t ubo_slot, Vec3 target, float yaw, float pitch, float dist,
+                          float aspect, const Vec3* shadow_center = nullptr, float shadow_radius = 0.f) {
         const float cp = std::cos(pitch), sp = std::sin(pitch);
         const float cy = std::cos(yaw), sy = std::sin(yaw);
         const Vec3 eye = {
@@ -2306,20 +2527,35 @@ private:
         const Mat4 proj = mat4_perspective_vk(38.0f * kPi / 180.0f, aspect, std::max(0.02f, dist * 0.02f), std::max(50.f, dist * 20.f));
         const Mat4 vp = mat4_mul(proj, view);
 
-        // Camera-anchored 3-point studio lighting so rotating the model keeps crisp form & rim light.
+        // Classic 3/4 sculptural studio lighting (energy-conserving with albedo / PI in shader):
+        // Warm 3/4 side-key + restrained cool opposite fill + crisp silhouette back-rim.
         const Vec3 fwd = norm3(target - eye);
         const Vec3 right = norm3(cross3(fwd, {0.f, 1.f, 0.f}));
         const Vec3 up = cross3(right, fwd);
-        const Vec3 key_l = norm3((right * 0.65f) + (up * 0.72f) - (fwd * 0.75f));
-        const Vec3 fill_l = norm3((right * -0.80f) + (up * 0.15f) - (fwd * 0.45f));
-        const Vec3 rim_l = norm3((right * -0.35f) + (up * 0.65f) + (fwd * 0.85f));
+        const Vec3 key_l = norm3((right * 0.78f) + (up * 0.58f) - (fwd * 0.56f));
+        const Vec3 fill_l = norm3((right * -0.84f) + (up * 0.22f) - (fwd * 0.30f));
+        const Vec3 rim_l = norm3((right * -0.35f) + (up * 0.58f) + (fwd * 0.85f));
 
         StudioUbo ubo{};
         std::memcpy(ubo.view_proj, vp.data(), 64);
+        Mat4 lvp = mat4_identity();
+        if (shadow_center && shadow_radius > 0.01f) {
+            const float sr = std::max(0.25f, shadow_radius * 1.22f);
+            const Vec3 l_eye = *shadow_center + key_l * (sr * 2.2f);
+            const Vec3 l_up = (std::fabs(key_l.y) > 0.92f) ? Vec3{0.f, 0.f, 1.f} : Vec3{0.f, 1.f, 0.f};
+            const Mat4 l_view = mat4_look_at(l_eye, *shadow_center, l_up);
+            const Mat4 l_proj = mat4_ortho_vk(sr, 0.05f * sr, 4.5f * sr);
+            lvp = mat4_mul(l_proj, l_view);
+            ubo.shadow_info[0] = 1.0f;
+            ubo.shadow_info[1] = 1.0f / static_cast<float>(kShadowDim);
+            ubo.shadow_info[2] = sr * 0.0085f;
+            ubo.shadow_info[3] = 0.0018f;
+        }
+        std::memcpy(ubo.light_vp, lvp.data(), 64);
         ubo.cam_pos[0] = eye.x; ubo.cam_pos[1] = eye.y; ubo.cam_pos[2] = eye.z; ubo.cam_pos[3] = 1.f;
-        ubo.key_dir[0] = key_l.x; ubo.key_dir[1] = key_l.y; ubo.key_dir[2] = key_l.z; ubo.key_dir[3] = 0.96f;
-        ubo.fill_dir[0] = fill_l.x; ubo.fill_dir[1] = fill_l.y; ubo.fill_dir[2] = fill_l.z; ubo.fill_dir[3] = 0.36f;
-        ubo.rim_dir[0] = rim_l.x; ubo.rim_dir[1] = rim_l.y; ubo.rim_dir[2] = rim_l.z; ubo.rim_dir[3] = 0.42f;
+        ubo.key_dir[0] = key_l.x; ubo.key_dir[1] = key_l.y; ubo.key_dir[2] = key_l.z; ubo.key_dir[3] = 2.65f;
+        ubo.fill_dir[0] = fill_l.x; ubo.fill_dir[1] = fill_l.y; ubo.fill_dir[2] = fill_l.z; ubo.fill_dir[3] = 0.74f;
+        ubo.rim_dir[0] = rim_l.x; ubo.rim_dir[1] = rim_l.y; ubo.rim_dir[2] = rim_l.z; ubo.rim_dir[3] = 0.26f;
         std::memcpy(static_cast<uint8_t*>(ubo_buf_.mapped) + static_cast<size_t>(ubo_slot) * kUboStride,
                     &ubo, sizeof(ubo));
         dev.flush_buffer(ubo_buf_);
@@ -2554,7 +2790,7 @@ private:
                 tmp.bounds_max = ready_portrait->bounds_max;
                 tmp.head_pos = ready_portrait->head_pos;
                 tmp.has_head = ready_portrait->has_head;
-                if (upload_gpu_part(dev, *ready_portrait->main_part, tmp.main_part, false)) {
+                if (upload_gpu_part(dev, *ready_portrait->main_part, tmp.main_part, false, ready_portrait->is_character)) {
                     capture_portrait_once(dev, tmp);
                 } else {
                     std::lock_guard<std::mutex> plk(portrait_mu_);
@@ -2594,7 +2830,14 @@ private:
                 gb->head_pos = ready->head_pos;
                 gb->has_head = ready->has_head;
                 gb->lock_weapon_drawn_pose = ready->lock_weapon_drawn_pose;
-                bool ok = upload_gpu_part(dev, *ready->main_part, gb->main_part, true);
+                gb->hover_on_stage = ready->hover_on_stage;
+                gb->hover_phase = 0.f;
+                if (gb->hover_on_stage) {
+                    const Vec3 sz = gb->bounds_max - gb->bounds_min;
+                    const float span = std::max(sz.y, std::max(sz.x, sz.z));
+                    gb->hover_drop = std::clamp(span * 0.27f, 0.24f, 0.58f);
+                }
+                bool ok = upload_gpu_part(dev, *ready->main_part, gb->main_part, true, ready->is_character);
                 int att_cnt = 0;
                 if (ok) {
                     for (size_t ai = 0; ai < 2u; ++ai) {
@@ -2608,7 +2851,7 @@ private:
                         dst_a.use_sheath_fallback = src_a.use_sheath_fallback;
                         dst_a.mirror_sheath = src_a.mirror_sheath;
                         dst_a.fixed_xform = src_a.fixed_xform;
-                        dst_a.active = upload_gpu_part(dev, *src_a.part, dst_a.part, true);
+                        dst_a.active = upload_gpu_part(dev, *src_a.part, dst_a.part, true, false);
                         if (dst_a.active) ++att_cnt;
                     }
                 }
@@ -2678,6 +2921,12 @@ private:
         if (active) {
             std::lock_guard<std::mutex> lk(mu_);
             main_xform = active->main_xform;
+            float hover_y = 0.f;
+            if (active->hover_on_stage) {
+                const float bob_amp = std::clamp(active->hover_drop * 0.10f, 0.018f, 0.045f);
+                hover_y = std::sin(active->hover_phase) * bob_amp;
+                main_xform[13] += hover_y;
+            }
             auto sync_bones = [&](GpuPart& gp) {
                 if (gp.slot_bones_dirty[ubo_slot] && gp.bone_ssbo && !gp.cur_skin_mats.empty()) {
                     const size_t bytes = std::min<size_t>(gp.cur_skin_mats.size() * sizeof(float),
@@ -2694,10 +2943,48 @@ private:
                 if (att.active) {
                     sync_bones(att.part);
                     attach_xforms[ai] = att.xform;
+                    if (active->hover_on_stage && att.fixed_xform) {
+                        attach_xforms[ai][13] += hover_y;
+                    }
                     attach_visible[ai] = !att.hidden_pose;
                 }
             }
-            write_camera_ubo(dev, ubo_slot, target, yaw, pitch, dist, aspect);
+            const Vec3 shadow_ctr = (active->bounds_min + active->bounds_max) * 0.5f + Vec3{0.f, hover_y, 0.f};
+            write_camera_ubo(dev, ubo_slot, target, yaw, pitch, dist, aspect, &shadow_ctr, model_radius_);
+        }
+
+        // Shadow Pass: lightweight 1024x1024 key-light depth map (only runs on dirty frames -> 0.00 ms when static)
+        if (active && shadow_depth_) {
+            img_barrier(cb, shadow_depth_.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+            VkRenderingAttachmentInfo sda = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            sda.imageView = shadow_depth_.view;
+            sda.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            sda.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            sda.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            sda.clearValue.depthStencil = {1.0f, 0};
+            VkRenderingInfo sri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
+            sri.renderArea = {{0, 0}, {kShadowDim, kShadowDim}};
+            sri.layerCount = 1;
+            sri.pDepthAttachment = &sda;
+            vkCmdBeginRendering(cb, &sri);
+            VkViewport svp = {0.f, 0.f, static_cast<float>(kShadowDim), static_cast<float>(kShadowDim), 0.f, 1.f};
+            VkRect2D ssc = {{0, 0}, {kShadowDim, kShadowDim}};
+            vkCmdSetViewport(cb, 0, 1, &svp);
+            vkCmdSetScissor(cb, 0, 1, &ssc);
+            draw_shadow_part(cb, active->main_part, main_xform, ubo_off, ubo_slot);
+            for (size_t ai = 0; ai < 2u; ++ai) {
+                if (attach_visible[ai]) {
+                    draw_shadow_part(cb, active->attaches[ai].part, attach_xforms[ai], ubo_off, ubo_slot);
+                }
+            }
+            vkCmdEndRendering(cb);
+            img_barrier(cb, shadow_depth_.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+                        VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         }
 
         const bool use_msaa = (msaa_samples_ > VK_SAMPLE_COUNT_1_BIT && rt_msaa_color_);
@@ -2831,6 +3118,7 @@ private:
     bool rt_in_read_layout_ = false;
     VkSampleCountFlagBits msaa_samples_ = VK_SAMPLE_COUNT_1_BIT;
     VkSampler sampler_ = VK_NULL_HANDLE;
+    VkSampler shadow_sampler_ = VK_NULL_HANDLE;
     std::array<VkSampler, 9> samplers_{};
     VkDescriptorSetLayout ds_layout_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout stage_ds_layout_ = VK_NULL_HANDLE;
@@ -2841,12 +3129,16 @@ private:
     VkDescriptorSet stage_ds_ = VK_NULL_HANDLE;
     VkShaderModule vs_ = VK_NULL_HANDLE;
     VkShaderModule fs_ = VK_NULL_HANDLE;
+    VkShaderModule shadow_vs_ = VK_NULL_HANDLE;
+    VkShaderModule shadow_fs_ = VK_NULL_HANDLE;
     VkShaderModule bg_vs_ = VK_NULL_HANDLE;
     VkShaderModule bg_fs_ = VK_NULL_HANDLE;
     VkShaderModule stage_vs_ = VK_NULL_HANDLE;
     VkShaderModule stage_fs_ = VK_NULL_HANDLE;
     VkPipeline pipe_bg_ = VK_NULL_HANDLE;
     VkPipeline pipe_stage_ = VK_NULL_HANDLE;
+    VkPipeline pipe_shadow_cull_ = VK_NULL_HANDLE;
+    VkPipeline pipe_shadow_nocull_ = VK_NULL_HANDLE;
     VkPipeline pipe_opaque_cull_ = VK_NULL_HANDLE;
     VkPipeline pipe_opaque_nocull_ = VK_NULL_HANDLE;
     VkPipeline pipe_blend_nocull_ = VK_NULL_HANDLE;
@@ -2861,6 +3153,7 @@ private:
     nxrt::gfx::Image rt_msaa_color_;
     nxrt::gfx::Image rt_color_;
     nxrt::gfx::Image rt_depth_;
+    nxrt::gfx::Image shadow_depth_;
     uint64_t rt_hud_handle_ = 0;
 
     nxrt::gfx::Image port_color_;

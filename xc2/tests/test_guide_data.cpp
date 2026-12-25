@@ -179,6 +179,33 @@ static void test_world() {
     assert(driver_mount_row_id(17) == 14 && driver_mount_row_id(25) == 22);
     assert(driver_mount_row_id(15) == 0);
     assert(clean_msg_line("Skye Bennett\n  Shino Shimoji ") == "Skye Bennett Shino Shimoji");
+
+    // 2B Weapon Owner / Signature matching helpers
+    WeaponOwnerRef pyra_owner{};
+    pyra_owner.id = 1001; pyra_owner.wpn_type = 1; pyra_owner.def_rsc_r = 1;
+    WeaponOwnerRef perceval_owner{};
+    perceval_owner.id = 1020; perceval_owner.wpn_type = 3; perceval_owner.def_rsc_r = 350;
+    WeaponOwnerRef theory_owner{};
+    theory_owner.id = 1025; theory_owner.wpn_type = 3; theory_owner.def_rsc_r = 355;
+
+    WeaponEntry pyra_sig{};
+    pyra_sig.wpn_type = 1; pyra_sig.rsc_r = 1; pyra_sig.is_exclusive = true; pyra_sig.exclusive_owner_id = 1001;
+    WeaponEntry pyra_chip{};
+    pyra_chip.wpn_type = 1; pyra_chip.rsc_r = 12; pyra_chip.is_exclusive = false;
+    WeaponEntry perceval_sig{};
+    perceval_sig.wpn_type = 3; perceval_sig.rsc_r = 350; perceval_sig.is_exclusive = true; perceval_sig.exclusive_owner_id = 1020;
+    WeaponEntry katana_chip{};
+    katana_chip.wpn_type = 3; katana_chip.rsc_r = 90; katana_chip.is_exclusive = false;
+
+    assert(weapon_is_owner_signature(pyra_sig, pyra_owner));
+    assert(weapon_matches_owner(pyra_sig, pyra_owner));
+    assert(!weapon_is_owner_signature(pyra_chip, pyra_owner));
+    assert(weapon_matches_owner(pyra_chip, pyra_owner));
+    assert(!weapon_matches_owner(pyra_sig, perceval_owner));
+    assert(weapon_is_owner_signature(perceval_sig, perceval_owner));
+    assert(!weapon_matches_owner(perceval_sig, theory_owner));
+    assert(weapon_matches_owner(katana_chip, perceval_owner));
+    assert(weapon_matches_owner(katana_chip, theory_owner));
 }
 
 int main() {

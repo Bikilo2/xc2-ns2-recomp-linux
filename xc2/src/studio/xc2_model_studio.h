@@ -51,6 +51,7 @@ struct ModelRequest {
     bool attach_l_sheath_fallback = false;
     bool dual_standalone_pair = false;
     bool lock_weapon_drawn_pose = false;
+    bool hover_on_stage = false;
 };
 
 struct ViewportStatus {
