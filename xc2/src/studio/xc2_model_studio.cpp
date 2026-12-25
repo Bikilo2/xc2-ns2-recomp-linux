@@ -271,7 +271,7 @@ struct GpuPart {
         float base_color[4] = {1.f, 1.f, 1.f, 1.f};
         float alpha_test_ref = 0.35f;
         bool has_normal = false;
-        bool has_orm = false;
+        uint8_t orm_mode = 0; // 0 = none, 1 = 3-ch SPM/PRM (R=Metal,G=Gloss,B=AO), 2 = 1-ch *_MTL, 3 = 1-ch *_SPC
         bool has_emissive = false;
         bool emissive_is_mask = false;
         bool has_alpha_test = false;
@@ -2113,7 +2113,16 @@ private:
                 if (sm.orm_tex >= 0 && static_cast<uint32_t>(sm.orm_tex) < dst.textures.size() &&
                     dst.textures[sm.orm_tex]) {
                     orm_v = dst.textures[sm.orm_tex].view;
-                    mm.has_orm = true;
+                    mm.orm_mode = 1;
+                    if (info.textures && static_cast<uint32_t>(sm.orm_tex) < info.texture_count &&
+                        info.textures[sm.orm_tex].name) {
+                        std::string tname = to_lower_ascii(info.textures[sm.orm_tex].name);
+                        if (tname.find("_mtl") != std::string::npos) {
+                            mm.orm_mode = 2; // Single-channel grayscale metalness map: never darken AO with B=0!
+                        } else if (tname.find("_spc") != std::string::npos) {
+                            mm.orm_mode = 3; // Single-channel grayscale specular/gloss map
+                        }
+                    }
                 }
                 if (sm.emissive_is_mask == 2) {
                     // Self-emissive untextured solid-color glow (e.g. Vess rings, Godfrey/Kasandra core lines).
@@ -2196,7 +2205,7 @@ private:
             pc.base_color[1] = mm.base_color[1];
             pc.base_color[2] = mm.base_color[2];
             pc.base_color[3] = mm.base_color[3];
-            pc.pbr_params[0] = mm.has_orm ? 1.f : 0.f;
+            pc.pbr_params[0] = static_cast<float>(mm.orm_mode);
             pc.pbr_params[1] = mm.has_emissive ? 1.f : 0.f;
             pc.pbr_params[2] = mm.emissive_is_mask ? 1.f : 0.f;
             pc.pbr_params[3] = 1.45f;

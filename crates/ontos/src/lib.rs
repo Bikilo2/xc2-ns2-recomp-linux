@@ -6,7 +6,7 @@ use std::os::raw::c_char;
 use std::ptr;
 use std::slice;
 
-use glam::Mat4;
+use glam::{Mat4, Vec2, Vec3};
 use xc3_model::{animation::Animation, Skeleton};
 
 pub mod xc2;
@@ -417,10 +417,100 @@ impl OntosAsset {
                                     }
                                 }
                                 if idle_max > 0.05 {
+                                    // Preserve spatial clearance between the primary rig and the substituted
+                                    // companion rig: e.g. in `idle`, Ursula rides on Beary's back at (0,0,0),
+                                    // whereas in `btidle` Ursula stands on the ground at (0,0,0) and Beary
+                                    // stands behind her (btstart last frame: Z=-0.93m, btend frame 0: Z=-0.84m).
+                                    // Placing `idle`'s Beary unshifted at (0,0,0) would swallow Ursula inside Beary.
+                                    let idle_fg_pos = idle_xforms
+                                        .get(fg)
+                                        .map(|t| t.to_matrix().w_axis.truncate())
+                                        .unwrap_or(Vec3::ZERO);
+                                    let cur_fg_pos = model_mats[fg].w_axis.truncate();
+
+                                    // Pick primary (non-frozen) character hip/root to measure clearance.
+                                    let pri_bone = root_children
+                                        .iter()
+                                        .copied()
+                                        .find(|rc| !frozen_groups.contains(rc))
+                                        .and_then(|pri_rc| {
+                                            self.owned_bones
+                                                .iter()
+                                                .enumerate()
+                                                .find(|(_, b)| b.parent_index == pri_rc as i32)
+                                                .map(|(i, _)| i)
+                                                .or(Some(pri_rc))
+                                        });
+                                    let cur_pri_pos = pri_bone
+                                        .map(|bi| model_mats[bi].w_axis.truncate())
+                                        .unwrap_or(Vec3::ZERO);
+                                    let idle_pri_pos = pri_bone
+                                        .and_then(|bi| idle_xforms.get(bi))
+                                        .map(|t| t.to_matrix().w_axis.truncate())
+                                        .unwrap_or(cur_pri_pos);
+
+                                    let idle_horiz_sep = Vec2::new(
+                                        idle_fg_pos.x - cur_pri_pos.x,
+                                        idle_fg_pos.z - cur_pri_pos.z,
+                                    )
+                                    .length();
+                                    let needs_clearance = idle_horiz_sep < 0.85
+                                        || (idle_pri_pos.y - cur_pri_pos.y).abs() > 0.35;
+
+                                    let shift = if needs_clearance {
+                                        // Prefer official battle stance anchor from `btstart` end frame or `btend` start frame.
+                                        let mut anchor_xz: Option<Vec2> = None;
+                                        if let Some(bs_idx) = self.find_clip_by_suffix("btstart") {
+                                            if let Some(bs) = self.animations.get(bs_idx) {
+                                                let end_f = bs.frame_count.saturating_sub(1) as f32;
+                                                let xf = bs.model_space_transforms(skel, end_f);
+                                                if let Some(t) = xf.get(fg) {
+                                                    let p = t.to_matrix().w_axis;
+                                                    let rel = Vec2::new(p.x - cur_pri_pos.x, p.z - cur_pri_pos.z);
+                                                    if rel.length() >= 0.50 {
+                                                        anchor_xz = Some(rel);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if anchor_xz.is_none() {
+                                            if let Some(be_idx) = self.find_clip_by_suffix("btend") {
+                                                if let Some(be) = self.animations.get(be_idx) {
+                                                    let xf = be.model_space_transforms(skel, 0.0);
+                                                    if let Some(t) = xf.get(fg) {
+                                                        let p = t.to_matrix().w_axis;
+                                                        let rel = Vec2::new(p.x - cur_pri_pos.x, p.z - cur_pri_pos.z);
+                                                        if rel.length() >= 0.50 {
+                                                            anchor_xz = Some(rel);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let rel = anchor_xz.unwrap_or_else(|| {
+                                            let r = Vec2::new(
+                                                cur_fg_pos.x - cur_pri_pos.x,
+                                                cur_fg_pos.z - cur_pri_pos.z,
+                                            );
+                                            if r.length() >= 0.25 { r } else { Vec2::new(0.0, -1.12) }
+                                        });
+                                        let dir = rel.normalize_or_zero();
+                                        // Keep companion tightly behind primary with zero mesh overlap (1.12m).
+                                        let dist = rel.length().clamp(1.12, 1.35);
+                                        let target_xz = Vec2::new(cur_pri_pos.x, cur_pri_pos.z) + dir * dist;
+                                        Mat4::from_translation(Vec3::new(
+                                            target_xz.x - idle_fg_pos.x,
+                                            0.0,
+                                            target_xz.y - idle_fg_pos.z,
+                                        ))
+                                    } else {
+                                        Mat4::IDENTITY
+                                    };
+
                                     for i in 0..bone_count {
                                         if group_of[i] == Some(fg) {
                                             if let Some(t) = idle_xforms.get(i) {
-                                                let m = t.to_matrix();
+                                                let m = shift * t.to_matrix();
                                                 if m.is_finite() {
                                                     model_mats[i] = m;
                                                 }

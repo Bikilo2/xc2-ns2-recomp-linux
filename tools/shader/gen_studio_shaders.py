@@ -224,12 +224,21 @@ void main() {
         N = perturb_normal(N, v_world_pos, v_uv);
     }
 
-    // XC2 *_SPM PBR channels (empirically verified on 3.0.1 monsters & wp010101):
-    //   R = Metalness, G = Glossiness (1 - Roughness), B = Ambient Occlusion / Cavity.
+    // XC2 PBR map modes (pbr_params.x):
+    //   1.0 = 3-channel *_SPM / *_PRM (R = Metalness, G = Glossiness, B = Ambient Occlusion)
+    //   2.0 = 1-channel grayscale *_MTL (R = Metalness only; do NOT darken dielectric cloth/skin AO with B=0!)
+    //   3.0 = 1-channel grayscale *_SPC (R = Specular/Glossiness only)
     float metal = 0.04;
     float rough = 0.62;
     float ao = 1.0;
-    if (pc.pbr_params.x > 0.5) {
+    if (pc.pbr_params.x > 2.5) {
+        float spc = texture(u_orm, v_uv).r;
+        rough = clamp(1.0 - spc * 0.78, 0.18, 0.88);
+    } else if (pc.pbr_params.x > 1.5) {
+        float mtl = texture(u_orm, v_uv).r;
+        metal = clamp(mtl, 0.0, 0.92);
+        rough = mix(0.60, 0.24, metal);
+    } else if (pc.pbr_params.x > 0.5) {
         vec3 spm = texture(u_orm, v_uv).rgb;
         metal = clamp(spm.r, 0.0, 0.92);
         // Slightly tighten glossiness on metallic regions so blades/armor gleam cleanly.
