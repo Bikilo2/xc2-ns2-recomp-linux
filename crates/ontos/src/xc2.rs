@@ -433,17 +433,83 @@ fn build_materials_spch_free(
     };
 
     for mat in &materials.materials {
+        let lower_name = mat.name.to_ascii_lowercase();
         let mut bound: Vec<i32> = Vec::with_capacity(mat.textures.len());
         for t in &mat.textures {
             bound.push(resolve_tex(t.texture_index));
         }
 
+        let score_albedo = |up: &str, slot_i: usize| -> i32 {
+            let mut sc: i32 = 100 - (slot_i as i32) * 2;
+            if lower_name.contains("hair") && up.contains("HAIR") {
+                sc += 60;
+            }
+            if lower_name.contains("face") && up.contains("FACE") {
+                sc += 60;
+            }
+            if lower_name.contains("eye") && up.contains("EYE") {
+                sc += 60;
+            }
+            if lower_name.contains("leg") && up.contains("LEG") {
+                sc += 40;
+            }
+            if lower_name.contains("arm") && up.contains("ARM") {
+                sc += 40;
+            }
+            if lower_name.contains("body") && up.contains("BODY") {
+                sc += 40;
+            }
+            // Primary *_COL / *_COLA / *_LINE beats secondary scrolling/overlay *_COLB / *_LINEB / *_COL_ADD.
+            if up.ends_with("_COLB") || up.ends_with("_LINEB") || up.contains("_COL_ADD") {
+                sc -= 35;
+            } else if up.ends_with("_COLA") || up.ends_with("_COL") || up.ends_with("_LINE") {
+                sc += 20;
+            }
+            sc
+        };
+
+        let score_emissive = |up: &str, tinfo: &OwnedTexture| -> i32 {
+            let mut sc: i32 = 0;
+            if tinfo.format != OntosPixelFormat::Bc4Unorm {
+                sc += 20;
+            }
+            if up.ends_with("_GLO_B") {
+                sc -= 80;
+            }
+            if lower_name.contains("body") && up.contains("BODY") {
+                sc += 40;
+            }
+            if lower_name.contains("skin") && up.contains("BODY") {
+                sc += 30;
+            }
+            if lower_name.contains("hair") && up.contains("HAIR") {
+                sc += 40;
+            }
+            if lower_name.contains("face") && up.contains("FACE") {
+                sc += 40;
+            }
+            if lower_name.contains("leg") && up.contains("LEG") {
+                sc += 30;
+            }
+            if lower_name.contains("arm") && up.contains("ARM") {
+                sc += 30;
+            }
+            if tinfo.width >= 256 || tinfo.height >= 256 {
+                sc += 25;
+            }
+            sc
+        };
+
         let mut albedo_tex = -1i32;
+        let mut albedo_score = i32::MIN;
         let mut albedo_slot: Option<usize> = None;
         let mut normal_tex = -1i32;
         let mut orm_tex = -1i32;
         let mut emissive_tex = -1i32;
+        let mut emissive_score = i32::MIN;
         let mut explicit_alp_tex = -1i32;
+        let mut has_gas_noise = false;
+        let mut has_blade_beam_alp = false;
 
         for (slot_i, &ti) in bound.iter().enumerate() {
             if ti < 0 {
@@ -452,19 +518,32 @@ fn build_materials_spch_free(
             let tinfo = &textures[ti as usize];
             let u = tinfo.usage;
             let up = tinfo.name.to_string_lossy().to_ascii_uppercase();
-            if albedo_tex < 0 && u == OntosTexUsage::Albedo {
-                albedo_tex = ti;
-                albedo_slot = Some(slot_i);
+            if up.contains("KO_GAS_") || up.contains("KO_BETA_") {
+                has_gas_noise = true;
+            }
+            if up.contains("MONADO_BLADEAURA") || up.contains("AURA_MAIN_") {
+                has_blade_beam_alp = true;
+            }
+            if u == OntosTexUsage::Albedo {
+                let sc = score_albedo(&up, slot_i);
+                if sc > albedo_score {
+                    albedo_score = sc;
+                    albedo_tex = ti;
+                    albedo_slot = Some(slot_i);
+                }
             } else if normal_tex < 0 && u == OntosTexUsage::Normal {
                 normal_tex = ti;
             } else if orm_tex < 0 && u == OntosTexUsage::Orm {
                 orm_tex = ti;
             } else if u == OntosTexUsage::Emissive {
-                // Prefer RGB color emissive (*_GLOB / *_EMI) over single-channel BC4 mask (*_GLO).
-                if emissive_tex < 0
-                    || (textures[emissive_tex as usize].format == OntosPixelFormat::Bc4Unorm
-                        && tinfo.format != OntosPixelFormat::Bc4Unorm)
-                {
+                // *_GLO_C is a tiny 64x64 color-ramp tint LUT (e.g. Brighid swimsuit LEG_GLO_C),
+                // NOT a spatial self-illumination mask — never bind it raw as emissive!
+                if up.ends_with("_GLO_C") {
+                    continue;
+                }
+                let sc = score_emissive(&up, tinfo);
+                if sc > emissive_score {
+                    emissive_score = sc;
                     emissive_tex = ti;
                 }
             } else if explicit_alp_tex < 0 && (up.contains("_ALP") || up.ends_with("_A")) {
@@ -473,13 +552,26 @@ fn build_materials_spch_free(
             }
         }
 
-        // Positional fallback when usage tags are generic (standard XC2 slot 0 = albedo, 1 = normal/orm).
+        // Positional fallback when usage tags are generic — NEVER pick synthetic PBR/channel maps
+        // (temp*, *_DPS, *_AO*, *_MSK*, *_BRM, *_YGM) or normal maps as albedo (fixes Vess green rings).
         if albedo_tex < 0 {
-            if let Some((slot_i, &ti)) = bound
-                .iter()
-                .enumerate()
-                .find(|&(_, &ti)| ti >= 0 && ti != normal_tex)
-            {
+            if let Some((slot_i, &ti)) = bound.iter().enumerate().find(|&(_, &ti)| {
+                if ti < 0 || ti == normal_tex || ti == orm_tex || ti == emissive_tex {
+                    return false;
+                }
+                let tinfo = &textures[ti as usize];
+                if tinfo.format == OntosPixelFormat::Bc5Unorm {
+                    return false;
+                }
+                let up = tinfo.name.to_string_lossy().to_ascii_uppercase();
+                !up.starts_with("TEMP")
+                    && !up.contains("_DPS")
+                    && !up.contains("_AO")
+                    && !up.contains("_MSK")
+                    && !up.contains("_BRM")
+                    && !up.contains("_YGM")
+                    && !up.contains("_ALP")
+            }) {
                 albedo_tex = ti;
                 albedo_slot = Some(slot_i);
             }
@@ -510,17 +602,27 @@ fn build_materials_spch_free(
         }
 
         let has_alpha_test = mat.flags.alpha_mask();
-        let alpha_blend: u8 = match mat.state_flags.blend_mode {
+        let mut alpha_blend: u8 = match mat.state_flags.blend_mode {
             BlendMode::Disabled | BlendMode::Disabled2 => 0,
-            BlendMode::Unk2 | BlendMode::Add => 2, // Additive VFX/aura (e.g. Aegis Sword flames)
+            BlendMode::Unk2 | BlendMode::Add => 2, // Additive VFX/aura (e.g. Monado beam)
             _ => 1,                                // Standard alpha blend
         };
+        let mut base_color = mat.color;
+        let raw_albedo_is_bc1 = albedo_tex >= 0
+            && textures[albedo_tex as usize].format == OntosPixelFormat::Bc1Unorm;
+
+        // Deferred liquid-water refraction silhouette (Sheba's bathtub water attendant AIJIN/AIJIN_01):
+        // renders as translucent crystal-blue water instead of an opaque pale-blue clay mannequin.
+        if lower_name == "aijin" || lower_name.starts_with("aijin_") {
+            alpha_blend = 1;
+            base_color = [0.68, 0.88, 1.00, 0.44];
+        }
 
         // Authoritative XC2 alpha-mask rule (mirrors xc3_model::material):
         // - If `alpha_mask && separate_mask`: read R channel of `materials.alpha_test_textures[alpha_test_texture_index]`.
         // - If `alpha_mask && !separate_mask`: opacity is ALREADY in A channel of `alpha_test_textures[...]` (e.g. BC3 COLB);
         //   NEVER overwrite it with *_MSKB!
-        // - If `alpha_blend > 0` with an opaque BC1 albedo and an explicit *_ALP/*_A texture (e.g. BLADEAURA_01_ALP):
+        // - If `alpha_blend > 0` with an opaque BC1 albedo and an explicit *_ALP/*_A texture (e.g. MONADO_BLADEAURA_01_ALP):
         //   combine albedo RGB + *_ALP R-channel so additive/alpha VFX renders cleanly.
         let mut combine_mask_idx = -1i32;
         if has_alpha_test && mat.flags.separate_mask() {
@@ -530,11 +632,7 @@ fn build_materials_spch_free(
             {
                 combine_mask_idx = resolve_tex(att.texture_index);
             }
-        } else if alpha_blend > 0
-            && albedo_tex >= 0
-            && textures[albedo_tex as usize].format == OntosPixelFormat::Bc1Unorm
-            && explicit_alp_tex >= 0
-        {
+        } else if alpha_blend > 0 && raw_albedo_is_bc1 && explicit_alp_tex >= 0 {
             combine_mask_idx = explicit_alp_tex;
         }
 
@@ -558,35 +656,48 @@ fn build_materials_spch_free(
         }
 
         let double_sided = matches!(mat.state_flags.cull_mode, CullMode::Disabled);
-        let lower_name = mat.name.to_ascii_lowercase();
         // Systemic skip rule for non-resting / helper passes in showcase mode:
         // 1. Inverted-hull toon outline shells (*outline*) and speff z-prepass (*_speff_*)
         // 2. Stencil-clean duplicate redraws (DepthFunc::Equal)
-        // 3. Runtime-toggled expression/bruise decals (separate_mask + depth_write_mode==2 + ref>=0.99,
-        //    e.g. comedic white-eye shock overlay phong37/PC000101_EYEB and forehead bruise deko_aza_mat)
-        // 4. Cutscene-only bandages (EX_houtai*)
-        // 5. Procedural spch-noise weapon/aura VFX cards (EFF_mat_*, e.g. wp010101 EFF_mat_03/04)
-        //    which depend on NVN2 spch UV-scrolling noise masks and render as dirty hard-edged
-        //    cards with Z-fighting without spch.
-        let is_expression_decal = has_alpha_test
-            && mat.flags.separate_mask()
-            && mat.state_flags.depth_write_mode == 2
-            && mat.alpha_test_ref >= 0.99;
-        let is_spch_vfx_card = lower_name.starts_with("eff_mat")
-            || lower_name.contains("_eff_mat")
-            || (alpha_blend > 0
-                && (lower_name.contains("eff_") || lower_name.contains("aura"))
-                && albedo_tex >= 0
-                && textures[albedo_tex as usize].format == OntosPixelFormat::Bc1Unorm);
+        // 3. Cutscene-only bandages fallback (EX_houtai*; ext_meshes.start_hidden handles the rest authoritatively)
+        // 4. Procedural spch-noise VFX cards without real silhouette masks:
+        //    - Preserve masked additive energy blades (Monado EFF_mat_aura / EFF_mat_aura_rot, wp101401 AURA_MAIN)
+        //    - Skip scrolling gas-noise aura blobs (Brighid EFF_aura_hair_* / EFF_aura_01 using KO_GAS_*/KO_BETA_*)
+        //    - Skip maskless/distorted weapon flame cards (wp010101 EFF_mat_03/04)
+        //    - Skip untextured additive Fresnel flare shells (Godfrey cry_flare_glo, albedo_tex < 0)
+        let keep_blade_beam = alpha_blend == 2 && explicit_alp_tex >= 0 && has_blade_beam_alp;
+        let is_untextured_add_shell =
+            alpha_blend == 2 && albedo_tex < 0 && !lower_name.contains("eye");
+        let is_spch_vfx_card = !keep_blade_beam
+            && (lower_name.starts_with("eff_mat")
+                || lower_name.contains("_eff_mat")
+                || (alpha_blend > 0
+                    && (lower_name.contains("eff_") || lower_name.contains("aura"))
+                    && (has_gas_noise || raw_albedo_is_bc1))
+                || is_untextured_add_shell);
         let is_outline = lower_name.contains("outline")
             || lower_name.contains("_speff_")
             || matches!(mat.state_flags.depth_func, DepthFunc::Equal)
-            || is_expression_decal
             || lower_name.starts_with("ex_houtai")
             || is_spch_vfx_card;
 
-        let emissive_is_mask = emissive_tex >= 0
-            && textures[emissive_tex as usize].format == OntosPixelFormat::Bc4Unorm;
+        // Opaque untextured solid-color glow materials (e.g. Vess halo rings `glow`, Godfrey `glow_glo`,
+        // Kasandra `line_glo`/`mark_glo`) use sentinel `emissive_is_mask = 2` for clean self-illumination.
+        let is_self_glow = alpha_blend == 0
+            && albedo_tex < 0
+            && emissive_tex < 0
+            && (lower_name.contains("glow")
+                || lower_name.ends_with("_glo")
+                || lower_name.contains("_glo_"));
+        let emissive_is_mask: u8 = if is_self_glow {
+            2
+        } else if emissive_tex >= 0
+            && textures[emissive_tex as usize].format == OntosPixelFormat::Bc4Unorm
+        {
+            1
+        } else {
+            0
+        };
 
         out.push(OwnedMaterial {
             name: sanitize_cstr(&mat.name),
@@ -594,7 +705,7 @@ fn build_materials_spch_free(
             normal_tex,
             orm_tex,
             emissive_tex,
-            base_color: mat.color,
+            base_color,
             alpha_test_ref: mat.alpha_test_ref,
             has_alpha_test,
             alpha_blend,
@@ -843,13 +954,72 @@ pub fn load_xc2_memory(
         &tex_src,
     );
 
+    // Authoritative XC2 ext_mesh visibility table (per model -> per mesh):
+    // Respects `ext_meshes[mesh.ext_mesh_index].flags.start_hidden()` when `mesh.flags1 & 0x100 != 0`
+    // (hides deko_aza, hoho_red, EX_eye/phong37, EX_Tear, EX_houtai, cc_zohar, max_mode, Morag hat/bun),
+    // hides Corvin's expanded Special wing form (`mant_wide`) when normal `mant_scarf` is present,
+    // and keeps only the canonical `moji_ki`/`moji_ki1` kanji on multi-symbol Monado models.
+    let hidden_meshes: Vec<Vec<bool>> = match &mxmd.inner {
+        MxmdInner::V112(v112) => {
+            let exts = &v112.models.ext_meshes;
+            let has_mant_scarf = exts
+                .iter()
+                .any(|e| e.name1.eq_ignore_ascii_case("mant_scarf"));
+            let moji_count = exts
+                .iter()
+                .filter(|e| e.name1.to_ascii_lowercase().starts_with("moji_"))
+                .count();
+            v112.models
+                .models
+                .iter()
+                .map(|m| {
+                    m.meshes
+                        .iter()
+                        .map(|rm| {
+                            if (rm.flags1 & 0x100) == 0 {
+                                return false;
+                            }
+                            let Some(ext) = exts.get(rm.ext_mesh_index as usize) else {
+                                return false;
+                            };
+                            let en = ext.name1.to_ascii_lowercase();
+                            if ext.flags.start_hidden() && !en.ends_with("_model") {
+                                return true;
+                            }
+                            if has_mant_scarf && en == "mant_wide" {
+                                return true;
+                            }
+                            if moji_count > 2
+                                && en.starts_with("moji_")
+                                && en != "moji_ki"
+                                && en != "moji_ki1"
+                            {
+                                return true;
+                            }
+                            false
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+
     // Flatten meshes into unified GPU-ready vertex & index buffers.
     let mut vertices: Vec<OntosVertex> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let mut submeshes: Vec<OntosSubmesh> = Vec::new();
 
-    for model in &models_vec {
-        for mesh in &model.meshes {
+    for (model_i, model) in models_vec.iter().enumerate() {
+        for (mesh_i, mesh) in model.meshes.iter().enumerate() {
+            if hidden_meshes
+                .get(model_i)
+                .and_then(|row| row.get(mesh_i))
+                .copied()
+                .unwrap_or(false)
+            {
+                continue;
+            }
             let Some(vb) = buffers.vertex_buffers.get(mesh.vertex_buffer_index) else {
                 continue;
             };

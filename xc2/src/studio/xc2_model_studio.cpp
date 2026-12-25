@@ -268,7 +268,7 @@ struct GpuPart {
     std::vector<nxrt::gfx::Image> textures;
     std::vector<VkDescriptorSet> mat_sets;
     struct MatMeta {
-        float base_color[3] = {1.f, 1.f, 1.f};
+        float base_color[4] = {1.f, 1.f, 1.f, 1.f};
         float alpha_test_ref = 0.35f;
         bool has_normal = false;
         bool has_orm = false;
@@ -2094,6 +2094,7 @@ private:
                 mm.base_color[0] = sm.base_color[0] > 0.01f ? sm.base_color[0] : 1.f;
                 mm.base_color[1] = sm.base_color[1] > 0.01f ? sm.base_color[1] : 1.f;
                 mm.base_color[2] = sm.base_color[2] > 0.01f ? sm.base_color[2] : 1.f;
+                mm.base_color[3] = (sm.alpha_blend != 0) ? std::clamp(sm.base_color[3], 0.f, 1.f) : 1.f;
                 mm.alpha_test_ref = sm.alpha_test_ref;
                 mm.has_alpha_test = sm.has_alpha_test != 0;
                 mm.alpha_blend = sm.alpha_blend;
@@ -2114,8 +2115,13 @@ private:
                     orm_v = dst.textures[sm.orm_tex].view;
                     mm.has_orm = true;
                 }
-                if (sm.emissive_tex >= 0 && static_cast<uint32_t>(sm.emissive_tex) < dst.textures.size() &&
-                    dst.textures[sm.emissive_tex]) {
+                if (sm.emissive_is_mask == 2) {
+                    // Self-emissive untextured solid-color glow (e.g. Vess rings, Godfrey/Kasandra core lines).
+                    emi_v = dummy_white_.view;
+                    mm.has_emissive = true;
+                    mm.emissive_is_mask = true;
+                } else if (sm.emissive_tex >= 0 && static_cast<uint32_t>(sm.emissive_tex) < dst.textures.size() &&
+                           dst.textures[sm.emissive_tex]) {
                     emi_v = dst.textures[sm.emissive_tex].view;
                     mm.has_emissive = true;
                 }
@@ -2189,7 +2195,7 @@ private:
             pc.base_color[0] = mm.base_color[0];
             pc.base_color[1] = mm.base_color[1];
             pc.base_color[2] = mm.base_color[2];
-            pc.base_color[3] = portrait_mode ? 1.f : 0.f;
+            pc.base_color[3] = mm.base_color[3];
             pc.pbr_params[0] = mm.has_orm ? 1.f : 0.f;
             pc.pbr_params[1] = mm.has_emissive ? 1.f : 0.f;
             pc.pbr_params[2] = mm.emissive_is_mask ? 1.f : 0.f;

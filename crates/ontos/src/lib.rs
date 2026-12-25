@@ -164,7 +164,7 @@ pub struct OwnedMaterial {
     pub is_outline: bool,
     pub wrap_u: u8,
     pub wrap_v: u8,
-    pub emissive_is_mask: bool,
+    pub emissive_is_mask: u8,
 }
 
 pub struct OwnedBone {
@@ -210,7 +210,7 @@ impl OntosAsset {
                 is_outline: u8::from(m.is_outline),
                 wrap_u: m.wrap_u,
                 wrap_v: m.wrap_v,
-                emissive_is_mask: u8::from(m.emissive_is_mask),
+                emissive_is_mask: m.emissive_is_mask,
             })
             .collect();
 
@@ -247,11 +247,28 @@ impl OntosAsset {
     pub fn find_clip_by_suffix(&self, suffix: &str) -> Option<usize> {
         let lower = suffix.to_ascii_lowercase();
         let under = format!("_{lower}");
-        self.animations.iter().position(|a| {
+        let mut best: Option<(i32, usize)> = None;
+        for (i, a) in self.animations.iter().enumerate() {
             let stem = a.name.split('.').next().unwrap_or(&a.name);
             let stem_lo = stem.to_ascii_lowercase();
-            stem_lo == lower || stem_lo.ends_with(&under)
-        })
+            if stem_lo == lower || stem_lo.ends_with(&under) {
+                // Prefer exact match, then Rex/pc000101 owner clip on multi-owner weapons
+                // (e.g. wp513011_pc000101_btidle 161f straight vs pc000501_btidle 2f tilted),
+                // then longer multi-frame clips over 2-frame static poses.
+                let mut score: i32 = 0;
+                if stem_lo == lower {
+                    score += 100_000;
+                }
+                if stem_lo.contains("_pc000101_") {
+                    score += 10_000;
+                }
+                score += (a.frame_count as i32).min(5000);
+                if best.map_or(true, |(bs, _)| score > bs) {
+                    best = Some((score, i));
+                }
+            }
+        }
+        best.map(|(_, i)| i)
     }
 
     pub fn eval_pose(
@@ -285,16 +302,142 @@ impl OntosAsset {
             anim.current_frame(time_sec.max(0.0))
         };
 
-        let model_xforms = anim.model_space_transforms(skel, frame);
-        let mut model_mats = Vec::with_capacity(bone_count);
+        let mut model_mats: Vec<Mat4> = anim
+            .model_space_transforms(skel, frame)
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let m = t.to_matrix();
+                if m.is_finite() {
+                    m
+                } else {
+                    self.owned_bones
+                        .get(i)
+                        .map(|b| b.rest_model_mat)
+                        .unwrap_or(Mat4::IDENTITY)
+                }
+            })
+            .collect();
+        while model_mats.len() < bone_count {
+            model_mats.push(self.owned_bones[model_mats.len()].rest_model_mat);
+        }
+
+        // Systemic dual-character companion T-pose guard (e.g. Ursula bl301501_BoneA + Beary bl301501_BoneB):
+        // In battle-idle / max-affinity / guard clips, XC2 leaves secondary companion rigs frozen in exact
+        // rest T-pose because the engine overlays a separate companion idle layer at runtime.
+        // Detect any secondary root-level subtree (>= 15 bones) that is 100% frozen at rest pose in the
+        // current clip, and drive that subtree from the asset's `idle` clip when `idle` actively poses it.
+        if let Some(idle_idx) = self.find_clip_by_suffix("idle") {
+            if idle_idx != idx {
+                let root_children: Vec<usize> = self
+                    .owned_bones
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.parent_index == 0)
+                    .map(|(i, _)| i)
+                    .collect();
+                if root_children.len() >= 2 {
+                    // Assign each bone to its root-level child group.
+                    let mut group_of: Vec<Option<usize>> = vec![None; bone_count];
+                    for i in 0..bone_count {
+                        let mut cur = i;
+                        let mut guard = 0;
+                        while cur < bone_count && guard < bone_count {
+                            let p = self.owned_bones[cur].parent_index;
+                            if p == 0 {
+                                group_of[i] = Some(cur);
+                                break;
+                            }
+                            if p < 0 {
+                                break;
+                            }
+                            cur = p as usize;
+                            guard += 1;
+                        }
+                    }
+
+                    let mut frozen_groups: Vec<usize> = Vec::new();
+                    for &rc in &root_children {
+                        let mut cnt = 0usize;
+                        let mut frozen_cnt = 0usize;
+                        for i in 0..bone_count {
+                            if group_of[i] == Some(rc) {
+                                cnt += 1;
+                                let r = self.owned_bones[i].rest_model_mat;
+                                let m = model_mats[i];
+                                let dp = (m.w_axis - r.w_axis).length();
+                                let dr = (m.x_axis - r.x_axis).length()
+                                    + (m.y_axis - r.y_axis).length();
+                                if dp < 0.01 && dr < 0.01 {
+                                    frozen_cnt += 1;
+                                }
+                            }
+                        }
+                        // Trigger if >= 85% of a >= 15-bone companion rig is frozen in bind T-pose.
+                        if cnt >= 15 && frozen_cnt * 100 >= cnt * 85 {
+                            frozen_groups.push(rc);
+                        }
+                    }
+
+                    if !frozen_groups.is_empty() {
+                        if let Some(idle_anim) = self.animations.get(idle_idx) {
+                            let idle_dur = if idle_anim.frames_per_second > 0.0
+                                && idle_anim.frame_count > 1
+                            {
+                                (idle_anim.frame_count - 1) as f32 / idle_anim.frames_per_second
+                            } else {
+                                0.0
+                            };
+                            let idle_t = if idle_dur > 0.001 {
+                                time_sec.max(0.0) % idle_dur
+                            } else {
+                                0.0
+                            };
+                            let idle_frame = if idle_anim.frame_count <= 1
+                                || idle_anim.frames_per_second <= 0.0
+                            {
+                                0.0
+                            } else {
+                                idle_anim.current_frame(idle_t)
+                            };
+                            let idle_xforms = idle_anim.model_space_transforms(skel, idle_frame);
+                            for &fg in &frozen_groups {
+                                // Only substitute if `idle` actually animates this companion subtree.
+                                let mut idle_max = 0.0f32;
+                                for i in 0..bone_count {
+                                    if group_of[i] == Some(fg) {
+                                        if let Some(t) = idle_xforms.get(i) {
+                                            let m = t.to_matrix();
+                                            let r = self.owned_bones[i].rest_model_mat;
+                                            let dp = (m.w_axis - r.w_axis).length();
+                                            let dr = (m.x_axis - r.x_axis).length()
+                                                + (m.y_axis - r.y_axis).length();
+                                            idle_max = idle_max.max(dp).max(dr);
+                                        }
+                                    }
+                                }
+                                if idle_max > 0.05 {
+                                    for i in 0..bone_count {
+                                        if group_of[i] == Some(fg) {
+                                            if let Some(t) = idle_xforms.get(i) {
+                                                let m = t.to_matrix();
+                                                if m.is_finite() {
+                                                    model_mats[i] = m;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut skin_mats = Vec::with_capacity(bone_count);
         for (i, bone) in self.owned_bones.iter().enumerate() {
-            let m = model_xforms
-                .get(i)
-                .map(|t| t.to_matrix())
-                .unwrap_or(bone.rest_model_mat);
-            skin_mats.push(m * bone.inv_bind_mat);
-            model_mats.push(m);
+            skin_mats.push(model_mats[i] * bone.inv_bind_mat);
         }
         Ok((skin_mats, model_mats))
     }

@@ -279,7 +279,20 @@ void main() {
     lit = (lit * (2.51 * lit + 0.03)) / (lit * (2.43 * lit + 0.59) + 0.14);
     lit = clamp(lit, 0.0, 1.0);
 
-    float alpha = (pc.mat_params.w > 0.5) ? clamp(tex.a, 0.0, 1.0) : 1.0;
+    float alpha = 1.0;
+    if (pc.mat_params.w > 0.5) {
+        alpha = clamp(tex.a * pc.base_color.a, 0.0, 1.0);
+        // Translucent crystal/glass/water materials (e.g. Sheba's AIJIN water spirit, Pandoria lenses):
+        // add Fresnel specular sheen and grazing-angle edge solidity so they read as shimmering glass/water.
+        if (pc.base_color.a < 0.85) {
+            float gf = pow(1.0 - ndv, 2.8);
+            lit = clamp(lit + vec3(0.45, 0.72, 0.92) * gf * 0.65, 0.0, 1.0);
+            alpha = clamp(alpha + gf * 0.32, 0.0, 0.92);
+        }
+        if (alpha < 0.01) {
+            discard;
+        }
+    }
     // Both ConduitRT ChamferTex (which applies srgb_eotf + premul) and RGBA8 portrait capture expect straight sRGB.
     o_color = vec4(linear_to_srgb(lit), alpha);
 }
