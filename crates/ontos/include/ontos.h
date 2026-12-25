@@ -64,15 +64,17 @@ typedef struct OntosMaterial {
     const char* name;
     int32_t albedo_tex;      /* -1 if none */
     int32_t normal_tex;      /* -1 if none */
-    int32_t orm_tex;         /* -1 if none */
+    int32_t orm_tex;         /* -1 if none (*_SPM / *_PRM metallic-gloss-AO) */
+    int32_t emissive_tex;    /* -1 if none (*_GLO / *_EMI self-illumination) */
     float base_color[4];
     float alpha_test_ref;
     uint8_t has_alpha_test;
     uint8_t alpha_blend;     /* 0 = opaque, 1 = alpha blend, 2 = additive blend */
     uint8_t double_sided;
-    uint8_t is_outline;      /* 1 for skipped outline / stencil-clean / cutscene overlay meshes */
+    uint8_t is_outline;      /* 1 for skipped outline / stencil-clean / cutscene / EFF_mat noise cards */
     uint8_t wrap_u;          /* 0 = ClampToEdge, 1 = Repeat, 2 = MirrorRepeat */
     uint8_t wrap_v;          /* 0 = ClampToEdge, 1 = Repeat, 2 = MirrorRepeat */
+    uint8_t emissive_is_mask;/* 1 if emissive_tex is single-channel BC4 mask (*_GLO) to tint by albedo */
 } OntosMaterial;
 
 typedef struct OntosTexture {

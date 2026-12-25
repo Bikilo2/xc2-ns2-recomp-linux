@@ -13,6 +13,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -41,7 +42,7 @@ namespace xc2::studio {
 namespace {
 
 constexpr const char* kTag = "xc2.studio";
-constexpr uint32_t kViewportW = 960;
+constexpr uint32_t kViewportW = 1280;
 constexpr uint32_t kViewportH = 720;
 constexpr uint32_t kPortraitDim = 160;
 constexpr uint32_t kUboSlots = 3;
@@ -111,7 +112,7 @@ Mat4 mat4_look_at(Vec3 eye, Vec3 center, Vec3 up) {
 Mat4 mat4_perspective_vk(float fovy_rad, float aspect, float znear, float zfar) {
     const float f = 1.0f / std::tan(fovy_rad * 0.5f);
     Mat4 m{};
-    m[0] = f / aspect;
+    m[0] = f / std::max(0.25f, aspect);
     m[5] = -f;
     m[10] = zfar / (znear - zfar);
     m[11] = -1.0f;
@@ -131,9 +132,16 @@ static_assert(sizeof(StudioUbo) == 128);
 struct StudioPush {
     float model_xform[16];
     float mat_params[4];  // x=alpha_ref, y=has_normal, z=has_alpha_test, w=alpha_blend
-    float base_color[4];  // rgb=tint, a=encode_srgb
+    float base_color[4];  // rgb=tint, a=portrait_mode
+    float pbr_params[4];  // x=has_orm, y=has_emissive, z=emissive_is_mask, w=emissive_boost
 };
-static_assert(sizeof(StudioPush) == 96);
+static_assert(sizeof(StudioPush) == 112);
+
+struct StagePush {
+    float center_rad[4];    // xyz = world center on floor, w = stage radius
+    float shadow_params[4]; // x = footprint_rx, y = footprint_rz, z = pulse, w = shadow_strength
+};
+static_assert(sizeof(StagePush) == 32);
 
 VkFormat to_vk_format(OntosPixelFormat fmt) {
     switch (fmt) {
@@ -167,6 +175,43 @@ void img_barrier(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect,
     vkCmdPipelineBarrier2(cb, &di);
 }
 
+// Computes an orthonormal back-sheath transform anchored to JU_spB / JU_head when EX_back is absent
+// (e.g. Blades like bl000101 / bl140101). In wp010101's folded `idle` clip, the blade lies along local Z
+// (length ~1.05 m) and its flat side normal is local Y (thickness +/-0.03 m), so we align local Y to
+// character `back` and angle local Z diagonally across the upper back behind the cape.
+Mat4 compute_sheath_fallback_xform(const std::vector<float>& model_mats,
+                                   int32_t spine_idx, int32_t head_idx) {
+    if (spine_idx < 0 || static_cast<size_t>(spine_idx + 1) * 16u > model_mats.size())
+        return mat4_identity();
+    const float* sp = model_mats.data() + static_cast<size_t>(spine_idx) * 16u;
+    const Vec3 p_sp{sp[12], sp[13], sp[14]};
+    Vec3 up{0.f, 1.f, 0.f};
+    if (head_idx >= 0 && static_cast<size_t>(head_idx + 1) * 16u <= model_mats.size()) {
+        const float* hd = model_mats.data() + static_cast<size_t>(head_idx) * 16u;
+        const Vec3 p_hd{hd[12], hd[13], hd[14]};
+        const Vec3 d = p_hd - p_sp;
+        if (dot3(d, d) > 1e-4f) up = norm3(d);
+    }
+    const Vec3 ref_right{1.f, 0.f, 0.f};
+    const Vec3 fwd = norm3(cross3(ref_right, up));
+    const Vec3 right = norm3(cross3(up, fwd));
+    const Vec3 back = fwd * -1.0f;
+
+    // Centered behind upper spine/cape; flat face parallel to back, blade angled upper-right -> lower-left.
+    const Vec3 origin = p_sp + back * 0.22f + up * 0.04f;
+    const Vec3 axis_y = back;
+    const Vec3 axis_z = norm3(right * 0.60f - up * 0.80f);
+    const Vec3 axis_x = norm3(cross3(axis_y, axis_z));
+    const Vec3 axis_z_ortho = norm3(cross3(axis_x, axis_y));
+
+    Mat4 m = mat4_identity();
+    m[0] = axis_x.x;       m[1] = axis_x.y;       m[2] = axis_x.z;
+    m[4] = axis_y.x;       m[5] = axis_y.y;       m[6] = axis_y.z;
+    m[8] = axis_z_ortho.x; m[9] = axis_z_ortho.y; m[10] = axis_z_ortho.z;
+    m[12] = origin.x;      m[13] = origin.y;      m[14] = origin.z;
+    return m;
+}
+
 // Decoded CPU payload produced on the background worker thread.
 struct DecodedPart {
     OntosAsset* asset = nullptr;
@@ -189,6 +234,10 @@ struct DecodedBundle {
     std::unique_ptr<DecodedPart> attach_part;
     Mat4 attach_xform = mat4_identity();
     int32_t attach_bone_idx = -1;
+    int32_t attach_ref_spine_idx = -1;
+    int32_t sheath_head_idx = -1;
+    bool use_sheath_fallback = false;
+    bool lock_weapon_drawn_pose = false;
     Vec3 bounds_min{};
     Vec3 bounds_max{};
     Vec3 head_pos{};
@@ -213,6 +262,9 @@ struct GpuPart {
         float base_color[3] = {1.f, 1.f, 1.f};
         float alpha_test_ref = 0.35f;
         bool has_normal = false;
+        bool has_orm = false;
+        bool has_emissive = false;
+        bool emissive_is_mask = false;
         bool has_alpha_test = false;
         uint8_t alpha_blend = 0;  // 0 = opaque, 1 = alpha blend, 2 = additive
         bool double_sided = false;
@@ -224,10 +276,13 @@ struct GpuPart {
     uint32_t clip_count = 0;
 };
 
-struct ClipMeta {
-    int32_t index = -1;
-    std::string short_name;
-    float duration = 0.f;
+// A logical playable animation entry: either 1 standalone clip or a chained 2..3-stage SAR1 sequence (_00->_01->_02).
+struct AnimEntry {
+    std::string display_name;
+    std::vector<int32_t> segments;
+    std::vector<float> seg_durations;
+    float total_duration = 0.f;
+    bool loop = true;
 };
 
 struct GpuBundle {
@@ -238,18 +293,30 @@ struct GpuBundle {
     GpuPart attach_part;
     Mat4 attach_xform = mat4_identity();
     int32_t attach_bone_idx = -1;
+    int32_t attach_ref_spine_idx = -1;
+    int32_t sheath_head_idx = -1;
+    bool use_sheath_fallback = false;
+    bool lock_weapon_drawn_pose = false;
+    bool attach_hidden_pose = false;
     float attach_duration = 0.f;
     Vec3 bounds_min{};
     Vec3 bounds_max{};
     Vec3 head_pos{};
     bool has_head = false;
     bool portrait_captured = false;
-    std::vector<ClipMeta> clips;
-    std::array<std::vector<int32_t>, 5> cat_clips;
+    std::vector<AnimEntry> entries;
+    std::array<std::vector<int32_t>, 5> cat_entries; // indices into `entries`
     uint8_t avail_cats = 0;
-    int32_t active_clip = -1;
+    int32_t active_entry = -1;
+    int8_t active_cat = -1;
+    int32_t rest_return_entry = -1; // btidle (battle return after one-shot Art/Special/Hit)
+    int32_t idle_base_entry = -1;   // base standing idle (or btidle when drawn-locked)
+    std::vector<int32_t> idle_fidget_entries; // official uniqueA/B/C living-character idles
+    bool living_idle_mode = false;
+    uint32_t idle_loop_count = 0;
+    size_t next_fidget_idx = 0;
+    uint8_t active_stage = 0;
     float clip_time = 0.f;
-    float clip_duration = 0.f;
     bool anim_playing = false;
 };
 
@@ -267,70 +334,231 @@ inline std::string strip_clip_name(const char* raw) {
     if (dot != std::string::npos) s.resize(dot);
     const auto us = s.find('_');
     if (us != std::string::npos && us + 1 < s.size()) {
-        // Strip model stem prefix (e.g. "en010201_arts_00" -> "arts_00")
-        return s.substr(us + 1);
+        s = s.substr(us + 1);
+    }
+    // Strip secondary pc/bl owner prefix on weapon clips (e.g. "pc000101_btidle" -> "btidle").
+    if (s.size() > 9 && (s.rfind("pc", 0) == 0 || s.rfind("bl", 0) == 0) && s[8] == '_') {
+        s = s.substr(9);
     }
     return s;
 }
 
+inline bool is_noise_or_placeholder_clip(const std::string& lo) {
+    if (lo.empty() || lo == "fall") return true;
+    static constexpr const char* kNoise[] = {
+        "test", "skinline", "lip_", "eye_", "brow_", "slope", "chair", "table",
+        "camp", "water", "swim", "climb", "inculde", "talk", "lure", "access",
+        "send_", "uplanding", "downlanding", "jumproll", "falldead", "field_",
+    };
+    for (const char* kw : kNoise) {
+        if (lo.find(kw) != std::string::npos) return true;
+    }
+    return false;
+}
+
+// Parses trailing "_00" / "_01" / "_02" stage suffix from multi-stage SAR1 clips.
+// Excludes "weaponchange_00/02" so weaponchange_02 stays directly addressable as Drawn stance.
+inline bool parse_stage_suffix(const std::string& sh, std::string& out_stem, int& out_stage) {
+    if (sh.size() <= 3) return false;
+    const size_t n = sh.size();
+    if (sh[n - 3] != '_' || sh[n - 2] != '0') return false;
+    const char d = sh[n - 1];
+    if (d < '0' || d > '2') return false;
+    const std::string stem = sh.substr(0, n - 3);
+    const std::string lo = to_lower_ascii(stem);
+    if (lo == "weaponchange" || lo == "change") return false;
+    // Do NOT split "arts_00" itself when there is no third stage number (e.g. "arts_00" has stem "arts").
+    // Real XC2 multi-stage names are "arts_00_00..02", "01_arts_00_00..02", "specialA_00..02",
+    // "01_deathblow_00_00..02", "down_00..01".
+    if (lo == "arts" || lo == "01_arts" || lo == "deathblow" || lo == "01_deathblow") return false;
+    out_stem = stem;
+    out_stage = d - '0';
+    return true;
+}
+
+int8_t infer_entry_category(const GpuBundle& gb, int32_t entry_idx) {
+    if (entry_idx < 0) return -1;
+    for (int c = 0; c < 5; ++c) {
+        const auto& v = gb.cat_entries[static_cast<size_t>(c)];
+        if (std::find(v.begin(), v.end(), entry_idx) != v.end()) {
+            return static_cast<int8_t>(c);
+        }
+    }
+    return -1;
+}
+
 void classify_bundle_clips(GpuBundle& gb) {
-    gb.clips.clear();
-    for (auto& v : gb.cat_clips) v.clear();
+    gb.entries.clear();
+    for (auto& v : gb.cat_entries) v.clear();
     gb.avail_cats = 0;
+    gb.active_entry = -1;
+    gb.active_cat = -1;
+    gb.rest_return_entry = -1;
+    gb.idle_base_entry = -1;
+    gb.idle_fidget_entries.clear();
+    gb.living_idle_mode = false;
+    gb.idle_loop_count = 0;
+    gb.next_fidget_idx = 0;
+    gb.active_stage = 0;
     if (!gb.main_part.asset || !gb.main_part.clip_count) return;
 
-    struct Scored { int prio; int32_t idx; };
-    std::array<std::vector<Scored>, 5> buckets;
-
+    struct RawClip {
+        int32_t raw_idx;
+        std::string sh;
+        std::string lo;
+        float dur;
+    };
+    std::vector<RawClip> raws;
+    raws.reserve(gb.main_part.clip_count);
     for (uint32_t i = 0; i < gb.main_part.clip_count; ++i) {
-        const char* cname = ontos_clip_name(gb.main_part.asset, i);
         const float dur = ontos_clip_duration(gb.main_part.asset, i);
-        std::string sh = strip_clip_name(cname);
-        if (sh.empty()) sh = "clip_" + std::to_string(i);
-        gb.clips.push_back({static_cast<int32_t>(i), sh, dur});
-
         if (dur <= 0.001f) continue;
-        const std::string lo = to_lower_ascii(sh);
-        // Count underscores to prefer primary clips (e.g. "arts_00") over sub-fragments ("arts_00_01").
-        int underscores = 0;
-        for (char c : lo) if (c == '_') ++underscores;
-        const int frag_pen = (underscores >= 2) ? 20 : 0;
+        std::string sh = strip_clip_name(ontos_clip_name(gb.main_part.asset, i));
+        if (sh.empty()) sh = "clip_" + std::to_string(i);
+        std::string lo = to_lower_ascii(sh);
+        if (is_noise_or_placeholder_clip(lo)) continue;
+        // In Drawn Vanguard mode (bl000109.mot), exclude empty-handed field `idle` so the sword never clips.
+        if (gb.lock_weapon_drawn_pose && (lo == "idle" || lo == "fld_idle" || lo == "wait")) continue;
+        raws.push_back({static_cast<int32_t>(i), std::move(sh), std::move(lo), dur});
+    }
 
-        if (lo == "idle" || lo == "fld_idle" || lo == "wait") {
-            buckets[0].push_back({0, static_cast<int32_t>(i)});
-        } else if (lo.find("idle") != std::string::npos && lo.find("bt") == std::string::npos) {
-            buckets[0].push_back({5 + frag_pen, static_cast<int32_t>(i)});
-        } else if (lo == "walk" || lo == "run" || lo.find("movef") != std::string::npos) {
-            buckets[0].push_back({15 + frag_pen, static_cast<int32_t>(i)});
-        }
-
-        if (lo == "btidle" || lo == "bt_idle" || lo == "btwait") {
-            buckets[1].push_back({0, static_cast<int32_t>(i)});
-        } else if (lo.find("btidle") != std::string::npos || lo == "weaponchange_02" || lo.find("btmove") != std::string::npos) {
-            buckets[1].push_back({8 + frag_pen, static_cast<int32_t>(i)});
-        }
-
-        if (lo.find("arts") != std::string::npos || lo.find("atk") != std::string::npos || lo.find("attack") != std::string::npos) {
-            buckets[2].push_back({frag_pen, static_cast<int32_t>(i)});
-        }
-
-        if (lo.find("deathblow") != std::string::npos || lo.find("special") != std::string::npos ||
-            lo.find("shout") != std::string::npos || lo.find("roar") != std::string::npos ||
-            lo.find("anger") != std::string::npos || lo.find("rage") != std::string::npos ||
-            lo.find("talent") != std::string::npos) {
-            buckets[3].push_back({frag_pen, static_cast<int32_t>(i)});
-        }
-
-        if (lo == "damage" || lo == "dmg" || lo == "down" || lo == "bounce") {
-            buckets[4].push_back({0, static_cast<int32_t>(i)});
-        } else if (lo.find("damage") != std::string::npos || lo.find("dmg") != std::string::npos ||
-                   lo.find("down") != std::string::npos || lo.find("blow") != std::string::npos ||
-                   lo.find("dead") != std::string::npos || lo.find("guard") != std::string::npos) {
-            buckets[4].push_back({10 + frag_pen, static_cast<int32_t>(i)});
+    // Group SAR1 _00/_01/_02 segments sharing the same action stem.
+    struct StageGroup {
+        std::string display_stem;
+        std::map<int, RawClip> by_stage;
+    };
+    std::map<std::string, StageGroup> groups;
+    std::vector<RawClip> singles;
+    for (const auto& rc : raws) {
+        std::string stem;
+        int stage = 0;
+        if (parse_stage_suffix(rc.sh, stem, stage)) {
+            const std::string key = to_lower_ascii(stem);
+            auto& g = groups[key];
+            if (g.display_stem.empty()) g.display_stem = stem;
+            if (!g.by_stage.contains(stage)) g.by_stage.emplace(stage, rc);
+        } else {
+            singles.push_back(rc);
         }
     }
 
-    // Fallback for monsters without explicit deathblow/roar clips: use later primary arts clips for Special.
+    auto make_loop_flag = [](const std::string& lo) -> bool {
+        return lo == "idle" || lo == "fld_idle" || lo == "wait" || lo == "btidle" || lo == "bt_idle" ||
+               lo == "btwait" || lo == "max" || lo == "walk" || lo == "run" ||
+               lo.find("move") != std::string::npos || lo.find("turn") != std::string::npos;
+    };
+
+    // Emit grouped multi-stage entries (or singleton if only 1 stage existed).
+    for (auto& [k, g] : groups) {
+        AnimEntry ae{};
+        if (g.by_stage.size() >= 2) {
+            ae.display_name = g.display_stem;
+            for (const auto& [st_num, rc] : g.by_stage) {
+                ae.segments.push_back(rc.raw_idx);
+                ae.seg_durations.push_back(rc.dur);
+                ae.total_duration += rc.dur;
+            }
+            ae.loop = false;
+        } else {
+            const auto& rc = g.by_stage.begin()->second;
+            ae.display_name = rc.sh;
+            ae.segments.push_back(rc.raw_idx);
+            ae.seg_durations.push_back(rc.dur);
+            ae.total_duration = rc.dur;
+            ae.loop = make_loop_flag(rc.lo);
+        }
+        gb.entries.push_back(std::move(ae));
+    }
+
+    for (const auto& rc : singles) {
+        AnimEntry ae{};
+        ae.display_name = rc.sh;
+        ae.segments.push_back(rc.raw_idx);
+        ae.seg_durations.push_back(rc.dur);
+        ae.total_duration = rc.dur;
+        ae.loop = make_loop_flag(rc.lo);
+        gb.entries.push_back(std::move(ae));
+    }
+
+    // Sort entries cleanly by display name for predictable < / > stepping.
+    std::stable_sort(gb.entries.begin(), gb.entries.end(),
+                     [](const AnimEntry& a, const AnimEntry& b) { return a.display_name < b.display_name; });
+
+    struct Scored { int prio; int32_t entry_idx; };
+    std::array<std::vector<Scored>, 5> buckets;
+
+    for (size_t ei = 0; ei < gb.entries.size(); ++ei) {
+        const auto& ae = gb.entries[ei];
+        const std::string lo = to_lower_ascii(ae.display_name);
+        const int32_t idx = static_cast<int32_t>(ei);
+        const bool is_chain = ae.segments.size() >= 2;
+
+        // Category 0: Idle / Official Living-Character Fidgets (idle + uniqueA/B/C + walk/run)
+        if (gb.lock_weapon_drawn_pose) {
+            // In Drawn Vanguard stance (bl000109.mot), sword-ready btidle is the canonical living idle.
+            if (lo == "btidle" || lo == "bt_idle") {
+                buckets[0].push_back({0, idx});
+                if (gb.idle_base_entry < 0) gb.idle_base_entry = idx;
+            }
+        } else {
+            if (lo == "idle" || lo == "fld_idle" || lo == "wait") {
+                buckets[0].push_back({0, idx});
+                if (gb.idle_base_entry < 0) gb.idle_base_entry = idx;
+            } else if (lo.rfind("unique", 0) == 0) {
+                // Official XC2 .asm idle fidgets (uniqueA/B/C) live in Idle, NOT Special!
+                buckets[0].push_back({2, idx});
+                gb.idle_fidget_entries.push_back(idx);
+            } else if (lo.find("idle") != std::string::npos && lo.find("bt") == std::string::npos) {
+                buckets[0].push_back({6, idx});
+            } else if (lo == "walk" || lo == "run" || lo.find("movef") != std::string::npos) {
+                buckets[0].push_back({15, idx});
+            }
+        }
+
+        // Category 1: Battle Idle / Support Stance (btidle, Max Affinity `max`, btstart/btend)
+        if (lo == "btidle" || lo == "bt_idle" || lo == "btwait") {
+            buckets[1].push_back({0, idx});
+        } else if (lo == "max") {
+            buckets[1].push_back({3, idx});
+        } else if (lo.find("btidle") != std::string::npos) {
+            buckets[1].push_back({5, idx});
+        } else if (lo == "btstart" || lo == "btend" || lo.find("btmove") != std::string::npos) {
+            buckets[1].push_back({10, idx});
+        }
+
+        // Category 2: Combat Arts (prefer complete 3-stage SAR1 chains!)
+        if (lo.find("arts") != std::string::npos || lo.find("atk") != std::string::npos ||
+            lo.find("attack") != std::string::npos) {
+            buckets[2].push_back({is_chain ? 0 : 12, idx});
+        }
+
+        // Category 3: Specials (Blade Lv1-3 deathblow / Vanguard specialskill) or Monster Ecology (specialA/B/C)
+        if (lo.find("deathblow") != std::string::npos || lo.find("specialskill") != std::string::npos) {
+            buckets[3].push_back({is_chain ? 0 : 8, idx});
+        } else if (lo.find("special") != std::string::npos) {
+            buckets[3].push_back({is_chain ? 1 : 9, idx});
+        } else if (lo.find("shout") != std::string::npos || lo.find("roar") != std::string::npos ||
+                   lo.find("anger") != std::string::npos || lo.find("rage") != std::string::npos ||
+                   lo.find("talent") != std::string::npos) {
+            buckets[3].push_back({6, idx});
+        }
+
+        // Category 4: Hit / Guard / Reaction (damage, guard_00..02, chained down/bounce/knockback, dead)
+        if (lo == "guard" || lo.rfind("guard_", 0) == 0) {
+            buckets[4].push_back({gb.lock_weapon_drawn_pose ? 0 : 4, idx});
+        } else if (lo == "damage" || lo == "dmg") {
+            buckets[4].push_back({1, idx});
+        } else if (lo == "down" || lo == "bounce" || lo == "knockback") {
+            buckets[4].push_back({is_chain ? 2 : 4, idx});
+        } else if (lo.find("damage") != std::string::npos || lo.find("dmg") != std::string::npos ||
+                   lo.find("down") != std::string::npos || lo.find("blow") != std::string::npos ||
+                   lo.find("dead") != std::string::npos || lo.find("defense") != std::string::npos ||
+                   lo.find("reflection") != std::string::npos || lo == "rise") {
+            buckets[4].push_back({8, idx});
+        }
+    }
+
+    // Fallback for monsters without explicit special/ecology clips: use later arts chains.
     if (buckets[3].empty() && buckets[2].size() >= 2) {
         for (size_t k = buckets[2].size() / 2; k < buckets[2].size(); ++k) {
             buckets[3].push_back(buckets[2][k]);
@@ -340,19 +568,49 @@ void classify_bundle_clips(GpuBundle& gb) {
     for (size_t c = 0; c < 5; ++c) {
         std::stable_sort(buckets[c].begin(), buckets[c].end(),
                          [](const Scored& a, const Scored& b) { return a.prio < b.prio; });
-        for (const auto& s : buckets[c]) gb.cat_clips[c].push_back(s.idx);
-        if (!gb.cat_clips[c].empty()) gb.avail_cats |= static_cast<uint8_t>(1u << c);
+        for (const auto& s : buckets[c]) gb.cat_entries[c].push_back(s.entry_idx);
+        if (!gb.cat_entries[c].empty()) gb.avail_cats |= static_cast<uint8_t>(1u << c);
     }
 
-    gb.active_clip = gb.main_part.initial_clip;
-    if (gb.active_clip < 0 && !gb.clips.empty()) {
-        gb.active_clip = !gb.cat_clips[0].empty() ? gb.cat_clips[0].front() : 0;
+    // Determine auto-return resting battle pose after one-shot combat arts/specials/hits finish.
+    if (!gb.cat_entries[1].empty()) {
+        gb.rest_return_entry = gb.cat_entries[1].front();
+    } else if (!gb.cat_entries[0].empty()) {
+        gb.rest_return_entry = gb.cat_entries[0].front();
     }
-    if (gb.active_clip >= 0 && static_cast<size_t>(gb.active_clip) < gb.clips.size()) {
-        gb.clip_duration = gb.clips[gb.active_clip].duration;
+    if (gb.idle_base_entry < 0 && !gb.cat_entries[0].empty()) {
+        gb.idle_base_entry = gb.cat_entries[0].front();
     }
+
+    // Match initial clip from ModelRequest to its AnimEntry.
+    if (gb.main_part.initial_clip >= 0) {
+        for (size_t ei = 0; ei < gb.entries.size(); ++ei) {
+            for (int32_t seg : gb.entries[ei].segments) {
+                if (seg == gb.main_part.initial_clip) {
+                    gb.active_entry = static_cast<int32_t>(ei);
+                    break;
+                }
+            }
+            if (gb.active_entry >= 0) break;
+        }
+    }
+    if (gb.active_entry < 0 && !gb.entries.empty()) {
+        if (gb.lock_weapon_drawn_pose && !gb.cat_entries[1].empty())
+            gb.active_entry = gb.cat_entries[1].front();
+        else if (gb.idle_base_entry >= 0)
+            gb.active_entry = gb.idle_base_entry;
+        else
+            gb.active_entry = 0;
+    }
+
     gb.clip_time = 0.f;
-    gb.anim_playing = false;
+    gb.active_stage = 0;
+    gb.active_cat = infer_entry_category(gb, gb.active_entry);
+    // Auto-start living breathing/fidget loop on genuine multi-frame clips (>0.10 s); keep 1-frame static assets (like wp010101 btidle 0.03 s) at 0.00 ms GPU!
+    const bool multi_frame = gb.active_entry >= 0 && static_cast<size_t>(gb.active_entry) < gb.entries.size() &&
+                             gb.entries[static_cast<size_t>(gb.active_entry)].total_duration > 0.10f;
+    gb.anim_playing = multi_frame;
+    gb.living_idle_mode = multi_frame && (gb.active_entry == gb.idle_base_entry);
 
     if (gb.has_attach && gb.attach_part.asset && gb.attach_part.initial_clip >= 0) {
         gb.attach_duration = ontos_clip_duration(gb.attach_part.asset, static_cast<uint32_t>(gb.attach_part.initial_clip));
@@ -563,7 +821,19 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             auto it = gpu_cache_.find(active_gpu_key_);
             if (it != gpu_cache_.end()) it->second->anim_playing = false;
+            cam_moving_ = false;
         } else if (active && !prev) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = gpu_cache_.find(active_gpu_key_);
+                if (it != gpu_cache_.end()) {
+                    auto& b = *it->second;
+                    if (b.active_entry >= 0 && static_cast<size_t>(b.active_entry) < b.entries.size() &&
+                        b.entries[static_cast<size_t>(b.active_entry)].total_duration > 0.10f) {
+                        b.anim_playing = true;
+                    }
+                }
+            }
             dirty_.store(true, std::memory_order_release);
             cv_.notify_one();
         }
@@ -571,16 +841,78 @@ public:
 
     void tick(float dt_sec) {
         if (!active_.load(std::memory_order_acquire)) return;
+        const float dt = std::clamp(dt_sec, 0.f, 0.1f);
         std::lock_guard<std::mutex> lk(mu_);
+
+        // Smooth 0.25 s inertial camera damping (stops marking dirty once settled -> 0.00 ms GPU).
+        if (cam_moving_) {
+            const float k = 1.0f - std::exp(-16.0f * dt);
+            cam_yaw_ += (goal_yaw_ - cam_yaw_) * k;
+            cam_pitch_ += (goal_pitch_ - cam_pitch_) * k;
+            cam_dist_ += (goal_dist_ - cam_dist_) * k;
+            cam_target_ = cam_target_ + (goal_target_ - cam_target_) * k;
+
+            const float eps_pos = std::max(1e-4f, model_radius_ * 2e-4f);
+            const Vec3 dtgt = goal_target_ - cam_target_;
+            const bool done = std::fabs(goal_yaw_ - cam_yaw_) < 2e-4f &&
+                              std::fabs(goal_pitch_ - cam_pitch_) < 2e-4f &&
+                              std::fabs(goal_dist_ - cam_dist_) < eps_pos &&
+                              std::sqrt(dot3(dtgt, dtgt)) < eps_pos;
+            if (done) {
+                cam_yaw_ = goal_yaw_;
+                cam_pitch_ = goal_pitch_;
+                cam_dist_ = goal_dist_;
+                cam_target_ = goal_target_;
+                cam_moving_ = false;
+            }
+            dirty_.store(true, std::memory_order_release);
+        }
+
         auto it = gpu_cache_.find(active_gpu_key_);
         if (it == gpu_cache_.end()) return;
         GpuBundle& b = *it->second;
-        if (!b.anim_playing || b.active_clip < 0 || b.clip_duration <= 0.001f || !b.main_part.asset) return;
+        if (!b.anim_playing || b.active_entry < 0 || static_cast<size_t>(b.active_entry) >= b.entries.size() ||
+            !b.main_part.asset)
+            return;
 
-        const float dt = std::clamp(dt_sec, 0.f, 0.1f);
+        const auto& ae = b.entries[static_cast<size_t>(b.active_entry)];
+        if (ae.total_duration <= 0.001f) return;
+
         b.clip_time += dt;
-        if (b.clip_time >= b.clip_duration) {
-            b.clip_time = std::fmod(b.clip_time, b.clip_duration);
+        if (b.clip_time >= ae.total_duration) {
+            if (b.living_idle_mode && b.idle_base_entry >= 0 &&
+                static_cast<size_t>(b.idle_base_entry) < b.entries.size()) {
+                if (b.active_entry == b.idle_base_entry) {
+                    b.clip_time = std::fmod(b.clip_time, ae.total_duration);
+                    if (!b.idle_fidget_entries.empty() && ++b.idle_loop_count >= 2u) {
+                        // Official XC2 living-character idle: after 2 base idle cycles, play next uniqueA/B/C!
+                        b.idle_loop_count = 0;
+                        b.active_entry = b.idle_fidget_entries[b.next_fidget_idx % b.idle_fidget_entries.size()];
+                        b.next_fidget_idx = (b.next_fidget_idx + 1u) % b.idle_fidget_entries.size();
+                        b.active_cat = 0;
+                        b.clip_time = 0.f;
+                        b.active_stage = 0;
+                    }
+                } else {
+                    // Finished uniqueA/B/C fidget -> smoothly return to base idle breathing!
+                    b.active_entry = b.idle_base_entry;
+                    b.active_cat = 0;
+                    b.idle_loop_count = 0;
+                    b.clip_time = 0.f;
+                    b.active_stage = 0;
+                }
+            } else if (ae.loop) {
+                b.clip_time = std::fmod(b.clip_time, ae.total_duration);
+            } else if (b.rest_return_entry >= 0 && b.rest_return_entry != b.active_entry &&
+                       static_cast<size_t>(b.rest_return_entry) < b.entries.size()) {
+                // Multi-stage Art / Special / Hit finished -> smoothly return to btidle!
+                b.active_entry = b.rest_return_entry;
+                b.active_cat = infer_entry_category(b, b.active_entry);
+                b.clip_time = 0.f;
+                b.active_stage = 0;
+            } else {
+                b.clip_time = std::fmod(b.clip_time, ae.total_duration);
+            }
         }
         eval_bundle_pose_locked(b);
     }
@@ -590,19 +922,12 @@ public:
         auto it = gpu_cache_.find(active_gpu_key_);
         if (it == gpu_cache_.end()) return;
         GpuBundle& b = *it->second;
-        if (b.clips.empty()) return;
-        if (b.active_clip < 0 || b.clip_duration <= 0.001f) {
-            // Find first playable clip
-            for (const auto& c : b.clips) {
-                if (c.duration > 0.001f) {
-                    b.active_clip = c.index;
-                    b.clip_duration = c.duration;
-                    b.clip_time = 0.f;
-                    break;
-                }
-            }
+        if (b.entries.empty()) return;
+        if (b.active_entry < 0 || static_cast<size_t>(b.active_entry) >= b.entries.size()) {
+            b.active_entry = 0;
+            b.clip_time = 0.f;
         }
-        if (b.clip_duration > 0.001f) {
+        if (b.entries[static_cast<size_t>(b.active_entry)].total_duration > 0.001f) {
             b.anim_playing = !b.anim_playing;
             eval_bundle_pose_locked(b);
         }
@@ -613,7 +938,9 @@ public:
         auto it = gpu_cache_.find(active_gpu_key_);
         if (it == gpu_cache_.end()) return;
         GpuBundle& b = *it->second;
-        b.anim_playing = playing && b.clip_duration > 0.001f;
+        const bool playable = b.active_entry >= 0 && static_cast<size_t>(b.active_entry) < b.entries.size() &&
+                              b.entries[static_cast<size_t>(b.active_entry)].total_duration > 0.001f;
+        b.anim_playing = playing && playable;
         if (b.anim_playing) eval_bundle_pose_locked(b);
     }
 
@@ -622,10 +949,13 @@ public:
         auto it = gpu_cache_.find(active_gpu_key_);
         if (it == gpu_cache_.end()) return;
         GpuBundle& b = *it->second;
-        if (b.active_clip < 0 || b.clip_duration <= 0.001f || !b.main_part.asset) return;
+        if (b.active_entry < 0 || static_cast<size_t>(b.active_entry) >= b.entries.size() || !b.main_part.asset)
+            return;
+        const float dur = b.entries[static_cast<size_t>(b.active_entry)].total_duration;
+        if (dur <= 0.001f) return;
         b.anim_playing = false;
-        b.clip_time = std::fmod(b.clip_time + static_cast<float>(frames) / 30.0f, b.clip_duration);
-        if (b.clip_time < 0.f) b.clip_time += b.clip_duration;
+        b.clip_time = std::fmod(b.clip_time + static_cast<float>(frames) / 30.0f, dur);
+        if (b.clip_time < 0.f) b.clip_time += dur;
         eval_bundle_pose_locked(b);
     }
 
@@ -634,17 +964,23 @@ public:
         auto it = gpu_cache_.find(active_gpu_key_);
         if (it == gpu_cache_.end()) return;
         GpuBundle& b = *it->second;
-        if (b.clips.empty() || !b.main_part.asset) return;
-        const int n = static_cast<int>(b.clips.size());
-        int cur = std::clamp(b.active_clip, 0, n - 1);
+        if (b.entries.empty() || !b.main_part.asset) return;
+        const int n = static_cast<int>(b.entries.size());
+        int cur = std::clamp(b.active_entry, 0, n - 1);
         for (int tries = 0; tries < n; ++tries) {
             cur = (cur + delta + n) % n;
-            if (b.clips[cur].duration > 0.001f || tries + 1 == n) break;
+            const auto& ae = b.entries[static_cast<size_t>(cur)];
+            if (ae.total_duration > 0.001f || tries + 1 == n) break;
         }
-        b.active_clip = b.clips[cur].index;
-        b.clip_duration = b.clips[cur].duration;
+        b.active_entry = cur;
+        b.active_cat = infer_entry_category(b, cur);
+        b.living_idle_mode = (cur == b.idle_base_entry) ||
+                             (std::find(b.idle_fidget_entries.begin(), b.idle_fidget_entries.end(), cur) !=
+                              b.idle_fidget_entries.end());
+        b.idle_loop_count = 0;
         b.clip_time = 0.f;
-        b.anim_playing = b.clip_duration > 0.001f;
+        b.active_stage = 0;
+        b.anim_playing = b.entries[static_cast<size_t>(cur)].total_duration > 0.001f;
         eval_bundle_pose_locked(b);
     }
 
@@ -654,20 +990,25 @@ public:
         if (it == gpu_cache_.end()) return;
         GpuBundle& b = *it->second;
         const size_t ci = static_cast<size_t>(cat);
-        if (ci >= b.cat_clips.size() || b.cat_clips[ci].empty() || !b.main_part.asset) return;
-        const auto& list = b.cat_clips[ci];
-        auto pos = std::find(list.begin(), list.end(), b.active_clip);
-        int32_t next_clip = list.front();
+        if (ci >= b.cat_entries.size() || b.cat_entries[ci].empty() || !b.main_part.asset) return;
+        const auto& list = b.cat_entries[ci];
+        auto pos = std::find(list.begin(), list.end(), b.active_entry);
+        int32_t next_entry = list.front();
         if (pos != list.end() && list.size() > 1) {
             const size_t idx = static_cast<size_t>(pos - list.begin());
-            next_clip = list[(idx + 1) % list.size()];
+            next_entry = list[(idx + 1) % list.size()];
         }
-        b.active_clip = next_clip;
-        b.clip_duration = (next_clip >= 0 && static_cast<size_t>(next_clip) < b.clips.size())
-                              ? b.clips[next_clip].duration
-                              : 0.f;
+        b.active_entry = next_entry;
+        b.active_cat = static_cast<int8_t>(ci);
+        b.living_idle_mode = (cat == AnimCategory::Idle) &&
+                             (next_entry == b.idle_base_entry ||
+                              std::find(b.idle_fidget_entries.begin(), b.idle_fidget_entries.end(), next_entry) !=
+                                  b.idle_fidget_entries.end());
+        b.idle_loop_count = 0;
         b.clip_time = 0.f;
-        b.anim_playing = b.clip_duration > 0.001f;
+        b.active_stage = 0;
+        b.anim_playing = (next_entry >= 0 && static_cast<size_t>(next_entry) < b.entries.size() &&
+                          b.entries[static_cast<size_t>(next_entry)].total_duration > 0.001f);
         eval_bundle_pose_locked(b);
     }
 
@@ -684,10 +1025,24 @@ public:
         auto it = gpu_cache_.find(req.key);
         if (it != gpu_cache_.end()) {
             active_gpu_key_ = req.key;
-            it->second->last_use = ++lru_clock_;
-            it->second->anim_playing = false;
+            auto& b = *it->second;
+            b.last_use = ++lru_clock_;
+            // Resume living idle loop cleanly when revisiting a cached model.
+            if (b.idle_base_entry >= 0 && static_cast<size_t>(b.idle_base_entry) < b.entries.size()) {
+                b.active_entry = b.idle_base_entry;
+                b.active_cat = infer_entry_category(b, b.active_entry);
+                b.clip_time = 0.f;
+                b.active_stage = 0;
+                b.idle_loop_count = 0;
+                const bool multi_frame = b.entries[static_cast<size_t>(b.active_entry)].total_duration > 0.10f;
+                b.anim_playing = multi_frame;
+                b.living_idle_mode = multi_frame;
+                eval_bundle_pose_locked(b);
+            } else {
+                b.anim_playing = false;
+            }
             loading_ = false;
-            apply_default_camera_locked(*it->second, CameraPreset::Full);
+            apply_default_camera_locked(b, CameraPreset::Full, /*snap=*/true);
             dirty_.store(true, std::memory_order_release);
             return;
         }
@@ -700,12 +1055,21 @@ public:
         cv_.notify_one();
     }
 
+    void set_viewport_aspect(float aspect) {
+        const float clamped = std::clamp(aspect, 0.5f, 3.5f);
+        std::lock_guard<std::mutex> lk(mu_);
+        if (std::fabs(clamped - viewport_aspect_) > 0.005f) {
+            viewport_aspect_ = clamped;
+            dirty_.store(true, std::memory_order_release);
+        }
+    }
+
     void set_camera_preset(CameraPreset preset) {
         std::lock_guard<std::mutex> lk(mu_);
         preset_ = preset;
         auto it = gpu_cache_.find(active_gpu_key_);
         if (it != gpu_cache_.end()) {
-            apply_default_camera_locked(*it->second, preset);
+            apply_default_camera_locked(*it->second, preset, /*snap=*/false);
             dirty_.store(true, std::memory_order_release);
         }
     }
@@ -716,15 +1080,37 @@ public:
 
     void orbit(float dyaw_rad, float dpitch_rad) {
         std::lock_guard<std::mutex> lk(mu_);
-        cam_yaw_ += dyaw_rad;
-        cam_pitch_ = std::clamp(cam_pitch_ + dpitch_rad, -1.35f, 1.35f);
+        goal_yaw_ += dyaw_rad;
+        goal_pitch_ = std::clamp(goal_pitch_ + dpitch_rad, -1.30f, 1.35f);
+        cam_moving_ = true;
+        dirty_.store(true, std::memory_order_release);
+    }
+
+    void pan(float dright_norm, float dup_norm) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const float cp = std::cos(goal_pitch_), sp = std::sin(goal_pitch_);
+        const float cy = std::cos(goal_yaw_), sy = std::sin(goal_yaw_);
+        const Vec3 eye_dir = norm3(Vec3{-cp * sy, -sp, -cp * cy});
+        const Vec3 right = norm3(cross3(eye_dir, {0.f, 1.f, 0.f}));
+        const Vec3 up = cross3(right, eye_dir);
+        const float scale = goal_dist_ * 0.72f;
+        Vec3 next = goal_target_ + right * (dright_norm * scale) + up * (dup_norm * scale);
+        const Vec3 offset = next - base_center_;
+        const float max_pan = std::max(0.45f, model_radius_ * 1.65f);
+        const float olen = std::sqrt(dot3(offset, offset));
+        if (olen > max_pan) {
+            next = base_center_ + offset * (max_pan / olen);
+        }
+        goal_target_ = next;
+        cam_moving_ = true;
         dirty_.store(true, std::memory_order_release);
     }
 
     void zoom(float wheel_steps) {
         std::lock_guard<std::mutex> lk(mu_);
-        const float factor = std::pow(0.88f, wheel_steps);
-        cam_dist_ = std::clamp(cam_dist_ * factor, cam_min_dist_, cam_max_dist_);
+        const float factor = std::pow(0.86f, wheel_steps);
+        goal_dist_ = std::clamp(goal_dist_ * factor, cam_min_dist_, cam_max_dist_);
+        cam_moving_ = true;
         dirty_.store(true, std::memory_order_release);
     }
 
@@ -736,6 +1122,7 @@ public:
         s.failed = failed_;
         s.preset = preset_;
         s.active_key = current_req_key_;
+        s.msaa_samples = static_cast<uint32_t>(msaa_samples_);
         auto it = gpu_cache_.find(active_gpu_key_);
         if (it != gpu_cache_.end()) {
             const auto& b = *it->second;
@@ -743,14 +1130,19 @@ public:
             s.vert_count = b.main_part.vert_count;
             s.submesh_count = static_cast<uint32_t>(b.main_part.submeshes.size());
             s.tex_count = static_cast<uint32_t>(b.main_part.textures.size());
-            s.clip_count = b.main_part.clip_count;
-            s.clip_index = b.active_clip;
+            s.clip_count = static_cast<uint32_t>(b.entries.size());
+            s.clip_index = b.active_entry;
             s.clip_time = b.clip_time;
-            s.clip_duration = b.clip_duration;
             s.anim_playing = b.anim_playing;
             s.avail_cats = b.avail_cats;
-            if (b.active_clip >= 0 && static_cast<size_t>(b.active_clip) < b.clips.size()) {
-                s.clip_name = b.clips[b.active_clip].short_name;
+            s.active_cat = b.active_cat;
+            s.living_idle = b.living_idle_mode;
+            s.clip_stage_cur = b.active_stage;
+            if (b.active_entry >= 0 && static_cast<size_t>(b.active_entry) < b.entries.size()) {
+                const auto& ae = b.entries[static_cast<size_t>(b.active_entry)];
+                s.clip_duration = ae.total_duration;
+                s.clip_name = ae.display_name;
+                s.clip_stages = static_cast<uint8_t>(std::min<size_t>(ae.segments.size(), 9));
             }
         }
         return s;
@@ -829,6 +1221,7 @@ private:
         auto bundle = std::make_unique<DecodedBundle>();
         bundle->key = req.key;
         bundle->req_gen = gen;
+        bundle->lock_weapon_drawn_pose = req.lock_weapon_drawn_pose;
         bundle->main_part = decode_single_part(req.model_path, req.motion_path, req.clip_suffix);
         if (bundle->main_part) {
             compute_skinned_bounds(*bundle->main_part, bundle->bounds_min, bundle->bounds_max);
@@ -851,12 +1244,29 @@ private:
             if (include_attach && !req.attach_model_path.empty()) {
                 bundle->attach_part = decode_single_part(
                     req.attach_model_path, req.attach_motion_path, req.attach_clip_suffix);
-                if (bundle->attach_part && !req.attach_bone.empty()) {
-                    const int32_t bi = ontos_find_bone(bundle->main_part->asset, req.attach_bone.c_str());
-                    bundle->attach_bone_idx = bi;
+                if (bundle->attach_part) {
+                    int32_t sp_ref = ontos_find_bone(bundle->main_part->asset, "JU_spB");
+                    if (sp_ref < 0) sp_ref = ontos_find_bone(bundle->main_part->asset, "JU_spA");
+                    bundle->attach_ref_spine_idx = sp_ref;
+                    int32_t bi = !req.attach_bone.empty()
+                                     ? ontos_find_bone(bundle->main_part->asset, req.attach_bone.c_str())
+                                     : -1;
                     if (bi >= 0 && static_cast<size_t>(bi + 1) * 16u <= bundle->main_part->model_mats.size()) {
+                        bundle->attach_bone_idx = bi;
+                        bundle->use_sheath_fallback = false;
                         std::memcpy(bundle->attach_xform.data(),
                                     bundle->main_part->model_mats.data() + static_cast<size_t>(bi) * 16u, 64);
+                    } else if (req.attach_sheath_fallback) {
+                        const char* fb = !req.attach_fallback_bone.empty() ? req.attach_fallback_bone.c_str() : "JU_spB";
+                        int32_t sp = ontos_find_bone(bundle->main_part->asset, fb);
+                        if (sp < 0) sp = ontos_find_bone(bundle->main_part->asset, "JU_spA");
+                        int32_t hd = ontos_find_bone(bundle->main_part->asset, "JU_head");
+                        bundle->attach_bone_idx = sp;
+                        bundle->sheath_head_idx = hd;
+                        bundle->use_sheath_fallback = (sp >= 0);
+                        if (bundle->use_sheath_fallback) {
+                            bundle->attach_xform = compute_sheath_fallback_xform(bundle->main_part->model_mats, sp, hd);
+                        }
                     }
                 }
             }
@@ -889,7 +1299,6 @@ private:
             }
 
             if (is_portrait_job) {
-                // Skip if portrait already became available (e.g. user selected this model while queued).
                 bool already_done = false;
                 {
                     std::lock_guard<std::mutex> plk(portrait_mu_);
@@ -913,7 +1322,6 @@ private:
 
             auto bundle = decode_bundle(req, gen, true);
 
-            // Drop stale results if user already switched to another model.
             if (req_gen_.load(std::memory_order_acquire) != gen) continue;
 
             std::lock_guard<std::mutex> lk(mu_);
@@ -931,14 +1339,47 @@ private:
         if (b.main_part.cur_model_mats.size() < static_cast<size_t>(nb) * 16u)
             b.main_part.cur_model_mats.resize(static_cast<size_t>(nb) * 16u);
 
-        if (ontos_eval_pose(b.main_part.asset, b.active_clip, b.clip_time,
+        int32_t raw_clip = -1;
+        float local_time = b.clip_time;
+        b.active_stage = 0;
+        if (b.active_entry >= 0 && static_cast<size_t>(b.active_entry) < b.entries.size()) {
+            const auto& ae = b.entries[static_cast<size_t>(b.active_entry)];
+            float acc = 0.f;
+            for (size_t si = 0; si < ae.segments.size(); ++si) {
+                const float sd = ae.seg_durations[si];
+                if (b.clip_time <= acc + sd || si + 1 == ae.segments.size()) {
+                    raw_clip = ae.segments[si];
+                    local_time = std::clamp(b.clip_time - acc, 0.f, sd);
+                    b.active_stage = static_cast<uint8_t>(si);
+                    break;
+                }
+                acc += sd;
+            }
+        }
+
+        if (ontos_eval_pose(b.main_part.asset, raw_clip, local_time,
                             b.main_part.cur_skin_mats.data(), b.main_part.cur_model_mats.data(),
                             nb) == ONTOS_OK) {
             b.main_part.slot_bones_dirty = {true, true, true};
             if (b.has_attach && b.attach_bone_idx >= 0 &&
                 static_cast<size_t>(b.attach_bone_idx + 1) * 16u <= b.main_part.cur_model_mats.size()) {
-                std::memcpy(b.attach_xform.data(),
-                            b.main_part.cur_model_mats.data() + static_cast<size_t>(b.attach_bone_idx) * 16u, 64);
+                if (b.use_sheath_fallback) {
+                    b.attach_hidden_pose = false;
+                    b.attach_xform = compute_sheath_fallback_xform(
+                        b.main_part.cur_model_mats, b.attach_bone_idx, b.sheath_head_idx);
+                } else {
+                    const float* wm = b.main_part.cur_model_mats.data() + static_cast<size_t>(b.attach_bone_idx) * 16u;
+                    std::memcpy(b.attach_xform.data(), wm, 64);
+                    // Systemic guard: hide weapon during Blade toss-away frames where EX_wp_R shoots off-screen (e.g. Y=+11 m).
+                    bool tossed = false;
+                    if (b.attach_ref_spine_idx >= 0 &&
+                        static_cast<size_t>(b.attach_ref_spine_idx + 1) * 16u <= b.main_part.cur_model_mats.size()) {
+                        const float* sp = b.main_part.cur_model_mats.data() + static_cast<size_t>(b.attach_ref_spine_idx) * 16u;
+                        const Vec3 d{wm[12] - sp[12], wm[13] - sp[13], wm[14] - sp[14]};
+                        tossed = (dot3(d, d) > 2.2f * 2.2f);
+                    }
+                    b.attach_hidden_pose = tossed;
+                }
             }
         }
         if (b.has_attach && b.attach_part.asset && b.attach_part.bone_count > 0 &&
@@ -955,24 +1396,36 @@ private:
         dirty_.store(true, std::memory_order_release);
     }
 
-    void apply_default_camera_locked(const GpuBundle& b, CameraPreset preset) {
+    void apply_default_camera_locked(const GpuBundle& b, CameraPreset preset, bool snap) {
         preset_ = preset;
         const Vec3 size = b.bounds_max - b.bounds_min;
         const float radius = std::max(0.25f, 0.5f * std::sqrt(dot3(size, size)));
         const Vec3 center = (b.bounds_min + b.bounds_max) * 0.5f;
-        cam_min_dist_ = std::max(0.18f, radius * 0.30f);
+        model_radius_ = radius;
+        base_center_ = {center.x, b.bounds_min.y + size.y * 0.48f, center.z};
+        cam_min_dist_ = std::max(0.18f, radius * 0.28f);
         cam_max_dist_ = std::max(4.0f, radius * 6.0f);
 
         if (preset == CameraPreset::Head && b.has_head) {
-            cam_target_ = b.head_pos;
-            cam_yaw_ = 0.22f;
-            cam_pitch_ = 0.06f;
-            cam_dist_ = std::clamp(radius * 0.80f, 0.42f, radius * 1.40f);
+            goal_target_ = b.head_pos;
+            goal_yaw_ = 0.22f;
+            goal_pitch_ = 0.06f;
+            goal_dist_ = std::clamp(radius * 0.78f, 0.40f, radius * 1.38f);
         } else {
-            cam_target_ = {center.x, b.bounds_min.y + size.y * 0.48f, center.z};
-            cam_yaw_ = -0.35f;
-            cam_pitch_ = 0.12f;
-            cam_dist_ = std::max(0.8f, radius * 2.45f);
+            goal_target_ = base_center_;
+            goal_yaw_ = -0.35f;
+            goal_pitch_ = 0.14f;
+            goal_dist_ = std::max(0.75f, radius * 2.38f);
+        }
+
+        if (snap) {
+            cam_target_ = goal_target_;
+            cam_yaw_ = goal_yaw_;
+            cam_pitch_ = goal_pitch_;
+            cam_dist_ = goal_dist_;
+            cam_moving_ = false;
+        } else {
+            cam_moving_ = true;
         }
     }
 
@@ -980,6 +1433,12 @@ private:
         if (gpu_ready_) return true;
         dev_ = &dev;
         VkDevice d = dev.device();
+
+        // Detect 4x MSAA support on both color and depth targets.
+        const auto& limits = dev.properties().limits;
+        const VkSampleCountFlags msaa_mask =
+            limits.framebufferColorSampleCounts & limits.framebufferDepthSampleCounts;
+        msaa_samples_ = (msaa_mask & VK_SAMPLE_COUNT_4_BIT) ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
 
         // 3x3 sampler table indexed by (wrap_u * 3 + wrap_v): 0=ClampToEdge, 1=Repeat, 2=MirrorRepeat.
         const VkSamplerAddressMode kModes[3] = {
@@ -1001,16 +1460,18 @@ private:
                 if (vkCreateSampler(d, &sci, nullptr, &samplers_[u * 3 + v]) != VK_SUCCESS) return false;
             }
         }
-        sampler_ = samplers_[1 * 3 + 1]; // default Repeat/Repeat
+        sampler_ = samplers_[1 * 3 + 1];
 
-        // Descriptor set layout (0=Dynamic UBO, 1=Dynamic Bone SSBO, 2=Albedo, 3=Normal)
-        VkDescriptorSetLayoutBinding binds[4] = {};
+        // Mesh descriptor set layout (0=Dynamic UBO, 1=Dynamic Bone SSBO, 2=Albedo, 3=Normal, 4=ORM/SPM, 5=Emissive/GLO)
+        VkDescriptorSetLayoutBinding binds[6] = {};
         binds[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         binds[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
         binds[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         binds[3] = {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        binds[4] = {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        binds[5] = {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo dsl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        dsl.bindingCount = 4;
+        dsl.bindingCount = 6;
         dsl.pBindings = binds;
         if (vkCreateDescriptorSetLayout(d, &dsl, nullptr, &ds_layout_) != VK_SUCCESS) return false;
 
@@ -1022,14 +1483,34 @@ private:
         pli.pPushConstantRanges = &pcr;
         if (vkCreatePipelineLayout(d, &pli, nullptr, &pipe_layout_) != VK_SUCCESS) return false;
 
+        // Stage descriptor set layout (0=Dynamic UBO) + pipeline layout
+        VkDescriptorSetLayoutBinding stage_bind = {
+            0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo stage_dsl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        stage_dsl.bindingCount = 1;
+        stage_dsl.pBindings = &stage_bind;
+        if (vkCreateDescriptorSetLayout(d, &stage_dsl, nullptr, &stage_ds_layout_) != VK_SUCCESS) return false;
+
+        VkPushConstantRange stage_pcr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(StagePush)};
+        VkPipelineLayoutCreateInfo stage_pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        stage_pli.setLayoutCount = 1;
+        stage_pli.pSetLayouts = &stage_ds_layout_;
+        stage_pli.pushConstantRangeCount = 1;
+        stage_pli.pPushConstantRanges = &stage_pcr;
+        if (vkCreatePipelineLayout(d, &stage_pli, nullptr, &stage_pipe_layout_) != VK_SUCCESS) return false;
+
+        // Backdrop pipeline layout (no sets, no push constants)
+        VkPipelineLayoutCreateInfo bg_pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        if (vkCreatePipelineLayout(d, &bg_pli, nullptr, &bg_pipe_layout_) != VK_SUCCESS) return false;
+
         VkDescriptorPoolSize pool_sizes[3] = {
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 512},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 512},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1024},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 640},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 640},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2560},
         };
         VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-        dpi.maxSets = 512;
+        dpi.maxSets = 640;
         dpi.poolSizeCount = 3;
         dpi.pPoolSizes = pool_sizes;
         if (vkCreateDescriptorPool(d, &dpi, nullptr, &desc_pool_) != VK_SUCCESS) return false;
@@ -1044,9 +1525,14 @@ private:
         };
         vs_ = make_mod(kStudioMeshVertSpv, sizeof(kStudioMeshVertSpv));
         fs_ = make_mod(kStudioMeshFragSpv, sizeof(kStudioMeshFragSpv));
-        if (!vs_ || !fs_) return false;
+        bg_vs_ = make_mod(kStudioBgVertSpv, sizeof(kStudioBgVertSpv));
+        bg_fs_ = make_mod(kStudioBgFragSpv, sizeof(kStudioBgFragSpv));
+        stage_vs_ = make_mod(kStudioStageVertSpv, sizeof(kStudioStageVertSpv));
+        stage_fs_ = make_mod(kStudioStageFragSpv, sizeof(kStudioStageFragSpv));
+        if (!vs_ || !fs_ || !bg_vs_ || !bg_fs_ || !stage_vs_ || !stage_fs_) return false;
 
-        auto make_pipe = [&](VkFormat color_fmt, VkCullModeFlags cull, uint8_t blend_mode, bool depth_write) -> VkPipeline {
+        auto make_mesh_pipe = [&](VkFormat color_fmt, VkSampleCountFlagBits samples,
+                                  VkCullModeFlags cull, uint8_t blend_mode, bool depth_write) -> VkPipeline {
             VkPipelineShaderStageCreateInfo stages[2] = {};
             stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs_, "main", nullptr};
             stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs_, "main", nullptr};
@@ -1079,7 +1565,7 @@ private:
             rs.lineWidth = 1.0f;
 
             VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-            ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+            ms.rasterizationSamples = samples;
 
             VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
             ds.depthTestEnable = VK_TRUE;
@@ -1090,7 +1576,6 @@ private:
             cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                                  VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
             if (blend_mode == 1) {
-                // Straight-alpha blend matching straight sRGB viewport output.
                 cba.blendEnable = VK_TRUE;
                 cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
                 cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
@@ -1099,7 +1584,6 @@ private:
                 cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
                 cba.alphaBlendOp = VK_BLEND_OP_ADD;
             } else if (blend_mode == 2) {
-                // Additive VFX/aura blend (e.g. Aegis Sword flames).
                 cba.blendEnable = VK_TRUE;
                 cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
                 cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
@@ -1140,14 +1624,86 @@ private:
             return vkCreateGraphicsPipelines(d, VK_NULL_HANDLE, 1, &pci, nullptr, &p) == VK_SUCCESS ? p : VK_NULL_HANDLE;
         };
 
-        pipe_opaque_cull_   = make_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, VK_CULL_MODE_BACK_BIT, 0, true);
-        pipe_opaque_nocull_ = make_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, VK_CULL_MODE_NONE,     0, true);
-        pipe_blend_nocull_  = make_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, VK_CULL_MODE_NONE,     1, false);
-        pipe_add_nocull_    = make_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, VK_CULL_MODE_NONE,     2, false);
-        pipe_port_cull_     = make_pipe(VK_FORMAT_R8G8B8A8_UNORM,      VK_CULL_MODE_BACK_BIT, 0, true);
-        pipe_port_nocull_   = make_pipe(VK_FORMAT_R8G8B8A8_UNORM,      VK_CULL_MODE_NONE,     0, true);
-        if (!pipe_opaque_cull_ || !pipe_opaque_nocull_ || !pipe_blend_nocull_ || !pipe_add_nocull_ ||
-            !pipe_port_cull_ || !pipe_port_nocull_) return false;
+        auto make_proc_pipe = [&](VkShaderModule vs, VkShaderModule fs, VkPipelineLayout layout,
+                                  bool depth_test, bool alpha_blend) -> VkPipeline {
+            VkPipelineShaderStageCreateInfo stages[2] = {};
+            stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr};
+            stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", nullptr};
+
+            VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+            VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+            ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+            vp.viewportCount = 1;
+            vp.scissorCount = 1;
+            VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+            rs.polygonMode = VK_POLYGON_MODE_FILL;
+            rs.cullMode = VK_CULL_MODE_NONE;
+            rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+            rs.lineWidth = 1.0f;
+            VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+            ms.rasterizationSamples = msaa_samples_;
+            VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+            ds.depthTestEnable = depth_test ? VK_TRUE : VK_FALSE;
+            ds.depthWriteEnable = VK_FALSE;
+            ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+
+            VkPipelineColorBlendAttachmentState cba = {};
+            cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                 VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+            if (alpha_blend) {
+                cba.blendEnable = VK_TRUE;
+                cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+                cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                cba.colorBlendOp = VK_BLEND_OP_ADD;
+                cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                cba.alphaBlendOp = VK_BLEND_OP_ADD;
+            }
+            VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+            cb.attachmentCount = 1;
+            cb.pAttachments = &cba;
+
+            VkDynamicState dyn_states[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+            VkPipelineDynamicStateCreateInfo dyn = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+            dyn.dynamicStateCount = 2;
+            dyn.pDynamicStates = dyn_states;
+
+            VkFormat color_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+            VkPipelineRenderingCreateInfo rend = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+            rend.colorAttachmentCount = 1;
+            rend.pColorAttachmentFormats = &color_fmt;
+            rend.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+
+            VkGraphicsPipelineCreateInfo pci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+            pci.pNext = &rend;
+            pci.stageCount = 2;
+            pci.pStages = stages;
+            pci.pVertexInputState = &vi;
+            pci.pInputAssemblyState = &ia;
+            pci.pViewportState = &vp;
+            pci.pRasterizationState = &rs;
+            pci.pMultisampleState = &ms;
+            pci.pDepthStencilState = &ds;
+            pci.pColorBlendState = &cb;
+            pci.pDynamicState = &dyn;
+            pci.layout = layout;
+
+            VkPipeline p = VK_NULL_HANDLE;
+            return vkCreateGraphicsPipelines(d, VK_NULL_HANDLE, 1, &pci, nullptr, &p) == VK_SUCCESS ? p : VK_NULL_HANDLE;
+        };
+
+        pipe_bg_            = make_proc_pipe(bg_vs_, bg_fs_, bg_pipe_layout_, false, false);
+        pipe_stage_         = make_proc_pipe(stage_vs_, stage_fs_, stage_pipe_layout_, true, true);
+        pipe_opaque_cull_   = make_mesh_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, msaa_samples_, VK_CULL_MODE_BACK_BIT, 0, true);
+        pipe_opaque_nocull_ = make_mesh_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, msaa_samples_, VK_CULL_MODE_NONE,     0, true);
+        pipe_blend_nocull_  = make_mesh_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, msaa_samples_, VK_CULL_MODE_NONE,     1, false);
+        pipe_add_nocull_    = make_mesh_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, msaa_samples_, VK_CULL_MODE_NONE,     2, false);
+        pipe_port_cull_     = make_mesh_pipe(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_CULL_MODE_BACK_BIT, 0, true);
+        pipe_port_nocull_   = make_mesh_pipe(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, VK_CULL_MODE_NONE,     0, true);
+        if (!pipe_bg_ || !pipe_stage_ || !pipe_opaque_cull_ || !pipe_opaque_nocull_ ||
+            !pipe_blend_nocull_ || !pipe_add_nocull_ || !pipe_port_cull_ || !pipe_port_nocull_)
+            return false;
 
         // Per-slot UBO ring (+ 1 dedicated portrait slot)
         if (dev.create_buffer(static_cast<VkDeviceSize>(kUboSlots + 1u) * kUboStride,
@@ -1155,7 +1711,18 @@ private:
                               nxrt::gfx::MemoryUse::Upload, &ubo_buf_, "studio_ubo") != VK_SUCCESS)
             return false;
 
-        // Dummy 1x1 white & flat-normal textures
+        // Allocate stage UBO descriptor set
+        VkDescriptorSetAllocateInfo sai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        sai.descriptorPool = desc_pool_;
+        sai.descriptorSetCount = 1;
+        sai.pSetLayouts = &stage_ds_layout_;
+        if (vkAllocateDescriptorSets(d, &sai, &stage_ds_) != VK_SUCCESS) return false;
+        VkDescriptorBufferInfo stage_bi = {ubo_buf_.buffer, 0, sizeof(StudioUbo)};
+        VkWriteDescriptorSet stage_w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, stage_ds_, 0, 0, 1,
+                                        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &stage_bi, nullptr};
+        vkUpdateDescriptorSets(d, 1, &stage_w, 0, nullptr);
+
+        // Dummy 1x1 textures (white albedo, flat normal, default ORM, black emissive)
         auto upload_1x1 = [&](const uint8_t rgba[4], nxrt::gfx::Image& img, const char* name) -> bool {
             nxrt::gfx::ImageDesc id;
             id.format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -1184,27 +1751,43 @@ private:
             dev.destroy_buffer(stg);
             return true;
         };
-        const uint8_t white[4] = {255, 255, 255, 255};
-        const uint8_t flat_n[4] = {128, 128, 255, 255};
-        if (!upload_1x1(white, dummy_white_, "studio_white")) return false;
-        if (!upload_1x1(flat_n, dummy_normal_, "studio_flat_nrm")) return false;
+        const uint8_t white[4]   = {255, 255, 255, 255};
+        const uint8_t flat_n[4]  = {128, 128, 255, 255};
+        const uint8_t def_orm[4] = {10,  96,  255, 255};
+        const uint8_t black[4]   = {0,   0,   0,   255};
+        if (!upload_1x1(white,   dummy_white_,  "studio_white")) return false;
+        if (!upload_1x1(flat_n,  dummy_normal_, "studio_flat_nrm")) return false;
+        if (!upload_1x1(def_orm, dummy_orm_,    "studio_def_orm")) return false;
+        if (!upload_1x1(black,   dummy_black_,  "studio_black")) return false;
 
-        // Main offscreen viewport RT (RGBA16F Linear Rec.709 Premul + D32F)
+        // Main offscreen resolve/sampled RT (1280x720 RGBA16F)
         nxrt::gfx::ImageDesc cid;
         cid.format = VK_FORMAT_R16G16B16A16_SFLOAT;
         cid.width = kViewportW; cid.height = kViewportH;
+        cid.samples = VK_SAMPLE_COUNT_1_BIT;
         cid.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         cid.name = "studio_rt_color";
         if (dev.create_image(cid, &rt_color_) != VK_SUCCESS) return false;
 
+        if (msaa_samples_ > VK_SAMPLE_COUNT_1_BIT) {
+            nxrt::gfx::ImageDesc mid;
+            mid.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            mid.width = kViewportW; mid.height = kViewportH;
+            mid.samples = msaa_samples_;
+            mid.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            mid.name = "studio_rt_msaa_color";
+            if (dev.create_image(mid, &rt_msaa_color_) != VK_SUCCESS) return false;
+        }
+
         nxrt::gfx::ImageDesc did;
         did.format = VK_FORMAT_D32_SFLOAT;
         did.width = kViewportW; did.height = kViewportH;
+        did.samples = msaa_samples_;
         did.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
         did.name = "studio_rt_depth";
         if (dev.create_image(did, &rt_depth_) != VK_SUCCESS) return false;
 
-        // Initialize RT to transparent black so sampling before first model finishes is clean.
+        // Initialize resolve RT to transparent black so sampling before first model finishes is clean.
         dev.submit_once([&](VkCommandBuffer cb) {
             img_barrier(cb, rt_color_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
@@ -1230,7 +1813,7 @@ private:
 
         rt_hud_handle_ = nxrt::play::register_external_hud_texture(reinterpret_cast<uint64_t>(rt_color_.view));
 
-        // Portrait offscreen target (160x160 RGBA8 + D32F + readback buffer)
+        // Portrait offscreen target (160x160 1x RGBA8 + D32F + readback buffer)
         nxrt::gfx::ImageDesc pid;
         pid.format = VK_FORMAT_R8G8B8A8_UNORM;
         pid.width = kPortraitDim; pid.height = kPortraitDim;
@@ -1250,8 +1833,9 @@ private:
                           &port_readback_, "studio_portrait_rb");
 
         gpu_ready_ = true;
-        NXLOG_I(kTag, "StudioViewport GPU ready (%ux%u RGBA16F, handle=0x%llx)",
-                kViewportW, kViewportH, static_cast<unsigned long long>(rt_hud_handle_));
+        NXLOG_I(kTag, "StudioViewport GPU ready (%ux%u RGBA16F %ux MSAA, handle=0x%llx)",
+                kViewportW, kViewportH, static_cast<unsigned>(msaa_samples_),
+                static_cast<unsigned long long>(rt_hud_handle_));
         return true;
     }
 
@@ -1288,20 +1872,28 @@ private:
         if (port_readback_) dev.destroy_buffer(port_readback_);
         if (port_color_) dev.destroy_image(port_color_);
         if (port_depth_) dev.destroy_image(port_depth_);
+        if (rt_msaa_color_) dev.destroy_image(rt_msaa_color_);
         if (rt_color_) dev.destroy_image(rt_color_);
         if (rt_depth_) dev.destroy_image(rt_depth_);
         if (dummy_white_) dev.destroy_image(dummy_white_);
         if (dummy_normal_) dev.destroy_image(dummy_normal_);
+        if (dummy_orm_) dev.destroy_image(dummy_orm_);
+        if (dummy_black_) dev.destroy_image(dummy_black_);
         if (ubo_buf_) dev.destroy_buffer(ubo_buf_);
         VkDevice d = dev.device();
-        for (VkPipeline p : {pipe_opaque_cull_, pipe_opaque_nocull_, pipe_blend_nocull_, pipe_add_nocull_, pipe_port_cull_, pipe_port_nocull_}) {
+        for (VkPipeline p : {pipe_bg_, pipe_stage_, pipe_opaque_cull_, pipe_opaque_nocull_,
+                             pipe_blend_nocull_, pipe_add_nocull_, pipe_port_cull_, pipe_port_nocull_}) {
             if (p) vkDestroyPipeline(d, p, nullptr);
         }
-        if (vs_) vkDestroyShaderModule(d, vs_, nullptr);
-        if (fs_) vkDestroyShaderModule(d, fs_, nullptr);
+        for (VkShaderModule m : {vs_, fs_, bg_vs_, bg_fs_, stage_vs_, stage_fs_}) {
+            if (m) vkDestroyShaderModule(d, m, nullptr);
+        }
         if (desc_pool_) vkDestroyDescriptorPool(d, desc_pool_, nullptr);
         if (pipe_layout_) vkDestroyPipelineLayout(d, pipe_layout_, nullptr);
+        if (stage_pipe_layout_) vkDestroyPipelineLayout(d, stage_pipe_layout_, nullptr);
+        if (bg_pipe_layout_) vkDestroyPipelineLayout(d, bg_pipe_layout_, nullptr);
         if (ds_layout_) vkDestroyDescriptorSetLayout(d, ds_layout_, nullptr);
+        if (stage_ds_layout_) vkDestroyDescriptorSetLayout(d, stage_ds_layout_, nullptr);
         for (VkSampler& s : samplers_) {
             if (s) {
                 vkDestroySampler(d, s, nullptr);
@@ -1309,6 +1901,7 @@ private:
             }
         }
         sampler_ = VK_NULL_HANDLE;
+        stage_ds_ = VK_NULL_HANDLE;
         gpu_ready_ = false;
     }
 
@@ -1397,7 +1990,7 @@ private:
             for (auto& s : staged) dev.destroy_buffer(s.stg);
         }
 
-        // Materials & per-material descriptor sets
+        // Materials & per-material descriptor sets (6 bindings: UBO, Bones, Albedo, Normal, ORM/SPM, Emissive/GLO)
         const uint32_t mcount = std::max(1u, info.material_count);
         dst.materials.resize(mcount);
         dst.mat_sets.resize(mcount, VK_NULL_HANDLE);
@@ -1414,6 +2007,8 @@ private:
         for (uint32_t i = 0; i < mcount; ++i) {
             VkImageView alb_v = dummy_white_.view;
             VkImageView nrm_v = dummy_normal_.view;
+            VkImageView orm_v = dummy_orm_.view;
+            VkImageView emi_v = dummy_black_.view;
             auto& mm = dst.materials[i];
             VkSampler mat_sampler = sampler_;
             if (i < info.material_count) {
@@ -1429,6 +2024,7 @@ private:
                 mm.alpha_blend = sm.alpha_blend;
                 mm.double_sided = sm.double_sided != 0;
                 mm.is_outline = sm.is_outline != 0;
+                mm.emissive_is_mask = sm.emissive_is_mask != 0;
                 if (sm.albedo_tex >= 0 && static_cast<uint32_t>(sm.albedo_tex) < dst.textures.size() &&
                     dst.textures[sm.albedo_tex]) {
                     alb_v = dst.textures[sm.albedo_tex].view;
@@ -1438,18 +2034,32 @@ private:
                     nrm_v = dst.textures[sm.normal_tex].view;
                     mm.has_normal = true;
                 }
+                if (sm.orm_tex >= 0 && static_cast<uint32_t>(sm.orm_tex) < dst.textures.size() &&
+                    dst.textures[sm.orm_tex]) {
+                    orm_v = dst.textures[sm.orm_tex].view;
+                    mm.has_orm = true;
+                }
+                if (sm.emissive_tex >= 0 && static_cast<uint32_t>(sm.emissive_tex) < dst.textures.size() &&
+                    dst.textures[sm.emissive_tex]) {
+                    emi_v = dst.textures[sm.emissive_tex].view;
+                    mm.has_emissive = true;
+                }
             }
 
             VkDescriptorBufferInfo ubo_bi = {ubo_buf_.buffer, 0, sizeof(StudioUbo)};
             VkDescriptorBufferInfo ssbo_bi = {dst.bone_ssbo.buffer, 0, dst.bone_stride};
             VkDescriptorImageInfo alb_ii = {mat_sampler, alb_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo nrm_ii = {mat_sampler, nrm_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkWriteDescriptorSet writes[4] = {};
+            VkDescriptorImageInfo orm_ii = {mat_sampler, orm_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo emi_ii = {mat_sampler, emi_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet writes[6] = {};
             writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &ubo_bi, nullptr};
             writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, nullptr, &ssbo_bi, nullptr};
             writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &alb_ii, nullptr, nullptr};
             writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &nrm_ii, nullptr, nullptr};
-            vkUpdateDescriptorSets(dev.device(), 4, writes, 0, nullptr);
+            writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &orm_ii, nullptr, nullptr};
+            writes[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &emi_ii, nullptr, nullptr};
+            vkUpdateDescriptorSets(dev.device(), 6, writes, 0, nullptr);
         }
 
         dst.submeshes.assign(info.submeshes, info.submeshes + info.submesh_count);
@@ -1505,10 +2115,40 @@ private:
             pc.base_color[1] = mm.base_color[1];
             pc.base_color[2] = mm.base_color[2];
             pc.base_color[3] = portrait_mode ? 1.f : 0.f;
+            pc.pbr_params[0] = mm.has_orm ? 1.f : 0.f;
+            pc.pbr_params[1] = mm.has_emissive ? 1.f : 0.f;
+            pc.pbr_params[2] = mm.emissive_is_mask ? 1.f : 0.f;
+            pc.pbr_params[3] = 1.45f;
             vkCmdPushConstants(cb, pipe_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(pc), &pc);
             vkCmdDrawIndexed(cb, sm.index_count, 1, sm.index_offset, static_cast<int32_t>(sm.vertex_offset), 0);
         }
+    }
+
+    void draw_studio_stage(VkCommandBuffer cb, const GpuBundle& b, uint32_t ubo_dyn_offset) {
+        if (!pipe_stage_ || !stage_ds_) return;
+        const Vec3 size = b.bounds_max - b.bounds_min;
+        const float cx = (b.bounds_min.x + b.bounds_max.x) * 0.5f;
+        const float cz = (b.bounds_min.z + b.bounds_max.z) * 0.5f;
+        const float horiz = std::max(size.x, size.z);
+        const float stage_r = std::clamp(std::max(horiz * 1.15f, size.y * 0.65f), 0.55f, 18.0f);
+
+        StagePush sp{};
+        sp.center_rad[0] = cx;
+        sp.center_rad[1] = b.bounds_min.y - 0.004f;
+        sp.center_rad[2] = cz;
+        sp.center_rad[3] = stage_r;
+        sp.shadow_params[0] = std::max(0.18f, size.x * 0.44f);
+        sp.shadow_params[1] = std::max(0.18f, size.z * 0.44f);
+        sp.shadow_params[2] = 0.f;
+        sp.shadow_params[3] = 0.72f;
+
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_stage_);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, stage_pipe_layout_, 0, 1,
+                                &stage_ds_, 1, &ubo_dyn_offset);
+        vkCmdPushConstants(cb, stage_pipe_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(sp), &sp);
+        vkCmdDraw(cb, 6, 1, 0, 0);
     }
 
     void write_camera_ubo(nxrt::gfx::Device& dev, uint32_t ubo_slot, Vec3 target, float yaw, float pitch, float dist, float aspect) {
@@ -1534,9 +2174,9 @@ private:
         StudioUbo ubo{};
         std::memcpy(ubo.view_proj, vp.data(), 64);
         ubo.cam_pos[0] = eye.x; ubo.cam_pos[1] = eye.y; ubo.cam_pos[2] = eye.z; ubo.cam_pos[3] = 1.f;
-        ubo.key_dir[0] = key_l.x; ubo.key_dir[1] = key_l.y; ubo.key_dir[2] = key_l.z; ubo.key_dir[3] = 0.88f;
-        ubo.fill_dir[0] = fill_l.x; ubo.fill_dir[1] = fill_l.y; ubo.fill_dir[2] = fill_l.z; ubo.fill_dir[3] = 0.34f;
-        ubo.rim_dir[0] = rim_l.x; ubo.rim_dir[1] = rim_l.y; ubo.rim_dir[2] = rim_l.z; ubo.rim_dir[3] = 0.38f;
+        ubo.key_dir[0] = key_l.x; ubo.key_dir[1] = key_l.y; ubo.key_dir[2] = key_l.z; ubo.key_dir[3] = 0.96f;
+        ubo.fill_dir[0] = fill_l.x; ubo.fill_dir[1] = fill_l.y; ubo.fill_dir[2] = fill_l.z; ubo.fill_dir[3] = 0.36f;
+        ubo.rim_dir[0] = rim_l.x; ubo.rim_dir[1] = rim_l.y; ubo.rim_dir[2] = rim_l.z; ubo.rim_dir[3] = 0.42f;
         std::memcpy(static_cast<uint8_t*>(ubo_buf_.mapped) + static_cast<size_t>(ubo_slot) * kUboStride,
                     &ubo, sizeof(ubo));
         dev.flush_buffer(ubo_buf_);
@@ -1546,7 +2186,6 @@ private:
         if (!port_color_ || !port_depth_ || !port_readback_ || b.portrait_captured) return;
         b.portrait_captured = true;
 
-        // Skip capture if portrait already exists in cache or on disk.
         {
             std::lock_guard<std::mutex> plk(portrait_mu_);
             auto& pe = portraits_[b.key];
@@ -1621,7 +2260,6 @@ private:
         dev.invalidate_buffer(port_readback_);
         std::vector<uint8_t> rgba(static_cast<size_t>(kPortraitDim) * kPortraitDim * 4u);
         const auto* src = static_cast<const uint8_t*>(port_readback_.mapped);
-        // Composite over the codex341 radial teal card backdrop (#6d8e8f -> #1e333d).
         const float half = static_cast<float>(kPortraitDim) * 0.5f;
         for (uint32_t y = 0; y < kPortraitDim; ++y) {
             for (uint32_t x = 0; x < kPortraitDim; ++x) {
@@ -1657,7 +2295,6 @@ private:
             if (!init_gpu(dev)) return;
         }
 
-        // Pull any freshly decoded model (priority 1: viewport; priority 2: 1 background portrait bake per frame).
         std::unique_ptr<DecodedBundle> ready;
         std::unique_ptr<DecodedBundle> ready_portrait;
         {
@@ -1686,7 +2323,6 @@ private:
                     std::lock_guard<std::mutex> plk(portrait_mu_);
                     portraits_[ready_portrait->key].bake_failed = true;
                 }
-                // capture_portrait_once uses submit_once (synchronous on queue), so temp GPU resources are safe to free immediately.
                 destroy_gpu_part(dev, tmp.main_part);
             }
         }
@@ -1696,7 +2332,6 @@ private:
                 loading_ = false;
                 failed_ = true;
             } else {
-                // LRU eviction if resident cache exceeds limit (<= 4 models).
                 while (gpu_cache_.size() >= kMaxResidentModels) {
                     auto oldest = gpu_cache_.end();
                     for (auto it = gpu_cache_.begin(); it != gpu_cache_.end(); ++it) {
@@ -1720,6 +2355,10 @@ private:
                 gb->has_head = ready->has_head;
                 gb->attach_xform = ready->attach_xform;
                 gb->attach_bone_idx = ready->attach_bone_idx;
+                gb->attach_ref_spine_idx = ready->attach_ref_spine_idx;
+                gb->sheath_head_idx = ready->sheath_head_idx;
+                gb->use_sheath_fallback = ready->use_sheath_fallback;
+                gb->lock_weapon_drawn_pose = ready->lock_weapon_drawn_pose;
                 bool ok = upload_gpu_part(dev, *ready->main_part, gb->main_part, true);
                 if (ok && ready->attach_part) {
                     gb->has_attach = upload_gpu_part(dev, *ready->attach_part, gb->attach_part, true);
@@ -1734,11 +2373,11 @@ private:
                     active_gpu_key_ = key;
                     loading_ = false;
                     failed_ = false;
-                    apply_default_camera_locked(*ptr, CameraPreset::Full);
+                    apply_default_camera_locked(*ptr, CameraPreset::Full, /*snap=*/true);
                     dirty_.store(true, std::memory_order_release);
-                    NXLOG_I(kTag, "uploaded GPU model '%s' (verts=%u, texs=%zu, attach=%d)",
+                    NXLOG_I(kTag, "uploaded GPU model '%s' (verts=%u, texs=%zu, entries=%zu, attach=%d)",
                             key.c_str(), ptr->main_part.vert_count, ptr->main_part.textures.size(),
-                            int(ptr->has_attach));
+                            ptr->entries.size(), int(ptr->has_attach));
                 } else {
                     destroy_gpu_part(dev, gb->main_part);
                     if (gb->has_attach) destroy_gpu_part(dev, gb->attach_part);
@@ -1753,10 +2392,11 @@ private:
         if (!dirty_.exchange(false, std::memory_order_acq_rel)) return;
 
         Vec3 target{};
-        float yaw = 0.f, pitch = 0.f, dist = 3.f;
+        float yaw = 0.f, pitch = 0.f, dist = 3.f, aspect = static_cast<float>(kViewportW) / static_cast<float>(kViewportH);
         GpuBundle* active = nullptr;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            aspect = viewport_aspect_;
             auto it = gpu_cache_.find(active_gpu_key_);
             if (it != gpu_cache_.end()) {
                 active = it->second.get();
@@ -1786,11 +2426,16 @@ private:
             };
             sync_bones(active->main_part);
             if (active->has_attach) sync_bones(active->attach_part);
-            write_camera_ubo(dev, ubo_slot, target, yaw, pitch, dist,
-                             static_cast<float>(kViewportW) / static_cast<float>(kViewportH));
+            write_camera_ubo(dev, ubo_slot, target, yaw, pitch, dist, aspect);
         }
 
-        // Record offscreen 3D render pass into current frame's command buffer (zero extra submit!).
+        const bool use_msaa = (msaa_samples_ > VK_SAMPLE_COUNT_1_BIT && rt_msaa_color_);
+        if (use_msaa) {
+            img_barrier(cb, rt_msaa_color_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        }
         img_barrier(cb, rt_color_.image, VK_IMAGE_ASPECT_COLOR_BIT,
                     rt_in_read_layout_ ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -1802,11 +2447,21 @@ private:
                     VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 
         VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-        ca.imageView = rt_color_.view;
-        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        ca.clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        if (use_msaa) {
+            ca.imageView = rt_msaa_color_.view;
+            ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            ca.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            ca.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+            ca.resolveImageView = rt_color_.view;
+            ca.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        } else {
+            ca.imageView = rt_color_.view;
+            ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        }
+        ca.clearValue.color = {{0.03f, 0.06f, 0.09f, 1.0f}};
 
         VkRenderingAttachmentInfo da = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         da.imageView = rt_depth_.view;
@@ -1828,20 +2483,30 @@ private:
         vkCmdSetViewport(cb, 0, 1, &vp);
         vkCmdSetScissor(cb, 0, 1, &sc);
 
+        // Pass 0: Radial studio cyclorama backdrop
+        if (pipe_bg_) {
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_bg_);
+            vkCmdDraw(cb, 3, 1, 0, 0);
+        }
+
         if (active) {
-            // Pass 1: Opaque + Alpha-Test geometry
+            const bool show_attach = active->has_attach && !active->attach_hidden_pose;
+            // Pass 1: Opaque + Alpha-Test geometry (GGX PBR + SPM + GLO)
             draw_gpu_part(cb, active->main_part, mat4_identity(), ubo_off, ubo_slot, false, 0);
-            if (active->has_attach) {
+            if (show_attach) {
                 draw_gpu_part(cb, active->attach_part, attach_xform, ubo_off, ubo_slot, false, 0);
             }
+            // Pass 1.5: 3D Aether Light-Ring Pedestal + Soft Contact Shadow (depth-tested against opaque feet)
+            draw_studio_stage(cb, *active, ubo_off);
+
             // Pass 2: Standard translucent geometry
             draw_gpu_part(cb, active->main_part, mat4_identity(), ubo_off, ubo_slot, false, 1);
-            if (active->has_attach) {
+            if (show_attach) {
                 draw_gpu_part(cb, active->attach_part, attach_xform, ubo_off, ubo_slot, false, 1);
             }
-            // Pass 3: Additive VFX / aura geometry (e.g. Aegis Sword flames)
+            // Pass 3: Additive VFX / aura geometry
             draw_gpu_part(cb, active->main_part, mat4_identity(), ubo_off, ubo_slot, false, 2);
-            if (active->has_attach) {
+            if (show_attach) {
                 draw_gpu_part(cb, active->attach_part, attach_xform, ubo_off, ubo_slot, false, 2);
             }
         }
@@ -1876,10 +2541,18 @@ private:
     bool failed_ = false;
 
     CameraPreset preset_ = CameraPreset::Full;
+    float viewport_aspect_ = static_cast<float>(kViewportW) / static_cast<float>(kViewportH);
+    Vec3 base_center_{};
+    float model_radius_ = 1.0f;
     Vec3 cam_target_{};
-    float cam_yaw_ = -0.45f;
+    float cam_yaw_ = -0.35f;
     float cam_pitch_ = 0.14f;
     float cam_dist_ = 3.0f;
+    Vec3 goal_target_{};
+    float goal_yaw_ = -0.35f;
+    float goal_pitch_ = 0.14f;
+    float goal_dist_ = 3.0f;
+    bool cam_moving_ = false;
     float cam_min_dist_ = 0.3f;
     float cam_max_dist_ = 20.f;
 
@@ -1887,13 +2560,24 @@ private:
     nxrt::gfx::Device* dev_ = nullptr;
     bool gpu_ready_ = false;
     bool rt_in_read_layout_ = false;
+    VkSampleCountFlagBits msaa_samples_ = VK_SAMPLE_COUNT_1_BIT;
     VkSampler sampler_ = VK_NULL_HANDLE;
     std::array<VkSampler, 9> samplers_{};
     VkDescriptorSetLayout ds_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout stage_ds_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout stage_pipe_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout bg_pipe_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
+    VkDescriptorSet stage_ds_ = VK_NULL_HANDLE;
     VkShaderModule vs_ = VK_NULL_HANDLE;
     VkShaderModule fs_ = VK_NULL_HANDLE;
+    VkShaderModule bg_vs_ = VK_NULL_HANDLE;
+    VkShaderModule bg_fs_ = VK_NULL_HANDLE;
+    VkShaderModule stage_vs_ = VK_NULL_HANDLE;
+    VkShaderModule stage_fs_ = VK_NULL_HANDLE;
+    VkPipeline pipe_bg_ = VK_NULL_HANDLE;
+    VkPipeline pipe_stage_ = VK_NULL_HANDLE;
     VkPipeline pipe_opaque_cull_ = VK_NULL_HANDLE;
     VkPipeline pipe_opaque_nocull_ = VK_NULL_HANDLE;
     VkPipeline pipe_blend_nocull_ = VK_NULL_HANDLE;
@@ -1903,6 +2587,9 @@ private:
     nxrt::gfx::Buffer ubo_buf_;
     nxrt::gfx::Image dummy_white_;
     nxrt::gfx::Image dummy_normal_;
+    nxrt::gfx::Image dummy_orm_;
+    nxrt::gfx::Image dummy_black_;
+    nxrt::gfx::Image rt_msaa_color_;
     nxrt::gfx::Image rt_color_;
     nxrt::gfx::Image rt_depth_;
     uint64_t rt_hud_handle_ = 0;
@@ -1930,9 +2617,11 @@ void shutdown() { studio().shutdown(); }
 void set_active(bool active) { studio().set_active(active); }
 void tick(float dt_sec) { studio().tick(dt_sec); }
 void request_model(const ModelRequest& req) { studio().request_model(req); }
+void set_viewport_aspect(float aspect) { studio().set_viewport_aspect(aspect); }
 void set_camera_preset(CameraPreset preset) { studio().set_camera_preset(preset); }
 void reset_camera() { studio().reset_camera(); }
 void orbit(float dyaw_rad, float dpitch_rad) { studio().orbit(dyaw_rad, dpitch_rad); }
+void pan(float dright_norm, float dup_norm) { studio().pan(dright_norm, dup_norm); }
 void zoom(float wheel_steps) { studio().zoom(wheel_steps); }
 void toggle_anim_playing() { studio().toggle_anim_playing(); }
 void set_anim_playing(bool playing) { studio().set_anim_playing(playing); }

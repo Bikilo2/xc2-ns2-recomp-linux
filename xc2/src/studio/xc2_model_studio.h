@@ -21,6 +21,12 @@ enum class AnimCategory : uint8_t {
     Hit = 4,
 };
 
+enum class WeaponStance : uint8_t {
+    Drawn = 0,       // Held in EX_wp_R with Torna Vanguard combat stance (bl000109.mot)
+    Sheathed = 1,    // Folded blade mounted diagonally on EX_back / JU_spB back sheath
+    Unarmed = 2,     // Pure character showcase without weapon (unobstructed outfit & uniqueA/B/C idles)
+};
+
 struct ModelRequest {
     std::string key;                // stable cache key (e.g. "en/en010211|idle")
     std::string model_path;         // archive path stem under /model/ (e.g. "en/en010211", "bl/bl140101")
@@ -28,11 +34,14 @@ struct ModelRequest {
     std::string clip_suffix;        // optional clip suffix (e.g. "idle")
     std::string head_bone;          // preferred head framing bone (e.g. "JU_head")
     std::string center_bone;        // preferred torso center bone (e.g. "JU_spA" / "JU_spB")
-    // Optional mounted attachment (e.g. Aegis Sword "wp/wp010101" on "EX_wp_R").
+    // Optional mounted attachment (e.g. Aegis Sword "wp/wp010101" on "EX_wp_R" / "EX_back").
     std::string attach_model_path;
     std::string attach_motion_path;
     std::string attach_clip_suffix;
     std::string attach_bone;
+    std::string attach_fallback_bone;
+    bool attach_sheath_fallback = false;
+    bool lock_weapon_drawn_pose = false;
 };
 
 struct ViewportStatus {
@@ -51,6 +60,11 @@ struct ViewportStatus {
     float clip_duration = 0.f;
     bool anim_playing = false;
     uint8_t avail_cats = 0;         // bitmask of (1u << uint8_t(AnimCategory))
+    int8_t active_cat = -1;         // active AnimCategory (0..4) or -1
+    uint8_t clip_stages = 1;        // 1..3 chained SAR1 stages (_00/_01/_02)
+    uint8_t clip_stage_cur = 0;     // active stage index [0..clip_stages-1]
+    uint32_t msaa_samples = 1;
+    bool living_idle = false;       // true while auto-interleaving idle + uniqueA/B/C
     std::string clip_name;
 };
 
@@ -67,10 +81,12 @@ void tick(float dt_sec);
 // Requests a model to be loaded asynchronously and displayed in the 3D viewport.
 void request_model(const ModelRequest& req);
 
-// Camera interaction (marks viewport dirty so only changed frames re-render).
+// Camera interaction (smooth ~0.25 s inertial damping; stops marking dirty once settled -> 0.00 ms GPU).
+void set_viewport_aspect(float aspect);
 void set_camera_preset(CameraPreset preset);
 void reset_camera();
 void orbit(float dyaw_rad, float dpitch_rad);
+void pan(float dright_norm, float dup_norm);
 void zoom(float wheel_steps);
 
 // Real-time .mot animation controls (only marks dirty while playing or on single-frame step).

@@ -32,12 +32,18 @@ struct HubInputEvent {
     float mouse_y = -1.f;
     bool mouse_click = false;
     bool mouse_down = false;
+    bool mouse_pan_click = false;   // RMB or MMB rising edge
+    bool mouse_pan_down = false;    // RMB or MMB held
     float mouse_wheel_y = 0.f;  // positive = scroll up, negative = scroll down
+    float stick_lx = 0.f;       // left stick [-1..1] for 3D camera pan
+    float stick_ly = 0.f;
     float stick_rx = 0.f;       // right stick [-1..1] for 3D model orbit
     float stick_ry = 0.f;
+    bool pad_ls_held = false;   // L3 held (pan modifier in normal Codex view)
     bool zoom_in = false;       // Pad ZR
     bool zoom_out = false;      // Pad ZL
-    bool reset_view = false;    // Keyboard R
+    bool reset_view = false;    // Keyboard R / Pad R3 (in 3D Codex)
+    bool toggle_pure_view = false;  // Keyboard H / Pad L3 tap
     float dt_sec = 0.016f;
     float now_sec = 0.f;        // monotonic UI clock for double-click detection
 };
@@ -85,11 +91,16 @@ struct RawHubPoll {
     int16_t stick_ry = 0;
     bool pad_zl_down = false;
     bool pad_zr_down = false;
+    bool pad_ls_down = false;
+    bool pad_rs_down = false;
     bool reset_view_down = false;
+    bool pure_view_down = false;
     bool mouse_valid = false;
     float mouse_nx = -1.f;
     float mouse_ny = -1.f;
     bool mouse_left_down = false;
+    bool mouse_right_down = false;
+    bool mouse_middle_down = false;
     float mouse_wheel_y = 0.f;
     float dt_sec = 0.005f;
 };

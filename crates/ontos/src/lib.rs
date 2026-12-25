@@ -88,6 +88,7 @@ pub struct OntosMaterial {
     pub albedo_tex: i32,
     pub normal_tex: i32,
     pub orm_tex: i32,
+    pub emissive_tex: i32,
     pub base_color: [f32; 4],
     pub alpha_test_ref: f32,
     pub has_alpha_test: u8,
@@ -96,6 +97,7 @@ pub struct OntosMaterial {
     pub is_outline: u8,
     pub wrap_u: u8,
     pub wrap_v: u8,
+    pub emissive_is_mask: u8,
 }
 
 #[repr(C)]
@@ -153,6 +155,7 @@ pub struct OwnedMaterial {
     pub albedo_tex: i32,
     pub normal_tex: i32,
     pub orm_tex: i32,
+    pub emissive_tex: i32,
     pub base_color: [f32; 4],
     pub alpha_test_ref: f32,
     pub has_alpha_test: bool,
@@ -161,6 +164,7 @@ pub struct OwnedMaterial {
     pub is_outline: bool,
     pub wrap_u: u8,
     pub wrap_v: u8,
+    pub emissive_is_mask: bool,
 }
 
 pub struct OwnedBone {
@@ -197,6 +201,7 @@ impl OntosAsset {
                 albedo_tex: m.albedo_tex,
                 normal_tex: m.normal_tex,
                 orm_tex: m.orm_tex,
+                emissive_tex: m.emissive_tex,
                 base_color: m.base_color,
                 alpha_test_ref: m.alpha_test_ref,
                 has_alpha_test: u8::from(m.has_alpha_test),
@@ -205,6 +210,7 @@ impl OntosAsset {
                 is_outline: u8::from(m.is_outline),
                 wrap_u: m.wrap_u,
                 wrap_v: m.wrap_v,
+                emissive_is_mask: u8::from(m.emissive_is_mask),
             })
             .collect();
 

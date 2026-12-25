@@ -490,7 +490,82 @@ struct Panel {
 using ui::tr;
 using world::Target;
 
-constexpr uint32_t amber = 0xF5A855FFu, mint = 0x7CE8B5FFu;
+constexpr uint32_t amber = 0xF5A855FFu, mint = 0x7CE8B5FFu, coral = 0xFF7B6BFFu;
+
+void pill(const Canvas &c, Rect r, bool focus, float alpha, uint32_t accent = 0u) {
+    nxrt::gfx::SdfDrawParams p{};
+    p.mode = nxrt::gfx::SdfMode::RoundBox;
+    p.x = r.x;
+    p.y = r.y;
+    p.w = r.w;
+    p.h = r.h;
+    p.radius_px = std::min(r.h * 0.48f, 12.f * c.scale);
+    p.border_px = focus ? 1.35f * c.scale : 0.9f * c.scale;
+    p.glow_softness_px = focus ? 4.f * c.scale : 0.f;
+    p.focus_t = focus ? 0.30f : 0.f;
+    p.alpha = alpha;
+    p.fill_rgba0 = focus ? 0x164460E6u : 0x071524CCu;
+    p.fill_rgba1 = focus ? 0x0E2F48E6u : 0x040E19CCu;
+    p.border_rgba = accent ? accent : (focus ? gold : 0x568FA866u);
+    p.glow_rgba = accent ? ((accent & 0xFFFFFF00u) | 0x44u) : 0xF5D27A3Cu;
+    c.emit_sdf(p);
+}
+
+void flat_panel(const Canvas &c, Rect r, float alpha) {
+    nxrt::gfx::SdfDrawParams p{};
+    p.mode = nxrt::gfx::SdfMode::ChamferBox;
+    p.x = r.x;
+    p.y = r.y;
+    p.w = r.w;
+    p.h = r.h;
+    p.bevel_px = 9 * c.scale;
+    p.border_px = 0.9f * c.scale;
+    p.alpha = alpha;
+    p.fill_rgba0 = 0x091728CCu;
+    p.fill_rgba1 = 0x06101ED8u;
+    p.border_rgba = 0x3A67804Cu;
+    c.emit_sdf(p);
+}
+
+void stat_bar(const Canvas &c, float x, float y, float w, float h, float frac, uint32_t col, float alpha) {
+    nxrt::gfx::SdfDrawParams track{};
+    track.mode = nxrt::gfx::SdfMode::RoundBox;
+    track.x = x; track.y = y; track.w = w; track.h = h;
+    track.radius_px = h * 0.5f;
+    track.border_px = 0.f;
+    track.alpha = alpha * 0.85f;
+    track.fill_rgba0 = 0x0A1C2EE0u;
+    track.fill_rgba1 = 0x0A1C2EE0u;
+    c.emit_sdf(track);
+
+    const float fw = std::clamp(frac, 0.f, 1.f) * w;
+    if (fw >= 2.f) {
+        nxrt::gfx::SdfDrawParams fill{};
+        fill.mode = nxrt::gfx::SdfMode::RoundBox;
+        fill.x = x; fill.y = y; fill.w = fw; fill.h = h;
+        fill.radius_px = h * 0.5f;
+        fill.border_px = 0.f;
+        fill.alpha = alpha;
+        fill.fill_rgba0 = col;
+        fill.fill_rgba1 = (col & 0xFFFFFF00u) | 0xCCu;
+        c.emit_sdf(fill);
+    }
+}
+
+uint32_t element_color(uint8_t atr) {
+    static constexpr uint32_t kCols[] = {
+        0x9AB7CEFFu, // None
+        0xFF7052FFu, // Fire
+        0x4EC0FFFFu, // Water
+        0x6AE890FFu, // Wind
+        0xDCA85AFFu, // Earth
+        0xFFE052FFu, // Electric
+        0x8CEBFFFFu, // Ice
+        0xFFF4AAFFu, // Light
+        0xBE82FFFFu, // Dark
+    };
+    return atr < 9 ? kCols[atr] : kCols[0];
+}
 
 const char *element_name(uint8_t atr, bool en) {
     static constexpr const char *cn[] = {"无", "火", "水", "风", "地", "雷", "冰", "光", "暗"};
@@ -547,7 +622,8 @@ struct WorldLayout {
     std::array<Rect, 2> target; // Unique: Natural/Grave
     Rect site_prev, site_next;
     Rect view;
-    Rect btn_full, btn_head, btn_reset, btn_weapon;
+    Rect btn_full, btn_head, btn_reset, btn_pure;
+    std::array<Rect, 3> stance_btns; // Blade Studio: Drawn / Sheathed / Standalone
     // Animation bar inside studio viewport
     Rect anim_bar, anim_play, anim_step_b, anim_step_f, anim_prev, anim_clip, anim_next;
     std::array<Rect, 5> anim_cat;
@@ -590,27 +666,25 @@ struct WorldLayout {
         drop_row_pitch = 44 * s;
         drop_visible = std::max(1, static_cast<int>(drop_list.h / drop_row_pitch));
 
-        view = {l.detail.x + 12 * s, l.detail.y + 10 * s, l.detail.w - 24 * s, std::min(268 * s, l.detail.h * 0.54f)};
-        const float bw = 70 * s, bh = 26 * s, by = view.y + 8 * s;
-        btn_reset = {view.x + view.w - bw - 8 * s, by, bw, bh};
-        btn_head  = {btn_reset.x - bw - 5 * s, by, bw, bh};
-        btn_full  = {btn_head.x - bw - 5 * s, by, bw, bh};
-        btn_weapon = {l.detail.x + 18 * s, l.detail.y + l.detail.h - 44 * s, 276 * s, 32 * s};
+        view = {l.detail.x + 6 * s, l.detail.y + 6 * s, l.detail.w - 12 * s, std::min(284 * s, l.detail.h * 0.56f)};
+        layout_view_controls(view, s);
 
-        // Compute animation bar inside bottom of studio viewport (reused for blade_view too via helper)
-        layout_anim_bar(view, s);
-
-        const float sub_y = view.y + view.h + 7 * s;
-        const float sw = (l.detail.w - 36 * s) / 3.f;
+        const float sy = l.detail.y + l.detail.h - 38 * s;
+        const float sbw = 122 * s;
         for (int i = 0; i < 3; ++i)
-            subtab[i] = {l.detail.x + 12 * s + i * (sw + 6 * s), sub_y, sw, 28 * s};
+            stance_btns[i] = {l.detail.x + 12 * s + i * (sbw + 6 * s), sy, sbw, 30 * s};
 
-        const float info_y = sub_y + 34 * s;
-        const float tw = (l.detail.w - 32 * s) / 2.f;
+        const float sub_y = view.y + view.h + 6 * s;
+        const float sw = (l.detail.w - 24 * s) / 3.f;
+        for (int i = 0; i < 3; ++i)
+            subtab[i] = {l.detail.x + 6 * s + i * (sw + 6 * s), sub_y, sw, 26 * s};
+
+        const float info_y = sub_y + 32 * s;
+        const float tw = (l.detail.w - 20 * s) / 2.f;
         for (int i = 0; i < 2; ++i)
-            target[i] = {l.detail.x + 12 * s + i * (tw + 8 * s), info_y, tw, 28 * s};
-        site_prev = {l.detail.x + 12 * s, info_y, 92 * s, 28 * s};
-        site_next = {l.detail.x + l.detail.w - 104 * s, info_y, 92 * s, 28 * s};
+            target[i] = {l.detail.x + 6 * s + i * (tw + 8 * s), info_y, tw, 26 * s};
+        site_prev = {l.detail.x + 6 * s, info_y, 92 * s, 26 * s};
+        site_next = {l.detail.x + l.detail.w - 98 * s, info_y, 92 * s, 26 * s};
 
         source_pitch = 48 * s;
         source_visible = std::max(1, static_cast<int>((l.detail.h - 118 * s) / source_pitch));
@@ -619,26 +693,35 @@ struct WorldLayout {
         drop_pin     = {l.detail.x + l.detail.w - 192 * s, act_y, 176 * s, 32 * s};
     }
 
+    void layout_view_controls(Rect vr, float s) {
+        const float bw = 58 * s, pw = 66 * s, bh = 24 * s, by = vr.y + 8 * s;
+        btn_pure  = {vr.x + vr.w - pw - 8 * s, by, pw, bh};
+        btn_reset = {btn_pure.x - bw - 4 * s, by, bw, bh};
+        btn_head  = {btn_reset.x - bw - 4 * s, by, bw, bh};
+        btn_full  = {btn_head.x - bw - 4 * s, by, bw, bh};
+        layout_anim_bar(vr, s);
+    }
+
     void layout_anim_bar(Rect vr, float s) {
-        const float ah = 26 * s;
-        const float ay = vr.y + vr.h - ah - 6 * s;
-        anim_bar = {vr.x + 6 * s, ay, vr.w - 12 * s, ah};
-        float x = anim_bar.x + 3 * s;
+        const float ah = 24 * s;
+        const float ay = vr.y + vr.h - ah - 7 * s;
+        anim_bar = {vr.x + 8 * s, ay, vr.w - 16 * s, ah};
+        float x = anim_bar.x + 4 * s;
         auto take = [&](float w) {
-            Rect r{x, ay, w * s, ah};
+            Rect r{x, ay + 1 * s, w * s, ah - 2 * s};
             x += (w + 3.f) * s;
             return r;
         };
-        anim_play   = take(34);
-        anim_step_b = take(36);
-        anim_step_f = take(36);
-        anim_prev   = take(24);
-        anim_clip   = take(122);
-        anim_next   = take(24);
-        const float rem = std::max(150.f * s, (anim_bar.x + anim_bar.w - 3 * s) - x);
+        anim_play   = take(30);
+        anim_step_b = take(32);
+        anim_step_f = take(32);
+        anim_prev   = take(22);
+        anim_clip   = take(std::min(190.f, std::max(122.f, (vr.w / s) * 0.24f)));
+        anim_next   = take(22);
+        const float rem = std::max(145.f * s, (anim_bar.x + anim_bar.w - 4 * s) - x);
         const float cw = (rem - 12 * s) / 5.f;
         for (int i = 0; i < 5; ++i) {
-            anim_cat[i] = {x + i * (cw + 3 * s), ay, cw, ah};
+            anim_cat[i] = {x + i * (cw + 3 * s), ay + 1 * s, cw, ah - 2 * s};
         }
     }
 
@@ -652,11 +735,11 @@ struct WorldLayout {
         return {l.detail.x + 16 * s, l.detail.y + 62 * s + source_pitch * index, l.detail.w - 32 * s, source_pitch * 0.88f};
     }
     Rect monster_drop_row(const Layout &l, int index, float s) const {
-        const float y0 = subtab[0].y + 34 * s;
-        return {l.detail.x + 12 * s, y0 + 27 * s * index, l.detail.w - 24 * s, 24 * s};
+        const float y0 = subtab[0].y + 32 * s;
+        return {l.detail.x + 6 * s, y0 + 26 * s * index, l.detail.w - 12 * s, 23 * s};
     }
     Rect blade_view(const Layout &l, float s) const {
-        return {l.detail.x + 12 * s, l.detail.y + 10 * s, l.detail.w - 24 * s, l.detail.h - 64 * s};
+        return {l.detail.x + 6 * s, l.detail.y + 6 * s, l.detail.w - 12 * s, l.detail.h - 52 * s};
     }
     Rect blade_row(const Layout &l, int index) const {
         return {l.list.x, l.list.y + monster_pitch * index, l.list.w, monster_pitch * 0.90f};
@@ -671,14 +754,18 @@ struct BladeShowcaseItem {
     const char *model_path;
     const char *motion_path;
     const char *clip_suffix;
+    bool is_weapon;
 };
 
 static constexpr BladeShowcaseItem kBladeShowcase[] = {
     {"焰 · 原版造型", "Pyra · Classic", "bl/bl000101 · 经典天之圣杯", "bl/bl000101 · Classic Aegis",
-     "bl/bl000101", "bl/bl000101", "idle"},
+     "bl/bl000101", "bl/bl000101", "idle", false},
     {"焰 · NS2 新造型", "Pyra · NS2 New Style", "bl/bl140101 · 3.0.1 限定披风造型", "bl/bl140101 · NS2 Exclusive Style",
-     "bl/bl140101", "bl/bl000101", "idle"},
+     "bl/bl140101", "bl/bl000101", "idle", false},
+    {"天之圣杯之剑", "Aegis Sword", "wp/wp010101 · 武器独立鉴赏", "wp/wp010101 · Standalone Weapon",
+     "wp/wp010101", "wp/wp010101", "btidle", true},
 };
+static constexpr int kBladeShowcaseCount = static_cast<int>(sizeof(kBladeShowcase) / sizeof(kBladeShowcase[0]));
 
 struct WorldPanel {
     std::mutex mu;
@@ -700,10 +787,13 @@ struct WorldPanel {
     int source_selected = 0;
 
     int blade_selected = 0;
-    bool blade_weapon = true;
+    studio::WeaponStance blade_stance = studio::WeaponStance::Drawn;
+    bool pure_view = false;
     bool spoilers = false;
     bool dragging = false;
+    bool panning = false;
     float drag_x = 0.f, drag_y = 0.f;
+    float pan_x = 0.f, pan_y = 0.f;
     float last_view_click_sec = -10.f;
     uint32_t map = 0;
     Point player{};
@@ -786,36 +876,69 @@ struct WorldPanel {
 
     void sync_studio_selection() {
         if (!active || mode == 1 || mode == 2) {
+            pure_view = false;
             studio::set_active(false);
             return;
         }
         if (mode == 3) {
-            const auto &b = kBladeShowcase[std::clamp(blade_selected, 0, 1)];
+            const auto &b = kBladeShowcase[std::clamp(blade_selected, 0, kBladeShowcaseCount - 1)];
             studio::ModelRequest req{};
-            req.model_path = b.model_path;
-            req.motion_path = b.motion_path;
-            // In bl000101_btidle Pyra stands empty-handed behind Rex (right arm folded across chest),
-            // whereas weaponchange_02 holds EX_wp_R cleanly extended out to her right side (0.61m clear of body).
-            req.clip_suffix = blade_weapon ? "weaponchange_02" : b.clip_suffix;
-            req.head_bone = "JU_head";
-            req.center_bone = "JU_spB";
-            if (blade_weapon) {
+            if (b.is_weapon) {
+                req.model_path = b.model_path;
+                req.motion_path = b.motion_path;
+                req.clip_suffix = b.clip_suffix;
+                req.key = studio::make_key(b.model_path);
+            } else if (blade_stance == studio::WeaponStance::Unarmed) {
+                // Pure character showcase without attached weapon (full bl000101 living idle & uniqueA/B/C).
+                req.model_path = b.model_path;
+                req.motion_path = b.motion_path;
+                req.clip_suffix = b.clip_suffix;
+                req.head_bone = "JU_head";
+                req.center_bone = "JU_spB";
+                req.lock_weapon_drawn_pose = false;
+                req.key = studio::make_key(req.model_path, "unarmed");
+            } else if (blade_stance == studio::WeaponStance::Sheathed) {
+                req.model_path = b.model_path;
+                req.motion_path = b.motion_path;
+                req.clip_suffix = b.clip_suffix;
+                req.head_bone = "JU_head";
+                req.center_bone = "JU_spB";
+                req.attach_model_path = "wp/wp010101";
+                req.attach_motion_path = "wp/wp010101";
+                req.attach_clip_suffix = "idle";
+                req.attach_bone = "EX_back";
+                req.attach_fallback_bone = "JU_spB";
+                req.attach_sheath_fallback = true;
+                req.lock_weapon_drawn_pose = false;
+                req.key = studio::make_key(req.model_path, "wp/wp010101#sheath_v2");
+            } else {
+                // Drawn stance (Option B verified): Torna Vanguard Pyra motion (bl/bl000109.mot) natively
+                // matches bl000101 & bl140101's 122-bone skeleton with a true palm-gripped btidle (|hR-wp|=4.6cm),
+                // 3-hit sword combo, upright guard, and telekinetic flame Special!
+                req.model_path = b.model_path;
+                req.motion_path = "bl/bl000109";
+                req.clip_suffix = "btidle";
+                req.head_bone = "JU_head";
+                req.center_bone = "JU_spB";
                 req.attach_model_path = "wp/wp010101";
                 req.attach_motion_path = "wp/wp010101";
                 req.attach_clip_suffix = "btidle";
                 req.attach_bone = "EX_wp_R";
+                req.lock_weapon_drawn_pose = true;
+                req.key = studio::make_key(req.model_path, "wp/wp010101#drawn_v2");
             }
-            req.key = studio::make_key(req.model_path, req.attach_model_path);
             studio::set_active(true);
             studio::request_model(req);
             return;
         }
         if (!loaded || !count() || (scope && !spoilers)) {
+            pure_view = false;
             studio::set_active(false);
             return;
         }
         const auto &e = entry(selected);
         if (e.model.empty()) {
+            pure_view = false;
             studio::set_active(false);
             return;
         }
@@ -1077,6 +1200,8 @@ struct WorldPanel {
         std::lock_guard guard(mu);
         active = value;
         dragging = false;
+        panning = false;
+        pure_view = false;
         if (mode == 2)
             gathering.opened(false);
         mode = 0;
@@ -1150,6 +1275,7 @@ struct WorldPanel {
                 preq.center_bone = "JU_spB";
                 preq.key = studio::make_key(b.model_path);
                 studio::queue_portrait_bake(preq);
+                studio::preload_portrait(studio::make_key(b.model_path, "wp/wp010101#drawn_v2"));
                 studio::preload_portrait(studio::make_key(b.model_path, "wp/wp010101"));
             }
             return;
@@ -1242,6 +1368,8 @@ struct WorldPanel {
         auto switch_mode = [&](int next_mode) {
             if (next_mode == mode) return;
             dragging = false;
+            panning = false;
+            pure_view = false;
             if (mode == 2) gathering.opened(false);
             mode = next_mode;
             if (mode == 2) gathering.opened(true);
@@ -1249,14 +1377,24 @@ struct WorldPanel {
             sync_studio_selection();
         };
 
-        if (e.action_l) {
-            switch_mode((mode + 1) % 4);
-            return false;
+        const bool studio_visible = (mode == 3) || (mode == 0 && loaded && count() > 0 && (!scope || spoilers));
+        if (!studio_visible) pure_view = false;
+
+        if (pure_view && e.cancel) {
+            pure_view = false;
+            return true;
         }
-        if (clicked(w.monsters))  { switch_mode(0); return false; }
-        if (clicked(w.drops))     { switch_mode(1); return false; }
-        if (clicked(w.gathering)) { switch_mode(2); return false; }
-        if (clicked(w.blades))    { switch_mode(3); return false; }
+
+        if (!pure_view) {
+            if (e.action_l) {
+                switch_mode((mode + 1) % 4);
+                return false;
+            }
+            if (clicked(w.monsters))  { switch_mode(0); return false; }
+            if (clicked(w.drops))     { switch_mode(1); return false; }
+            if (clicked(w.gathering)) { switch_mode(2); return false; }
+            if (clicked(w.blades))    { switch_mode(3); return false; }
+        }
 
         if (mode == 2) {
             if (saves::codex_field().token != field.token) return false;
@@ -1264,10 +1402,20 @@ struct WorldPanel {
         }
 
         // Shared 3D viewport camera + .mot animation controls (Monsters mode + Blade Studio mode).
-        const Rect active_view = (mode == 3) ? w.blade_view(l, s) : w.view;
-        if (mode == 3) w.layout_anim_bar(active_view, s);
-        const bool studio_visible = (mode == 3) || (mode == 0 && loaded && count() > 0 && (!scope || spoilers));
+        const Rect active_view = pure_view
+                                     ? Rect{r.x + 2 * s, r.y + 2 * s, r.w - 4 * s, r.h - 4 * s}
+                                     : ((mode == 3) ? w.blade_view(l, s) : w.view);
+        w.layout_view_controls(active_view, s);
         if (studio_visible) {
+            if (active_view.h > 10.f) {
+                studio::set_viewport_aspect(active_view.w / active_view.h);
+            }
+            if (e.toggle_pure_view || clicked(w.btn_pure)) {
+                pure_view = !pure_view;
+                dragging = false;
+                panning = false;
+                return false;
+            }
             if (clicked(w.btn_full))  { studio::set_camera_preset(studio::CameraPreset::Full); return false; }
             if (clicked(w.btn_head))  { studio::set_camera_preset(studio::CameraPreset::Head); return false; }
             if (clicked(w.btn_reset) || e.reset_view) { studio::reset_camera(); return false; }
@@ -1285,13 +1433,21 @@ struct WorldPanel {
                 }
             }
 
+            // Gamepad orbit (Right Stick), pan (Pure-View: bare Left Stick; Normal: Hold L3 + Left Stick), zoom (ZL/ZR)
             if (std::fabs(e.stick_rx) > 0.001f || std::fabs(e.stick_ry) > 0.001f) {
-                studio::orbit(e.stick_rx * 2.4f * e.dt_sec, -e.stick_ry * 1.8f * e.dt_sec);
+                studio::orbit(e.stick_rx * 2.5f * e.dt_sec, -e.stick_ry * 1.9f * e.dt_sec);
             }
-            if (e.zoom_in) studio::zoom(2.6f * e.dt_sec);
-            if (e.zoom_out) studio::zoom(-2.6f * e.dt_sec);
+            if ((pure_view || e.pad_ls_held) &&
+                (std::fabs(e.stick_lx) > 0.001f || std::fabs(e.stick_ly) > 0.001f)) {
+                studio::pan(e.stick_lx * 1.45f * e.dt_sec, e.stick_ly * 1.45f * e.dt_sec);
+            }
+            if (e.zoom_in) studio::zoom(2.8f * e.dt_sec);
+            if (e.zoom_out) studio::zoom(-2.8f * e.dt_sec);
 
-            if (e.mouse_click && in_rect(active_view) && !in_rect(w.anim_bar)) {
+            const bool on_controls = in_rect(w.anim_bar) || in_rect(w.btn_full) || in_rect(w.btn_head) ||
+                                     in_rect(w.btn_reset) || in_rect(w.btn_pure);
+            // Mouse Left Drag = Orbit (Double-click = Smooth Reset)
+            if (e.mouse_click && in_rect(active_view) && !on_controls) {
                 if (e.now_sec - last_view_click_sec < 0.32f) {
                     studio::reset_camera();
                     last_view_click_sec = -10.f;
@@ -1316,26 +1472,81 @@ struct WorldPanel {
                     }
                 }
             }
+
+            // Mouse Right or Middle Drag = Intuitive Screen-Space Pan
+            if (e.mouse_pan_click && in_rect(active_view)) {
+                panning = true;
+                pan_x = e.mouse_x;
+                pan_y = e.mouse_y;
+                return false;
+            }
+            if (panning) {
+                if (!e.mouse_pan_down) {
+                    panning = false;
+                } else if (e.mouse_in_safe && active_view.h > 10.f) {
+                    const float dx = e.mouse_x - pan_x;
+                    const float dy = e.mouse_y - pan_y;
+                    pan_x = e.mouse_x;
+                    pan_y = e.mouse_y;
+                    if (std::fabs(dx) > 0.01f || std::fabs(dy) > 0.01f) {
+                        studio::pan(-dx / active_view.h, dy / active_view.h);
+                    }
+                }
+            }
+
             if (std::fabs(e.mouse_wheel_y) > 0.001f && in_rect(active_view)) {
                 studio::zoom(e.mouse_wheel_y > 0.f ? 1.0f : -1.0f);
                 return false;
             }
+
+            // Pure-View mode absorbs directional/confirm controls directly for showcase browsing.
+            if (pure_view) {
+                if (e.left)  { studio::cycle_clip(-1); return false; }
+                if (e.right) { studio::cycle_clip(1);  return false; }
+                if (e.confirm) { studio::toggle_anim_playing(); return false; }
+                if (mode == 3 && (e.up || e.down)) {
+                    const auto &cur = kBladeShowcase[std::clamp(blade_selected, 0, kBladeShowcaseCount - 1)];
+                    if (!cur.is_weapon) {
+                        const int st = (static_cast<int>(blade_stance) + (e.down ? 1 : 2)) % 3;
+                        blade_stance = static_cast<studio::WeaponStance>(st);
+                        sync_studio_selection();
+                    }
+                }
+                return false;
+            }
         } else {
             dragging = false;
+            panning = false;
         }
 
         if (mode == 3) {
-            int next_b = std::clamp(blade_selected + int(e.down) - int(e.up), 0, 1);
-            for (int j = 0; j < 2; ++j)
+            int next_b = std::clamp(blade_selected + int(e.down) - int(e.up), 0, kBladeShowcaseCount - 1);
+            for (int j = 0; j < kBladeShowcaseCount; ++j)
                 if (clicked(w.blade_row(l, j))) next_b = j;
             if (next_b != blade_selected) {
                 blade_selected = next_b;
                 sync_studio_selection();
                 return false;
             }
-            if (e.confirm || e.left || e.right || clicked(w.btn_weapon)) {
-                blade_weapon = !blade_weapon;
-                sync_studio_selection();
+            const auto &cur = kBladeShowcase[std::clamp(blade_selected, 0, kBladeShowcaseCount - 1)];
+            if (!cur.is_weapon) {
+                for (int si = 0; si < 3; ++si) {
+                    if (clicked(w.stance_btns[si])) {
+                        const auto next_st = static_cast<studio::WeaponStance>(si);
+                        if (next_st != blade_stance) {
+                            blade_stance = next_st;
+                            sync_studio_selection();
+                        }
+                        return false;
+                    }
+                }
+                if (e.confirm || e.right || e.left) {
+                    const int dir = e.left ? 2 : 1;
+                    blade_stance = static_cast<studio::WeaponStance>((static_cast<int>(blade_stance) + dir) % 3);
+                    sync_studio_selection();
+                }
+            } else if (e.left || e.right) {
+                studio::cycle_clip(e.right ? 1 : -1);
             }
             return false;
         }
@@ -1523,93 +1734,106 @@ struct WorldPanel {
 
     void draw_studio_viewport(const Canvas &c, Rect vr, WorldLayout w, float s, float alpha,
                               const std::string &header_top, const std::string &header_title) const {
-        w.layout_anim_bar(vr, s);
-        nxrt::gfx::SdfDrawParams stage{};
-        stage.mode = nxrt::gfx::SdfMode::ChamferBox;
-        stage.x = vr.x; stage.y = vr.y; stage.w = vr.w; stage.h = vr.h;
-        stage.bevel_px = 10 * s;
-        stage.border_px = s;
-        stage.alpha = alpha;
-        stage.fill_rgba0 = 0x16323EE8u;
-        stage.fill_rgba1 = 0x08161EEFu;
-        stage.border_rgba = 0x568B9866u;
-        c.emit_sdf(stage);
-
+        w.layout_view_controls(vr, s);
         const auto st = studio::status();
         if (st.tex_handle && st.has_model) {
-            const float target_aspect = 4.0f / 3.0f;
-            float dw = vr.w - 8 * s, dh = vr.h - 38 * s;
-            if (dw / dh > target_aspect) dw = dh * target_aspect;
-            else dh = dw / target_aspect;
+            // Edge-to-edge full-bleed 4x MSAA studio render (aspect matches vr dynamically).
             nxrt::gfx::SdfDrawParams vp{};
             vp.mode = nxrt::gfx::SdfMode::ChamferTex;
-            vp.x = vr.x + (vr.w - dw) * 0.5f;
-            vp.y = vr.y + (vr.h - 30 * s - dh) * 0.5f;
-            vp.w = dw;
-            vp.h = dh;
-            vp.bevel_px = 4 * s;
-            vp.border_px = 0.f;
+            vp.x = vr.x;
+            vp.y = vr.y;
+            vp.w = vr.w;
+            vp.h = vr.h;
+            vp.bevel_px = 9 * s;
+            vp.border_px = 1.0f * s;
             vp.alpha = alpha;
             vp.fill_rgba0 = 0xFFFFFFFFu;
             vp.fill_rgba1 = 0xFFFFFFFFu;
-            vp.border_rgba = 0x00000000u;
+            vp.border_rgba = 0x5892A858u;
             c.emit_sdf(vp, st.tex_handle);
         } else {
+            nxrt::gfx::SdfDrawParams stage{};
+            stage.mode = nxrt::gfx::SdfMode::ChamferBox;
+            stage.x = vr.x; stage.y = vr.y; stage.w = vr.w; stage.h = vr.h;
+            stage.bevel_px = 9 * s;
+            stage.border_px = 1.0f * s;
+            stage.alpha = alpha;
+            stage.fill_rgba0 = 0x16323EE8u;
+            stage.fill_rgba1 = 0x08161EEFu;
+            stage.border_rgba = 0x568B9858u;
+            c.emit_sdf(stage);
             const char *msg = st.failed
                 ? tr("模型读取失败，文字与导航仍可正常使用。", "Model unavailable; text and navigation remain active.")
                 : tr("正在解码原生 3D 模型…", "Loading native 3D model…");
             label(c, vr.x + 24 * s, vr.y + vr.h * 0.44f, 15, dim, msg, vr.w - 48 * s);
         }
 
-        label(c, vr.x + 14 * s, vr.y + 8 * s, 13, cyan, header_top, vr.w - 245 * s);
-        label(c, vr.x + 14 * s, vr.y + 27 * s, 20, gold, header_title, vr.w - 245 * s);
+        // Top-left floating title over clean backdrop (no heavy nested border)
+        const float title_maxw = std::max(120 * s, w.btn_full.x - vr.x - 24 * s);
+        c.text_outlined(vr.x + 14 * s, vr.y + 8 * s, 12.5f * s, cyan, 0x040B14E0u, header_top.c_str());
+        label(c, vr.x + 14 * s, vr.y + 24 * s, pure_view ? 22 : 19, gold, header_title, title_maxw);
 
-        auto mini_btn = [&](Rect a, const std::string &str, bool focus, bool enabled = true) {
-            box(c, a, focus, alpha * (enabled ? 1.0f : 0.45f));
-            const float pad = std::max(4 * s, (a.w - width(c, 12 * s, str)) / 2);
-            label(c, a.x + pad, a.y + (a.h - 14 * s) / 2, 12,
+        auto mini_pill = [&](Rect a, const std::string &str, bool focus, bool enabled = true) {
+            pill(c, a, focus, alpha * (enabled ? 0.94f : 0.42f));
+            const float pad = std::max(4 * s, (a.w - width(c, 11.5f * s, str)) / 2);
+            label(c, a.x + pad, a.y + (a.h - 13.5f * s) / 2, 11.5f,
                   !enabled ? dim : (focus ? gold : cyan), str, a.w - 2 * pad + 1);
         };
-        mini_btn(w.btn_full,  tr("全身", "Full"),  st.preset == studio::CameraPreset::Full);
-        mini_btn(w.btn_head,  tr("特写", "Head"),  st.preset == studio::CameraPreset::Head);
-        mini_btn(w.btn_reset, tr("复位", "Reset"), false);
+        mini_pill(w.btn_full,  tr("全身", "Full"),  st.preset == studio::CameraPreset::Full);
+        mini_pill(w.btn_head,  tr("特写", "Head"),  st.preset == studio::CameraPreset::Head);
+        mini_pill(w.btn_reset, tr("复位", "Reset"), false);
+        mini_pill(w.btn_pure,  pure_view ? tr("退出 H", "Exit H") : tr("纯享 H", "Pure H"), pure_view);
 
-        // Bottom .mot real-time animation control bar
-        nxrt::gfx::SdfDrawParams bar{};
-        bar.mode = nxrt::gfx::SdfMode::ChamferBox;
-        bar.x = w.anim_bar.x; bar.y = w.anim_bar.y; bar.w = w.anim_bar.w; bar.h = w.anim_bar.h;
-        bar.bevel_px = 5 * s;
-        bar.border_px = s;
-        bar.alpha = alpha * 0.92f;
-        bar.fill_rgba0 = 0x091A28E8u;
-        bar.fill_rgba1 = 0x06121DE8u;
-        bar.border_rgba = 0x3A688088u;
-        c.emit_sdf(bar);
+        // Subtle camera control hint floating above bottom capsule in Pure-View
+        if (pure_view) {
+            const char *hint = tr(
+                "左键/右摇杆: 旋转   ·   右/中键/左摇杆: 平移   ·   滚轮/ZL·ZR: 缩放   ·   双击/R/RS: 复位   ·   [H/B] 退出纯享",
+                "LMB/R-Stick: Orbit  ·  RMB/MMB/L-Stick: Pan  ·  Wheel/ZL·ZR: Zoom  ·  DblClick/R/RS: Reset  ·  [H/B] Exit");
+            const float hy = w.anim_bar.y - 22 * s;
+            pill(c, {vr.x + 10 * s, hy, vr.w - 20 * s, 19 * s}, false, alpha * 0.72f);
+            label(c, vr.x + 18 * s, hy + 3 * s, 11, dim, hint, vr.w - 36 * s);
+        }
+
+        // Bottom floating translucent .mot capsule
+        pill(c, w.anim_bar, false, alpha * 0.88f);
 
         const bool has_clips = st.has_model && st.clip_count > 0;
-        mini_btn(w.anim_play,   st.anim_playing ? "||" : ">", st.anim_playing, has_clips);
-        mini_btn(w.anim_step_b, "<1f", false, has_clips);
-        mini_btn(w.anim_step_f, "1f>", false, has_clips);
-        mini_btn(w.anim_prev,   "<",   false, has_clips);
-        mini_btn(w.anim_next,   ">",   false, has_clips);
+        mini_pill(w.anim_play,   st.anim_playing ? "||" : ">", st.anim_playing, has_clips);
+        mini_pill(w.anim_step_b, "<1f", false, has_clips);
+        mini_pill(w.anim_step_f, "1f>", false, has_clips);
+        mini_pill(w.anim_prev,   "<",   false, has_clips);
+        mini_pill(w.anim_next,   ">",   false, has_clips);
 
-        char clip_lbl[96]{};
+        char clip_lbl[120]{};
         if (has_clips && st.clip_index >= 0) {
-            std::snprintf(clip_lbl, sizeof clip_lbl, "%s  %.1f/%.1fs",
-                          st.clip_name.empty() ? "clip" : st.clip_name.c_str(),
-                          st.clip_time, st.clip_duration);
+            if (st.clip_stages > 1) {
+                std::snprintf(clip_lbl, sizeof clip_lbl, "%s [%u/%u] %.1f/%.1fs",
+                              st.clip_name.empty() ? "clip" : st.clip_name.c_str(),
+                              static_cast<unsigned>(st.clip_stage_cur + 1u),
+                              static_cast<unsigned>(st.clip_stages),
+                              st.clip_time, st.clip_duration);
+            } else {
+                std::snprintf(clip_lbl, sizeof clip_lbl, "%s  %.1f/%.1fs",
+                              st.clip_name.empty() ? "clip" : st.clip_name.c_str(),
+                              st.clip_time, st.clip_duration);
+            }
         } else {
             std::snprintf(clip_lbl, sizeof clip_lbl, "%s", tr("静态姿态", "Static pose"));
         }
-        label(c, w.anim_clip.x + 4 * s, w.anim_clip.y + 6 * s, 11,
+        label(c, w.anim_clip.x + 4 * s, w.anim_clip.y + 5 * s, 11,
               st.anim_playing ? gold : white, clip_lbl, w.anim_clip.w - 8 * s);
 
-        static constexpr const char *kCatCN[5] = {"待机", "战斗", "战技", "必杀", "受击"};
-        static constexpr const char *kCatEN[5] = {"Idle", "Btl",  "Art",  "Sp",   "Hit"};
+        static constexpr const char *kBladeCatCN[5] = {"待机", "战斗", "战技", "必杀", "防/受"};
+        static constexpr const char *kBladeCatEN[5] = {"Idle", "Btl",  "Art",  "Spec", "Grd"};
+        static constexpr const char *kMonCatCN[5]   = {"待机", "战斗", "战技", "生态", "受击"};
+        static constexpr const char *kMonCatEN[5]   = {"Idle", "Btl",  "Art",  "Eco",  "Hit"};
         const bool en = ui::hub_english();
+        const char *const *cat_lbls = (mode == 3) ? (en ? kBladeCatEN : kBladeCatCN)
+                                                  : (en ? kMonCatEN : kMonCatCN);
         for (int ci = 0; ci < 5; ++ci) {
             const bool avail = has_clips && ((st.avail_cats & (1u << ci)) != 0);
-            mini_btn(w.anim_cat[ci], en ? kCatEN[ci] : kCatCN[ci], false, avail);
+            const bool is_cur = avail && (st.active_cat == ci);
+            mini_pill(w.anim_cat[ci], cat_lbls[ci], is_cur, avail);
         }
     }
 
@@ -1642,10 +1866,42 @@ struct WorldPanel {
         const bool en = ui::hub_english();
         WorldLayout w(r, s);
         Layout l(w.body, s);
+
+        // Pure-View showcase mode ([H] / L3 tap): full-canvas unobstructed 3D studio stage!
+        if (pure_view && ((mode == 3) || (mode == 0 && loaded && count() > 0 && (!scope || spoilers)))) {
+            const Rect full_vr{r.x + 2 * s, r.y + 2 * s, r.w - 4 * s, r.h - 4 * s};
+            std::string hdr_top, hdr_title;
+            if (mode == 3) {
+                const auto &cur = kBladeShowcase[std::clamp(blade_selected, 0, kBladeShowcaseCount - 1)];
+                const char *st_lbl = cur.is_weapon
+                                         ? tr("武器独立鉴赏 · wp010101", "Weapon Showcase · wp010101")
+                                     : blade_stance == studio::WeaponStance::Drawn
+                                         ? tr("拔刀持握 · EX_wp_R", "Drawn · EX_wp_R")
+                                     : blade_stance == studio::WeaponStance::Sheathed
+                                         ? tr("收刀背负 · 折叠背负", "Sheathed · Back")
+                                         : tr("纯人物 · 卸武独赏", "Unarmed · Character Only");
+                hdr_top = std::string(tr("纯享鉴赏  ·  ", "Pure Showcase  ·  ")) + st_lbl;
+                hdr_title = std::string(en ? cur.name_en : cur.name_cn);
+            } else {
+                const auto &e = entry(selected);
+                hdr_top = std::string(tr("纯享鉴赏  ·  ", "Pure Showcase  ·  ")) +
+                          (e.torna ? tr("伊拉", "Torna") : tr("本篇", "Main")) +
+                          " / " + e.area.get(en) + " · Lv " + std::to_string(e.level);
+                hdr_title = e.name.get(en);
+            }
+            draw_studio_viewport(c, full_vr, w, s, alpha, hdr_top, hdr_title);
+            return;
+        }
+
         auto button = [&](Rect a, const std::string &str, bool focus = false, float fsz = 14.f) {
             box(c, a, focus, alpha);
             const float pad = std::max(6 * s, (a.w - width(c, fsz * s, str)) / 2);
             label(c, a.x + pad, a.y + (a.h - (fsz + 3.f) * s) / 2, fsz, focus ? gold : cyan, str, a.w - 2 * pad + 1);
+        };
+        auto pill_btn = [&](Rect a, const std::string &str, bool focus = false, float fsz = 12.5f) {
+            pill(c, a, focus, alpha);
+            const float pad = std::max(6 * s, (a.w - width(c, fsz * s, str)) / 2);
+            label(c, a.x + pad, a.y + (a.h - (fsz + 2.5f) * s) / 2, fsz, focus ? gold : cyan, str, a.w - 2 * pad + 1);
         };
         button(w.monsters,  tr("怪物图鉴", "Monsters"),     mode == 0);
         button(w.drops,     tr("掉落反查", "Drop Lookup"),  mode == 1);
@@ -1668,43 +1924,54 @@ struct WorldPanel {
         }
         if (mode == 3) {
             label(c, r.x + 472 * s, r.y + 7 * s, 14, cyan,
-                  tr("Ontos 原生模型  ·  3.0.1 服装热切 · 武器挂点 · 动作播放",
-                     "Ontos Native Studio  ·  3.0.1 Outfits · Weapon Mount · Live .mot"),
+                  tr("Ontos 原生影棚  ·  PBR/4x MSAA · 持武三态 · 独立武器",
+                     "Ontos Native Studio  ·  PBR/4x MSAA · 3 Character Stances · Weapon"),
                   r.w - 480 * s);
-            label(c, r.x, w.body.y + 6 * s, 16, cyan, tr("异刃与造型   2", "Blades & Outfits   2"), l.list.w);
-            for (int j = 0; j < 2; ++j) {
+            label(c, r.x, w.body.y + 6 * s, 16, cyan,
+                  tr("异刃与武器   3", "Blades & Weapons   3"), l.list.w);
+            for (int j = 0; j < kBladeShowcaseCount; ++j) {
                 const auto &b = kBladeShowcase[j];
                 auto a = w.blade_row(l, j);
                 box(c, a, j == blade_selected, alpha);
                 const float psz = a.h - 8 * s;
-                const auto pkey = studio::make_key(b.model_path, blade_weapon ? "wp/wp010101" : "");
-                uint64_t ptex = studio::portrait_texture(pkey);
+                uint64_t ptex = 0;
+                if (!b.is_weapon) {
+                    ptex = studio::portrait_texture(studio::make_key(b.model_path, "wp/wp010101#drawn_v2"));
+                }
                 if (!ptex) ptex = studio::portrait_texture(studio::make_key(b.model_path));
-                draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, true);
+                draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, !b.is_weapon);
                 label(c, a.x + psz + 14 * s, a.y + 6 * s, 15, j == blade_selected ? gold : white,
                       en ? b.name_en : b.name_cn, a.w - psz - 22 * s);
-                label(c, a.x + psz + 14 * s, a.y + 26 * s, 12, dim,
+                label(c, a.x + psz + 14 * s, a.y + 26 * s, 12, b.is_weapon ? cyan : dim,
                       en ? b.sub_en : b.sub_cn, a.w - psz - 22 * s);
             }
-            box(c, l.detail, false, alpha);
-            const auto &cur = kBladeShowcase[std::clamp(blade_selected, 0, 1)];
+            flat_panel(c, l.detail, alpha);
+            const auto &cur = kBladeShowcase[std::clamp(blade_selected, 0, kBladeShowcaseCount - 1)];
             const auto st = studio::status();
-            char meta[160]{};
+            char meta[180]{};
             if (st.has_model) {
-                std::snprintf(meta, sizeof meta, "%s  ·  %u verts  ·  %u texs  ·  %u clips",
-                              cur.model_path, st.vert_count, st.tex_count, st.clip_count);
+                std::snprintf(meta, sizeof meta, "%s  ·  %ux MSAA  ·  %u verts  ·  %u clips",
+                              cur.model_path, st.msaa_samples, st.vert_count, st.clip_count);
             } else {
                 std::snprintf(meta, sizeof meta, "%s", cur.model_path);
             }
-            draw_studio_viewport(c, w.blade_view(l, s), w, s, alpha, meta, en ? cur.name_en : cur.name_cn);
-            button(w.btn_weapon,
-                   blade_weapon ? tr("圣杯之剑 (EX_wp_R)：已挂载", "Aegis Sword (EX_wp_R): Mounted")
-                                : tr("圣杯之剑 (EX_wp_R)：未挂载", "Aegis Sword (EX_wp_R): Hidden"),
-                   blade_weapon, 13.f);
-            label(c, w.btn_weapon.x + w.btn_weapon.w + 14 * s, w.btn_weapon.y + 7 * s, 13, dim,
-                  tr("[A/Enter] 武器挂载   [底部栏] 播放/步进 .mot 动作",
-                     "[A/Enter] Weapon   [Bottom Bar] Play / Step .mot"),
-                  l.detail.w - w.btn_weapon.w - 46 * s);
+            const std::string title = std::string(en ? cur.name_en : cur.name_cn);
+            draw_studio_viewport(c, w.blade_view(l, s), w, s, alpha, meta, title);
+            if (!cur.is_weapon) {
+                pill_btn(w.stance_btns[0], tr("拔刀持握", "Drawn"),    blade_stance == studio::WeaponStance::Drawn,    12.5f);
+                pill_btn(w.stance_btns[1], tr("收刀背负", "Sheathed"), blade_stance == studio::WeaponStance::Sheathed, 12.5f);
+                pill_btn(w.stance_btns[2], tr("纯人物",   "Unarmed"),  blade_stance == studio::WeaponStance::Unarmed,  12.5f);
+                const float hx = w.stance_btns[2].x + w.stance_btns[2].w + 10 * s;
+                label(c, hx, w.stance_btns[0].y + 7 * s, 12, dim,
+                      tr("[A/←→] 持武三态   [右/中键] 平移   [H] 纯享",
+                         "[A/←→] Stance   [RMB/MMB] Pan   [H] Pure"),
+                      l.detail.x + l.detail.w - hx - 8 * s);
+            } else {
+                label(c, l.detail.x + 14 * s, w.stance_btns[0].y + 7 * s, 12.5f, cyan,
+                      tr("武器独立鉴赏  ·  [←→] 展开/折叠姿态   [左键/右摇杆] 旋转   [右/中键] 平移   [H] 纯享",
+                         "Standalone Weapon  ·  [←→] Clips   [LMB/R-Stick] Orbit   [RMB/MMB] Pan   [H] Pure"),
+                      l.detail.w - 28 * s);
+            }
             return;
         }
 
@@ -1875,7 +2142,7 @@ struct WorldPanel {
         }
 
         const auto &e = entry(selected);
-        box(c, l.detail, false, alpha);
+        flat_panel(c, l.detail, alpha);
         std::string hdr_top = std::string(e.torna ? tr("伊拉", "Torna") : tr("本篇", "Main")) +
                               " / " + e.area.get(en) + " · Lv " + std::to_string(e.level);
         if (!e.stats.categoryName.get(en).empty())
@@ -1884,14 +2151,14 @@ struct WorldPanel {
             hdr_top += "/" + e.stats.genusName.get(en);
         draw_studio_viewport(c, w.view, w, s, alpha, hdr_top, e.name.get(en));
 
-        // 3 official mnu022_en_book detail subtabs
-        button(w.subtab[0], tr("位置与导航", "Location & Nav"), detail_tab == 0, 13.f);
-        button(w.subtab[1], tr("基本 / 详细属性", "Stats & Resists"), detail_tab == 1, 13.f);
-        button(w.subtab[2],
-               std::string(tr("掉落道具 (", "Drops (")) + std::to_string(e.drops.size()) + ")",
-               detail_tab == 2, 13.f);
+        // 3 official mnu022_en_book detail subtabs (sleek floating pills)
+        pill_btn(w.subtab[0], tr("位置与导航", "Location & Nav"), detail_tab == 0, 12.5f);
+        pill_btn(w.subtab[1], tr("基本 / 详细属性", "Stats & Resists"), detail_tab == 1, 12.5f);
+        pill_btn(w.subtab[2],
+                 std::string(tr("掉落道具 (", "Drops (")) + std::to_string(e.drops.size()) + ")",
+                 detail_tab == 2, 12.5f);
 
-        const float x = l.detail.x + 16 * s, info_y = w.subtab[0].y + 34 * s, dw = l.detail.w - 32 * s;
+        const float x = l.detail.x + 12 * s, info_y = w.subtab[0].y + 32 * s, dw = l.detail.w - 24 * s;
         auto line = [&](float dy, float sz, uint32_t color, const std::string &text) {
             label(c, x, info_y + dy * s, sz, color, text, dw);
         };
@@ -1899,39 +2166,78 @@ struct WorldPanel {
         if (detail_tab == 1) {
             const auto &st = e.stats;
             const uint8_t weak = element_weakness(st.element);
-            std::string top = std::string(tr("类别: ", "Cat: ")) +
-                              (st.categoryName.get(en).empty() ? "—" : st.categoryName.get(en)) +
-                              tr("   属种: ", "   Genus: ") +
-                              (st.genusName.get(en).empty() ? "—" : st.genusName.get(en)) +
-                              tr("   属性: ", "   Elem: ") + element_name(st.element, en);
-            if (weak) top += std::string(tr(" (弱点: ", " (Weak: ")) + element_name(weak, en) + ")";
-            line(0, 14, gold, top);
+            const uint32_t elem_col = element_color(st.element);
+            const uint32_t weak_col = element_color(weak);
 
-            char b1[128]{}, b2[128]{}, b3[128]{}, b4[128]{}, b5[128]{};
-            std::snprintf(b1, sizeof b1, "HP  %u      %s  %u%%      %s  %u%%",
+            // Row 0: Element + Weakness color pills + HP / Crit / Guard readout
+            const float py = info_y;
+            const Rect ep{x, py, 86 * s, 22 * s};
+            pill(c, ep, false, alpha, elem_col);
+            label(c, ep.x + 8 * s, ep.y + 4 * s, 12, elem_col,
+                  std::string(tr("属性 ", "Elem ")) + element_name(st.element, en), ep.w - 14 * s);
+
+            float rx = ep.x + ep.w + 6 * s;
+            if (weak) {
+                const Rect wp{rx, py, 86 * s, 22 * s};
+                pill(c, wp, false, alpha, weak_col);
+                label(c, wp.x + 8 * s, wp.y + 4 * s, 12, weak_col,
+                      std::string(tr("弱点 ", "Weak ")) + element_name(weak, en), wp.w - 14 * s);
+                rx = wp.x + wp.w + 10 * s;
+            }
+            char hp_buf[128]{};
+            std::snprintf(hp_buf, sizeof hp_buf, "HP %u   ·   %s %u%%   ·   %s %u%%",
                           st.hp, tr("会心", "Crit"), st.critRate, tr("格挡", "Guard"), st.guardRate);
-            std::snprintf(b2, sizeof b2, "%s  %u    %s  %u    %s  %u    %s  %u    %s  %u",
-                          tr("力量", "Str"), st.strength,
-                          tr("以太", "Eth"), st.ether,
-                          tr("灵巧", "Dex"), st.dex,
-                          tr("敏捷", "Agi"), st.agility,
-                          tr("运气", "Lck"), st.luck);
-            std::snprintf(b3, sizeof b3, "%s  %+d%%      %s  %+d%%",
-                          tr("物理防御", "Phys Def"), int(st.rstPhys),
-                          tr("以太防御", "Ether Def"), int(st.rstEther));
-            std::snprintf(b4, sizeof b4, "%s  EXP %u%% · G %u%% · WP %u%% · SP %u%%",
-                          tr("报酬倍率", "Rewards"), st.expRev, st.goldRev, st.wpRev, st.spRev);
-            std::snprintf(b5, sizeof b5, "%s #%u   Book #%u   %s",
-                          tr("配置", "Config"), e.config, e.book,
-                          e.isUnique ? tr("冠名怪 (Unique)", "Unique Monster") : tr("普通怪 (Normal)", "Normal Monster"));
+            label(c, rx, py + 4 * s, 13, gold, hp_buf, x + dw - rx);
 
-            line(26,  14, white, b1);
-            line(50,  14, white, b2);
-            line(74,  14, cyan,  b3);
-            line(98,  13, amber, std::string(tr("反应免疫: ", "Immune: ")) + format_combo_bits(st.ivdCombo, en) +
-                                     tr("   |   反应耐性: ", "   |   Resist: ") + format_combo_bits(st.rstCombo, en));
-            line(122, 13, dim,   b4);
-            line(144, 12, dim,   b5);
+            // Row 1-2: 5 Lightweight visual stat bars (2 columns on left, Phys/Ether defense pills on right)
+            struct StatRow { const char *cn; const char *en; uint32_t val; uint32_t col; float cap; };
+            const StatRow bars[5] = {
+                {"力量", "Str", st.strength, 0xFF8A65FFu, 1500.f},
+                {"以太", "Eth", st.ether,    0x6BE4FFFFu, 1500.f},
+                {"灵巧", "Dex", st.dex,      0x8CE88CFFu, 600.f},
+                {"敏捷", "Agi", st.agility,  0xFFE066FFu, 600.f},
+                {"运气", "Lck", st.luck,     0xD59BFFFFu, 600.f},
+            };
+            const float col_w = dw * 0.48f;
+            for (int bi = 0; bi < 5; ++bi) {
+                const int col_i = bi >= 3 ? 1 : 0;
+                const int row_i = bi >= 3 ? (bi - 3) : bi;
+                const float bx = x + col_i * (col_w + 12 * s);
+                const float by = info_y + (29.f + row_i * 21.f) * s;
+                label(c, bx, by, 12, dim, en ? bars[bi].en : bars[bi].cn, 34 * s);
+                const float bar_x = bx + 36 * s;
+                const float bar_w = col_w - 86 * s;
+                stat_bar(c, bar_x, by + 5 * s, bar_w, 7 * s,
+                         std::sqrt(std::min(1.f, static_cast<float>(bars[bi].val) / bars[bi].cap)),
+                         bars[bi].col, alpha);
+                char vb[24]{};
+                std::snprintf(vb, sizeof vb, "%u", bars[bi].val);
+                label(c, bar_x + bar_w + 6 * s, by, 12, white, vb, 44 * s);
+            }
+
+            // Phys & Ether defense color-coded pills in bottom-right slot (row 2 col 1)
+            const float def_x = x + col_w + 12 * s;
+            const float def_y = info_y + 71 * s;
+            const float dpw = (col_w - 6 * s) * 0.5f;
+            auto draw_def = [&](float px, const char *lbl, int val) {
+                const uint32_t col = val > 0 ? mint : (val < 0 ? coral : dim);
+                pill(c, {px, def_y, dpw, 20 * s}, false, alpha, (col & 0xFFFFFF00u) | 0x88u);
+                char db[48]{};
+                std::snprintf(db, sizeof db, "%s %+d%%", lbl, val);
+                label(c, px + 7 * s, def_y + 3 * s, 11.5f, col, db, dpw - 12 * s);
+            };
+            draw_def(def_x, tr("物防", "Phys"), int(st.rstPhys));
+            draw_def(def_x + dpw + 6 * s, tr("以防", "Eth"), int(st.rstEther));
+
+            // Row 3: Reaction Immunity / Resistance + Rewards & IDs
+            line(97, 12.5f, amber,
+                 std::string(tr("反应免疫: ", "Immune: ")) + format_combo_bits(st.ivdCombo, en) +
+                     tr("   |   反应耐性: ", "   |   Resist: ") + format_combo_bits(st.rstCombo, en));
+
+            char b4[160]{};
+            std::snprintf(b4, sizeof b4, "%s EXP %u%% · G %u%% · WP %u%% · SP %u%%   |   #%u",
+                          tr("报酬", "Rev"), st.expRev, st.goldRev, st.wpRev, st.spRev, e.config);
+            line(118, 12, dim, b4);
             return;
         }
 
@@ -2100,11 +2406,11 @@ void init() {
     d.id = "world_codex";
     d.title = "世界图鉴";
     d.subtitle = "怪物图鉴、掉落反查、采集物与异刃展柜";
-    d.footer_hint = "[-/L] 分类   [Y/Del] 范围   [↑↓] 选择   [←→] 切换   [拖动/右摇杆] 旋转   [滚轮/ZL·ZR] 缩放   [R] 复位";
+    d.footer_hint = "[-/L] 分类  [左键/右摇杆] 旋转  [右中键/L3+左摇杆] 平移  [滚轮/ZL·ZR] 缩放  [R/RS] 复位  [H/L3] 纯享";
     d.title_en = "World Codex";
     d.subtitle_en = "Monsters, Drop Lookup, Collectibles & Blade Studio";
     d.footer_en =
-        "[-/L] Mode   [Y/Del] Scope   [↑↓] Select   [←→] Cycle   [Drag/R-Stick] Orbit   [Wheel/ZL·ZR] Zoom   [R] Reset";
+        "[-/L] Mode  [LMB/R-Stick] Orbit  [RMB/L3+L-Stick] Pan  [Wheel/ZL·ZR] Zoom  [R/RS] Reset  [H/L3] Pure";
     d.order = 30;
     bind_panel(d, std::make_shared<WorldPanel>());
 }

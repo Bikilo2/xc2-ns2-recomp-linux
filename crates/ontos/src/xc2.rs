@@ -51,8 +51,11 @@ fn classify_tex_usage(name: &str, usage: Option<TextureUsage>, fmt: OntosPixelFo
     if up.contains("_NRM") || up.contains("NORMAL") {
         return OntosTexUsage::Normal;
     }
-    if up.contains("_COL") || up.contains("ALBEDO") || up.contains("DIFF") {
-        return OntosTexUsage::Albedo;
+    if up.contains("_EMI") || up.contains("_GLM") || up.contains("_GLO") || up.contains("GLOW") {
+        return OntosTexUsage::Emissive;
+    }
+    if up.contains("_DPS") || up.contains("DEPTH") {
+        return OntosTexUsage::Unknown;
     }
     if up.contains("_PRM")
         || up.contains("_SPM")
@@ -63,8 +66,8 @@ fn classify_tex_usage(name: &str, usage: Option<TextureUsage>, fmt: OntosPixelFo
     {
         return OntosTexUsage::Orm;
     }
-    if up.contains("_EMI") || up.contains("_GLM") || up.contains("GLOW") {
-        return OntosTexUsage::Emissive;
+    if up.contains("_COL") || up.contains("ALBEDO") || up.contains("DIFF") {
+        return OntosTexUsage::Albedo;
     }
     if up.contains("_MSK") || up.contains("_ALP") || up.contains("MASK") || up.ends_with("_A") {
         return OntosTexUsage::Mask;
@@ -78,7 +81,7 @@ fn classify_tex_usage(name: &str, usage: Option<TextureUsage>, fmt: OntosPixelFo
             if fmt == OntosPixelFormat::Bc5Unorm {
                 OntosTexUsage::Normal
             } else {
-                OntosTexUsage::Orm
+                OntosTexUsage::Unknown
             }
         }
         _ => {
@@ -363,16 +366,28 @@ fn load_skeleton_from_arc(arc_bytes: &[u8], skinning: Option<&Skinning>) -> Opti
 
 fn load_animations_from_mot(mot_bytes: &[u8]) -> Vec<Animation> {
     let mut anims = Vec::new();
-    let collect_bc = |bc: Bc, out: &mut Vec<Animation>| {
+    let collect_bc = |bc: Bc, sar_name: Option<&str>, out: &mut Vec<Animation>| {
         if let BcData::Anim(anim) = bc.data {
-            out.push(Animation::from_anim(&anim));
+            let mut a = Animation::from_anim(&anim);
+            // Preserve the SAR1 entry filename (minus .anm) so multi-stage _00/_01/_02 suffixes
+            // are retained instead of being collapsed to the internal BC Anim name.
+            if let Some(raw) = sar_name {
+                let stem = raw
+                    .strip_suffix(".anm")
+                    .or_else(|| raw.strip_suffix(".ANM"))
+                    .unwrap_or(raw);
+                if !stem.is_empty() {
+                    a.name = stem.to_string();
+                }
+            }
+            out.push(a);
         }
     };
 
     if let Ok(sar) = Sar1::from_bytes(mot_bytes) {
         for entry in &sar.entries {
             if let Ok(bc) = entry.read_data::<Bc>() {
-                collect_bc(bc, &mut anims);
+                collect_bc(bc, Some(&entry.name), &mut anims);
             }
         }
         return anims;
@@ -382,7 +397,7 @@ fn load_animations_from_mot(mot_bytes: &[u8]) -> Vec<Animation> {
             if let Ok(sar) = xbc1.extract::<Sar1>() {
                 for entry in &sar.entries {
                     if let Ok(bc) = entry.read_data::<Bc>() {
-                        collect_bc(bc, &mut anims);
+                        collect_bc(bc, Some(&entry.name), &mut anims);
                     }
                 }
                 return anims;
@@ -390,7 +405,7 @@ fn load_animations_from_mot(mot_bytes: &[u8]) -> Vec<Animation> {
         }
     }
     if let Ok(bc) = Bc::from_bytes(mot_bytes) {
-        collect_bc(bc, &mut anims);
+        collect_bc(bc, None, &mut anims);
     }
     anims
 }
@@ -427,6 +442,7 @@ fn build_materials_spch_free(
         let mut albedo_slot: Option<usize> = None;
         let mut normal_tex = -1i32;
         let mut orm_tex = -1i32;
+        let mut emissive_tex = -1i32;
         let mut explicit_alp_tex = -1i32;
 
         for (slot_i, &ti) in bound.iter().enumerate() {
@@ -443,6 +459,14 @@ fn build_materials_spch_free(
                 normal_tex = ti;
             } else if orm_tex < 0 && u == OntosTexUsage::Orm {
                 orm_tex = ti;
+            } else if u == OntosTexUsage::Emissive {
+                // Prefer RGB color emissive (*_GLOB / *_EMI) over single-channel BC4 mask (*_GLO).
+                if emissive_tex < 0
+                    || (textures[emissive_tex as usize].format == OntosPixelFormat::Bc4Unorm
+                        && tinfo.format != OntosPixelFormat::Bc4Unorm)
+                {
+                    emissive_tex = ti;
+                }
             } else if explicit_alp_tex < 0 && (up.contains("_ALP") || up.ends_with("_A")) {
                 // Only explicit alpha textures (*_ALP / *_A); NEVER *_MSK / *_MSKB which are PBR/glow channel masks!
                 explicit_alp_tex = ti;
@@ -541,21 +565,35 @@ fn build_materials_spch_free(
         // 3. Runtime-toggled expression/bruise decals (separate_mask + depth_write_mode==2 + ref>=0.99,
         //    e.g. comedic white-eye shock overlay phong37/PC000101_EYEB and forehead bruise deko_aza_mat)
         // 4. Cutscene-only bandages (EX_houtai*)
+        // 5. Procedural spch-noise weapon/aura VFX cards (EFF_mat_*, e.g. wp010101 EFF_mat_03/04)
+        //    which depend on NVN2 spch UV-scrolling noise masks and render as dirty hard-edged
+        //    cards with Z-fighting without spch.
         let is_expression_decal = has_alpha_test
             && mat.flags.separate_mask()
             && mat.state_flags.depth_write_mode == 2
             && mat.alpha_test_ref >= 0.99;
+        let is_spch_vfx_card = lower_name.starts_with("eff_mat")
+            || lower_name.contains("_eff_mat")
+            || (alpha_blend > 0
+                && (lower_name.contains("eff_") || lower_name.contains("aura"))
+                && albedo_tex >= 0
+                && textures[albedo_tex as usize].format == OntosPixelFormat::Bc1Unorm);
         let is_outline = lower_name.contains("outline")
             || lower_name.contains("_speff_")
             || matches!(mat.state_flags.depth_func, DepthFunc::Equal)
             || is_expression_decal
-            || lower_name.starts_with("ex_houtai");
+            || lower_name.starts_with("ex_houtai")
+            || is_spch_vfx_card;
+
+        let emissive_is_mask = emissive_tex >= 0
+            && textures[emissive_tex as usize].format == OntosPixelFormat::Bc4Unorm;
 
         out.push(OwnedMaterial {
             name: sanitize_cstr(&mat.name),
             albedo_tex,
             normal_tex,
             orm_tex,
+            emissive_tex,
             base_color: mat.color,
             alpha_test_ref: mat.alpha_test_ref,
             has_alpha_test,
@@ -564,6 +602,7 @@ fn build_materials_spch_free(
             is_outline,
             wrap_u,
             wrap_v,
+            emissive_is_mask,
         });
     }
     out

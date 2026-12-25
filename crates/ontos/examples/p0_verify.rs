@@ -121,28 +121,71 @@ fn main() {
                     asset.owned_bones.len(),
                     asset.animations.len(),
                 );
-                for (i, m) in asset.owned_materials.iter().take(6).enumerate() {
+                for (i, m) in asset.owned_materials.iter().take(10).enumerate() {
                     println!(
-                        "       mat[{i:02}] {:28} albedo={:2} nrm={:2} orm={:2} alphaTest={} blend={} 2side={}",
+                        "       mat[{i:02}] {:28} alb={:2} nrm={:2} orm={:2} emi={:2} aTest={} blend={} 2s={} skip={}",
                         m.name.to_string_lossy(),
                         m.albedo_tex,
                         m.normal_tex,
                         m.orm_tex,
+                        m.emissive_tex,
                         m.has_alpha_test,
                         m.alpha_blend,
                         m.double_sided,
+                        m.is_outline,
                     );
                 }
-                for (i, t) in asset.owned_textures.iter().take(6).enumerate() {
+                for (i, t) in asset.owned_textures.iter().take(16).enumerate() {
+                    let mut extra = String::new();
+                    if t.format == conduit_ontos::OntosPixelFormat::Bc1Unorm
+                        && (t.usage == conduit_ontos::OntosTexUsage::Orm
+                            || t.usage == conduit_ontos::OntosTexUsage::Emissive)
+                        && t.data.len() >= 8
+                    {
+                        let mut sr = 0.0f64;
+                        let mut sg = 0.0f64;
+                        let mut sb = 0.0f64;
+                        let nblk = t.data.len() / 8;
+                        for b in t.data.chunks_exact(8) {
+                            let c0 = u16::from_le_bytes([b[0], b[1]]);
+                            let c1 = u16::from_le_bytes([b[2], b[3]]);
+                            let r0 = ((c0 >> 11) & 31) as f64 / 31.0;
+                            let g0 = ((c0 >> 5) & 63) as f64 / 63.0;
+                            let b0 = (c0 & 31) as f64 / 31.0;
+                            let r1 = ((c1 >> 11) & 31) as f64 / 31.0;
+                            let g1 = ((c1 >> 5) & 63) as f64 / 63.0;
+                            let b1 = (c1 & 31) as f64 / 31.0;
+                            sr += 0.5 * (r0 + r1);
+                            sg += 0.5 * (g0 + g1);
+                            sb += 0.5 * (b0 + b1);
+                        }
+                        extra = format!(
+                            " meanRGB=({:.2},{:.2},{:.2})",
+                            sr / nblk as f64,
+                            sg / nblk as f64,
+                            sb / nblk as f64
+                        );
+                    }
                     println!(
-                        "       tex[{i:02}] {:28} {:4}x{:<4} {:?} {:?} ({} KiB)",
+                        "       tex[{i:02}] {:28} {:4}x{:<4} {:?} {:?} ({} KiB){}",
                         t.name.to_string_lossy(),
                         t.width,
                         t.height,
                         t.format,
                         t.usage,
                         t.data.len() / 1024,
+                        extra,
                     );
+                }
+                let staged: Vec<_> = asset
+                    .animations
+                    .iter()
+                    .filter(|a| a.name.ends_with("_00") || a.name.ends_with("_01") || a.name.ends_with("_02"))
+                    .take(6)
+                    .map(|a| format!("{}({:.2}s)", a.name, if a.frames_per_second > 0.0 && a.frame_count > 1 { (a.frame_count - 1) as f32 / a.frames_per_second } else { 0.0 }))
+                    .collect();
+                if !staged.is_empty() {
+                    println!("       staged SAR1 clips (sample): {:?}", staged);
                 }
 
                 // Evaluate pose (either named clip or rest pose).
