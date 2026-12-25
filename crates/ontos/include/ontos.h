@@ -94,6 +94,27 @@ typedef struct OntosBone {
     float rest_model_mat[16];/* column-major 4x4 */
 } OntosBone;
 
+typedef enum OntosFacialClipKind {
+    ONTOS_FACIAL_EYE_CLOSE = 0,
+    ONTOS_FACIAL_EYE_BATTLE = 1,
+    ONTOS_FACIAL_LIP_TALK = 2,
+    ONTOS_FACIAL_EYE_SURPRISE = 3,
+    ONTOS_FACIAL_BROW_SURPRISE = 4,
+} OntosFacialClipKind;
+
+typedef struct OntosFacialInfo {
+    uint32_t morph_count;        /* number of morph controllers (0 if bone-only / none) */
+    uint32_t morph_vert_min;     /* first global vertex affected by any morph (0 if none) */
+    uint32_t morph_vert_max;     /* exclusive end global vertex affected by any morph (0 if none) */
+    uint32_t fc_bone_count;      /* number of FC_* facial bones in skeleton */
+    uint8_t  has_eye_close;      /* 1 if official eye_close clip exists */
+    uint8_t  has_eye_battle;     /* 1 if official eye_battle clip exists */
+    uint8_t  has_lip_talk;       /* 1 if official lip_talk clip exists */
+    uint8_t  has_surprise;       /* 1 if official eye_surprise or brow_surprise clip exists */
+    float    lip_talk_duration;  /* duration in seconds of official lip_talk clip */
+    float    lip_talk_peak_sec;  /* time in seconds of widest mouth opening in lip_talk */
+} OntosFacialInfo;
+
 typedef struct OntosAssetInfo {
     const OntosVertex* vertices;
     uint32_t vertex_count;
@@ -165,6 +186,73 @@ OntosResult ontos_eval_pose(
     float* out_skin_mats_4x4,
     float* out_model_mats_4x4,
     uint32_t max_bones);
+
+/*
+ * Loads an optional secondary .mot archive solely to harvest missing official facial clips
+ * (eye_close / eye_battle / lip_talk / eye_surprise / brow_surprise) without altering body clip indices.
+ */
+OntosResult ontos_load_extra_mot(
+    OntosAsset* asset,
+    const uint8_t* mot,
+    size_t mot_len);
+
+/* Queries morph target and FC_* facial rig capabilities of `asset`. */
+OntosResult ontos_get_facial_info(
+    const OntosAsset* asset,
+    OntosFacialInfo* out_info);
+
+/* Returns canonical morph controller name (e.g. "mabu_close_L", "mouth_smile") or NULL. */
+const char* ontos_morph_name(
+    const OntosAsset* asset,
+    uint32_t morph_index);
+
+/* Finds morph controller index by case-insensitive ASCII name (or -1 if absent). */
+int32_t ontos_find_morph(
+    const OntosAsset* asset,
+    const char* name);
+
+/*
+ * Evaluates embedded morph tracks on body `clip_index` at `time_sec` (e.g. damage/down/dead/rise).
+ * Writes `morph_count` weights into `out_weights` (clamped to `max_weights`), and sets `*out_has_tracks`
+ * to 1 if the clip actively drives at least one facial morph controller.
+ */
+OntosResult ontos_eval_clip_morphs(
+    const OntosAsset* asset,
+    int32_t clip_index,
+    float time_sec,
+    float* out_weights,
+    uint32_t max_weights,
+    uint8_t* out_has_tracks);
+
+/*
+ * Applies an official facial overlay clip (OntosFacialClipKind) scaled by `weight` [0..1].
+ * Pass `time_sec < 0.0f` to sample the canonical hold/final frame (recommended for eye_close/eye_battle/surprise).
+ * - If the facial clip drives morph tracks, blends weights into `in_out_morph_weights`.
+ * - If the facial clip drives FC_* facial bones, composes scaled local deltas onto `in_out_model_mats_4x4`
+ *   and updates `out_skin_mats_4x4` for affected FC_* bones and their descendants.
+ */
+OntosResult ontos_overlay_facial_clip(
+    const OntosAsset* asset,
+    uint32_t facial_kind,
+    float time_sec,
+    float weight,
+    float* in_out_morph_weights,
+    uint32_t max_morphs,
+    float* in_out_model_mats_4x4,
+    float* out_skin_mats_4x4,
+    uint32_t max_bones);
+
+/*
+ * Applies sparse morph target deltas for `[vert_start, vert_start + vert_count)` into `out_vertices`.
+ * Copies base vertices first, then accumulates only controllers with |weight| > 1e-4 and renormalizes normals.
+ */
+OntosResult ontos_apply_morphs(
+    const OntosAsset* asset,
+    const float* weights,
+    uint32_t weight_count,
+    OntosVertex* out_vertices,
+    uint32_t vert_start,
+    uint32_t vert_count);
 
 #ifdef __cplusplus
 }

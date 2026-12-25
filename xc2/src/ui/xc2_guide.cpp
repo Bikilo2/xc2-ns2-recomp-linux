@@ -655,7 +655,7 @@ struct WorldLayout {
     Rect view;
     Rect btn_full, btn_head, btn_reset, btn_pure;
     std::array<Rect, 3> btn_cam_mode; // Studio / Confront / Resonance
-    Rect btn_root_lock, btn_theme;
+    Rect btn_root_lock, btn_theme, btn_expr;
     std::array<Rect, 3> stance_btns; // Drawn / Sheathed / Unarmed
     Rect outfit_prev, outfit_box, outfit_next;
     // Animation bar inside studio viewport
@@ -745,12 +745,13 @@ struct WorldLayout {
         btn_full  = {btn_head.x - bw - 4 * s, by, bw, bh};
 
         const float bh2 = 22 * s, by2 = by + bh + 4 * s;
-        const float tw = 74 * s, rw = 52 * s, mw = 46 * s;
+        const float tw = 74 * s, rw = 52 * s, mw = 46 * s, ew = 70 * s;
         btn_theme       = {vr.x + vr.w - tw - 8 * s, by2, tw, bh2};
         btn_root_lock   = {btn_theme.x - rw - 4 * s, by2, rw, bh2};
         btn_cam_mode[2] = {btn_root_lock.x - mw - 4 * s, by2, mw, bh2};
         btn_cam_mode[1] = {btn_cam_mode[2].x - mw - 3 * s, by2, mw, bh2};
         btn_cam_mode[0] = {btn_cam_mode[1].x - mw - 3 * s, by2, mw, bh2};
+        btn_expr        = {btn_cam_mode[0].x - ew - 4 * s, by2, ew, bh2};
         layout_anim_bar(vr, s);
     }
 
@@ -832,6 +833,7 @@ studio::ModelRequest build_driver_request(const world::DriverEntry &d, int outfi
         req.key = studio::make_key(req.model_path, d.wpn_r_model + "#" + d.wpn_l_model + "#sheath");
     } else {
         req.motion_path = d.battle_motion.empty() ? d.base_motion : d.battle_motion;
+        req.facial_motion_path = ov.motion_override.empty() ? d.base_motion : ov.motion_override;
         req.clip_suffix = "btidle";
         req.lock_weapon_drawn_pose = true;
         if (!d.wpn_r_model.empty()) {
@@ -888,6 +890,7 @@ studio::ModelRequest build_blade_request(const world::BladeEntry &b, int outfit_
         req.key = studio::make_key(req.model_path, b.wpn_r_model + "#" + b.wpn_l_model + "#sheath");
     } else {
         req.motion_path = b.drawn_motion.empty() ? b.base_motion : b.drawn_motion;
+        req.facial_motion_path = ov.motion_override.empty() ? b.base_motion : ov.motion_override;
         req.clip_suffix = "btidle";
         req.lock_weapon_drawn_pose = true;
         if (!b.wpn_r_model.empty()) {
@@ -1782,6 +1785,21 @@ struct WorldPanel {
                 studio::cycle_studio_theme(e.mouse_wheel_y < 0.f ? 1 : -1);
                 return false;
             }
+            const bool has_facial = studio::status().has_facial;
+            if (has_facial) {
+                if (clicked(w.btn_expr)) {
+                    studio::cycle_expression_mode(1);
+                    return false;
+                }
+                if (e.mouse_pan_click && in_rect(w.btn_expr)) {
+                    studio::set_expression_mode(studio::ExpressionMode::Auto);
+                    return false;
+                }
+                if (std::fabs(e.mouse_wheel_y) > 0.001f && in_rect(w.btn_expr)) {
+                    studio::cycle_expression_mode(e.mouse_wheel_y < 0.f ? 1 : -1);
+                    return false;
+                }
+            }
 
             // .mot animation player bar clicks
             if (clicked(w.anim_play))   { studio::toggle_anim_playing(); return false; }
@@ -1811,7 +1829,7 @@ struct WorldPanel {
                                      in_rect(w.btn_reset) || in_rect(w.btn_pure) ||
                                      in_rect(w.btn_cam_mode[0]) || in_rect(w.btn_cam_mode[1]) ||
                                      in_rect(w.btn_cam_mode[2]) || in_rect(w.btn_root_lock) ||
-                                     in_rect(w.btn_theme);
+                                     in_rect(w.btn_theme) || (has_facial && in_rect(w.btn_expr));
             // Mouse Left Drag = Orbit (Double-click = Smooth Reset)
             if (e.mouse_click && in_rect(active_view) && !on_controls) {
                 if (e.now_sec - last_view_click_sec < 0.32f) {
@@ -2294,7 +2312,8 @@ struct WorldPanel {
         }
 
         // Top-left floating title over clean backdrop (no heavy nested border)
-        const float right_ctrl_x = std::min(w.btn_full.x, w.btn_cam_mode[0].x);
+        const float row2_left_x = st.has_facial ? w.btn_expr.x : w.btn_cam_mode[0].x;
+        const float right_ctrl_x = std::min(w.btn_full.x, row2_left_x);
         const float title_maxw = std::max(120 * s, right_ctrl_x - vr.x - 24 * s);
         c.text_outlined(vr.x + 14 * s, vr.y + 8 * s, 12.5f * s, cyan, 0x040B14E0u, header_top.c_str());
         label(c, vr.x + 14 * s, vr.y + 24 * s, pure_view ? 22 : 19, gold, header_title, title_maxw);
@@ -2310,7 +2329,19 @@ struct WorldPanel {
         mini_pill(w.btn_reset, tr("复位", "Reset"), false);
         mini_pill(w.btn_pure,  pure_view ? tr("退出 H", "Exit H") : tr("纯享 H", "Pure H"), pure_view);
 
-        // Row 2: Camera Mode (Studio / Confront / Resonance) + Follow/Root-Lock + Procedural Studio Theme
+        // Row 2: Micro-Expression (characters only) + Camera Mode + Follow/Root-Lock + Procedural Studio Theme
+        if (st.has_facial) {
+            const char *expr_lbl =
+                (st.expression_mode == studio::ExpressionMode::Smile)    ? tr("神态·微笑", "Smile")
+              : (st.expression_mode == studio::ExpressionMode::Fierce)   ? tr("神态·凌厉", "Fierce")
+              : (st.expression_mode == studio::ExpressionMode::Shout)    ? tr("神态·呐喊", "Shout")
+              : (st.expression_mode == studio::ExpressionMode::Wince)    ? tr("神态·皱眉", "Wince")
+              : (st.expression_mode == studio::ExpressionMode::Surprise) ? tr("神态·惊讶", "Surpr")
+              : (st.expression_mode == studio::ExpressionMode::Closed)   ? tr("神态·闭目", "Closed")
+              : (st.expression_mode == studio::ExpressionMode::Neutral)  ? tr("神态·原貌", "Base")
+                                                                         : tr("神态·自动", "Auto");
+            mini_pill(w.btn_expr, expr_lbl, st.expression_mode != studio::ExpressionMode::Auto);
+        }
         mini_pill(w.btn_cam_mode[0], tr("审视", "Std"), st.camera_mode == studio::CameraMode::Studio);
         mini_pill(w.btn_cam_mode[1], tr("对峙", "Vs"),  st.camera_mode == studio::CameraMode::Confront);
         mini_pill(w.btn_cam_mode[2], tr("同调", "Res"), st.camera_mode == studio::CameraMode::Resonance);

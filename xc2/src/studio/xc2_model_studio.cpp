@@ -416,6 +416,7 @@ Mat4 compute_sheath_fallback_xform(const std::vector<float>& model_mats,
 struct DecodedPart {
     OntosAsset* asset = nullptr;
     OntosAssetInfo info{};
+    OntosFacialInfo facial_info{};
     std::vector<float> skin_mats;
     std::vector<float> model_mats;
     int32_t initial_clip = -1;
@@ -458,9 +459,75 @@ struct DecodedBundle {
     bool ok = false;
 };
 
+struct FacialIds {
+    // Eyelid morphs
+    int32_t mabu_close_l = -1, mabu_close_r = -1;
+    int32_t mabu_half_l = -1, mabu_half_r = -1;
+    int32_t mabu_nirami = -1, mabu_over = -1, mabu_mabusi = -1, mabu_smile = -1;
+    // Eyebrow morphs
+    int32_t mayu_joy_l = -1, mayu_joy_r = -1;
+    int32_t mayu_angry_l = -1, mayu_angry_r = -1;
+    int32_t mayu_angryb_l = -1, mayu_angryb_r = -1;
+    int32_t mayu_sad_l = -1, mayu_sad_r = -1;
+    int32_t mayu_fear_l = -1, mayu_fear_r = -1;
+    int32_t mayu_hi_l = -1, mayu_hi_r = -1;
+    int32_t mayu_low_l = -1, mayu_low_r = -1;
+    int32_t mayu_in_l = -1, mayu_in_r = -1;
+    // Mouth morphs
+    int32_t mouth_smile = -1, mouth_smileb = -1, mouth_smilec = -1;
+    int32_t mouth_shout = -1, ex_mouth_shouta = -1;
+    int32_t mouth_o = -1, mouth_shock = -1, mouth_open = -1, mouth_talk = -1;
+    int32_t mouth_oko_l = -1, mouth_oko_r = -1;
+    int32_t mouth_niyari_l = -1, mouth_niyari_r = -1;
+    // Key FC_* facial bones (eye micro-saccades + fallback bone-only expression polish)
+    int32_t fc_eye_l = -1, fc_eye_r = -1;
+    int32_t fc_jaw = -1;
+    int32_t fc_dim_l = -1, fc_dim_r = -1;
+    int32_t fc_bwa_l = -1, fc_bwa_r = -1;
+};
+
+struct FacialState {
+    uint32_t rng = 0x9E3779B9u;
+    float blink_timer = 2.8f;      // seconds until next blink starts
+    float blink_phase = -1.f;      // <0 = open; >=0 = active blink progress in seconds
+    bool blink_double = false;     // natural quick double-blink queued
+    float gaze_timer = 1.8f;       // seconds until next subtle eye saccade
+    float gaze_yaw = 0.f;
+    float gaze_pitch = 0.f;
+    float gaze_goal_yaw = 0.f;
+    float gaze_goal_pitch = 0.f;
+    float breathe_phase = 0.f;     // gentle alive micro-expression breathing modulation
+    float transition_rem = 0.f;    // allows smooth expression blend even when body animation is paused
+    float w_close = 0.f;           // smoothed official eye_close overlay weight
+    float w_battle = 0.f;          // smoothed official eye_battle overlay weight
+    float w_lip = 0.f;             // smoothed official lip_talk overlay weight
+    float w_surprise = 0.f;        // smoothed official surprise overlay weight
+    float lip_time = 0.f;          // sample timestamp in lip_talk clip
+    float bone_smile = 0.f;        // subtle FC_dim/FC_bw gentle lift for bone-only characters
+    std::vector<float> cur_morphs;
+    std::vector<float> prev_applied_morphs;
+    bool morphs_initialized = false;
+    int32_t last_raw_clip = -1;
+    float last_local_time = 0.f;
+
+    float next_rand01() {
+        uint32_t x = rng ? rng : 0x6D2B79F5u;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        rng = x;
+        return static_cast<float>(x & 0x00FFFFFFu) / static_cast<float>(0x01000000u);
+    }
+};
+
 struct GpuPart {
     OntosAsset* asset = nullptr;
+    OntosFacialInfo facial_info{};
+    FacialIds facial_ids{};
     nxrt::gfx::Buffer vbo;
+    VkDeviceSize vbo_stride = 0; // 0 = single static VBO; >0 = kUboSlots ring VBO for live morph targets
+    std::vector<OntosVertex> morphed_verts;
+    std::array<bool, kUboSlots> slot_morphs_dirty = {false, false, false};
     nxrt::gfx::Buffer ibo;
     nxrt::gfx::Buffer bone_ssbo;
     uint32_t bone_count = 0;
@@ -468,6 +535,8 @@ struct GpuPart {
     std::vector<int32_t> bone_parents;
     std::vector<Mat4> bone_inv_binds;
     std::vector<uint32_t> bone_topo;
+    std::vector<float> base_body_skin_mats;
+    std::vector<float> base_body_model_mats;
     std::vector<float> cur_skin_mats;
     std::vector<float> cur_model_mats;
     std::array<bool, kUboSlots> slot_bones_dirty = {false, false, false};
@@ -536,6 +605,8 @@ struct GpuBundle {
     int32_t track_bone_idx = -1;
     Vec3 rest_track_pos{};
     bool is_rigged_actor = false;
+    bool has_facial = false;
+    FacialState facial{};
     Vec3 live_raw_delta{};
     Vec3 live_root_shift{};
     Vec3 live_world_delta{};
@@ -946,7 +1017,8 @@ void save_portrait_to_disk(const std::string& key, const std::vector<uint8_t>& r
 
 std::unique_ptr<DecodedPart> decode_single_part(const std::string& model_path,
                                                 const std::string& motion_path,
-                                                const std::string& clip_suffix) {
+                                                const std::string& clip_suffix,
+                                                const std::string& facial_motion_path = {}) {
     if (model_path.empty()) return nullptr;
     std::vector<uint8_t> wimdo, wismt, arc, mot;
     const std::string prefix = "/model/" + model_path;
@@ -970,11 +1042,19 @@ std::unique_ptr<DecodedPart> decode_single_part(const std::string& model_path,
         return nullptr;
     }
 
+    if (!facial_motion_path.empty() && facial_motion_path != motion_path) {
+        std::vector<uint8_t> fmot;
+        if (xc2::nav::read_archive_file(("/model/" + facial_motion_path + ".mot").c_str(), fmot) && !fmot.empty()) {
+            ontos_load_extra_mot(asset, fmot.data(), fmot.size());
+        }
+    }
+
     auto part = std::make_unique<DecodedPart>();
     part->asset = asset;
     if (ontos_get_info(asset, &part->info) != ONTOS_OK) {
         return nullptr;
     }
+    ontos_get_facial_info(asset, &part->facial_info);
     const uint32_t nb = std::max(1u, part->info.bone_count);
     part->skin_mats.resize(static_cast<size_t>(nb) * 16u);
     part->model_mats.resize(static_cast<size_t>(nb) * 16u);
@@ -1238,6 +1318,17 @@ public:
             }
         }
 
+        // 3.5) Advance adaptive micro-expression engine (natural blink + mood morphs/FC_* bones + eye saccade).
+        // Strictly idle (0.00 ms GPU) when body animation is paused and no expression transition is active.
+        if (b.has_facial && (b.anim_playing || b.facial.transition_rem > 0.f || !b.facial.morphs_initialized)) {
+            bool facial_dirty = false;
+            advance_facial_state_locked(b, dt, facial_dirty);
+            if (facial_dirty) {
+                apply_facial_to_bundle_locked(b);
+                any_motion = true;
+            }
+        }
+
         // 4) Critically-damped spring follow camera chasing 100% live 3D torso/head displacement
         //    (full vertical Y follow + aerial distance pullback so sky-high Specials never crop the character).
         const Vec3 follow_goal = b.is_rigged_actor ? b.live_world_delta : Vec3{0.f, 0.f, 0.f};
@@ -1348,6 +1439,12 @@ public:
         b.clip_time = std::fmod(b.clip_time + static_cast<float>(frames) / 30.0f, dur);
         if (b.clip_time < 0.f) b.clip_time += dur;
         eval_bundle_pose_locked(b);
+        if (b.has_facial) {
+            b.facial.morphs_initialized = false; // snap embedded clip morphs cleanly to stepped frame
+            bool fch = false;
+            advance_facial_state_locked(b, 0.033f, fch);
+            apply_facial_to_bundle_locked(b);
+        }
     }
 
     void cycle_clip(int delta) {
@@ -1456,6 +1553,12 @@ public:
                 b.anim_playing = false;
                 update_live_track_delta_locked(b);
             }
+            if (b.has_facial) {
+                b.facial.transition_rem = 0.22f;
+                bool fch = false;
+                advance_facial_state_locked(b, 0.016f, fch);
+                apply_facial_to_bundle_locked(b);
+            }
             loading_ = false;
             reset_follow_spring_locked();
             apply_camera_for_active_mode_locked(b, /*snap=*/true);
@@ -1541,6 +1644,35 @@ public:
         dirty_.store(true, std::memory_order_release);
     }
 
+    void set_expression_mode(ExpressionMode mode) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto clamped = static_cast<ExpressionMode>(static_cast<uint8_t>(mode) % 8u);
+        if (expression_mode_ == clamped) return;
+        expression_mode_ = clamped;
+        auto it = gpu_cache_.find(active_gpu_key_);
+        if (it != gpu_cache_.end() && it->second->has_facial) {
+            it->second->facial.transition_rem = 0.24f;
+            bool changed = false;
+            advance_facial_state_locked(*it->second, 0.016f, changed);
+            apply_facial_to_bundle_locked(*it->second);
+            dirty_.store(true, std::memory_order_release);
+        }
+    }
+
+    void cycle_expression_mode(int delta) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const int cur = static_cast<int>(expression_mode_);
+        expression_mode_ = static_cast<ExpressionMode>((cur + (delta % 8) + 8) % 8);
+        auto it = gpu_cache_.find(active_gpu_key_);
+        if (it != gpu_cache_.end() && it->second->has_facial) {
+            it->second->facial.transition_rem = 0.24f;
+            bool changed = false;
+            advance_facial_state_locked(*it->second, 0.016f, changed);
+            apply_facial_to_bundle_locked(*it->second);
+            dirty_.store(true, std::memory_order_release);
+        }
+    }
+
     void reset_camera() {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = gpu_cache_.find(active_gpu_key_);
@@ -1621,6 +1753,7 @@ public:
         s.preset = preset_;
         s.camera_mode = camera_mode_;
         s.theme = theme_;
+        s.expression_mode = expression_mode_;
         s.root_lock = root_lock_;
         s.active_key = current_req_key_;
         s.msaa_samples = static_cast<uint32_t>(msaa_samples_);
@@ -1628,6 +1761,7 @@ public:
         if (it != gpu_cache_.end()) {
             const auto& b = *it->second;
             s.has_model = true;
+            s.has_facial = b.has_facial;
             s.can_root_lock = b.is_rigged_actor;
             s.blend_active = b.blend_active();
             s.vert_count = b.main_part.vert_count;
@@ -1728,7 +1862,8 @@ private:
         bundle->is_character = (req.model_path.rfind("pc/", 0) == 0 ||
                                 req.model_path.rfind("bl/", 0) == 0 ||
                                 req.model_path.rfind("np/", 0) == 0);
-        bundle->main_part = decode_single_part(req.model_path, req.motion_path, req.clip_suffix);
+        bundle->main_part = decode_single_part(req.model_path, req.motion_path, req.clip_suffix,
+                                               req.facial_motion_path);
         if (bundle->main_part) {
             compute_skinned_bounds(*bundle->main_part, bundle->bounds_min, bundle->bounds_max);
             const char* head_candidates[] = {
@@ -2091,6 +2226,499 @@ private:
         return {ex, ey, ez};
     }
 
+    static FacialIds resolve_facial_ids(const OntosAsset* asset) {
+        FacialIds f{};
+        if (!asset) return f;
+        auto fm = [&](const char* a, const char* b = nullptr) -> int32_t {
+            int32_t r = ontos_find_morph(asset, a);
+            if (r < 0 && b) r = ontos_find_morph(asset, b);
+            return r;
+        };
+        f.mabu_close_l = fm("mabu_close_L", "mabu_closeB_L");
+        f.mabu_close_r = fm("mabu_close_R", "mabu_closeB_R");
+        f.mabu_half_l  = fm("mabu_half_L");
+        f.mabu_half_r  = fm("mabu_half_R");
+        f.mabu_nirami  = fm("mabu_nirami");
+        f.mabu_over    = fm("mabu_over");
+        f.mabu_mabusi  = fm("mabu_mabusi");
+        f.mabu_smile   = fm("mabu_smile", "mabu_smileB");
+
+        f.mayu_joy_l    = fm("mayu_joy_L");
+        f.mayu_joy_r    = fm("mayu_joy_R");
+        f.mayu_angry_l  = fm("mayu_angry_L", "mayu_angryA_L");
+        f.mayu_angry_r  = fm("mayu_angry_R", "mayu_angryA_R");
+        f.mayu_angryb_l = fm("mayu_angryB_L");
+        f.mayu_angryb_r = fm("mayu_angryB_R");
+        f.mayu_sad_l    = fm("mayu_sad_L");
+        f.mayu_sad_r    = fm("mayu_sad_R");
+        f.mayu_fear_l   = fm("mayu_fear_L");
+        f.mayu_fear_r   = fm("mayu_fear_R");
+        f.mayu_hi_l     = fm("mayu_hi_L");
+        f.mayu_hi_r     = fm("mayu_hi_R");
+        f.mayu_low_l    = fm("mayu_low_L");
+        f.mayu_low_r    = fm("mayu_low_R");
+        f.mayu_in_l     = fm("mayu_in_L");
+        f.mayu_in_r     = fm("mayu_in_R");
+
+        f.mouth_smile    = fm("mouth_smile", "mouth_smileB");
+        f.mouth_smileb   = fm("mouth_smileB", "mouth_smile");
+        f.mouth_smilec   = fm("mouth_smileC");
+        f.mouth_shout    = fm("mouth_shout", "EX_mouth_shoutA");
+        f.ex_mouth_shouta = fm("EX_mouth_shoutA", "EX_mouth_shoutB");
+        f.mouth_o        = fm("mouth_o", "mouth_shock");
+        f.mouth_shock    = fm("mouth_shock", "mouth_o");
+        f.mouth_open     = fm("mouth_open", "mouth_talk");
+        f.mouth_talk     = fm("mouth_talk", "mouth_open");
+        f.mouth_oko_l    = fm("mouth_oko_L");
+        f.mouth_oko_r    = fm("mouth_oko_R");
+        f.mouth_niyari_l = fm("mouth_niyari_L");
+        f.mouth_niyari_r = fm("mouth_niyari_R");
+
+        f.fc_eye_l = ontos_find_bone(asset, "FC_eye_L");
+        f.fc_eye_r = ontos_find_bone(asset, "FC_eye_R");
+        f.fc_jaw   = ontos_find_bone(asset, "FC_jaw");
+        f.fc_dim_l = ontos_find_bone(asset, "FC_dim_L");
+        f.fc_dim_r = ontos_find_bone(asset, "FC_dim_R");
+        f.fc_bwa_l = ontos_find_bone(asset, "FC_bwA_L");
+        f.fc_bwa_r = ontos_find_bone(asset, "FC_bwA_R");
+        return f;
+    }
+
+    static void init_facial_state(GpuBundle& b) {
+        const auto& fi = b.main_part.facial_info;
+        const bool has_morph = (fi.morph_count > 0 && fi.morph_vert_max > fi.morph_vert_min);
+        const bool has_clips = (fi.has_eye_close || fi.has_eye_battle || fi.has_lip_talk || fi.has_surprise);
+        b.has_facial = b.is_rigged_actor && (has_morph || has_clips);
+        b.facial = FacialState{};
+        uint32_t h = 2166136261u;
+        for (char c : b.key) h = (h ^ static_cast<uint8_t>(c)) * 16777619u;
+        b.facial.rng = h ? h : 0x9E3779B9u;
+        b.facial.blink_timer = 1.6f + b.facial.next_rand01() * 2.4f;
+        b.facial.gaze_timer = 1.2f + b.facial.next_rand01() * 2.0f;
+        b.facial.lip_time = fi.lip_talk_peak_sec;
+        if (fi.morph_count > 0) {
+            b.facial.cur_morphs.assign(fi.morph_count, 0.f);
+            b.facial.prev_applied_morphs.assign(fi.morph_count, 0.f);
+        }
+    }
+
+    void advance_facial_state_locked(GpuBundle& b, float dt, bool& out_changed) {
+        out_changed = false;
+        if (!b.has_facial || !b.main_part.asset) return;
+        auto& fs = b.facial;
+        const auto& fi = b.main_part.facial_info;
+        const auto& ids = b.main_part.facial_ids;
+        const uint32_t mc = fi.morph_count;
+        if (mc > 0 && fs.cur_morphs.size() != mc) {
+            fs.cur_morphs.assign(mc, 0.f);
+            fs.prev_applied_morphs.assign(mc, 0.f);
+        }
+
+        const bool playing = b.anim_playing;
+        if (fs.transition_rem > 0.f) {
+            fs.transition_rem = std::max(0.f, fs.transition_rem - dt);
+        }
+
+        // 1) Check embedded morph tracks on the currently playing body clip (e.g. damage/down/knockback/dead/rise).
+        std::vector<float> clip_morphs(mc, 0.f);
+        uint8_t has_clip_morphs = 0;
+        if (mc > 0 && fs.last_raw_clip >= 0) {
+            ontos_eval_clip_morphs(b.main_part.asset, fs.last_raw_clip, fs.last_local_time,
+                                   clip_morphs.data(), mc, &has_clip_morphs);
+        }
+
+        // 2) Natural blink cadence (only advances while playing; suppressed when eyes are already shut).
+        const bool suppress_blink =
+            (expression_mode_ == ExpressionMode::Closed) ||
+            (expression_mode_ == ExpressionMode::Wince) ||
+            (expression_mode_ == ExpressionMode::Auto && has_clip_morphs != 0 &&
+             ((ids.mabu_close_l >= 0 && clip_morphs[static_cast<size_t>(ids.mabu_close_l)] > 0.35f) ||
+              (ids.mabu_mabusi >= 0 && clip_morphs[static_cast<size_t>(ids.mabu_mabusi)] > 0.45f)));
+
+        float blink_w = 0.f;
+        if (playing) {
+            fs.breathe_phase = std::fmod(fs.breathe_phase + dt * 1.45f, 2.0f * kPi);
+            if (suppress_blink) {
+                fs.blink_phase = -1.f;
+                fs.blink_timer = std::max(fs.blink_timer, 0.8f);
+            } else if (fs.blink_phase >= 0.f) {
+                fs.blink_phase += dt;
+                constexpr float kClose = 0.065f;
+                constexpr float kHold  = 0.032f;
+                constexpr float kOpen  = 0.115f;
+                constexpr float kTotal = kClose + kHold + kOpen;
+                if (fs.blink_phase < kClose) {
+                    const float u = fs.blink_phase / kClose;
+                    blink_w = u * u;
+                } else if (fs.blink_phase < kClose + kHold) {
+                    blink_w = 1.f;
+                } else if (fs.blink_phase < kTotal) {
+                    const float u = (fs.blink_phase - kClose - kHold) / kOpen;
+                    blink_w = 1.f - smoothstep01(u);
+                } else {
+                    fs.blink_phase = -1.f;
+                    if (fs.blink_double) {
+                        fs.blink_double = false;
+                        fs.blink_timer = 0.19f + fs.next_rand01() * 0.07f;
+                    } else {
+                        const bool combat_cat = (b.active_cat >= 1 && b.active_cat <= 3);
+                        fs.blink_timer = (combat_cat ? 3.5f : 2.6f) + fs.next_rand01() * 2.7f;
+                        fs.blink_double = (!combat_cat && fs.next_rand01() < 0.18f);
+                    }
+                }
+            } else {
+                fs.blink_timer -= dt;
+                if (fs.blink_timer <= 0.f) {
+                    fs.blink_phase = 0.f;
+                }
+            }
+
+            // Subtle living eye gaze micro-saccades (FC_eye_L/R)
+            if (suppress_blink || expression_mode_ == ExpressionMode::Closed) {
+                fs.gaze_goal_yaw = 0.f;
+                fs.gaze_goal_pitch = 0.f;
+            } else {
+                fs.gaze_timer -= dt;
+                if (fs.gaze_timer <= 0.f) {
+                    fs.gaze_timer = 2.2f + fs.next_rand01() * 2.6f;
+                    if (fs.next_rand01() < 0.58f) {
+                        fs.gaze_goal_yaw = 0.f;
+                        fs.gaze_goal_pitch = 0.f;
+                    } else {
+                        fs.gaze_goal_yaw = (fs.next_rand01() * 2.f - 1.f) * 0.036f;   // +/- 2.0 deg
+                        fs.gaze_goal_pitch = (fs.next_rand01() * 2.f - 1.f) * 0.017f; // +/- 1.0 deg
+                    }
+                }
+            }
+            const float kg = 1.f - std::exp(-14.f * dt);
+            fs.gaze_yaw += (fs.gaze_goal_yaw - fs.gaze_yaw) * kg;
+            fs.gaze_pitch += (fs.gaze_goal_pitch - fs.gaze_pitch) * kg;
+        }
+
+        // 3) Compute target morph weights + official FC_* overlay weights for active mood.
+        std::vector<float> goal_m(mc, 0.f);
+        auto add_m = [&](int32_t idx, float val) {
+            if (idx >= 0 && static_cast<uint32_t>(idx) < mc) {
+                goal_m[static_cast<size_t>(idx)] = std::clamp(goal_m[static_cast<size_t>(idx)] + val, -0.5f, 1.15f);
+            }
+        };
+        auto add_pair = [&](int32_t l, int32_t r, float val) {
+            add_m(l, val);
+            add_m(r, val);
+        };
+
+        float goal_close = 0.f;
+        float goal_battle = 0.f;
+        float goal_lip = 0.f;
+        float goal_surprise = 0.f;
+        float goal_bone_smile = 0.f;
+        float target_lip_time = fi.lip_talk_peak_sec;
+
+        const bool has_rich = (mc >= 16);
+        const float breathe = 0.5f + 0.5f * std::sin(fs.breathe_phase);
+
+        auto apply_battle_morphs = [&](float strength) {
+            if (fi.has_eye_battle && mc > 0) {
+                ontos_overlay_facial_clip(b.main_part.asset, ONTOS_FACIAL_EYE_BATTLE, -1.f, strength,
+                                          goal_m.data(), mc, nullptr, nullptr, 0);
+            } else if (has_rich) {
+                add_m(ids.mabu_nirami, 0.52f * strength);
+                add_pair(ids.mayu_angry_l, ids.mayu_angry_r, 0.62f * strength);
+                add_pair(ids.mayu_in_l, ids.mayu_in_r, 0.25f * strength);
+            }
+            if (!has_rich) goal_battle = std::max(goal_battle, strength);
+        };
+
+        auto apply_smile_mood = [&](float strength) {
+            if (has_rich) {
+                add_m(ids.mouth_smile, 0.52f * strength);
+                if (ids.mouth_smileb >= 0 && ids.mouth_smileb != ids.mouth_smile) {
+                    add_m(ids.mouth_smileb, 0.20f * strength);
+                }
+                add_pair(ids.mayu_joy_l, ids.mayu_joy_r, 0.22f * strength);
+                add_m(ids.mabu_smile, 0.16f * strength);
+            } else {
+                goal_bone_smile = std::max(goal_bone_smile, strength);
+            }
+        };
+
+        auto apply_shout_mood = [&](float battle_w, float mouth_w) {
+            apply_battle_morphs(battle_w);
+            if (has_rich) {
+                add_m(ids.mouth_shout, 0.85f * mouth_w);
+                if (ids.ex_mouth_shouta >= 0 && ids.ex_mouth_shouta != ids.mouth_shout) {
+                    add_m(ids.ex_mouth_shouta, 0.35f * mouth_w);
+                }
+                if (ids.mouth_shout < 0) add_m(ids.mouth_open, 0.80f * mouth_w);
+            } else if (fi.has_lip_talk) {
+                goal_lip = std::max(goal_lip, mouth_w);
+                target_lip_time = fi.lip_talk_peak_sec;
+            }
+        };
+
+        auto apply_wince_mood = [&](float strength) {
+            if (has_rich) {
+                add_m(ids.mabu_mabusi, 0.85f * strength);
+                add_pair(ids.mabu_close_l, ids.mabu_close_r, 0.36f * strength);
+                add_pair(ids.mayu_angryb_l, ids.mayu_angryb_r, 0.55f * strength);
+                add_pair(ids.mayu_fear_l, ids.mayu_fear_r, 0.45f * strength);
+                add_pair(ids.mouth_oko_l, ids.mouth_oko_r, 0.65f * strength);
+                add_m(ids.mouth_shock, 0.28f * strength);
+            } else {
+                goal_battle = std::max(goal_battle, 0.85f * strength);
+                goal_close = std::max(goal_close, 0.52f * strength);
+            }
+        };
+
+        auto apply_surprise_mood = [&](float strength) {
+            if (fi.has_surprise && mc > 0) {
+                ontos_overlay_facial_clip(b.main_part.asset, ONTOS_FACIAL_EYE_SURPRISE, -1.f, strength,
+                                          goal_m.data(), mc, nullptr, nullptr, 0);
+                ontos_overlay_facial_clip(b.main_part.asset, ONTOS_FACIAL_BROW_SURPRISE, -1.f, strength,
+                                          goal_m.data(), mc, nullptr, nullptr, 0);
+                add_m(ids.mouth_o, 0.65f * strength);
+            } else if (has_rich) {
+                add_m(ids.mabu_over, 0.88f * strength);
+                add_pair(ids.mayu_hi_l, ids.mayu_hi_r, 0.78f * strength);
+                add_m(ids.mouth_o, 0.62f * strength);
+                if (ids.mouth_o < 0) add_m(ids.mouth_open, 0.55f * strength);
+            } else {
+                if (fi.has_surprise) goal_surprise = std::max(goal_surprise, strength);
+                if (fi.has_lip_talk) {
+                    goal_lip = std::max(goal_lip, 0.48f * strength);
+                    target_lip_time = fi.lip_talk_peak_sec;
+                }
+            }
+        };
+
+        switch (expression_mode_) {
+        case ExpressionMode::Auto: {
+            if (has_clip_morphs != 0) {
+                // Honor official hand-authored clip morph tracks (damage / knockback / down / dead / rise) at 100%!
+                goal_m = clip_morphs;
+            } else if (b.active_cat == static_cast<int8_t>(AnimCategory::Idle)) {
+                const bool is_fidget = (b.active_entry != b.idle_base_entry &&
+                                        std::find(b.idle_fidget_entries.begin(), b.idle_fidget_entries.end(),
+                                                  b.active_entry) != b.idle_fidget_entries.end());
+                const float smile_w = (is_fidget ? 0.92f : 0.68f) + 0.08f * breathe;
+                apply_smile_mood(smile_w);
+            } else if (b.active_cat == static_cast<int8_t>(AnimCategory::BattleIdle)) {
+                apply_battle_morphs(0.88f);
+                if (has_rich) add_pair(ids.mouth_oko_l, ids.mouth_oko_r, 0.18f);
+            } else if (b.active_cat == static_cast<int8_t>(AnimCategory::Art) ||
+                       b.active_cat == static_cast<int8_t>(AnimCategory::Special)) {
+                const bool is_sp = (b.active_cat == static_cast<int8_t>(AnimCategory::Special));
+                float dur = 0.f;
+                if (b.active_entry >= 0 && static_cast<size_t>(b.active_entry) < b.entries.size()) {
+                    dur = b.entries[static_cast<size_t>(b.active_entry)].total_duration;
+                }
+                const float u = (dur > 0.05f) ? std::clamp(b.clip_time / dur, 0.f, 1.f) : 0.5f;
+                const float env = std::sin(kPi * std::clamp((u - 0.12f) / 0.66f, 0.f, 1.f));
+                apply_shout_mood(1.0f, env * (is_sp ? 0.92f : 0.68f));
+            } else if (b.active_cat == static_cast<int8_t>(AnimCategory::Hit)) {
+                apply_wince_mood(0.95f);
+            }
+            break;
+        }
+        case ExpressionMode::Smile:
+            apply_smile_mood(1.05f + 0.06f * breathe);
+            break;
+        case ExpressionMode::Fierce:
+            apply_battle_morphs(1.0f);
+            if (has_rich) add_pair(ids.mouth_oko_l, ids.mouth_oko_r, 0.25f);
+            break;
+        case ExpressionMode::Shout:
+            apply_shout_mood(1.0f, 0.95f + 0.05f * breathe);
+            break;
+        case ExpressionMode::Wince:
+            apply_wince_mood(1.0f);
+            break;
+        case ExpressionMode::Surprise:
+            apply_surprise_mood(1.0f);
+            break;
+        case ExpressionMode::Closed:
+            if (fi.has_eye_close && mc > 0) {
+                ontos_overlay_facial_clip(b.main_part.asset, ONTOS_FACIAL_EYE_CLOSE, -1.f, 1.0f,
+                                          goal_m.data(), mc, nullptr, nullptr, 0);
+            } else if (has_rich) {
+                add_pair(ids.mabu_close_l, ids.mabu_close_r, 1.0f);
+            } else {
+                goal_close = 1.0f;
+            }
+            apply_smile_mood(0.45f);
+            break;
+        case ExpressionMode::Neutral:
+        default:
+            break;
+        }
+
+        // Layer natural blink smoothly on top (works on both morph-driven and FC_libA bone-driven characters).
+        if (blink_w > 1e-3f) {
+            if (fi.has_eye_close && mc > 0) {
+                std::vector<float> blink_m(mc, 0.f);
+                ontos_overlay_facial_clip(b.main_part.asset, ONTOS_FACIAL_EYE_CLOSE, -1.f, blink_w,
+                                          blink_m.data(), mc, nullptr, nullptr, 0);
+                for (uint32_t i = 0; i < mc; ++i) {
+                    if (blink_m[i] > goal_m[i]) goal_m[i] = blink_m[i];
+                }
+            } else if (has_rich) {
+                if (ids.mabu_close_l >= 0) {
+                    auto& dst = goal_m[static_cast<size_t>(ids.mabu_close_l)];
+                    dst = std::max(dst, blink_w);
+                }
+                if (ids.mabu_close_r >= 0) {
+                    auto& dst = goal_m[static_cast<size_t>(ids.mabu_close_r)];
+                    dst = std::max(dst, blink_w);
+                }
+            } else {
+                goal_close = std::max(goal_close, blink_w);
+            }
+        }
+
+        // Smooth interpolation (~0.14 s for mood shifts; snappy for fast blink close).
+        const float k_mood = (!fs.morphs_initialized) ? 1.f : (1.f - std::exp(-16.f * std::max(dt, 0.008f)));
+        const float k_fast = (!fs.morphs_initialized || blink_w > 0.05f) ? 1.f : k_mood;
+
+        auto blend_scalar = [&](float& cur, float goal, float k) {
+            const float next = cur + (goal - cur) * k;
+            if (std::fabs(next - cur) > 1e-4f) out_changed = true;
+            cur = (std::fabs(goal - next) < 5e-4f) ? goal : next;
+        };
+        blend_scalar(fs.w_close, goal_close, k_fast);
+        blend_scalar(fs.w_battle, goal_battle, k_mood);
+        blend_scalar(fs.w_lip, goal_lip, k_mood);
+        blend_scalar(fs.w_surprise, goal_surprise, k_mood);
+        blend_scalar(fs.bone_smile, goal_bone_smile, k_mood);
+        fs.lip_time = target_lip_time;
+
+        for (uint32_t i = 0; i < mc; ++i) {
+            const bool is_lid = (static_cast<int32_t>(i) == ids.mabu_close_l ||
+                                 static_cast<int32_t>(i) == ids.mabu_close_r);
+            const float k = is_lid ? k_fast : k_mood;
+            const float next = fs.cur_morphs[i] + (goal_m[i] - fs.cur_morphs[i]) * k;
+            if (std::fabs(next - fs.cur_morphs[i]) > 2e-4f) out_changed = true;
+            fs.cur_morphs[i] = (std::fabs(goal_m[i] - next) < 5e-4f) ? goal_m[i] : next;
+        }
+        if (!fs.morphs_initialized) {
+            fs.morphs_initialized = true;
+            out_changed = true;
+        }
+        if (playing && (std::fabs(fs.gaze_yaw - fs.gaze_goal_yaw) > 1e-4f ||
+                        std::fabs(fs.gaze_pitch - fs.gaze_goal_pitch) > 1e-4f)) {
+            out_changed = true;
+        }
+    }
+
+    void apply_facial_to_bundle_locked(GpuBundle& b) {
+        if (!b.has_facial || !b.main_part.asset) return;
+        auto& mp = b.main_part;
+        auto& fs = b.facial;
+        const auto& fi = mp.facial_info;
+        const auto& ids = mp.facial_ids;
+        const uint32_t nb = mp.bone_count;
+
+        // 1) Restore clean post-crossfade body pose before overlaying FC_* facial bones (prevents drift when paused!).
+        if (nb > 0 && mp.base_body_model_mats.size() >= static_cast<size_t>(nb) * 16u &&
+            mp.base_body_skin_mats.size() >= static_cast<size_t>(nb) * 16u) {
+            mp.cur_model_mats = mp.base_body_model_mats;
+            mp.cur_skin_mats = mp.base_body_skin_mats;
+            bool bones_modified = false;
+
+            if (fs.w_battle > 1e-3f && fi.has_eye_battle) {
+                ontos_overlay_facial_clip(mp.asset, ONTOS_FACIAL_EYE_BATTLE, -1.f, fs.w_battle,
+                                          nullptr, 0, mp.cur_model_mats.data(), mp.cur_skin_mats.data(), nb);
+                bones_modified = true;
+            }
+            if (fs.w_surprise > 1e-3f && fi.has_surprise) {
+                ontos_overlay_facial_clip(mp.asset, ONTOS_FACIAL_EYE_SURPRISE, -1.f, fs.w_surprise,
+                                          nullptr, 0, mp.cur_model_mats.data(), mp.cur_skin_mats.data(), nb);
+                ontos_overlay_facial_clip(mp.asset, ONTOS_FACIAL_BROW_SURPRISE, -1.f, fs.w_surprise,
+                                          nullptr, 0, mp.cur_model_mats.data(), mp.cur_skin_mats.data(), nb);
+                bones_modified = true;
+            }
+            if (fs.w_lip > 1e-3f && fi.has_lip_talk) {
+                ontos_overlay_facial_clip(mp.asset, ONTOS_FACIAL_LIP_TALK, fs.lip_time, fs.w_lip,
+                                          nullptr, 0, mp.cur_model_mats.data(), mp.cur_skin_mats.data(), nb);
+                bones_modified = true;
+            }
+            if (fs.w_close > 1e-3f && fi.has_eye_close) {
+                ontos_overlay_facial_clip(mp.asset, ONTOS_FACIAL_EYE_CLOSE, -1.f, fs.w_close,
+                                          nullptr, 0, mp.cur_model_mats.data(), mp.cur_skin_mats.data(), nb);
+                bones_modified = true;
+            }
+
+            // Subtle smile lift on bone-only rare blades (FC_dim_L/R corners + gentle FC_bwA lift)
+            if (fs.bone_smile > 1e-3f && fi.morph_count < 16) {
+                auto shift_bone_local = [&](int32_t bi, Vec3 dt) {
+                    if (bi < 0 || static_cast<uint32_t>(bi) >= nb || mp.bone_inv_binds.size() != nb) return;
+                    Mat4 cur{};
+                    std::memcpy(cur.data(), mp.cur_model_mats.data() + static_cast<size_t>(bi) * 16u, 64);
+                    Mat4 dm = mat4_identity();
+                    dm[12] = dt.x; dm[13] = dt.y; dm[14] = dt.z;
+                    const Mat4 nm = mat4_mul(cur, dm);
+                    const Mat4 sk = mat4_mul(nm, mp.bone_inv_binds[static_cast<size_t>(bi)]);
+                    std::memcpy(mp.cur_model_mats.data() + static_cast<size_t>(bi) * 16u, nm.data(), 64);
+                    std::memcpy(mp.cur_skin_mats.data() + static_cast<size_t>(bi) * 16u, sk.data(), 64);
+                    bones_modified = true;
+                };
+                shift_bone_local(ids.fc_dim_l, {0.f, 0.0028f * fs.bone_smile, 0.f});
+                shift_bone_local(ids.fc_dim_r, {0.f, 0.0028f * fs.bone_smile, 0.f});
+                shift_bone_local(ids.fc_bwa_l, {0.f, 0.0018f * fs.bone_smile, 0.f});
+                shift_bone_local(ids.fc_bwa_r, {0.f, 0.0018f * fs.bone_smile, 0.f});
+            }
+
+            // Subtle living eye gaze micro-saccade on FC_eye_L / FC_eye_R
+            if ((std::fabs(fs.gaze_yaw) > 1e-4f || std::fabs(fs.gaze_pitch) > 1e-4f) &&
+                mp.bone_inv_binds.size() == nb) {
+                const float hy = fs.gaze_yaw * 0.5f;
+                const float hp = fs.gaze_pitch * 0.5f;
+                const Quat qy{0.f, std::sin(hy), 0.f, std::cos(hy)};
+                const Quat qz{0.f, 0.f, std::sin(hp), std::cos(hp)};
+                const Quat qg = quat_norm({
+                    qy.w * qz.x + qy.x * qz.w + qy.y * qz.z - qy.z * qz.y,
+                    qy.w * qz.y - qy.x * qz.z + qy.y * qz.w + qy.z * qz.x,
+                    qy.w * qz.z + qy.x * qz.y - qy.y * qz.x + qy.z * qz.w,
+                    qy.w * qz.w - qy.x * qz.x - qy.y * qz.y - qy.z * qz.z,
+                });
+                const Mat4 rot_m = trs_to_mat4({{}, qg, {1.f, 1.f, 1.f}});
+                for (int32_t ebi : {ids.fc_eye_l, ids.fc_eye_r}) {
+                    if (ebi < 0 || static_cast<uint32_t>(ebi) >= nb) continue;
+                    Mat4 cur{};
+                    std::memcpy(cur.data(), mp.cur_model_mats.data() + static_cast<size_t>(ebi) * 16u, 64);
+                    const Mat4 nm = mat4_mul(cur, rot_m);
+                    const Mat4 sk = mat4_mul(nm, mp.bone_inv_binds[static_cast<size_t>(ebi)]);
+                    std::memcpy(mp.cur_model_mats.data() + static_cast<size_t>(ebi) * 16u, nm.data(), 64);
+                    std::memcpy(mp.cur_skin_mats.data() + static_cast<size_t>(ebi) * 16u, sk.data(), 64);
+                    bones_modified = true;
+                }
+            }
+
+            if (bones_modified) {
+                mp.slot_bones_dirty = {true, true, true};
+            }
+        }
+
+        // 2) Apply sparse vertex morph targets strictly onto [morph_vert_min .. morph_vert_max] when weights changed.
+        if (mp.vbo_stride > 0 && !mp.morphed_verts.empty() && !fs.cur_morphs.empty()) {
+            bool weights_changed = (fs.prev_applied_morphs.size() != fs.cur_morphs.size());
+            if (!weights_changed) {
+                for (size_t i = 0; i < fs.cur_morphs.size(); ++i) {
+                    if (std::fabs(fs.cur_morphs[i] - fs.prev_applied_morphs[i]) > 2e-4f) {
+                        weights_changed = true;
+                        break;
+                    }
+                }
+            }
+            if (weights_changed) {
+                ontos_apply_morphs(mp.asset, fs.cur_morphs.data(), static_cast<uint32_t>(fs.cur_morphs.size()),
+                                   mp.morphed_verts.data(), fi.morph_vert_min,
+                                   static_cast<uint32_t>(mp.morphed_verts.size()));
+                fs.prev_applied_morphs = fs.cur_morphs;
+                mp.slot_morphs_dirty = {true, true, true};
+            }
+        }
+    }
+
     void eval_bundle_pose_locked(GpuBundle& b) {
         if (!b.main_part.asset || !b.main_part.bone_count) return;
         const uint32_t nb = b.main_part.bone_count;
@@ -2140,6 +2768,13 @@ private:
                     std::memcpy(b.main_part.cur_skin_mats.data() + static_cast<size_t>(bi) * 16u,
                                 sk.data(), 64);
                 }
+            }
+            b.facial.last_raw_clip = raw_clip;
+            b.facial.last_local_time = local_time;
+            b.main_part.base_body_model_mats = b.main_part.cur_model_mats;
+            b.main_part.base_body_skin_mats = b.main_part.cur_skin_mats;
+            if (b.has_facial) {
+                apply_facial_to_bundle_locked(b);
             }
             b.main_part.slot_bones_dirty = {true, true, true};
             update_live_track_delta_locked(b);
@@ -2972,9 +3607,16 @@ private:
         dst.clip_count = info.clip_count;
         dst.bone_count = info.bone_count;
         dst.initial_clip = src.initial_clip;
+        dst.facial_info = src.facial_info;
+        dst.facial_ids = keep_asset ? resolve_facial_ids(src.asset) : FacialIds{};
+        dst.base_body_skin_mats = src.skin_mats;
+        dst.base_body_model_mats = src.model_mats;
         dst.cur_skin_mats = src.skin_mats;
         dst.cur_model_mats = src.model_mats;
         dst.slot_bones_dirty = {false, false, false};
+        dst.slot_morphs_dirty = {false, false, false};
+        dst.vbo_stride = 0;
+        dst.morphed_verts.clear();
         dst.bone_parents.clear();
         dst.bone_inv_binds.clear();
         dst.bone_topo.clear();
@@ -3013,10 +3655,26 @@ private:
         dst.bone_stride = (raw_bone_sz + 255u) & ~static_cast<VkDeviceSize>(255u);
         const VkDeviceSize bone_ring_sz = dst.bone_stride * kUboSlots;
 
-        if (dev.create_buffer(vb_sz, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, nxrt::gfx::MemoryUse::Upload, &dst.vbo, "studio_vb") != VK_SUCCESS)
-            return false;
-        std::memcpy(dst.vbo.mapped, info.vertices, vb_sz);
-        dev.flush_buffer(dst.vbo);
+        const bool use_morph_ring = keep_asset &&
+                                    dst.facial_info.morph_count > 0 &&
+                                    dst.facial_info.morph_vert_max > dst.facial_info.morph_vert_min &&
+                                    dst.facial_info.morph_vert_max <= info.vertex_count;
+        if (use_morph_ring) {
+            dst.vbo_stride = (vb_sz + 255u) & ~static_cast<VkDeviceSize>(255u);
+            if (dev.create_buffer(dst.vbo_stride * kUboSlots, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                  nxrt::gfx::MemoryUse::Upload, &dst.vbo, "studio_vb_morph") != VK_SUCCESS)
+                return false;
+            for (uint32_t sl = 0; sl < kUboSlots; ++sl) {
+                std::memcpy(static_cast<uint8_t*>(dst.vbo.mapped) + sl * dst.vbo_stride, info.vertices, vb_sz);
+            }
+            dev.flush_buffer(dst.vbo);
+            dst.morphed_verts.resize(dst.facial_info.morph_vert_max - dst.facial_info.morph_vert_min);
+        } else {
+            if (dev.create_buffer(vb_sz, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, nxrt::gfx::MemoryUse::Upload, &dst.vbo, "studio_vb") != VK_SUCCESS)
+                return false;
+            std::memcpy(dst.vbo.mapped, info.vertices, vb_sz);
+            dev.flush_buffer(dst.vbo);
+        }
 
         if (dev.create_buffer(ib_sz, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, nxrt::gfx::MemoryUse::Upload, &dst.ibo, "studio_ib") != VK_SUCCESS)
             return false;
@@ -3187,7 +3845,7 @@ private:
     void draw_gpu_part(VkCommandBuffer cb, const GpuPart& p, const Mat4& xform,
                        uint32_t ubo_dyn_offset, uint32_t bone_slot, bool portrait_mode, uint8_t pass_mode) {
         if (!p.vbo || !p.ibo || p.mat_sets.empty()) return;
-        VkDeviceSize off = 0;
+        VkDeviceSize off = (p.vbo_stride > 0) ? (static_cast<VkDeviceSize>(bone_slot) * p.vbo_stride) : 0u;
         vkCmdBindVertexBuffers(cb, 0, 1, &p.vbo.buffer, &off);
         vkCmdBindIndexBuffer(cb, p.ibo.buffer, 0, VK_INDEX_TYPE_UINT32);
         const uint32_t dyn_offsets[2] = {ubo_dyn_offset, static_cast<uint32_t>(bone_slot * p.bone_stride)};
@@ -3246,7 +3904,7 @@ private:
     void draw_shadow_part(VkCommandBuffer cb, const GpuPart& p, const Mat4& xform,
                           uint32_t ubo_dyn_offset, uint32_t bone_slot) {
         if (!p.vbo || !p.ibo || p.mat_sets.empty() || !pipe_shadow_cull_ || !pipe_shadow_nocull_) return;
-        VkDeviceSize off = 0;
+        VkDeviceSize off = (p.vbo_stride > 0) ? (static_cast<VkDeviceSize>(bone_slot) * p.vbo_stride) : 0u;
         vkCmdBindVertexBuffers(cb, 0, 1, &p.vbo.buffer, &off);
         vkCmdBindIndexBuffer(cb, p.ibo.buffer, 0, VK_INDEX_TYPE_UINT32);
         const uint32_t dyn_offsets[2] = {ubo_dyn_offset, static_cast<uint32_t>(bone_slot * p.bone_stride)};
@@ -3717,6 +4375,7 @@ private:
                 }
                 if (ok) {
                     classify_bundle_clips(*gb);
+                    init_facial_state(*gb);
                     // Only auto-capture portrait for canonical list keys (skip #drawn/#sheath/#unarmed viewport stance variants).
                     const bool is_stance_variant =
                         gb->key.find("#drawn") != std::string::npos ||
@@ -3735,6 +4394,11 @@ private:
                     // Align rest_track_pos & rest_head_pos with the initial active entry's t=0 pose to avoid startup offset.
                     if (ptr->is_rigged_actor && ptr->active_entry >= 0) {
                         eval_bundle_pose_locked(*ptr);
+                        if (ptr->has_facial) {
+                            bool fch = false;
+                            advance_facial_state_locked(*ptr, 0.016f, fch);
+                            apply_facial_to_bundle_locked(*ptr);
+                        }
                         if (ptr->track_bone_idx >= 0 &&
                             static_cast<size_t>(ptr->track_bone_idx + 1) * 16u <= ptr->main_part.cur_model_mats.size()) {
                             const float* m = ptr->main_part.cur_model_mats.data() + static_cast<size_t>(ptr->track_bone_idx) * 16u;
@@ -3753,9 +4417,11 @@ private:
                     reset_follow_spring_locked();
                     apply_camera_for_active_mode_locked(*ptr, /*snap=*/true);
                     dirty_.store(true, std::memory_order_release);
-                    NXLOG_I(kTag, "uploaded GPU model '%s' (verts=%u, texs=%zu, entries=%zu, attaches=%d)",
+                    NXLOG_I(kTag, "uploaded GPU model '%s' (verts=%u, texs=%zu, entries=%zu, attaches=%d, morphs=%u, fc=%u)",
                             key.c_str(), ptr->main_part.vert_count, ptr->main_part.textures.size(),
-                            ptr->entries.size(), att_cnt);
+                            ptr->entries.size(), att_cnt,
+                            ptr->main_part.facial_info.morph_count,
+                            ptr->main_part.facial_info.fc_bone_count);
                 } else {
                     destroy_gpu_part(dev, gb->main_part);
                     for (auto& att : gb->attaches) {
@@ -3838,7 +4504,19 @@ private:
                     gp.slot_bones_dirty[ubo_slot] = false;
                 }
             };
+            auto sync_morphs = [&](GpuPart& gp) {
+                if (gp.vbo_stride > 0 && gp.slot_morphs_dirty[ubo_slot] && gp.vbo && !gp.morphed_verts.empty()) {
+                    const VkDeviceSize slice_off =
+                        static_cast<VkDeviceSize>(gp.facial_info.morph_vert_min) * sizeof(OntosVertex);
+                    const size_t slice_bytes = gp.morphed_verts.size() * sizeof(OntosVertex);
+                    std::memcpy(static_cast<uint8_t*>(gp.vbo.mapped) + ubo_slot * gp.vbo_stride + slice_off,
+                                gp.morphed_verts.data(), slice_bytes);
+                    dev.flush_buffer(gp.vbo);
+                    gp.slot_morphs_dirty[ubo_slot] = false;
+                }
+            };
             sync_bones(active->main_part);
+            sync_morphs(active->main_part);
             for (size_t ai = 0; ai < 2u; ++ai) {
                 auto& att = active->attaches[ai];
                 if (att.active) {
@@ -4015,6 +4693,7 @@ private:
     CameraPreset preset_ = CameraPreset::Full;
     CameraMode camera_mode_ = CameraMode::Studio;
     StudioTheme theme_ = StudioTheme::Obsidian;
+    ExpressionMode expression_mode_ = ExpressionMode::Auto;
     bool root_lock_ = false;
     float theme_time_ = 0.f;
     float viewport_aspect_ = static_cast<float>(kViewportW) / static_cast<float>(kViewportH);
@@ -4135,6 +4814,8 @@ void set_root_lock(bool locked) { studio().set_root_lock(locked); }
 void toggle_root_lock() { studio().toggle_root_lock(); }
 void set_studio_theme(StudioTheme theme) { studio().set_studio_theme(theme); }
 void cycle_studio_theme(int delta) { studio().cycle_studio_theme(delta); }
+void set_expression_mode(ExpressionMode mode) { studio().set_expression_mode(mode); }
+void cycle_expression_mode(int delta) { studio().cycle_expression_mode(delta); }
 void reset_camera() { studio().reset_camera(); }
 void orbit(float dyaw_rad, float dpitch_rad) { studio().orbit(dyaw_rad, dpitch_rad); }
 void pan(float dright_norm, float dup_norm) { studio().pan(dright_norm, dup_norm); }

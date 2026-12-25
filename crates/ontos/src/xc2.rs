@@ -26,9 +26,20 @@ use xc3_model::{
 };
 
 use crate::{
-    OntosAsset, OntosPixelFormat, OntosSubmesh, OntosTexUsage, OntosVertex, OwnedBone,
-    OwnedMaterial, OwnedTexture,
+    MorphDelta, OntosAsset, OntosPixelFormat, OntosSubmesh, OntosTexUsage, OntosVertex, OwnedBone,
+    OwnedMaterial, OwnedMorphController, OwnedTexture,
 };
+
+fn strip_shape_suffix(raw: &str) -> &str {
+    // Some XC2 models (e.g. pc000501 Morag, bl000301 Dromarch) append "Shape1" to name1.
+    if let Some(pos) = raw.rfind("Shape") {
+        let tail = &raw[pos + 5..];
+        if tail.chars().all(|c| c.is_ascii_digit()) {
+            return &raw[..pos];
+        }
+    }
+    raw
+}
 
 fn sanitize_cstr(s: &str) -> CString {
     CString::new(s.replace('\0', "_")).unwrap_or_else(|_| CString::new("").unwrap())
@@ -352,19 +363,31 @@ fn extract_msrd_spch_free(
     Ok((vertex_data, owned_textures, extracted))
 }
 
-fn load_skeleton_from_arc(arc_bytes: &[u8], skinning: Option<&Skinning>) -> Option<Skeleton> {
+fn load_skeleton_from_arc(
+    arc_bytes: &[u8],
+    skinning: Option<&Skinning>,
+) -> Option<(Skeleton, Vec<String>)> {
     let sar = Sar1::from_bytes(arc_bytes).ok()?;
     for entry in &sar.entries {
         if let Ok(bc) = entry.read_data::<Bc>() {
             if let BcData::Skel(skel) = bc.data {
-                return Some(Skeleton::from_skeleton(&skel.skeleton, skinning));
+                let extra_names: Vec<String> = skel
+                    .skeleton
+                    .extra_track_slots
+                    .first()
+                    .map(|s| s.unk2.elements.iter().map(|e| e.name.clone()).collect())
+                    .unwrap_or_default();
+                return Some((
+                    Skeleton::from_skeleton(&skel.skeleton, skinning),
+                    extra_names,
+                ));
             }
         }
     }
     None
 }
 
-fn load_animations_from_mot(mot_bytes: &[u8]) -> Vec<Animation> {
+pub(crate) fn load_animations_from_mot(mot_bytes: &[u8]) -> Vec<Animation> {
     let mut anims = Vec::new();
     let collect_bc = |bc: Bc, sar_name: Option<&str>, out: &mut Vec<Animation>| {
         if let BcData::Anim(anim) = bc.data {
@@ -887,33 +910,38 @@ pub fn load_xc2_memory(
         .map_err(|e| format!("decode ModelBuffers: {e}"))?;
 
     // Skeleton: prefer .arc skeleton merged with Mxmd skinning; otherwise synthesize from skinning alone.
-    let skeleton = arc
-        .and_then(|bytes| load_skeleton_from_arc(bytes, skinning_ref))
-        .or_else(|| {
-            skinning_ref.map(|sk| {
-                let bones = sk
-                    .bones
-                    .iter()
-                    .enumerate()
-                    .map(|(i, b)| {
-                        let mat = sk
-                            .inverse_bind_transforms
-                            .get(i)
-                            .map(|m| Mat4::from_cols_array_2d(m).inverse())
-                            .unwrap_or(Mat4::IDENTITY);
-                        xc3_model::Bone {
-                            name: b.name.clone(),
-                            transform: xc3_model::Transform::from_matrix(mat),
-                            parent_index: None,
-                        }
-                    })
-                    .collect();
-                Skeleton { bones }
-            })
-        });
+    let (skeleton, extra_track_names): (Option<Skeleton>, Vec<String>) =
+        match arc.and_then(|bytes| load_skeleton_from_arc(bytes, skinning_ref)) {
+            Some((skel, extra_names)) => (Some(skel), extra_names),
+            None => (
+                skinning_ref.map(|sk| {
+                    let bones = sk
+                        .bones
+                        .iter()
+                        .enumerate()
+                        .map(|(i, b)| {
+                            let mat = sk
+                                .inverse_bind_transforms
+                                .get(i)
+                                .map(|m| Mat4::from_cols_array_2d(m).inverse())
+                                .unwrap_or(Mat4::IDENTITY);
+                            xc3_model::Bone {
+                                name: b.name.clone(),
+                                transform: xc3_model::Transform::from_matrix(mat),
+                                parent_index: None,
+                            }
+                        })
+                        .collect();
+                    Skeleton { bones }
+                }),
+                Vec::new(),
+            ),
+        };
 
     let mut owned_bones: Vec<OwnedBone> = Vec::new();
     let mut bone_name_to_idx: HashMap<String, u16> = HashMap::new();
+    let mut fc_bone_mask: Vec<bool> = Vec::new();
+    let mut fc_bone_count: u32 = 0;
     if let Some(skel) = &skeleton {
         let rest_xforms = skel.model_space_transforms();
         for (i, b) in skel.bones.iter().enumerate() {
@@ -923,6 +951,11 @@ pub fn load_xc2_memory(
                 .unwrap_or(Mat4::IDENTITY);
             let inv_bind = rest.inverse();
             bone_name_to_idx.insert(b.name.clone(), i as u16);
+            let is_fc = b.name.starts_with("FC_") || b.name.starts_with("FA_");
+            if is_fc {
+                fc_bone_count += 1;
+            }
+            fc_bone_mask.push(is_fc);
             owned_bones.push(OwnedBone {
                 name: sanitize_cstr(&b.name),
                 parent_index: b.parent_index.map(|p| p as i32).unwrap_or(-1),
@@ -931,6 +964,60 @@ pub fn load_xc2_memory(
             });
         }
     }
+
+    // Morph controllers & EX_extraControl animation slot mapping.
+    let mut morph_controllers: Vec<OwnedMorphController> = Vec::new();
+    let mut morph_lookup: HashMap<String, usize> = HashMap::new();
+    let mut fallback_unk1_names: Vec<String> = Vec::new();
+    if let MxmdInner::V112(v112) = &mxmd.inner {
+        if let Some(mc) = &v112.models.morph_controllers {
+            morph_controllers.reserve(mc.controllers.len());
+            for (ci, c) in mc.controllers.iter().enumerate() {
+                let raw_pref = c
+                    .name2
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(c.name1.as_str());
+                let clean = strip_shape_suffix(raw_pref);
+                let clean_lo = clean.to_ascii_lowercase();
+                morph_lookup.entry(clean_lo.clone()).or_insert(ci);
+                morph_lookup
+                    .entry(c.name1.to_ascii_lowercase())
+                    .or_insert(ci);
+                morph_lookup
+                    .entry(strip_shape_suffix(&c.name1).to_ascii_lowercase())
+                    .or_insert(ci);
+                if let Some(n2) = c.name2.as_deref() {
+                    if !n2.is_empty() {
+                        morph_lookup.entry(n2.to_ascii_lowercase()).or_insert(ci);
+                    }
+                }
+                morph_controllers.push(OwnedMorphController {
+                    name: sanitize_cstr(clean),
+                    canonical_lower: clean_lo,
+                    deltas: Vec::new(),
+                });
+            }
+        }
+        if let Some(u1) = &v112.models.model_unk1 {
+            fallback_unk1_names = u1.items1.iter().map(|it| it.name.clone()).collect();
+        }
+    }
+    let slot_names = if !extra_track_names.is_empty() {
+        &extra_track_names
+    } else {
+        &fallback_unk1_names
+    };
+    let extra_track_slot_to_morph: Vec<Option<usize>> = slot_names
+        .iter()
+        .map(|slot_name| {
+            let lo = slot_name.to_ascii_lowercase();
+            morph_lookup
+                .get(&lo)
+                .or_else(|| morph_lookup.get(&strip_shape_suffix(slot_name).to_ascii_lowercase()))
+                .copied()
+        })
+        .collect();
 
     // Map Mxmd skinning bone index -> unified skeleton bone index.
     let skin_to_skel: Vec<u16> = skinning_ref
@@ -1009,6 +1096,8 @@ pub fn load_xc2_memory(
     let mut vertices: Vec<OntosVertex> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let mut submeshes: Vec<OntosSubmesh> = Vec::new();
+    let mut morph_vert_min: u32 = u32::MAX;
+    let mut morph_vert_max: u32 = 0;
 
     for (model_i, model) in models_vec.iter().enumerate() {
         for (mesh_i, mesh) in model.meshes.iter().enumerate() {
@@ -1155,6 +1244,66 @@ pub fn load_xc2_memory(
                 .map(|l| l.is_base_lod(mesh.lod_item_index))
                 .unwrap_or(mesh.lod_item_index.map(|i| i == 0).unwrap_or(true));
 
+            // Collect sparse morph target deltas strictly for rendered (base-LOD, non-outline) vertices
+            // actually referenced by this submesh's index buffer.
+            let is_outline_mat = owned_materials
+                .get(mesh.material_index)
+                .map(|m| m.is_outline)
+                .unwrap_or(false);
+            if is_base_lod && !is_outline_mat && !vb.morph_targets.is_empty() && !morph_controllers.is_empty() {
+                let mut used_vert = vec![false; v_count];
+                for &idx in &ib.indices {
+                    let u = idx as usize;
+                    if u < v_count {
+                        used_vert[u] = true;
+                    }
+                }
+                for mt in &vb.morph_targets {
+                    let ci = mt.morph_controller_index;
+                    if ci >= morph_controllers.len() {
+                        continue;
+                    }
+                    let target_deltas = &mut morph_controllers[ci].deltas;
+                    for (k, &local_vi_u32) in mt.vertex_indices.iter().enumerate() {
+                        let local_vi = local_vi_u32 as usize;
+                        if local_vi >= v_count || !used_vert[local_vi] {
+                            continue;
+                        }
+                        let Some(&pd) = mt.position_deltas.get(k) else {
+                            continue;
+                        };
+                        if !pd.is_finite() {
+                            continue;
+                        }
+                        let global_vi = vertex_offset + local_vi_u32;
+                        let base_n = Vec3::from_array(vertices[global_vi as usize].normal);
+                        let nd = mt
+                            .normals
+                            .get(k)
+                            .map(|v| {
+                                let tn = Vec3::new(v.x, v.y, v.z);
+                                let l = tn.length();
+                                if tn.is_finite() && l > 1e-4 {
+                                    (tn / l) - base_n
+                                } else {
+                                    Vec3::ZERO
+                                }
+                            })
+                            .unwrap_or(Vec3::ZERO);
+                        if pd.length_squared() < 1e-10 && nd.length_squared() < 1e-6 {
+                            continue;
+                        }
+                        morph_vert_min = morph_vert_min.min(global_vi);
+                        morph_vert_max = morph_vert_max.max(global_vi + 1);
+                        target_deltas.push(MorphDelta {
+                            vertex_index: global_vi,
+                            pos_delta: pd.to_array(),
+                            norm_delta: nd.to_array(),
+                        });
+                    }
+                }
+            }
+
             submeshes.push(OntosSubmesh {
                 vertex_offset,
                 vertex_count: v_count as u32,
@@ -1168,10 +1317,15 @@ pub fn load_xc2_memory(
         }
     }
 
+    if morph_vert_min >= morph_vert_max {
+        morph_vert_min = 0;
+        morph_vert_max = 0;
+    }
+
     let animations = mot.map(load_animations_from_mot).unwrap_or_default();
     let clip_names = animations.iter().map(|a| sanitize_cstr(&a.name)).collect();
 
-    Ok(OntosAsset {
+    let mut asset = OntosAsset {
         vertices,
         indices,
         submeshes,
@@ -1184,7 +1338,18 @@ pub fn load_xc2_memory(
         skeleton,
         animations,
         clip_names,
+        morph_controllers,
+        morph_vert_min,
+        morph_vert_max,
+        extra_track_slot_to_morph,
+        fc_bone_mask,
+        fc_bone_count,
+        facial_clips: [None, None, None, None, None],
+        lip_talk_peak_sec: 0.0,
         bounds_min: min_xyz.to_array(),
         bounds_max: max_xyz.to_array(),
-    })
+    };
+    let primary_anims = asset.animations.clone();
+    asset.harvest_facial_clips_from(&primary_anims);
+    Ok(asset)
 }

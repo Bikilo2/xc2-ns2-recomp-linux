@@ -26,6 +26,17 @@ enum class StudioTheme : uint8_t {
     Obsidian = 3,   // Museum obsidian charcoal lightbox + warm champagne-gold display base
 };
 
+enum class ExpressionMode : uint8_t {
+    Auto = 0,       // Adaptive: natural blink + idle warm smile / battle fierce / art-special shout / hit wince
+    Smile = 1,      // Warm gentle smile + natural blinking
+    Fierce = 2,     // Official combat glare (eye_battle) + focused brows
+    Shout = 3,      // Battle cry / Special roar (eye_battle + shout mouth / peak lip_talk)
+    Wince = 4,      // Hit / grimace / furrowed brows
+    Surprise = 5,   // Wide-eyed surprise (eye_surprise + brow_surprise / mabu_over + mayu_hi + mouth_o)
+    Closed = 6,     // Serene eyes closed (official eye_close + gentle smile)
+    Neutral = 7,    // Base rest expression (+ natural blinking)
+};
+
 enum class AnimCategory : uint8_t {
     Idle = 0,
     BattleIdle = 1,
@@ -44,6 +55,7 @@ struct ModelRequest {
     std::string key;                // stable cache key (e.g. "en/en010211|idle")
     std::string model_path;         // archive path stem under /model/ (e.g. "en/en010211", "bl/bl140101")
     std::string motion_path;        // optional .mot stem under /model/ (e.g. "en/en010201", "bl/bl000101")
+    std::string facial_motion_path; // optional secondary .mot stem to harvest eye_close/eye_battle/lip_talk (e.g. Driver base .mot in Drawn stance)
     std::string clip_suffix;        // optional clip suffix (e.g. "idle")
     std::string head_bone;          // preferred head framing bone (e.g. "JU_head")
     std::string center_bone;        // preferred torso center bone (e.g. "JU_spA" / "JU_spB")
@@ -75,6 +87,8 @@ struct ViewportStatus {
     CameraPreset preset = CameraPreset::Full;
     CameraMode camera_mode = CameraMode::Studio;
     StudioTheme theme = StudioTheme::Obsidian;
+    ExpressionMode expression_mode = ExpressionMode::Auto;
+    bool has_facial = false;
     bool root_lock = false;
     bool can_root_lock = false;
     bool blend_active = false;
@@ -117,6 +131,8 @@ void set_root_lock(bool locked);
 void toggle_root_lock();
 void set_studio_theme(StudioTheme theme);
 void cycle_studio_theme(int delta = 1);
+void set_expression_mode(ExpressionMode mode);
+void cycle_expression_mode(int delta = 1);
 void reset_camera();
 void orbit(float dyaw_rad, float dpitch_rad);
 void pan(float dright_norm, float dup_norm);
