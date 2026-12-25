@@ -1160,6 +1160,24 @@ pub unsafe extern "C" fn ontos_load_extra_mot(
     let mot_slice = slice::from_raw_parts(mot, mot_len);
     let anims = xc2::load_animations_from_mot(mot_slice);
     a.harvest_facial_clips_from(&anims);
+    // When primary .mot (e.g. Blade Drawn Vanguard blXXXX09.mot) lacks Blade Arts / Specials,
+    // merge the base .mot's arts_* / deathblow_* clips so Drawn stance plays all weapon-transforming
+    // Blade Arts & Specials in lockstep with mounted wp*.mot animations.
+    let has_arts_or_special = a.animations.iter().any(|an| {
+        let lo = an.name.to_ascii_lowercase();
+        lo.contains("_arts_") || lo.contains("_deathblow_")
+    });
+    if !has_arts_or_special {
+        for an in anims {
+            let lo = an.name.to_ascii_lowercase();
+            if lo.contains("_arts_") || lo.contains("_deathblow_") {
+                if let Ok(cs) = CString::new(an.name.clone()) {
+                    a.clip_names.push(cs);
+                    a.animations.push(an);
+                }
+            }
+        }
+    }
     OntosResult::Ok
 }
 

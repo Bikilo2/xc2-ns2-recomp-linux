@@ -13,6 +13,8 @@
 #include <functional>
 #include <string>
 
+#include "ui/xc2_codex_progress.h"
+
 namespace xc2::saves {
 
 struct SaveInitDeps {
@@ -35,5 +37,8 @@ struct CodexField {
     bool torna() const { return (token >> 32) & 1; }
 };
 CodexField codex_field();
+// Read-only live GfData (in-game) or disk bf2savefile.sav (title screen) progress snapshot for World Codex.
+xc2::codex::LiveProgressSnapshot codex_progress_snapshot();
+uint64_t codex_progress_rev();
 
 }  // namespace xc2::saves

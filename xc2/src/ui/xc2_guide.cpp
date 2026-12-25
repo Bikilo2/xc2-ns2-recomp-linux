@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui/xc2_hub_language.h"
 #include "xc2_guide.h"
+#include "xc2_codex_progress.h"
+#include "xc2_codex_tracker.h"
 #include "xc2_world_codex.h"
 #include "xc2_quick_hub.h"
 #include "../saves/xc2_save_slots.h"
 #include "../studio/xc2_model_studio.h"
 #include "../xc2_nav_overlay.h"
+#include "nxrt/config.h"
 #include "nxrt/log.h"
 #include "nxrt/services.h"
 
@@ -643,12 +646,13 @@ const char *blade_group_name(world::BladeGroup g, bool en) {
 }
 
 struct WorldLayout {
-    Rect monsters, drops, gathering, drivers, blades, weapons, body, clear;
+    Rect monsters, drops, gathering, drivers, blades, weapons, body, clear, free_view_btn;
     std::array<Rect, 3> scope;
     std::array<Rect, 3> roster; // All / Unique / Normal (or All / Main / Torna, or All / Signature / Chip)
     std::array<Rect, 4> role_btns; // Blades: All / ATK / TNK / HLR
     Rect cat_prev, cat_box, cat_next;
-    Rect monster_list, drop_list;
+    Rect monster_prog_bar, mon_list, monster_list, drop_list;
+    Rect locked_free_btn;
     std::array<Rect, 3> subtab; // Nav / Stats / Drops
     std::array<Rect, 2> target; // Unique: Natural/Grave
     Rect site_prev, site_next;
@@ -664,6 +668,7 @@ struct WorldLayout {
     // Drop Lookup right-panel controls
     Rect drop_inspect, drop_pin;
     float monster_pitch = 52.f;
+    int mon_visible = 7;
     int monster_visible = 8;
     float drop_row_pitch = 44.f;
     int drop_visible = 9;
@@ -672,14 +677,15 @@ struct WorldLayout {
 
     WorldLayout(Rect r, float s) {
         auto tab = [&](float x, float w) { return Rect{r.x + x * s, r.y, w * s, 34 * s}; };
-        monsters  = tab(0,   76);
-        drops     = tab(81,  74);
-        gathering = tab(160, 68);
-        drivers   = tab(233, 82);
-        blades    = tab(320, 72);
-        weapons   = tab(397, 72);
-        scope = {tab(480, 94), tab(579, 94), tab(678, 94)};
-        clear = tab(780, 124);
+        monsters  = tab(0,   72);
+        drops     = tab(77,  70);
+        gathering = tab(152, 64);
+        drivers   = tab(221, 78);
+        blades    = tab(304, 68);
+        weapons   = tab(377, 68);
+        scope = {tab(454, 84), tab(543, 84), tab(632, 84)};
+        free_view_btn = {r.x + r.w - 158 * s, r.y, 158 * s, 34 * s};
+        clear = {free_view_btn.x - 114 * s, r.y, 108 * s, 34 * s};
 
         body = {r.x, r.y + 44 * s, r.w, r.h - 44 * s};
         Layout l(body, s);
@@ -697,9 +703,16 @@ struct WorldLayout {
         cat_next = {l.list.x + lw - 30 * s, cy, 30 * s, 27 * s};
         cat_box  = {l.list.x + 34 * s, cy, lw - 68 * s, 27 * s};
 
+        monster_prog_bar = {l.list.x, body.y + 63 * s, lw, 20 * s};
+        mon_list = {l.list.x, body.y + 87 * s, lw, std::max(52 * s, body.h - 87 * s)};
         monster_list = {l.list.x, body.y + 65 * s, lw, body.h - 65 * s};
         monster_pitch = 52 * s;
+        mon_visible = std::max(1, static_cast<int>(mon_list.h / monster_pitch));
         monster_visible = std::max(1, static_cast<int>(monster_list.h / monster_pitch));
+
+        const float lbw = std::min(256 * s, l.detail.w - 48 * s);
+        locked_free_btn = {l.detail.x + (l.detail.w - lbw) * 0.5f,
+                           l.detail.y + l.detail.h * 0.5f + 56 * s, lbw, 38 * s};
 
         drop_list = {l.list.x, body.y + 65 * s, lw, body.h - 65 * s};
         drop_row_pitch = 44 * s;
@@ -778,6 +791,9 @@ struct WorldLayout {
         }
     }
 
+    Rect mon_row(int index) const {
+        return {mon_list.x, mon_list.y + monster_pitch * index, mon_list.w, monster_pitch * 0.90f};
+    }
     Rect monster_row(int index) const {
         return {monster_list.x, monster_list.y + monster_pitch * index, monster_list.w, monster_pitch * 0.90f};
     }
@@ -974,7 +990,12 @@ struct WorldPanel {
     int weapon_selected = 0;
 
     bool pure_view = false;
-    bool spoilers = false;
+    bool free_view = false;
+    bool free_view_loaded = false;
+    codex::LiveProgressSnapshot live_prog{};
+    codex::SidecarProgress sidecar_prog{};
+    uint64_t live_prog_rev = ~0ull;
+    uint64_t sidecar_rev = ~0ull;
     bool dragging = false;
     bool panning = false;
     float drag_x = 0.f, drag_y = 0.f;
@@ -1014,6 +1035,177 @@ struct WorldPanel {
         return std::clamp(sel - vis / 2, 0, std::max(0, total - vis));
     }
     bool local(const world::Entry &e) const { return map && e.map == map && e.torna == field.torna(); }
+
+    void load_free_view_cfg() {
+        if (free_view_loaded) return;
+        free_view_loaded = true;
+        free_view = nxrt::config_get_bool("xc2", "codex_free_view", false);
+    }
+
+    void set_free_view(bool enabled, bool notify = true) {
+        load_free_view_cfg();
+        if (free_view == enabled) return;
+        free_view = enabled;
+        const std::string val = enabled ? "true" : "false";
+        std::string werr;
+        if (!nxrt::config_write_keys("xc2", {{"codex_free_view", val}}, &werr)) {
+            nxrt::config_set("xc2", "codex_free_view", val.c_str());
+        }
+        if (!free_view) {
+            clamp_driver_outfit_unlocked();
+            clamp_blade_outfit_unlocked();
+        }
+        if (loaded) {
+            filter(scope);
+            sync_studio_selection();
+        }
+        if (notify) {
+            ui::push_toast(
+                enabled ? tr("已开启自由鉴赏模式", "Free View enabled")
+                        : tr("已开启防剧透保护", "Spoiler protection enabled"),
+                enabled ? tr("全图鉴条目与外观已自由解锁", "All codex entries and outfits are now unlocked.")
+                        : tr("按当前游戏进度与讨伐记录动态解锁", "Entries follow live story progress & defeat history."));
+        }
+    }
+
+    void refresh_progress(bool force = false) {
+        const uint64_t lrev = saves::codex_progress_rev();
+        const uint64_t srev = codex_tracker::revision();
+        bool changed = force;
+        if (force || lrev != live_prog_rev) {
+            live_prog = saves::codex_progress_snapshot();
+            live_prog_rev = saves::codex_progress_rev();
+            changed = true;
+        }
+        if (force || srev != sidecar_rev) {
+            sidecar_prog = codex_tracker::snapshot();
+            sidecar_rev = srev;
+            changed = true;
+        }
+        if (changed && loaded) {
+            if (!free_view) {
+                clamp_driver_outfit_unlocked();
+                clamp_blade_outfit_unlocked();
+            }
+            if (mode == 0 && scope == 0) {
+                filter(scope);
+            } else {
+                sync_studio_selection();
+            }
+        }
+    }
+
+    codex::UnlockResult driver_unlock(const world::DriverEntry &d) const {
+        return codex::evaluate_driver_unlock(d.id, d.torna, live_prog, free_view);
+    }
+    codex::UnlockResult driver_outfit_unlock(const world::DriverEntry &d, int oi) const {
+        if (oi < 0 || oi >= static_cast<int>(d.outfits.size())) return {true, {}, {}};
+        return codex::evaluate_driver_outfit_unlock(d.id, d.outfits[oi].model, live_prog, free_view);
+    }
+    codex::UnlockResult blade_unlock(const world::BladeEntry &b) const {
+        return codex::evaluate_blade_unlock(b.id, b.group, live_prog, free_view);
+    }
+    codex::UnlockResult blade_outfit_unlock(const world::BladeEntry &b, int oi) const {
+        if (oi < 0 || oi >= static_cast<int>(b.outfits.size())) return {true, {}, {}};
+        return codex::evaluate_blade_outfit_unlock(b.id, b.outfits[oi].model, live_prog, free_view);
+    }
+    codex::UnlockResult weapon_unlock(const world::WeaponEntry &we) const {
+        return codex::evaluate_weapon_unlock(we, index.showcase.blades, live_prog, free_view);
+    }
+    codex::UnlockResult monster_unlock(const world::Entry &e) const {
+        return codex::evaluate_monster_unlock(e, sidecar_prog, live_prog, free_view);
+    }
+    uint32_t monster_kills(const world::Entry &e) const {
+        return codex::effective_monster_kills(e.config, e.book, sidecar_prog, live_prog);
+    }
+    bool monster_seen(const world::Entry &e) const {
+        return codex::effective_monster_seen(e.config, e.book, sidecar_prog, live_prog);
+    }
+    uint32_t monster_best_time(const world::Entry &e) const {
+        return sidecar_prog.best_clear_time_for(e.config);
+    }
+
+    void clamp_driver_outfit_unlocked() {
+        if (visible_drivers.empty()) return;
+        const auto &d = index.showcase.drivers[visible_drivers[std::clamp(driver_selected, 0, static_cast<int>(visible_drivers.size()) - 1)]];
+        if (d.outfits.empty()) { driver_outfit = 0; return; }
+        driver_outfit = std::clamp(driver_outfit, 0, static_cast<int>(d.outfits.size()) - 1);
+        if (!driver_outfit_unlock(d, driver_outfit).unlocked) driver_outfit = 0;
+    }
+
+    void clamp_blade_outfit_unlocked() {
+        if (visible_blades.empty()) return;
+        const auto &b = index.showcase.blades[visible_blades[std::clamp(blade_selected, 0, static_cast<int>(visible_blades.size()) - 1)]];
+        if (b.outfits.empty()) { blade_outfit = 0; return; }
+        blade_outfit = std::clamp(blade_outfit, 0, static_cast<int>(b.outfits.size()) - 1);
+        if (!blade_outfit_unlock(b, blade_outfit).unlocked) blade_outfit = 0;
+    }
+
+    int count_unlocked_driver_outfits(const world::DriverEntry &d) const {
+        int c = 0;
+        for (int i = 0; i < static_cast<int>(d.outfits.size()); ++i)
+            if (driver_outfit_unlock(d, i).unlocked) ++c;
+        return c;
+    }
+
+    int count_unlocked_blade_outfits(const world::BladeEntry &b) const {
+        int c = 0;
+        for (int i = 0; i < static_cast<int>(b.outfits.size()); ++i)
+            if (blade_outfit_unlock(b, i).unlocked) ++c;
+        return c;
+    }
+
+    bool step_driver_outfit(const world::DriverEntry &d, int dir) {
+        const int no = static_cast<int>(d.outfits.size());
+        if (no <= 1) return false;
+        for (int step = 1; step <= no; ++step) {
+            const int cand = (driver_outfit + dir * step + no * 4) % no;
+            if (driver_outfit_unlock(d, cand).unlocked) {
+                if (cand == driver_outfit) return false;
+                driver_outfit = cand;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool step_blade_outfit(const world::BladeEntry &b, int dir) {
+        const int no = static_cast<int>(b.outfits.size());
+        if (no <= 1) return false;
+        for (int step = 1; step <= no; ++step) {
+            const int cand = (blade_outfit + dir * step + no * 4) % no;
+            if (blade_outfit_unlock(b, cand).unlocked) {
+                if (cand == blade_outfit) return false;
+                blade_outfit = cand;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool selected_entry_unlocked() const {
+        if (!loaded) return false;
+        if (mode == 3) {
+            if (visible_drivers.empty()) return false;
+            const auto &d = index.showcase.drivers[visible_drivers[std::clamp(driver_selected, 0, static_cast<int>(visible_drivers.size()) - 1)]];
+            return driver_unlock(d).unlocked;
+        }
+        if (mode == 4) {
+            if (visible_blades.empty()) return false;
+            const auto &b = index.showcase.blades[visible_blades[std::clamp(blade_selected, 0, static_cast<int>(visible_blades.size()) - 1)]];
+            return blade_unlock(b).unlocked;
+        }
+        if (mode == 5) {
+            if (visible_weapons.empty()) return false;
+            const auto &we = index.showcase.weapons[visible_weapons[std::clamp(weapon_selected, 0, static_cast<int>(visible_weapons.size()) - 1)]];
+            return weapon_unlock(we).unlocked;
+        }
+        if (mode == 0) {
+            if (!count()) return false;
+            return monster_unlock(entry(selected)).unlocked;
+        }
+        return true;
+    }
 
     void filter_drivers() {
         const uint32_t keep = !visible_drivers.empty() && driver_selected < static_cast<int>(visible_drivers.size())
@@ -1154,7 +1346,7 @@ struct WorldPanel {
         const auto &e = entry(selected);
         if (e.isUnique || e.sites.empty()) return;
         for (size_t i = 0; i < e.sites.size(); ++i) {
-            if (!scope && !spoilers && e.sites[i].story) continue;
+            if (!scope && !free_view && e.sites[i].story && !monster_unlock(e).unlocked) continue;
             ordered_sites.push_back(i);
         }
         if (ordered_sites.empty()) {
@@ -1207,6 +1399,12 @@ struct WorldPanel {
                 return;
             }
             const auto &d = index.showcase.drivers[visible_drivers[std::clamp(driver_selected, 0, static_cast<int>(visible_drivers.size()) - 1)]];
+            if (!driver_unlock(d).unlocked) {
+                pure_view = false;
+                studio::set_active(false);
+                return;
+            }
+            clamp_driver_outfit_unlocked();
             auto req = build_driver_request(d, driver_outfit, driver_stance);
             if (req.model_path.empty()) { studio::set_active(false); return; }
             studio::set_active(true);
@@ -1220,6 +1418,12 @@ struct WorldPanel {
                 return;
             }
             const auto &b = index.showcase.blades[visible_blades[std::clamp(blade_selected, 0, static_cast<int>(visible_blades.size()) - 1)]];
+            if (!blade_unlock(b).unlocked) {
+                pure_view = false;
+                studio::set_active(false);
+                return;
+            }
+            clamp_blade_outfit_unlocked();
             auto req = build_blade_request(b, blade_outfit, blade_stance);
             if (req.model_path.empty()) { studio::set_active(false); return; }
             studio::set_active(true);
@@ -1233,19 +1437,24 @@ struct WorldPanel {
                 return;
             }
             const auto &we = index.showcase.weapons[visible_weapons[std::clamp(weapon_selected, 0, static_cast<int>(visible_weapons.size()) - 1)]];
+            if (!weapon_unlock(we).unlocked) {
+                pure_view = false;
+                studio::set_active(false);
+                return;
+            }
             auto req = build_weapon_request(we);
             if (req.model_path.empty()) { studio::set_active(false); return; }
             studio::set_active(true);
             studio::request_model(req);
             return;
         }
-        if (!loaded || !count() || (scope && !spoilers)) {
+        if (!loaded || !count()) {
             pure_view = false;
             studio::set_active(false);
             return;
         }
         const auto &e = entry(selected);
-        if (e.model.empty()) {
+        if (!monster_unlock(e).unlocked || e.model.empty()) {
             pure_view = false;
             studio::set_active(false);
             return;
@@ -1351,7 +1560,11 @@ struct WorldPanel {
     }
 
     bool entry_visible_in_scope(const world::Entry &e) const {
-        return !scope ? (local(e) && !e.story) : (spoilers && e.torna == (scope == 2));
+        if (!scope) {
+            if (!local(e)) return false;
+            return !e.story || free_view || monster_unlock(e).unlocked;
+        }
+        return e.torna == (scope == 2);
     }
 
     void filter_drops(uint32_t prefer_item_id = 0) {
@@ -1436,7 +1649,6 @@ struct WorldPanel {
         cat_filter = -1;
         detail_tab = 0;
         if (!entry_visible_in_scope(e)) {
-            spoilers = true;
             scope = e.torna ? 2 : 1;
         }
         filter(scope, e.config);
@@ -1470,7 +1682,7 @@ struct WorldPanel {
             size_t best_si = 0;
             float best_d = 1e9f;
             for (size_t i = 0; i < e.sites.size(); ++i) {
-                if (!scope && !spoilers && e.sites[i].story) continue;
+                if (!scope && !free_view && e.sites[i].story && !monster_unlock(e).unlocked) continue;
                 const float d = (located && e.sites[i].spawn) ? distance(player, *e.sites[i].spawn) : float(i);
                 if (d < best_d) {
                     best_d = d;
@@ -1514,7 +1726,8 @@ struct WorldPanel {
             gathering.opened(false);
         mode = 0;
         detail_tab = 0;
-        spoilers = false;
+        load_free_view_cfg();
+        refresh_progress(true);
         field = {};
         map = 0;
         located = false;
@@ -1547,12 +1760,12 @@ struct WorldPanel {
             return;
         studio::tick(dt_sec);
         studio::pump_portraits();
+        refresh_progress(false);
         if (field.token != live.token) {
             field = live;
             map = live.map();
             located = false;
             visible.clear();
-            spoilers = false;
             filter(0);
         }
         if (job.valid() && job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
@@ -1583,7 +1796,7 @@ struct WorldPanel {
             const int base = list_first(driver_selected, total, 8);
             for (int j = base; j < std::min(total, base + 12); ++j) {
                 const auto &d = index.showcase.drivers[visible_drivers[j]];
-                if (d.outfits.empty()) continue;
+                if (d.outfits.empty() || !driver_unlock(d).unlocked) continue;
                 studio::ModelRequest preq{};
                 preq.model_path = d.outfits[0].model;
                 preq.motion_path = d.base_motion;
@@ -1600,7 +1813,7 @@ struct WorldPanel {
             const int base = list_first(blade_selected, total, 8);
             for (int j = base; j < std::min(total, base + 12); ++j) {
                 const auto &b = index.showcase.blades[visible_blades[j]];
-                if (b.outfits.empty()) continue;
+                if (b.outfits.empty() || !blade_unlock(b).unlocked) continue;
                 studio::ModelRequest preq{};
                 preq.model_path = b.outfits[0].model;
                 preq.motion_path = b.base_motion;
@@ -1617,19 +1830,20 @@ struct WorldPanel {
             const int base = list_first(weapon_selected, total, 8);
             for (int j = base; j < std::min(total, base + 12); ++j) {
                 const auto &we = index.showcase.weapons[visible_weapons[j]];
+                if (!weapon_unlock(we).unlocked) continue;
                 auto preq = build_weapon_request(we);
                 if (!preq.model_path.empty()) studio::queue_portrait_bake(preq);
             }
             return;
         }
         if (mode == 1) {
-            // Queue portraits for visible dropping monsters in Drop Lookup.
+            // Queue portraits for visible dropping monsters in Drop Lookup (skip locked spoilers).
             if (!visible_drops.empty()) {
                 const auto &de = index.drops[visible_drops[drop_selected]];
                 const int sbase = source_first(7);
                 for (int j = sbase; j < std::min<int>(static_cast<int>(visible_sources.size()), sbase + 8); ++j) {
                     const auto &row = index.entries[de.sources[visible_sources[j]].entryIndex];
-                    if (row.model.empty()) continue;
+                    if (row.model.empty() || !monster_unlock(row).unlocked) continue;
                     studio::ModelRequest preq{};
                     preq.model_path = row.model;
                     preq.motion_path = row.motion;
@@ -1641,12 +1855,12 @@ struct WorldPanel {
                 }
             }
         } else {
-            // Bake portraits for visible window (capped to avoid flooding queue with 600+ monsters at once).
+            // Bake portraits for visible window (skip locked spoilers; capped to avoid flooding queue).
             const int base = first(8);
             const int limit = std::min(count(), base + 12);
             for (int j = base; j < limit; ++j) {
                 const auto &row = entry(j);
-                if (row.model.empty()) continue;
+                if (row.model.empty() || !monster_unlock(row).unlocked) continue;
                 studio::ModelRequest preq{};
                 preq.model_path = row.model;
                 preq.motion_path = row.motion;
@@ -1720,10 +1934,11 @@ struct WorldPanel {
         };
 
         const bool studio_visible =
-            (mode == 3 && loaded && !visible_drivers.empty()) ||
-            (mode == 4 && loaded && !visible_blades.empty()) ||
-            (mode == 5 && loaded && !visible_weapons.empty()) ||
-            (mode == 0 && loaded && count() > 0 && (!scope || spoilers));
+            ((mode == 3 && loaded && !visible_drivers.empty()) ||
+             (mode == 4 && loaded && !visible_blades.empty()) ||
+             (mode == 5 && loaded && !visible_weapons.empty()) ||
+             (mode == 0 && loaded && count() > 0)) &&
+            selected_entry_unlocked();
         if (!studio_visible) pure_view = false;
 
         if (pure_view && e.cancel) {
@@ -1734,6 +1949,10 @@ struct WorldPanel {
         if (!pure_view) {
             if (e.action_l) {
                 switch_mode((mode + 1) % 6);
+                return false;
+            }
+            if (mode != 2 && clicked(w.free_view_btn)) {
+                set_free_view(!free_view);
                 return false;
             }
             if (clicked(w.monsters))  { switch_mode(0); return false; }
@@ -1929,6 +2148,12 @@ struct WorldPanel {
                 return false;
             }
             const auto &cur = index.showcase.drivers[visible_drivers[driver_selected]];
+            if (!driver_unlock(cur).unlocked) {
+                if (clicked(w.locked_free_btn) || e.confirm) {
+                    set_free_view(true);
+                }
+                return false;
+            }
             for (int si = 0; si < 3; ++si) {
                 if (clicked(w.stance_btns[si])) {
                     const auto next_st = static_cast<studio::WeaponStance>(si);
@@ -1939,14 +2164,13 @@ struct WorldPanel {
                     return false;
                 }
             }
-            const int no = static_cast<int>(cur.outfits.size());
-            if (no > 1 && (clicked(w.outfit_prev) || clicked(w.outfit_next) || clicked(w.outfit_box) || e.left || e.right)) {
+            const int unlocked_no = count_unlocked_driver_outfits(cur);
+            if (unlocked_no > 1 && (clicked(w.outfit_prev) || clicked(w.outfit_next) || clicked(w.outfit_box) || e.left || e.right)) {
                 const int dir = (clicked(w.outfit_prev) || e.left) ? -1 : 1;
-                driver_outfit = (driver_outfit + dir + no) % no;
-                sync_studio_selection();
+                if (step_driver_outfit(cur, dir)) sync_studio_selection();
                 return false;
             }
-            if (e.confirm || (no <= 1 && (e.left || e.right))) {
+            if (e.confirm || (unlocked_no <= 1 && (e.left || e.right))) {
                 const int dir = e.left ? 2 : 1;
                 driver_stance = static_cast<studio::WeaponStance>((static_cast<int>(driver_stance) + dir) % 3);
                 sync_studio_selection();
@@ -1987,6 +2211,12 @@ struct WorldPanel {
                 return false;
             }
             const auto &cur = index.showcase.blades[visible_blades[blade_selected]];
+            if (!blade_unlock(cur).unlocked) {
+                if (clicked(w.locked_free_btn) || e.confirm) {
+                    set_free_view(true);
+                }
+                return false;
+            }
             for (int si = 0; si < 3; ++si) {
                 if (clicked(w.stance_btns[si])) {
                     const auto next_st = static_cast<studio::WeaponStance>(si);
@@ -1997,14 +2227,13 @@ struct WorldPanel {
                     return false;
                 }
             }
-            const int no = static_cast<int>(cur.outfits.size());
-            if (no > 1 && (clicked(w.outfit_prev) || clicked(w.outfit_next) || clicked(w.outfit_box) || e.left || e.right)) {
+            const int unlocked_no = count_unlocked_blade_outfits(cur);
+            if (unlocked_no > 1 && (clicked(w.outfit_prev) || clicked(w.outfit_next) || clicked(w.outfit_box) || e.left || e.right)) {
                 const int dir = (clicked(w.outfit_prev) || e.left) ? -1 : 1;
-                blade_outfit = (blade_outfit + dir + no) % no;
-                sync_studio_selection();
+                if (step_blade_outfit(cur, dir)) sync_studio_selection();
                 return false;
             }
-            if (e.confirm || (no <= 1 && (e.left || e.right))) {
+            if (e.confirm || (unlocked_no <= 1 && (e.left || e.right))) {
                 const int dir = e.left ? 2 : 1;
                 blade_stance = static_cast<studio::WeaponStance>((static_cast<int>(blade_stance) + dir) % 3);
                 sync_studio_selection();
@@ -2073,9 +2302,15 @@ struct WorldPanel {
             }
             if (visible_weapons.empty()) return false;
             const auto &cur = index.showcase.weapons[visible_weapons[weapon_selected]];
+            const bool cur_w_unlocked = weapon_unlock(cur).unlocked;
             const Rect jump_owner_btn{l.detail.x + l.detail.w - 178 * s, w.stance_btns[0].y, 168 * s, 28 * s};
-            if (const auto *jowner = resolve_weapon_jump_owner(cur); jowner && clicked(jump_owner_btn)) {
-                jump_to_owner_showcase(*jowner);
+            if (cur_w_unlocked) {
+                if (const auto *jowner = resolve_weapon_jump_owner(cur); jowner && clicked(jump_owner_btn)) {
+                    jump_to_owner_showcase(*jowner);
+                    return false;
+                }
+            } else if (clicked(w.locked_free_btn) || e.confirm) {
+                set_free_view(true);
                 return false;
             }
             const int n = static_cast<int>(visible_weapons.size());
@@ -2088,7 +2323,7 @@ struct WorldPanel {
                 sync_studio_selection();
                 return false;
             }
-            if (e.left || e.right) {
+            if (cur_w_unlocked && (e.left || e.right)) {
                 studio::cycle_clip(e.right ? 1 : -1);
             }
             return false;
@@ -2104,7 +2339,6 @@ struct WorldPanel {
             return false;
         }
         if (e.cancel && scope) {
-            spoilers = false;
             filter(0);
             return true;
         }
@@ -2116,13 +2350,6 @@ struct WorldPanel {
                     filter(i);
                 return false;
             }
-        }
-        if (scope && !spoilers) {
-            if (e.confirm || clicked(l.action)) {
-                spoilers = true;
-                filter(scope);
-            }
-            return false;
         }
 
         const int wheel = (e.mouse_wheel_y < 0) - (e.mouse_wheel_y > 0);
@@ -2164,7 +2391,7 @@ struct WorldPanel {
                     return false;
                 }
                 if (clicked(w.drop_pin) || e.confirm) {
-                    if (local(me))
+                    if (local(me) && monster_unlock(me).unlocked)
                         pin_direct_entry(me);
                     else
                         jump_to_monster_entry(entry_idx);
@@ -2200,9 +2427,9 @@ struct WorldPanel {
             return false;
 
         int i = std::clamp(selected + int(e.down) - int(e.up) + (detail ? 0 : wheel), 0, count() - 1);
-        const int base = first(w.monster_visible);
-        for (int j = 0; j < w.monster_visible && base + j < count(); ++j)
-            if (clicked(w.monster_row(j)))
+        const int base = first(w.mon_visible);
+        for (int j = 0; j < w.mon_visible && base + j < count(); ++j)
+            if (clicked(w.mon_row(j)))
                 i = base + j;
         if (i != selected) {
             choose(i);
@@ -2210,6 +2437,12 @@ struct WorldPanel {
         }
 
         const auto &row = entry(selected);
+        if (!monster_unlock(row).unlocked) {
+            if (clicked(w.locked_free_btn) || e.confirm) {
+                set_free_view(true);
+            }
+            return false;
+        }
         if (detail_tab == 2) {
             const int nd = static_cast<int>(row.drops.size());
             if (nd > 0) {
@@ -2432,6 +2665,95 @@ struct WorldPanel {
         }
     }
 
+    void draw_locked_badge(const Canvas &c, Rect cell, float s, float alpha) const {
+        nxrt::gfx::SdfDrawParams p{};
+        p.mode = nxrt::gfx::SdfMode::ChamferBox;
+        p.x = cell.x; p.y = cell.y; p.w = cell.w; p.h = cell.h;
+        p.bevel_px = 6 * s;
+        p.border_px = 1.1f * s;
+        p.alpha = alpha;
+        p.fill_rgba0 = 0x182534E8u;
+        p.fill_rgba1 = 0x0B131DEEu;
+        p.border_rgba = 0x627D98AAu;
+        c.emit_sdf(p);
+        // Inner subtle shield/lock accent bar + crisp "?"
+        nxrt::gfx::SdfDrawParams inr{};
+        inr.mode = nxrt::gfx::SdfMode::RoundBox;
+        inr.x = cell.x + cell.w * 0.24f;
+        inr.y = cell.y + cell.h * 0.20f;
+        inr.w = cell.w * 0.52f;
+        inr.h = cell.h * 0.60f;
+        inr.radius_px = 5 * s;
+        inr.border_px = 1.0f * s;
+        inr.alpha = alpha * 0.85f;
+        inr.fill_rgba0 = 0x0F1C2AE0u;
+        inr.fill_rgba1 = 0x0A121CE0u;
+        inr.border_rgba = 0x94A3B888u;
+        c.emit_sdf(inr);
+        const float fsz = std::max(12.f, cell.h * 0.44f / s);
+        const float tw = width(c, fsz * s, "?");
+        label(c, cell.x + (cell.w - tw) * 0.5f, cell.y + (cell.h - (fsz + 2.f) * s) * 0.5f,
+              fsz, 0xA8C0D6FFu, "?", cell.w);
+    }
+
+    void draw_locked_detail(const Canvas &c, const Layout &l, const WorldLayout &w, float s, float alpha,
+                            const codex::UnlockResult &ur, const std::string &kind_label) const {
+        const bool en = ui::hub_english();
+        flat_panel(c, l.detail, alpha);
+        const float cx = l.detail.x + l.detail.w * 0.5f;
+        const float cy = l.detail.y + l.detail.h * 0.5f;
+
+        // Centered shield emblem
+        const float em_sz = 72 * s;
+        draw_locked_badge(c, {cx - em_sz * 0.5f, cy - 118 * s, em_sz, em_sz}, s, alpha);
+
+        const std::string heading = std::string(tr("防剧透锁定  ·  ", "Spoiler Lock  ·  ")) + kind_label;
+        const float hw = width(c, 22 * s, heading);
+        label(c, cx - std::min(hw, l.detail.w - 48 * s) * 0.5f, cy - 34 * s, 22, gold, heading, l.detail.w - 48 * s);
+
+        const std::string reason = ur.reason(en).empty()
+                                       ? std::string(tr("推进游戏进度后自动解锁", "Unlocks automatically as you progress"))
+                                       : ur.reason(en);
+        const float rw = width(c, 16 * s, reason);
+        label(c, cx - std::min(rw, l.detail.w - 56 * s) * 0.5f, cy + 4 * s, 16, white, reason, l.detail.w - 56 * s);
+
+        std::string prog_line;
+        if (live_prog.valid) {
+            if (live_prog.is_torna) {
+                prog_line = tr("当前存档进度：黄金之国伊拉", "Current progress: Torna DLC");
+            } else {
+                prog_line = std::string(tr("当前存档进度：本篇 第 ", "Current progress: Main Story Ch. ")) +
+                            std::to_string(live_prog.chapter) + tr(" 章", "");
+                if (live_prog.ng_plus) prog_line += " · NG+";
+            }
+            if (!live_prog.in_game) prog_line += tr("（读自本地存档）", " (from local save)");
+        } else {
+            prog_line = tr("尚未检测到本地存档（默认按第 1 章进度防剧透）",
+                           "No local save detected (defaulting to Chapter 1 spoiler lock)");
+        }
+        const float pw = width(c, 13 * s, prog_line);
+        label(c, cx - std::min(pw, l.detail.w - 56 * s) * 0.5f, cy + 30 * s, 13, dim, prog_line, l.detail.w - 56 * s);
+
+        pill(c, w.locked_free_btn, true, alpha, gold);
+        const std::string blbl = tr("开启自由鉴赏（全解锁） ›", "Enable Free View (Unlock All) ›");
+        const float bw = width(c, 14 * s, blbl);
+        label(c, w.locked_free_btn.x + std::max(10 * s, (w.locked_free_btn.w - bw) * 0.5f),
+              w.locked_free_btn.y + (w.locked_free_btn.h - 17 * s) * 0.5f,
+              14, gold, blbl, w.locked_free_btn.w - 20 * s);
+    }
+
+    void draw_free_view_toggle(const Canvas &c, const WorldLayout &w, float s, float alpha) const {
+        const uint32_t acc = free_view ? gold : cyan;
+        pill(c, w.free_view_btn, free_view, alpha, acc);
+        const std::string lbl = free_view ? tr("自由鉴赏 · 全解锁", "Free View · All")
+                                          : tr("防剧透 · 按进度", "Spoiler Lock");
+        const float fsz = 12.5f;
+        const float tw = width(c, fsz * s, lbl);
+        label(c, w.free_view_btn.x + std::max(8 * s, (w.free_view_btn.w - tw) * 0.5f),
+              w.free_view_btn.y + (w.free_view_btn.h - (fsz + 2.5f) * s) * 0.5f,
+              fsz, free_view ? gold : cyan, lbl, w.free_view_btn.w - 16 * s);
+    }
+
     void draw(const Canvas &c, Rect r, float alpha) const {
         if (!active)
             return;
@@ -2441,11 +2763,11 @@ struct WorldPanel {
         Layout l(w.body, s);
 
         // Pure-View showcase mode ([H] / L3 tap): full-canvas unobstructed 3D studio stage!
-        const bool pure_ok = pure_view &&
+        const bool pure_ok = pure_view && selected_entry_unlocked() &&
                              ((mode == 3 && loaded && !visible_drivers.empty()) ||
                               (mode == 4 && loaded && !visible_blades.empty()) ||
                               (mode == 5 && loaded && !visible_weapons.empty()) ||
-                              (mode == 0 && loaded && count() > 0 && (!scope || spoilers)));
+                              (mode == 0 && loaded && count() > 0));
         if (pure_ok) {
             const Rect full_vr{r.x + 2 * s, r.y + 2 * s, r.w - 4 * s, r.h - 4 * s};
             std::string hdr_top, hdr_title;
@@ -2516,6 +2838,7 @@ struct WorldPanel {
 
         // ================= Mode 3 / 4 / 5: Drivers / Full Blades / Full Weapons Showcase =================
         if (mode >= 3) {
+            draw_free_view_toggle(c, w, s, alpha);
             const char *mode_banner =
                 (mode == 3) ? tr("全御刃者展柜  ·  本篇 + 伊拉 · 服装切换 · 持武三态",
                                  "Driver Showcase  ·  Main + Torna · Outfits · 3 Stances")
@@ -2523,7 +2846,9 @@ struct WorldPanel {
                                  "Blade Showcase  ·  65 Blades · Outfits & NS2 Style · Cast & Art")
                             : tr("全武器展柜  ·  36 武器类别 · 专属与核心晶片外观 · 双持同屏",
                                  "Weapon Showcase  ·  36 Types · Signature & Core Chips · Dual Pairs");
-            label(c, r.x + 480 * s, r.y + 8 * s, 13.5f, cyan, mode_banner, r.w - 488 * s);
+            const float banner_x = r.x + 454 * s;
+            const float banner_maxw = std::max(80 * s, w.free_view_btn.x - banner_x - 10 * s);
+            label(c, banner_x, r.y + 8 * s, 13.f, cyan, mode_banner, banner_maxw);
 
             if (!loaded) {
                 box(c, w.body, false, alpha);
@@ -2569,22 +2894,36 @@ struct WorldPanel {
                 for (int j = 0; j < w.monster_visible && base + j < n; ++j) {
                     const int i = base + j;
                     const auto &d = index.showcase.drivers[visible_drivers[i]];
+                    const bool unlocked = driver_unlock(d).unlocked;
                     auto a = w.monster_row(j);
                     box(c, a, i == driver_selected, alpha);
                     const float psz = a.h - 8 * s;
-                    const studio::PortraitTex ptex = d.outfits.empty() ? studio::PortraitTex{} : studio::portrait_texture(studio::make_key(d.outfits[0].model));
-                    draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, !d.torna);
                     const float tx = a.x + psz + 12 * s;
-                    label(c, tx, a.y + 5 * s, 14.5f, i == driver_selected ? gold : white, d.name.get(en), a.w - (tx - a.x) - 8 * s);
-                    std::string sub = std::string(d.torna ? tr("伊拉", "Torna") : tr("本篇", "Main")) + " · " +
-                                      d.wpn_type_name.get(en);
-                    if (d.outfits.size() > 1)
-                        sub += " · " + std::to_string(d.outfits.size()) + tr("套外观", " looks");
-                    label(c, tx, a.y + 25 * s, 12, d.torna ? cyan : amber, sub, a.w - (tx - a.x) - 8 * s);
+                    if (!unlocked) {
+                        draw_locked_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, s, alpha);
+                        label(c, tx, a.y + 5 * s, 14.5f, i == driver_selected ? gold : dim, "???", a.w - (tx - a.x) - 8 * s);
+                        label(c, tx, a.y + 25 * s, 12, dim,
+                              std::string(d.torna ? tr("伊拉", "Torna") : tr("本篇", "Main")) + tr(" · 进度未解锁", " · Locked"),
+                              a.w - (tx - a.x) - 8 * s);
+                    } else {
+                        const studio::PortraitTex ptex = d.outfits.empty() ? studio::PortraitTex{} : studio::portrait_texture(studio::make_key(d.outfits[0].model));
+                        draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, !d.torna);
+                        label(c, tx, a.y + 5 * s, 14.5f, i == driver_selected ? gold : white, d.name.get(en), a.w - (tx - a.x) - 8 * s);
+                        std::string sub = std::string(d.torna ? tr("伊拉", "Torna") : tr("本篇", "Main")) + " · " +
+                                          d.wpn_type_name.get(en);
+                        if (d.outfits.size() > 1)
+                            sub += " · " + std::to_string(d.outfits.size()) + tr("套外观", " looks");
+                        label(c, tx, a.y + 25 * s, 12, d.torna ? cyan : amber, sub, a.w - (tx - a.x) - 8 * s);
+                    }
                 }
 
-                flat_panel(c, l.detail, alpha);
                 const auto &cur = index.showcase.drivers[visible_drivers[driver_selected]];
+                const auto cur_ur = driver_unlock(cur);
+                if (!cur_ur.unlocked) {
+                    draw_locked_detail(c, l, w, s, alpha, cur_ur, tr("御刃者", "Driver"));
+                    return;
+                }
+                flat_panel(c, l.detail, alpha);
                 const auto &ov = cur.outfits[std::clamp(driver_outfit, 0, static_cast<int>(cur.outfits.size()) - 1)];
                 char meta[192]{};
                 if (st.has_model) {
@@ -2610,17 +2949,22 @@ struct WorldPanel {
                 pill_btn(w.stance_btns[0], tr("拔刀持握", "Drawn"),    driver_stance == studio::WeaponStance::Drawn,    12.f);
                 pill_btn(w.stance_btns[1], tr("收刀背负", "Sheathed"), driver_stance == studio::WeaponStance::Sheathed, 12.f);
                 pill_btn(w.stance_btns[2], tr("纯人物",   "Unarmed"),  driver_stance == studio::WeaponStance::Unarmed,  12.f);
-                if (cur.outfits.size() > 1) {
+                const int unlocked_no = count_unlocked_driver_outfits(cur);
+                if (unlocked_no > 1) {
                     pill_btn(w.outfit_prev, "‹", false, 13.f);
                     pill_btn(w.outfit_next, "›", false, 13.f);
                     pill(c, w.outfit_box, driver_outfit > 0, alpha, ov.is_ns2 ? gold : 0u);
                     std::string olbl = std::string(tr("外观 ", "Look ")) + std::to_string(driver_outfit + 1) + "/" +
                                        std::to_string(cur.outfits.size()) + ": " + ov.name.get(en);
+                    if (unlocked_no < static_cast<int>(cur.outfits.size()))
+                        olbl += tr(" (含锁定)", " (some locked)");
                     label(c, w.outfit_box.x + 8 * s, w.outfit_box.y + 6.5f * s, 12,
                           driver_outfit > 0 ? gold : white, olbl, w.outfit_box.w - 16 * s);
                 } else {
                     label(c, w.outfit_prev.x, w.outfit_prev.y + 6 * s, 12, dim,
-                          tr("[A/←→] 持武三态   [H] 纯享模式", "[A/←→] Stance   [H] Pure View"),
+                          cur.outfits.size() > 1
+                              ? tr("部分剧透外观待进度解锁  ·  [H] 纯享", "Spoiler outfits locked  ·  [H] Pure View")
+                              : tr("[A/←→] 持武三态   [H] 纯享模式", "[A/←→] Stance   [H] Pure View"),
                           l.detail.x + l.detail.w - w.outfit_prev.x - 10 * s);
                 }
                 return;
@@ -2652,21 +2996,35 @@ struct WorldPanel {
                 for (int j = 0; j < w.monster_visible && base + j < n; ++j) {
                     const int i = base + j;
                     const auto &b = index.showcase.blades[visible_blades[i]];
+                    const bool unlocked = blade_unlock(b).unlocked;
                     auto a = w.monster_row(j);
                     box(c, a, i == blade_selected, alpha);
                     const float psz = a.h - 8 * s;
-                    const studio::PortraitTex ptex = b.outfits.empty() ? studio::PortraitTex{} : studio::portrait_texture(studio::make_key(b.outfits[0].model));
-                    draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, b.group == world::BladeGroup::Story);
                     const float tx = a.x + psz + 12 * s;
-                    label(c, tx, a.y + 5 * s, 14.5f, i == blade_selected ? gold : white, b.name.get(en), a.w - (tx - a.x) - 8 * s);
-                    std::string sub = std::string(element_name(b.element, en)) + " · " + role_name(b.role, en) +
-                                      " · " + b.wpn_type_name.get(en);
-                    if (b.outfits.size() > 1) sub += " +" + std::to_string(b.outfits.size() - 1);
-                    label(c, tx, a.y + 25 * s, 12, element_color(b.element), sub, a.w - (tx - a.x) - 8 * s);
+                    if (!unlocked) {
+                        draw_locked_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, s, alpha);
+                        label(c, tx, a.y + 5 * s, 14.5f, i == blade_selected ? gold : dim, "???", a.w - (tx - a.x) - 8 * s);
+                        label(c, tx, a.y + 25 * s, 12, dim,
+                              std::string(blade_group_name(b.group, en)) + tr(" · 进度未解锁", " · Locked"),
+                              a.w - (tx - a.x) - 8 * s);
+                    } else {
+                        const studio::PortraitTex ptex = b.outfits.empty() ? studio::PortraitTex{} : studio::portrait_texture(studio::make_key(b.outfits[0].model));
+                        draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, b.group == world::BladeGroup::Story);
+                        label(c, tx, a.y + 5 * s, 14.5f, i == blade_selected ? gold : white, b.name.get(en), a.w - (tx - a.x) - 8 * s);
+                        std::string sub = std::string(element_name(b.element, en)) + " · " + role_name(b.role, en) +
+                                          " · " + b.wpn_type_name.get(en);
+                        if (b.outfits.size() > 1) sub += " +" + std::to_string(b.outfits.size() - 1);
+                        label(c, tx, a.y + 25 * s, 12, element_color(b.element), sub, a.w - (tx - a.x) - 8 * s);
+                    }
                 }
 
-                flat_panel(c, l.detail, alpha);
                 const auto &cur = index.showcase.blades[visible_blades[blade_selected]];
+                const auto cur_ur = blade_unlock(cur);
+                if (!cur_ur.unlocked) {
+                    draw_locked_detail(c, l, w, s, alpha, cur_ur, tr("异刃", "Blade"));
+                    return;
+                }
+                flat_panel(c, l.detail, alpha);
                 const auto &ov = cur.outfits[std::clamp(blade_outfit, 0, static_cast<int>(cur.outfits.size()) - 1)];
                 char meta[192]{};
                 if (st.has_model) {
@@ -2705,17 +3063,22 @@ struct WorldPanel {
                 pill_btn(w.stance_btns[0], tr("拔刀持握", "Drawn"),    blade_stance == studio::WeaponStance::Drawn,    12.f);
                 pill_btn(w.stance_btns[1], tr("收刀背负", "Sheathed"), blade_stance == studio::WeaponStance::Sheathed, 12.f);
                 pill_btn(w.stance_btns[2], tr("纯人物",   "Unarmed"),  blade_stance == studio::WeaponStance::Unarmed,  12.f);
-                if (cur.outfits.size() > 1) {
+                const int unlocked_no = count_unlocked_blade_outfits(cur);
+                if (unlocked_no > 1) {
                     pill_btn(w.outfit_prev, "‹", false, 13.f);
                     pill_btn(w.outfit_next, "›", false, 13.f);
                     pill(c, w.outfit_box, blade_outfit > 0, alpha, ov.is_ns2 ? gold : 0u);
                     std::string olbl = std::string(tr("外观 ", "Look ")) + std::to_string(blade_outfit + 1) + "/" +
                                        std::to_string(cur.outfits.size()) + ": " + ov.name.get(en);
+                    if (unlocked_no < static_cast<int>(cur.outfits.size()))
+                        olbl += tr(" (含锁定)", " (some locked)");
                     label(c, w.outfit_box.x + 8 * s, w.outfit_box.y + 6.5f * s, 12,
                           ov.is_ns2 ? gold : (blade_outfit > 0 ? cyan : white), olbl, w.outfit_box.w - 16 * s);
                 } else {
                     label(c, w.outfit_prev.x, w.outfit_prev.y + 6 * s, 12, dim,
-                          tr("[A/←→] 持武三态   [H] 纯享模式", "[A/←→] Stance   [H] Pure View"),
+                          cur.outfits.size() > 1
+                              ? tr("部分剧透外观待进度解锁  ·  [H] 纯享", "Spoiler outfits locked  ·  [H] Pure View")
+                              : tr("[A/←→] 持武三态   [H] 纯享模式", "[A/←→] Stance   [H] Pure View"),
                           l.detail.x + l.detail.w - w.outfit_prev.x - 10 * s);
                 }
                 return;
@@ -2772,34 +3135,48 @@ struct WorldPanel {
             for (int j = 0; j < w.monster_visible && base + j < n; ++j) {
                 const int i = base + j;
                 const auto &we = index.showcase.weapons[visible_weapons[i]];
+                const bool unlocked = weapon_unlock(we).unlocked;
                 auto a = w.monster_row(j);
                 box(c, a, i == weapon_selected, alpha);
                 const float psz = a.h - 8 * s;
-                const auto pkey = we.is_dual ? studio::make_key(we.model_r, we.model_l + "#pair")
-                                             : studio::make_key(!we.model_r.empty() ? we.model_r : we.model_l);
-                const studio::PortraitTex ptex = studio::portrait_texture(pkey);
-                const bool is_sig = cur_filter_owner ? world::weapon_is_owner_signature(we, *cur_filter_owner) : we.is_exclusive;
-                draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, is_sig);
                 const float tx = a.x + psz + 12 * s;
-                label(c, tx, a.y + 5 * s, 14, i == weapon_selected ? gold : white, we.name.get(en), a.w - (tx - a.x) - 8 * s);
-                std::string sub;
-                if (is_sig) {
-                    const std::string &oname = !we.owner_name.get(en).empty()
-                                                   ? we.owner_name.get(en)
-                                                   : (cur_filter_owner ? cur_filter_owner->name.get(en) : std::string{});
-                    sub = std::string(tr("★ 归属 ", "★ ")) + (!oname.empty() ? oname : std::string(tr("专属", "Sign."))) +
-                          " · " + we.wpn_type_name.get(en);
-                    if (we.is_dual) sub += tr(" · 双持", " · Dual");
+                if (!unlocked) {
+                    draw_locked_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, s, alpha);
+                    label(c, tx, a.y + 5 * s, 14, i == weapon_selected ? gold : dim, "???", a.w - (tx - a.x) - 8 * s);
+                    label(c, tx, a.y + 25 * s, 12, dim,
+                          std::string(tr("专属武器 · 未解锁", "Signature · Locked")) + " · " + we.wpn_type_name.get(en),
+                          a.w - (tx - a.x) - 8 * s);
                 } else {
-                    sub = "[" + we.wpn_type_name.get(en) + "]";
-                    if (we.is_dual) sub += tr(" 双持", " Dual");
-                    if (!we.source_tag.get(en).empty()) sub += " · " + we.source_tag.get(en);
+                    const auto pkey = we.is_dual ? studio::make_key(we.model_r, we.model_l + "#pair")
+                                                 : studio::make_key(!we.model_r.empty() ? we.model_r : we.model_l);
+                    const studio::PortraitTex ptex = studio::portrait_texture(pkey);
+                    const bool is_sig = cur_filter_owner ? world::weapon_is_owner_signature(we, *cur_filter_owner) : we.is_exclusive;
+                    draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, is_sig);
+                    label(c, tx, a.y + 5 * s, 14, i == weapon_selected ? gold : white, we.name.get(en), a.w - (tx - a.x) - 8 * s);
+                    std::string sub;
+                    if (is_sig) {
+                        const std::string &oname = !we.owner_name.get(en).empty()
+                                                       ? we.owner_name.get(en)
+                                                       : (cur_filter_owner ? cur_filter_owner->name.get(en) : std::string{});
+                        sub = std::string(tr("★ 归属 ", "★ ")) + (!oname.empty() ? oname : std::string(tr("专属", "Sign."))) +
+                              " · " + we.wpn_type_name.get(en);
+                        if (we.is_dual) sub += tr(" · 双持", " · Dual");
+                    } else {
+                        sub = "[" + we.wpn_type_name.get(en) + "]";
+                        if (we.is_dual) sub += tr(" 双持", " Dual");
+                        if (!we.source_tag.get(en).empty()) sub += " · " + we.source_tag.get(en);
+                    }
+                    label(c, tx, a.y + 25 * s, 12, is_sig ? amber : cyan, sub, a.w - (tx - a.x) - 8 * s);
                 }
-                label(c, tx, a.y + 25 * s, 12, is_sig ? amber : cyan, sub, a.w - (tx - a.x) - 8 * s);
             }
 
-            flat_panel(c, l.detail, alpha);
             const auto &cur = index.showcase.weapons[visible_weapons[weapon_selected]];
+            const auto cur_ur = weapon_unlock(cur);
+            if (!cur_ur.unlocked) {
+                draw_locked_detail(c, l, w, s, alpha, cur_ur, tr("专属武器", "Signature Weapon"));
+                return;
+            }
+            flat_panel(c, l.detail, alpha);
             const std::string &primary_m = !cur.model_r.empty() ? cur.model_r : cur.model_l;
             char meta[192]{};
             if (st.has_model) {
@@ -2861,27 +3238,23 @@ struct WorldPanel {
             return;
         }
 
-        // Scope buttons + optional Clear Pin (shared by Mode 0 Monsters and Mode 1 Drop Lookup)
+        // Scope buttons + Free View toggle + optional Clear Pin (shared by Mode 0 Monsters and Mode 1 Drop Lookup)
         button(w.scope[0], tr("当前区域", "Nearby"), scope == 0, 13.f);
         button(w.scope[1], tr("本篇全览", "Main"),   scope == 1, 13.f);
         button(w.scope[2], tr("伊拉全览", "Torna"),  scope == 2, 13.f);
+        draw_free_view_toggle(c, w, s, alpha);
         if (!tracking.empty())
-            button(w.clear, tr("取消追踪", "Clear pin"), false, 13.f);
+            button(w.clear, tr("取消追踪", "Clear pin"), false, 12.5f);
 
-        if (!loaded || (scope && !spoilers)) {
+        if (!loaded) {
             box(c, w.body, false, alpha);
             std::string title, hint;
             if (failed) {
                 title = tr("未能读取怪物图鉴数据", "Codex data unavailable");
                 hint = tr("请检查本机游戏资源，重新打开图鉴。", "Check local game files and reopen the codex.");
-            } else if (!loaded) {
+            } else {
                 title = tr("正在整理世界图鉴（冠名 / 普通怪 / 掉落表）…", "Loading World Codex (Monsters & Drops)…");
                 hint = tr("可先浏览采集物或异刃展柜。", "You can browse collectibles or Blade Studio while this loads.");
-            } else {
-                title = tr("全览含后期区域、怪物与掉落信息", "Spoilers for later areas, monsters & drops");
-                hint = tr("本篇与伊拉全览会显示尚未探索的区域和剧情相关目标。",
-                          "Full lists reveal unexplored locations and story encounters in both campaigns.");
-                button(l.action, tr("展开全览  ›", "Show full lists  ›"), true);
             }
             label(c, r.x + 32 * s, w.body.y + 56 * s, 23, gold, title, r.w - 64 * s);
             label(c, r.x + 32 * s, w.body.y + 108 * s, 16, white, hint, r.w - 64 * s);
@@ -2945,17 +3318,25 @@ struct WorldPanel {
                 const int si = sbase + j;
                 const auto &src = de.sources[visible_sources[si]];
                 const auto &me = index.entries[src.entryIndex];
+                const bool unlocked = monster_unlock(me).unlocked;
                 auto a = w.drop_source_row(l, j, s);
                 box(c, a, si == source_selected, alpha);
                 const float psz = a.h - 8 * s;
-                const studio::PortraitTex ptex = me.model.empty() ? studio::PortraitTex{} : studio::portrait_texture(studio::make_key(me.model));
-                draw_portrait_badge(c, {a.x + 5 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, me.isUnique);
                 const float tx = a.x + psz + 12 * s;
-                std::string title = (me.isUnique ? (en ? "[U] " : "[冠] ") : "") + me.name.get(en);
-                label(c, tx, a.y + 5 * s, 14, si == source_selected ? gold : white, title, a.w - psz - 135 * s);
-                std::string sub = "Lv " + std::to_string(me.level) + " · " + me.area.get(en);
-                if (local(me)) sub += tr("  [当前区域]", "  [Here]");
-                label(c, tx, a.y + 23 * s, 12, local(me) ? mint : cyan, sub, a.w - psz - 135 * s);
+                if (!unlocked) {
+                    draw_locked_badge(c, {a.x + 5 * s, a.y + 4 * s, psz, psz}, s, alpha);
+                    label(c, tx, a.y + 5 * s, 14, si == source_selected ? gold : dim,
+                          me.isUnique ? (en ? "[U] ???" : "[冠] ???") : "???", a.w - psz - 135 * s);
+                    label(c, tx, a.y + 23 * s, 12, dim, tr("剧情未解锁", "Locked · Progress"), a.w - psz - 135 * s);
+                } else {
+                    const studio::PortraitTex ptex = me.model.empty() ? studio::PortraitTex{} : studio::portrait_texture(studio::make_key(me.model));
+                    draw_portrait_badge(c, {a.x + 5 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, me.isUnique);
+                    std::string title = (me.isUnique ? (en ? "[U] " : "[冠] ") : "") + me.name.get(en);
+                    label(c, tx, a.y + 5 * s, 14, si == source_selected ? gold : white, title, a.w - psz - 135 * s);
+                    std::string sub = "Lv " + std::to_string(me.level) + " · " + me.area.get(en);
+                    if (local(me)) sub += tr("  [当前区域]", "  [Here]");
+                    label(c, tx, a.y + 23 * s, 12, local(me) ? mint : cyan, sub, a.w - psz - 135 * s);
+                }
 
                 std::string prob = format_prob(src.prob);
                 if (src.firstNamed) prob += tr(" 首杀", " 1st");
@@ -2967,10 +3348,14 @@ struct WorldPanel {
             if (!visible_sources.empty()) {
                 const auto &src = de.sources[visible_sources[source_selected]];
                 const auto &me = index.entries[src.entryIndex];
-                button(w.drop_inspect, tr("查看3D与详情  ›", "Inspect Monster  ›"), false, 13.f);
-                if (local(me)) {
+                const bool unlocked = monster_unlock(me).unlocked;
+                button(w.drop_inspect,
+                       unlocked ? tr("查看3D与详情  ›", "Inspect Monster  ›")
+                                : tr("查看解锁条件  ›", "Unlock Condition  ›"),
+                       false, 13.f);
+                if (unlocked && local(me)) {
                     button(w.drop_pin, tr("一键钉选导航  ›", "Pin & Navigate  ›"), true, 13.f);
-                } else {
+                } else if (unlocked) {
                     label(c, w.drop_inspect.x + w.drop_inspect.w + 14 * s, w.drop_inspect.y + 7 * s, 13, dim,
                           tr("前往 ", "Travel to ") + me.area.get(en) + tr(" 后可一键导航", " to pin directly"),
                           l.detail.w - w.drop_inspect.w - 48 * s);
@@ -2996,6 +3381,24 @@ struct WorldPanel {
         box(c, w.cat_box, cat_filter >= 0, alpha);
         label(c, w.cat_box.x + 8 * s, w.cat_box.y + 6 * s, 13, cat_filter >= 0 ? gold : cyan, cat_txt, w.cat_box.w - 16 * s);
 
+        // Defeat progress bar above the monster list
+        uint32_t defeated_species = 0;
+        uint64_t total_kills = 0;
+        for (size_t idx : visible) {
+            const uint32_t k = monster_kills(index.entries[idx]);
+            if (k > 0u) {
+                ++defeated_species;
+                total_kills += k;
+            }
+        }
+        pill(c, w.monster_prog_bar, false, alpha * 0.9f, defeated_species > 0 ? 0x34D39988u : 0x47749366u);
+        char prog_buf[128]{};
+        std::snprintf(prog_buf, sizeof prog_buf,
+                      tr("已讨伐 %u / %zu  ·  累计 %llu", "Defeated %u / %zu  ·  Total %llu"),
+                      defeated_species, visible.size(), static_cast<unsigned long long>(total_kills));
+        label(c, w.monster_prog_bar.x + 10 * s, w.monster_prog_bar.y + 3 * s, 11.5f,
+              defeated_species > 0 ? mint : dim, prog_buf, w.monster_prog_bar.w - 20 * s);
+
         if (!count()) {
             box(c, l.detail, false, alpha);
             label(c, l.detail.x + 28 * s, l.detail.y + 52 * s, 20, gold,
@@ -3009,32 +3412,70 @@ struct WorldPanel {
             return;
         }
 
-        const int base = first(w.monster_visible);
-        for (int j = 0; j < w.monster_visible && base + j < count(); ++j) {
+        const int base = first(w.mon_visible);
+        for (int j = 0; j < w.mon_visible && base + j < count(); ++j) {
             const auto i = base + j;
             const auto &row = entry(i);
-            auto a = w.monster_row(j);
+            const bool unlocked = monster_unlock(row).unlocked;
+            auto a = w.mon_row(j);
             box(c, a, i == selected, alpha);
             const float psz = a.h - 8 * s;
-            const studio::PortraitTex ptex = row.model.empty() ? studio::PortraitTex{} : studio::portrait_texture(studio::make_key(row.model));
-            draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, row.isUnique);
             const float tx = a.x + psz + 12 * s;
-            const std::string title = (row.isUnique ? (en ? "[U] " : "[冠] ") : "") + row.name.get(en);
-            label(c, tx, a.y + 5 * s, 14, i == selected ? gold : white, title, a.w - (tx - a.x) - 8 * s);
-            std::string sub = "Lv " + std::to_string(row.level);
-            if (!row.stats.genusName.get(en).empty()) sub += " · " + row.stats.genusName.get(en);
-            sub += " · " + row.area.get(en);
-            label(c, tx, a.y + 25 * s, 12, row.isUnique ? amber : cyan, sub, a.w - (tx - a.x) - 8 * s);
+            if (!unlocked) {
+                draw_locked_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, s, alpha);
+                const std::string ltitle = row.isUnique ? (en ? "[U] ???" : "[冠] ???") : "???";
+                label(c, tx, a.y + 5 * s, 14, i == selected ? gold : dim, ltitle, a.w - (tx - a.x) - 8 * s);
+                label(c, tx, a.y + 25 * s, 12, dim,
+                      std::string(tr("进度未解锁", "Locked")) + " · " + row.area.get(en),
+                      a.w - (tx - a.x) - 8 * s);
+            } else {
+                const studio::PortraitTex ptex = row.model.empty() ? studio::PortraitTex{} : studio::portrait_texture(studio::make_key(row.model));
+                draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, row.isUnique);
+                const uint32_t k = monster_kills(row);
+                const bool seen = monster_seen(row);
+                float badge_w = 0.f;
+                if (k > 0u) {
+                    char kb[24]{};
+                    std::snprintf(kb, sizeof kb, "×%u", k);
+                    badge_w = std::max(34 * s, width(c, 12 * s, kb) + 12 * s);
+                    const Rect kr{a.x + a.w - badge_w - 6 * s, a.y + 6 * s, badge_w, 19 * s};
+                    pill(c, kr, false, alpha, row.isUnique ? 0xF5D27AAAu : 0x7CE8B5AAu);
+                    const float ktw = width(c, 11.5f * s, kb);
+                    label(c, kr.x + (kr.w - ktw) * 0.5f, kr.y + 2.5f * s, 11.5f,
+                          row.isUnique ? gold : mint, kb, kr.w - 4 * s);
+                } else if (seen) {
+                    const char *sl = tr("已遇", "Seen");
+                    badge_w = std::max(34 * s, width(c, 11 * s, sl) + 10 * s);
+                    label(c, a.x + a.w - badge_w - 4 * s, a.y + 7 * s, 11, dim, sl, badge_w);
+                }
+                const std::string title = (row.isUnique ? (en ? "[U] " : "[冠] ") : "") + row.name.get(en);
+                label(c, tx, a.y + 5 * s, 14, i == selected ? gold : white, title,
+                      a.w - (tx - a.x) - badge_w - 12 * s);
+                std::string sub = "Lv " + std::to_string(row.level);
+                if (!row.stats.genusName.get(en).empty()) sub += " · " + row.stats.genusName.get(en);
+                sub += " · " + row.area.get(en);
+                label(c, tx, a.y + 25 * s, 12, row.isUnique ? amber : cyan, sub, a.w - (tx - a.x) - 8 * s);
+            }
         }
 
         const auto &e = entry(selected);
+        const auto e_ur = monster_unlock(e);
+        if (!e_ur.unlocked) {
+            draw_locked_detail(c, l, w, s, alpha, e_ur, e.isUnique ? tr("冠名怪", "Unique Monster") : tr("怪物", "Monster"));
+            return;
+        }
         flat_panel(c, l.detail, alpha);
+        const uint32_t e_kills = monster_kills(e);
+        const uint32_t e_best_t = monster_best_time(e);
         std::string hdr_top = std::string(e.torna ? tr("伊拉", "Torna") : tr("本篇", "Main")) +
                               " / " + e.area.get(en) + " · Lv " + std::to_string(e.level);
         if (!e.stats.categoryName.get(en).empty())
             hdr_top += " · " + e.stats.categoryName.get(en);
         if (!e.stats.genusName.get(en).empty())
             hdr_top += "/" + e.stats.genusName.get(en);
+        if (e_kills > 0u) {
+            hdr_top += std::string(tr(" · 讨伐 ×", " · ×")) + std::to_string(e_kills);
+        }
         draw_studio_viewport(c, w.view, w, s, alpha, hdr_top, e.name.get(en));
 
         // 3 official mnu022_en_book detail subtabs (sleek floating pills)
@@ -3070,9 +3511,20 @@ struct WorldPanel {
                       std::string(tr("弱点 ", "Weak ")) + element_name(weak, en), wp.w - 14 * s);
                 rx = wp.x + wp.w + 10 * s;
             }
-            char hp_buf[128]{};
-            std::snprintf(hp_buf, sizeof hp_buf, "HP %u   ·   %s %u%%   ·   %s %u%%",
-                          st.hp, tr("会心", "Crit"), st.critRate, tr("格挡", "Guard"), st.guardRate);
+            char hp_buf[192]{};
+            if (e_kills > 0u && e_best_t > 0u) {
+                const std::string bt = codex::format_clear_time(e_best_t);
+                std::snprintf(hp_buf, sizeof hp_buf, "HP %u · %s %u%% · %s %u%% · %s ×%u (%s)",
+                              st.hp, tr("会心", "Crit"), st.critRate, tr("格挡", "Guard"), st.guardRate,
+                              tr("讨伐", "K"), e_kills, bt.c_str());
+            } else if (e_kills > 0u) {
+                std::snprintf(hp_buf, sizeof hp_buf, "HP %u · %s %u%% · %s %u%% · %s ×%u",
+                              st.hp, tr("会心", "Crit"), st.critRate, tr("格挡", "Guard"), st.guardRate,
+                              tr("已讨伐", "Defeated"), e_kills);
+            } else {
+                std::snprintf(hp_buf, sizeof hp_buf, "HP %u   ·   %s %u%%   ·   %s %u%%",
+                              st.hp, tr("会心", "Crit"), st.critRate, tr("格挡", "Guard"), st.guardRate);
+            }
             label(c, rx, py + 4 * s, 13, gold, hp_buf, x + dw - rx);
 
             // Row 1-2: 5 Lightweight visual stat bars (2 columns on left, Phys/Ether defense pills on right)

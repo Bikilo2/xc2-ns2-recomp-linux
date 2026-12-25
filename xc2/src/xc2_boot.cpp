@@ -79,6 +79,7 @@ struct Xc2PgoFlushArm {
 #include "camera/xc2_freecam.h"
 #include "saves/xc2_save_slots.h"
 #include "studio/xc2_model_studio.h"
+#include "ui/xc2_codex_tracker.h"
 #include "ui/xc2_quick_hub.h"
 #include "ui/xc2_guide.h"
 #include "diag/xc2_probes.h"
@@ -532,6 +533,7 @@ int main(int argc, char **argv) {
         xc2::aegis::arm_301(main_base);
         xc2::physics::arm_301(main_base);
         xc2::saves::arm_301(main_base);
+        xc2::codex_tracker::arm_301(main_base);
     }
     xc2::wardrobe::arm_301(main_base);
     xc2::weapon_transmog::arm_301(main_base);
@@ -688,6 +690,7 @@ int main(int argc, char **argv) {
     nxrt::dispatch_call(ctx, entry);
     NXLOG_I("boot", "the entry function returned (x0 = 0x%llx)", static_cast<unsigned long long>(ctx->x[0]));
     nxrt::kernel::main_thread_release();
+    xc2::codex_tracker::shutdown();
     xc2::saves::shutdown();
     xc2::studio::shutdown();
     xc2::ui::shutdown_quick_hub();

@@ -123,8 +123,20 @@ void tick(float dt_sec);
 // Requests a model to be loaded asynchronously and displayed in the 3D viewport.
 void request_model(const ModelRequest& req);
 
+struct ExternalCamera {
+    bool enabled = false;
+    float view[16] = {};
+    float proj[16] = {};
+    float eye_pos[3] = {};
+    float target_pos[3] = {};
+    float yaw_hint = 0.f;
+    float pitch_hint = 0.f;
+};
+
 // Camera interaction (smooth ~0.25 s inertial damping; stops marking dirty once settled -> 0.00 ms GPU).
 void set_viewport_aspect(float aspect);
+void set_external_camera(const ExternalCamera& cam);
+void clear_external_camera();
 void set_camera_preset(CameraPreset preset);
 void set_camera_mode(CameraMode mode);
 void set_root_lock(bool locked);

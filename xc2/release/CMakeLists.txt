@@ -96,6 +96,7 @@ add_library(xc2_rt SHARED
     "${XC2_ROOT}/xc2/src/xc2_toon_grad.cpp"
     "${XC2_ROOT}/xc2/src/saves/xc2_save_slots.cpp"
     "${XC2_ROOT}/xc2/src/studio/xc2_model_studio.cpp"
+    "${XC2_ROOT}/xc2/src/ui/xc2_codex_tracker.cpp"
     "${XC2_ROOT}/xc2/src/ui/xc2_guide.cpp"
     "${XC2_ROOT}/xc2/src/ui/xc2_atlas_cache.cpp"
     "${XC2_ROOT}/xc2/src/ui/xc2_quick_hub.cpp"

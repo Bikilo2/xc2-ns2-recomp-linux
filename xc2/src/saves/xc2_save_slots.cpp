@@ -147,6 +147,15 @@ struct GuestBridge {
     std::mutex live_mu;
     LiveTornaSnapshot live_torna{};
 
+    // Read-only World Codex progress snapshot sampled from GfData (~1 s cadence) or disk .sav on Title Screen.
+    std::mutex codex_prog_mu;
+    xc2::codex::LiveProgressSnapshot codex_prog{};
+    std::atomic<uint64_t> codex_prog_rev{0};
+    std::chrono::steady_clock::time_point last_codex_guest_sample{};
+    std::chrono::steady_clock::time_point last_codex_disk_probe{};
+    xc2::codex::LiveProgressSnapshot codex_disk_prog{};
+    bool codex_disk_probed = false;
+
     // Title screen state tracked by wrap_title_main_screen_update.
     std::atomic<bool> in_title_screen{false};
     std::atomic<uint32_t> title_ready_frames{0};
@@ -219,6 +228,104 @@ bool capture_live_torna_snapshot_guest(uint64_t mb, LiveTornaSnapshot& out) {
     }
     out.valid = true;
     return true;
+}
+
+bool capture_codex_progress_guest(uint64_t mb, bool cur_ira, xc2::codex::LiveProgressSnapshot& out) {
+    out = {};
+    if (!mb) return false;
+    const uint64_t gf = xc2::game::deref_ptr(mb + kRvaGfDataSingleton);
+    if (!gf) return false;
+    const uint64_t base_sd = gf + kGfDataOffBaseSave;
+    if (!nxrt::mem::is_mapped(base_sd, 0x10B000u)) return false;
+
+    uint16_t scen = 0;
+    uint8_t ng = 0;
+    if (!xc2::game::read_guest(base_sd + xc2::codex::kBaseOffScenarioFlag, scen)) return false;
+    xc2::game::read_guest(base_sd + xc2::codex::kBaseOffNgPlus, ng);
+
+    out.scenario_flag = scen;
+    out.chapter = xc2::codex::chapter_from_scenario(scen);
+    out.ng_plus = (ng != 0u);
+    out.is_torna = cur_ira;
+    out.in_game = true;
+
+    for (size_t d = 0; d < xc2::codex::kDriverCount; ++d) {
+        const uint64_t off = base_sd + xc2::codex::kBaseOffDrivers + d * xc2::codex::kDriverStride;
+        uint16_t joined = 0, did = 0;
+        if (xc2::game::read_guest(off + 0x0Cull, joined) &&
+            xc2::game::read_guest(off + 0x0Eull, did) &&
+            joined != 0u && did >= 1u && did <= 32u) {
+            out.joined_drivers.insert(did);
+        }
+    }
+
+    for (size_t slot = 0; slot < xc2::codex::kBladeSlotCount; ++slot) {
+        const uint64_t off = base_sd + xc2::codex::kBaseOffBladeTable + slot * xc2::codex::kBladeSlotStride;
+        uint16_t acq = 0, bid = 0;
+        if (xc2::game::read_guest(off, acq) &&
+            xc2::game::read_guest(off + 6ull, bid) &&
+            acq != 0u && bid != 0u) {
+            out.owned_blades.insert(bid);
+        }
+    }
+
+    for (uint32_t bid = 1u; bid <= xc2::codex::kMaxBookId; ++bid) {
+        uint32_t k = 0;
+        const uint64_t addr = base_sd + xc2::codex::kBaseOffBookKills +
+                              (static_cast<uint64_t>(bid) + xc2::codex::kBookKillIndexBias) * 4ull;
+        if (xc2::game::read_guest(addr, k) && k > 0u && k < 10000000u) {
+            out.native_book_kills.emplace(bid, k);
+        }
+    }
+
+    const uint32_t first_w = (xc2::codex::kBookSeenBitBase + 1u) >> 5u;
+    const uint32_t last_w = (xc2::codex::kBookSeenBitBase + xc2::codex::kMaxBookId) >> 5u;
+    std::vector<uint32_t> seen_words(static_cast<size_t>(last_w - first_w + 1u), 0u);
+    for (uint32_t w = first_w; w <= last_w; ++w) {
+        xc2::game::read_guest(base_sd + xc2::codex::kBaseOffBookSeenBits + static_cast<uint64_t>(w) * 4ull,
+                              seen_words[static_cast<size_t>(w - first_w)]);
+    }
+    for (uint32_t bid = 1u; bid <= xc2::codex::kMaxBookId; ++bid) {
+        const uint32_t idx = xc2::codex::kBookSeenBitBase + bid;
+        const uint32_t w = idx >> 5u;
+        if ((seen_words[static_cast<size_t>(w - first_w)] >> (idx & 31u)) & 1u) {
+            out.native_book_seen.insert(bid);
+        }
+    }
+
+    out.valid = true;
+    return true;
+}
+
+bool probe_disk_codex_progress(xc2::codex::LiveProgressSnapshot& out) {
+    out = {};
+    std::string sr = nxrt::services::save_dir();
+    if (sr.empty()) sr = nxrt::config_get_str("fs", "save_dir", "work/save");
+    const stdfs::path root = logic::u8_to_path(sr);
+    std::error_code ec;
+    if (!stdfs::is_directory(root, ec)) return false;
+
+    stdfs::path best_path;
+    int64_t best_mtime = -1;
+    for (stdfs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code e2;
+        const std::string name = logic::path_to_u8(it->path().filename());
+        if (logic::is_transient_name(name)) {
+            if (it->is_directory(e2)) it.disable_recursion_pending();
+            continue;
+        }
+        if (!it->is_regular_file(e2) || name != "bf2savefile.sav") continue;
+        const std::string rel = logic::path_to_u8(stdfs::relative(it->path(), root, e2));
+        if (e2 || !logic::is_backed_up_rel(rel)) continue;
+        const auto ft = stdfs::last_write_time(it->path(), e2);
+        const int64_t mt = e2 ? 0 : static_cast<int64_t>(ft.time_since_epoch().count());
+        if (best_path.empty() || mt > best_mtime) {
+            best_mtime = mt;
+            best_path = it->path();
+        }
+    }
+    if (best_path.empty()) return false;
+    return xc2::codex::inspect_bf2_save_codex_progress(best_path, out);
 }
 
 // Checks ONLY whether an actual native save task (0x63cc20 or 0x63cf90) is queued/running in TaskManager.
@@ -302,6 +409,31 @@ void wrap_game_applet_update(::Ctx* c) {
             if (capture_live_torna_snapshot_guest(mb, snap)) {
                 std::lock_guard<std::mutex> llk(g.live_mu);
                 g.live_torna = snap;
+            }
+        }
+
+        // Read-only World Codex progress sample (~1 s interval in-game, faster when F2 Hub is open).
+        if (!on_title && map_id != 0u && load_ph == static_cast<int>(HotLoadPhase::Idle)) {
+            const auto now_tp = std::chrono::steady_clock::now();
+            const auto interval = xc2::ui::quick_hub_open()
+                                      ? std::chrono::milliseconds(500)
+                                      : std::chrono::milliseconds(1200);
+            bool need_sample = false;
+            {
+                std::lock_guard<std::mutex> clk(g.codex_prog_mu);
+                need_sample = !g.codex_prog.valid || !g.codex_prog.in_game ||
+                              (now_tp - g.last_codex_guest_sample >= interval);
+                if (need_sample) g.last_codex_guest_sample = now_tp;
+            }
+            if (need_sample) {
+                xc2::codex::LiveProgressSnapshot snap{};
+                if (capture_codex_progress_guest(mb, cur_ira, snap)) {
+                    std::lock_guard<std::mutex> clk(g.codex_prog_mu);
+                    if (g.codex_prog != snap) {
+                        g.codex_prog = std::move(snap);
+                        g.codex_prog_rev.fetch_add(1, std::memory_order_release);
+                    }
+                }
             }
         }
 
@@ -2909,6 +3041,46 @@ CodexField codex_field() {
     // gameplay and a locked party manager are valid while Quick Hub is open.
     if (g.in_title_screen.load() || g.hotload_phase.load() != static_cast<int>(HotLoadPhase::Idle)) return {};
     return {g.codex_visit.load()};
+}
+
+xc2::codex::LiveProgressSnapshot codex_progress_snapshot() {
+    auto& g = bridge();
+    const bool on_title = g.in_title_screen.load(std::memory_order_acquire);
+    const uint32_t live_map = g.live_map_id.load(std::memory_order_relaxed);
+    if (!on_title && live_map != 0u) {
+        std::lock_guard<std::mutex> clk(g.codex_prog_mu);
+        if (g.codex_prog.valid && g.codex_prog.in_game) {
+            return g.codex_prog;
+        }
+    }
+    // Title screen or pre-field fallback: read-only inspect the latest bf2savefile.sav on disk (cached 2 s).
+    const auto now_tp = std::chrono::steady_clock::now();
+    bool need_probe = false;
+    {
+        std::lock_guard<std::mutex> clk(g.codex_prog_mu);
+        if (!g.codex_disk_probed || now_tp - g.last_codex_disk_probe >= std::chrono::seconds(2)) {
+            need_probe = true;
+            g.last_codex_disk_probe = now_tp;
+        } else {
+            return g.codex_disk_prog;
+        }
+    }
+    xc2::codex::LiveProgressSnapshot disk{};
+    if (need_probe) {
+        probe_disk_codex_progress(disk);
+        std::lock_guard<std::mutex> clk(g.codex_prog_mu);
+        g.codex_disk_probed = true;
+        if (g.codex_disk_prog != disk) {
+            g.codex_disk_prog = disk;
+            g.codex_prog_rev.fetch_add(1, std::memory_order_release);
+        }
+        return g.codex_disk_prog;
+    }
+    return disk;
+}
+
+uint64_t codex_progress_rev() {
+    return bridge().codex_prog_rev.load(std::memory_order_acquire);
 }
 
 void arm_301(uint64_t main_base) {

@@ -572,6 +572,12 @@ struct AnimEntry {
     bool loop = true;
 };
 
+struct AttachClipMatch {
+    int32_t clip_idx = -1;
+    float duration = 0.f;
+    bool loop = true;
+};
+
 struct GpuAttach {
     bool active = false;
     GpuPart part;
@@ -584,6 +590,8 @@ struct GpuAttach {
     bool fixed_xform = false;
     bool hidden_pose = false;
     float duration = 0.f;
+    uint32_t synced_clip_count = 0;
+    std::vector<AttachClipMatch> clip_map;  // O(1) indexed by main_part raw_clip
 };
 
 struct GpuBundle {
@@ -937,9 +945,173 @@ void classify_bundle_clips(GpuBundle& gb) {
     gb.anim_playing = multi_frame;
     gb.living_idle_mode = multi_frame && (gb.active_entry == gb.idle_base_entry);
 
-    for (auto& att : gb.attaches) {
-        if (att.active && att.part.asset && att.part.initial_clip >= 0) {
+    auto is_attach_loop_action = [](const std::string& act) -> bool {
+        return act == "idle" || act == "fld_idle" || act == "wait" || act == "btidle" ||
+               act == "bt_idle" || act == "btwait" || act == "max" || act == "walk" || act == "run";
+    };
+
+    auto parse_weapon_clip_meta = [](const char* raw, char& out_hand, std::string& out_owner, std::string& out_action) {
+        out_hand = 0;
+        out_owner.clear();
+        out_action.clear();
+        if (!raw || !raw[0]) return;
+        std::string s = to_lower_ascii(raw);
+        const auto dot = s.find('.');
+        if (dot != std::string::npos) s.resize(dot);
+        const auto us = s.find('_');
+        if (us != std::string::npos && us + 1 < s.size()) {
+            s = s.substr(us + 1);
+        }
+        if (s.size() > 2 && (s[0] == 'r' || s[0] == 'l') && s[1] == '_') {
+            out_hand = s[0];
+            s = s.substr(2);
+        }
+        if (s.size() > 9 &&
+            (s.rfind("pc", 0) == 0 || s.rfind("bl", 0) == 0 || s.rfind("en", 0) == 0 || s.rfind("np", 0) == 0) &&
+            s[8] == '_') {
+            out_owner = s.substr(0, 8);
+            s = s.substr(9);
+        }
+        if (s.size() > 3 && s[0] >= '0' && s[0] <= '9' && s[1] >= '0' && s[1] <= '9' && s[2] == '_') {
+            s = s.substr(3);
+        }
+        out_action = std::move(s);
+    };
+
+    auto parse_main_owner_stem = [](const char* raw, std::string& out_owner, std::string& out_owner_alt) {
+        out_owner.clear();
+        out_owner_alt.clear();
+        if (!raw || !raw[0]) return;
+        std::string s = to_lower_ascii(raw);
+        const auto dot = s.find('.');
+        if (dot != std::string::npos) s.resize(dot);
+        const auto us = s.find('_');
+        std::string first = (us != std::string::npos) ? s.substr(0, us) : s;
+        // For standalone dual weapons (wpXXXXXX_r_pc000201_arts_00_00), extract the embedded owner token.
+        if (first.rfind("wp", 0) == 0 && us != std::string::npos && us + 1 < s.size()) {
+            std::string rest = s.substr(us + 1);
+            if (rest.size() > 2 && (rest[0] == 'r' || rest[0] == 'l') && rest[1] == '_') {
+                rest = rest.substr(2);
+            }
+            if (rest.size() > 9 &&
+                (rest.rfind("pc", 0) == 0 || rest.rfind("bl", 0) == 0 ||
+                 rest.rfind("en", 0) == 0 || rest.rfind("np", 0) == 0) &&
+                rest[8] == '_') {
+                out_owner = rest.substr(0, 8);
+                return;
+            }
+        }
+        out_owner = first;
+        // Vanguard combat motions use blXXXX09 while weapon .mot clips reference base blXXXX01.
+        if (first.size() == 8 && first.rfind("bl", 0) == 0 && first[6] == '0' && first[7] == '9') {
+            out_owner_alt = first.substr(0, 6) + "01";
+        }
+    };
+
+    for (size_t ai = 0; ai < gb.attaches.size(); ++ai) {
+        auto& att = gb.attaches[ai];
+        att.clip_map.clear();
+        att.synced_clip_count = 0;
+        if (!att.active || !att.part.asset) continue;
+        if (att.part.initial_clip >= 0) {
             att.duration = ontos_clip_duration(att.part.asset, static_cast<uint32_t>(att.part.initial_clip));
+        }
+        if (!att.part.clip_count || !gb.main_part.clip_count) continue;
+
+        struct WpnClipInfo {
+            int32_t idx;
+            char hand;
+            std::string owner;
+            std::string action;
+            float dur;
+            bool loop;
+        };
+        std::vector<WpnClipInfo> wclips;
+        wclips.reserve(att.part.clip_count);
+        const char pref_hand = (ai == 1u) ? 'l' : 'r';
+
+        AttachClipMatch fb_btidle{};
+        AttachClipMatch fb_idle{};
+        AttachClipMatch fb_init{att.part.initial_clip, att.duration, true};
+        if (att.part.initial_clip >= 0) {
+            const std::string init_act = to_lower_ascii(strip_clip_name(
+                ontos_clip_name(att.part.asset, static_cast<uint32_t>(att.part.initial_clip))));
+            fb_init.loop = is_attach_loop_action(init_act);
+        }
+
+        for (uint32_t wi = 0; wi < att.part.clip_count; ++wi) {
+            const float wd = ontos_clip_duration(att.part.asset, wi);
+            if (wd < 0.f) continue;  // allow 0.0f single-frame pose clips (e.g. folded idle vs deployed btidle)
+            char hand = 0;
+            std::string owner, action;
+            parse_weapon_clip_meta(ontos_clip_name(att.part.asset, wi), hand, owner, action);
+            if (action.empty()) continue;
+            const bool lp = is_attach_loop_action(action);
+            wclips.push_back({static_cast<int32_t>(wi), hand, owner, action, wd, lp});
+            if ((action == "btidle" || action == "bt_idle") &&
+                (fb_btidle.clip_idx < 0 || hand == pref_hand)) {
+                fb_btidle = {static_cast<int32_t>(wi), wd, true};
+            }
+            if ((action == "idle" || action == "fld_idle") &&
+                (fb_idle.clip_idx < 0 || hand == pref_hand)) {
+                fb_idle = {static_cast<int32_t>(wi), wd, true};
+            }
+        }
+
+        att.clip_map.resize(gb.main_part.clip_count, fb_init);
+        for (uint32_t mi = 0; mi < gb.main_part.clip_count; ++mi) {
+            const char* mraw = ontos_clip_name(gb.main_part.asset, mi);
+            std::string m_owner, m_owner_alt;
+            parse_main_owner_stem(mraw, m_owner, m_owner_alt);
+            const std::string m_action = to_lower_ascii(strip_clip_name(mraw));
+            // Alias Vanguard specialskill_XX_YY -> deathblow_XX_YY when weapon lacks specialskill_*.
+            std::string m_action_alias;
+            if (m_action.rfind("specialskill_", 0) == 0) {
+                m_action_alias = "deathblow_" + m_action.substr(13);
+            }
+
+            // 3-tier match: (1) <owner>_<action>, (2) *_<action>, (3) btidle / idle / initial_clip
+            int best_score = -1;
+            AttachClipMatch best = fb_init;
+            if (!m_action.empty()) {
+                for (const auto& wc : wclips) {
+                    const bool exact_act = (wc.action == m_action);
+                    const bool alias_act = (!exact_act && !m_action_alias.empty() && wc.action == m_action_alias);
+                    if (!exact_act && !alias_act) continue;
+                    int score = exact_act ? 10 : 6;  // tier 2: *_<action>
+                    if (!wc.owner.empty() &&
+                        ((!m_owner.empty() && wc.owner == m_owner) ||
+                         (!m_owner_alt.empty() && wc.owner == m_owner_alt))) {
+                        score = exact_act ? 30 : 20;  // tier 1: <owner>_<action>
+                    }
+                    if (wc.hand == pref_hand) score += 4;
+                    else if (wc.hand == 0) score += 2;
+                    // Prefer genuine multi-frame weapon animations over 0-sec static placeholder clips (e.g. bl200101 in wp121001).
+                    if (wc.dur > 0.05f) score += 1;
+                    if (score > best_score) {
+                        best_score = score;
+                        best = {wc.idx, wc.dur, wc.loop};
+                    }
+                }
+            }
+            if (best_score >= 0) {
+                ++att.synced_clip_count;
+            } else {
+                const bool combat_action =
+                    gb.lock_weapon_drawn_pose ||
+                    m_action.rfind("bt", 0) == 0 ||
+                    m_action.find("arts") != std::string::npos ||
+                    m_action.find("deathblow") != std::string::npos ||
+                    m_action.find("special") != std::string::npos ||
+                    m_action.find("guard") != std::string::npos ||
+                    m_action.find("damage") != std::string::npos;
+                if (combat_action && fb_btidle.clip_idx >= 0) best = fb_btidle;
+                else if (!combat_action && fb_idle.clip_idx >= 0) best = fb_idle;
+                else if (fb_btidle.clip_idx >= 0) best = fb_btidle;
+                else if (fb_idle.clip_idx >= 0) best = fb_idle;
+                else best = fb_init;
+            }
+            att.clip_map[mi] = best;
         }
     }
 }
@@ -1579,6 +1751,39 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (std::fabs(clamped - viewport_aspect_) > 0.005f) {
             viewport_aspect_ = clamped;
+            dirty_.store(true, std::memory_order_release);
+        }
+    }
+
+    void set_external_camera(const ExternalCamera& cam) {
+        std::lock_guard<std::mutex> lk(mu_);
+        bool changed = (ext_cam_.enabled != cam.enabled) ||
+                       (std::fabs(ext_cam_.yaw_hint - cam.yaw_hint) > 1e-5f) ||
+                       (std::fabs(ext_cam_.pitch_hint - cam.pitch_hint) > 1e-5f);
+        if (!changed && cam.enabled) {
+            for (int i = 0; i < 16 && !changed; ++i) {
+                if (std::fabs(ext_cam_.view[i] - cam.view[i]) > 1e-5f ||
+                    std::fabs(ext_cam_.proj[i] - cam.proj[i]) > 1e-5f) {
+                    changed = true;
+                }
+            }
+            for (int i = 0; i < 3 && !changed; ++i) {
+                if (std::fabs(ext_cam_.eye_pos[i] - cam.eye_pos[i]) > 1e-5f ||
+                    std::fabs(ext_cam_.target_pos[i] - cam.target_pos[i]) > 1e-5f) {
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            ext_cam_ = cam;
+            dirty_.store(true, std::memory_order_release);
+        }
+    }
+
+    void clear_external_camera() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (ext_cam_.enabled) {
+            ext_cam_.enabled = false;
             dirty_.store(true, std::memory_order_release);
         }
     }
@@ -2802,14 +3007,22 @@ private:
             }
         }
         for (auto& att : b.attaches) {
-            if (!att.active || !att.part.asset || att.part.bone_count == 0 ||
-                att.part.initial_clip < 0 || att.duration <= 0.001f)
+            if (!att.active || !att.part.asset || att.part.bone_count == 0)
+                continue;
+            AttachClipMatch m{att.part.initial_clip, att.duration, true};
+            if (raw_clip >= 0 && static_cast<size_t>(raw_clip) < att.clip_map.size()) {
+                m = att.clip_map[static_cast<size_t>(raw_clip)];
+            }
+            if (m.clip_idx < 0)
                 continue;
             const uint32_t anb = att.part.bone_count;
             if (att.part.cur_skin_mats.size() < static_cast<size_t>(anb) * 16u)
                 att.part.cur_skin_mats.resize(static_cast<size_t>(anb) * 16u);
-            const float at = std::fmod(b.clip_time, att.duration);
-            if (ontos_eval_pose(att.part.asset, att.part.initial_clip, at,
+            const float at = (m.duration <= 0.001f)
+                                 ? 0.f
+                                 : (m.loop ? std::fmod(b.clip_time, m.duration)
+                                           : std::clamp(local_time, 0.f, m.duration));
+            if (ontos_eval_pose(att.part.asset, m.clip_idx, at,
                                 att.part.cur_skin_mats.data(), nullptr, anb) == ONTOS_OK) {
                 att.part.slot_bones_dirty = {true, true, true};
             }
@@ -3965,14 +4178,12 @@ private:
         vkCmdDraw(cb, 6, 1, 0, 0);
     }
 
-    void write_camera_ubo_eye(nxrt::gfx::Device& dev, uint32_t ubo_slot, Vec3 eye, Vec3 target,
-                              float yaw_hint, float pitch_hint, float aspect,
-                              const Vec3* shadow_center = nullptr, float shadow_radius = 0.f,
-                              StudioTheme theme = StudioTheme::Aether, float theme_time = 0.f) {
-        const Vec3 diff = eye - target;
-        const float dist = std::max(0.15f, std::sqrt(dot3(diff, diff)));
-        const Mat4 view = mat4_look_at(eye, target, {0.f, 1.f, 0.f});
-        const Mat4 proj = mat4_perspective_vk(38.0f * kPi / 180.0f, aspect, std::max(0.02f, dist * 0.02f), std::max(50.f, dist * 20.f));
+    void write_camera_ubo_matrices(nxrt::gfx::Device& dev, uint32_t ubo_slot,
+                                   const Mat4& view, const Mat4& proj,
+                                   Vec3 eye, Vec3 target,
+                                   float yaw_hint, float pitch_hint,
+                                   const Vec3* shadow_center = nullptr, float shadow_radius = 0.f,
+                                   StudioTheme theme = StudioTheme::Aether, float theme_time = 0.f) {
         const Mat4 vp = mat4_mul(proj, view);
 
         // Theme-tuned 3/4 sculptural studio lighting (strictly energy-conserving with albedo / PI in shader).
@@ -4058,6 +4269,19 @@ private:
         std::memcpy(static_cast<uint8_t*>(ubo_buf_.mapped) + static_cast<size_t>(ubo_slot) * kUboStride,
                     &ubo, sizeof(ubo));
         dev.flush_buffer(ubo_buf_);
+    }
+
+    void write_camera_ubo_eye(nxrt::gfx::Device& dev, uint32_t ubo_slot, Vec3 eye, Vec3 target,
+                              float yaw_hint, float pitch_hint, float aspect,
+                              const Vec3* shadow_center = nullptr, float shadow_radius = 0.f,
+                              StudioTheme theme = StudioTheme::Aether, float theme_time = 0.f) {
+        const Vec3 diff = eye - target;
+        const float dist = std::max(0.15f, std::sqrt(dot3(diff, diff)));
+        const Mat4 view = mat4_look_at(eye, target, {0.f, 1.f, 0.f});
+        const Mat4 proj = mat4_perspective_vk(38.0f * kPi / 180.0f, aspect,
+                                              std::max(0.02f, dist * 0.02f), std::max(50.f, dist * 20.f));
+        write_camera_ubo_matrices(dev, ubo_slot, view, proj, eye, target, yaw_hint, pitch_hint,
+                                  shadow_center, shadow_radius, theme, theme_time);
     }
 
     void write_camera_ubo(nxrt::gfx::Device& dev, uint32_t ubo_slot, Vec3 target, float yaw, float pitch, float dist,
@@ -4417,9 +4641,13 @@ private:
                     reset_follow_spring_locked();
                     apply_camera_for_active_mode_locked(*ptr, /*snap=*/true);
                     dirty_.store(true, std::memory_order_release);
-                    NXLOG_I(kTag, "uploaded GPU model '%s' (verts=%u, texs=%zu, entries=%zu, attaches=%d, morphs=%u, fc=%u)",
+                    uint32_t wpn_sync_cnt = 0;
+                    for (const auto& att : ptr->attaches) {
+                        if (att.active) wpn_sync_cnt += att.synced_clip_count;
+                    }
+                    NXLOG_I(kTag, "uploaded GPU model '%s' (verts=%u, texs=%zu, entries=%zu, attaches=%d, wpn_sync=%u, morphs=%u, fc=%u)",
                             key.c_str(), ptr->main_part.vert_count, ptr->main_part.textures.size(),
-                            ptr->entries.size(), att_cnt,
+                            ptr->entries.size(), att_cnt, wpn_sync_cnt,
                             ptr->main_part.facial_info.morph_count,
                             ptr->main_part.facial_info.fc_bone_count);
                 } else {
@@ -4448,12 +4676,14 @@ private:
         StudioTheme cur_theme = StudioTheme::Obsidian;
         float cur_theme_time = 0.f;
         Vec3 foot_delta{};
+        ExternalCamera ext_cam{};
         GpuBundle* active = nullptr;
         {
             std::lock_guard<std::mutex> lk(mu_);
             aspect = viewport_aspect_;
             cur_theme = theme_;
             cur_theme_time = theme_time_;
+            ext_cam = ext_cam_;
             auto it = gpu_cache_.find(active_gpu_key_);
             if (it != gpu_cache_.end()) {
                 active = it->second.get();
@@ -4533,7 +4763,16 @@ private:
             }
             const Vec3 shadow_ctr = (active->bounds_min + active->bounds_max) * 0.5f
                                   + active->live_world_delta + Vec3{0.f, hover_y, 0.f};
-            if (use_fixed_eye) {
+            if (ext_cam.enabled) {
+                Mat4 ev{}, ep{};
+                std::memcpy(ev.data(), ext_cam.view, 64);
+                std::memcpy(ep.data(), ext_cam.proj, 64);
+                const Vec3 e_eye{ext_cam.eye_pos[0], ext_cam.eye_pos[1], ext_cam.eye_pos[2]};
+                const Vec3 e_tgt{ext_cam.target_pos[0], ext_cam.target_pos[1], ext_cam.target_pos[2]};
+                write_camera_ubo_matrices(dev, ubo_slot, ev, ep, e_eye, e_tgt,
+                                          ext_cam.yaw_hint, ext_cam.pitch_hint,
+                                          &shadow_ctr, model_radius_, cur_theme, cur_theme_time);
+            } else if (use_fixed_eye) {
                 write_camera_ubo_eye(dev, ubo_slot, fixed_eye, target, yaw, pitch, aspect,
                                      &shadow_ctr, model_radius_, cur_theme, cur_theme_time);
             } else {
@@ -4541,8 +4780,19 @@ private:
                                  &shadow_ctr, model_radius_, cur_theme, cur_theme_time);
             }
         } else {
-            write_camera_ubo(dev, ubo_slot, target, yaw, pitch, dist, aspect,
-                             nullptr, 0.f, cur_theme, cur_theme_time);
+            if (ext_cam.enabled) {
+                Mat4 ev{}, ep{};
+                std::memcpy(ev.data(), ext_cam.view, 64);
+                std::memcpy(ep.data(), ext_cam.proj, 64);
+                const Vec3 e_eye{ext_cam.eye_pos[0], ext_cam.eye_pos[1], ext_cam.eye_pos[2]};
+                const Vec3 e_tgt{ext_cam.target_pos[0], ext_cam.target_pos[1], ext_cam.target_pos[2]};
+                write_camera_ubo_matrices(dev, ubo_slot, ev, ep, e_eye, e_tgt,
+                                          ext_cam.yaw_hint, ext_cam.pitch_hint,
+                                          nullptr, 0.f, cur_theme, cur_theme_time);
+            } else {
+                write_camera_ubo(dev, ubo_slot, target, yaw, pitch, dist, aspect,
+                                 nullptr, 0.f, cur_theme, cur_theme_time);
+            }
         }
 
         // Shadow Pass: lightweight 1024x1024 key-light depth map (only runs on dirty frames -> 0.00 ms when static)
@@ -4735,6 +4985,9 @@ private:
     float res_end_pitch_ = 0.13f;
     float res_end_dist_ = 2.5f;
 
+    // External camera matrix override (e.g. stereo / VR eye injection; zero cost when disabled).
+    ExternalCamera ext_cam_{};
+
     // GPU objects (owned on render thread)
     nxrt::gfx::Device* dev_ = nullptr;
     bool gpu_ready_ = false;
@@ -4808,6 +5061,8 @@ void set_active(bool active) { studio().set_active(active); }
 void tick(float dt_sec) { studio().tick(dt_sec); }
 void request_model(const ModelRequest& req) { studio().request_model(req); }
 void set_viewport_aspect(float aspect) { studio().set_viewport_aspect(aspect); }
+void set_external_camera(const ExternalCamera& cam) { studio().set_external_camera(cam); }
+void clear_external_camera() { studio().clear_external_camera(); }
 void set_camera_preset(CameraPreset preset) { studio().set_camera_preset(preset); }
 void set_camera_mode(CameraMode mode) { studio().set_camera_mode(mode); }
 void set_root_lock(bool locked) { studio().set_root_lock(locked); }

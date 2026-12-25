@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Synthetic host tests, no game archive required.
+#include "../src/ui/xc2_codex_progress.h"
 #include "../src/ui/xc2_world_codex.h"
 #include <cassert>
 #include <cstdio>
+#include <filesystem>
 #include <limits>
 
 using namespace xc2::guide;
@@ -208,8 +210,167 @@ static void test_world() {
     assert(weapon_matches_owner(katana_chip, theory_owner));
 }
 
+static void test_codex_progress() {
+    using namespace xc2::codex;
+    using BG = xc2::guide::world::BladeGroup;
+
+    // 1. Fresh/no-save state (valid == false): Chapter 1 safe defaults, spoilers locked, free_view unlocks all
+    LiveProgressSnapshot empty{};
+    assert(evaluate_driver_unlock(1, false, empty, false).unlocked);   // Rex Ch1
+    assert(evaluate_driver_unlock(2, false, empty, false).unlocked);   // Nia Ch1
+    assert(!evaluate_driver_unlock(5, false, empty, false).unlocked);  // Vandham Ch3
+    assert(!evaluate_driver_unlock(6, false, empty, false).unlocked);  // Morag Ch4
+    assert(!evaluate_driver_unlock(3, false, empty, false).unlocked);  // Zeke Ch5
+    assert(!evaluate_driver_unlock(17, true, empty, false).unlocked);  // Lora (Torna/Ch7)
+    assert(evaluate_driver_unlock(17, true, empty, true).unlocked);    // Free View unlocks all
+    assert(!evaluate_driver_outfit_unlock(1, "pc/pc000102", empty, false).unlocked); // Master Driver Ch8
+    assert(evaluate_driver_outfit_unlock(1, "pc/pc000102", empty, true).unlocked);
+    assert(evaluate_driver_outfit_unlock(1, "pc/pc000101", empty, false).unlocked);
+
+    assert(evaluate_blade_unlock(1001, BG::Story, empty, false).unlocked);   // Pyra
+    assert(evaluate_blade_unlock(1051, BG::Common, empty, false).unlocked);  // Common
+    assert(!evaluate_blade_unlock(1002, BG::Story, empty, false).unlocked);  // Mythra Ch3
+    assert(!evaluate_blade_unlock(1011, BG::Story, empty, false).unlocked);  // Nia Blade Ch7
+    assert(!evaluate_blade_unlock(1003, BG::Story, empty, false).unlocked);  // Pneuma Ch8
+    assert(!evaluate_blade_unlock(1007, BG::Story, empty, false).unlocked);  // Poppi QTpi Ch8
+    assert(!evaluate_blade_unlock(1020, BG::Rare, empty, false).unlocked);   // Rare unowned
+    assert(!evaluate_blade_unlock(1042, BG::TornaNg, empty, false).unlocked);// Torna NG+
+    assert(!evaluate_blade_unlock(1127, BG::TornaVanguard, empty, false).unlocked);
+
+    // 2. Chapter 5 progress + owned Rare Blade #1020 + Mythra
+    LiveProgressSnapshot ch5{};
+    ch5.valid = true;
+    ch5.in_game = true;
+    ch5.scenario_flag = 5020;
+    ch5.chapter = chapter_from_scenario(ch5.scenario_flag);
+    assert(ch5.chapter == 5);
+    ch5.owned_blades.insert(1020);
+    assert(evaluate_driver_unlock(5, false, ch5, false).unlocked);
+    assert(evaluate_driver_unlock(6, false, ch5, false).unlocked);
+    assert(evaluate_driver_unlock(3, false, ch5, false).unlocked);
+    assert(!evaluate_driver_unlock(17, true, ch5, false).unlocked);
+    assert(evaluate_blade_unlock(1002, BG::Story, ch5, false).unlocked);
+    assert(evaluate_blade_unlock(1008, BG::Story, ch5, false).unlocked);
+    assert(evaluate_blade_unlock(1010, BG::Story, ch5, false).unlocked);
+    assert(!evaluate_blade_unlock(1014, BG::Story, ch5, false).unlocked);   // Roc Ch6
+    assert(!evaluate_blade_unlock(1011, BG::Story, ch5, false).unlocked);   // Nia Blade Ch7
+    assert(!evaluate_blade_unlock(1003, BG::Story, ch5, false).unlocked);   // Pneuma Ch8
+    assert(evaluate_blade_unlock(1020, BG::Rare, ch5, false).unlocked);    // Owned Rare
+    assert(!evaluate_blade_unlock(1021, BG::Rare, ch5, false).unlocked);   // Unowned Rare
+    assert(!evaluate_blade_outfit_unlock(1010, "bl/bl000902", ch5, false).unlocked); // Pandoria no glasses Ch8
+    assert(!evaluate_blade_outfit_unlock(1040, "bl/bl900001", ch5, false).unlocked); // Herald berserk
+
+    // 3. Chapter 8 + NG+ + Torna mode checks
+    LiveProgressSnapshot ch8 = ch5;
+    ch8.scenario_flag = 8010;
+    ch8.chapter = 8;
+    assert(evaluate_driver_outfit_unlock(1, "pc/pc000102", ch8, false).unlocked);
+    assert(evaluate_blade_unlock(1011, BG::Story, ch8, false).unlocked);
+    assert(evaluate_blade_unlock(1003, BG::Story, ch8, false).unlocked);
+    assert(evaluate_blade_unlock(1007, BG::Story, ch8, false).unlocked);
+    assert(evaluate_blade_outfit_unlock(1010, "bl/bl000902", ch8, false).unlocked);
+    assert(!evaluate_blade_unlock(1042, BG::TornaNg, ch8, false).unlocked); // Still locked without NG+
+    LiveProgressSnapshot ngp = ch8;
+    ngp.ng_plus = true;
+    assert(evaluate_blade_unlock(1042, BG::TornaNg, ngp, false).unlocked);
+    assert(evaluate_blade_unlock(1021, BG::Rare, ngp, false).unlocked);
+    assert(evaluate_blade_outfit_unlock(1040, "bl/bl900001", ngp, false).unlocked);
+    LiveProgressSnapshot torna{};
+    torna.valid = true;
+    torna.is_torna = true;
+    assert(evaluate_driver_unlock(17, true, torna, false).unlocked);
+    assert(evaluate_blade_unlock(1127, BG::TornaVanguard, torna, false).unlocked);
+    assert(evaluate_blade_unlock(1002, BG::Story, torna, false).unlocked);
+
+    // 4. Weapon unlock inherits exclusive owner; Core Chip weapons always unlocked
+    std::vector<world::BladeEntry> blades;
+    world::BladeEntry b_pneuma{}; b_pneuma.id = 1003; b_pneuma.group = BG::Story;
+    world::BladeEntry b_rare{};   b_rare.id = 1020;   b_rare.group = BG::Rare;
+    blades.push_back(b_pneuma);
+    blades.push_back(b_rare);
+    world::WeaponEntry w_chip{};   w_chip.is_exclusive = false;
+    world::WeaponEntry w_pneuma{}; w_pneuma.is_exclusive = true; w_pneuma.exclusive_owner_id = 1003;
+    world::WeaponEntry w_rare{};   w_rare.is_exclusive = true;   w_rare.exclusive_owner_id = 1020;
+    assert(evaluate_weapon_unlock(w_chip, blades, ch5, false).unlocked);
+    assert(!evaluate_weapon_unlock(w_pneuma, blades, ch5, false).unlocked);
+    assert(evaluate_weapon_unlock(w_pneuma, blades, ch8, false).unlocked);
+    assert(evaluate_weapon_unlock(w_rare, blades, ch5, false).unlocked);
+
+    // 5. Monster unlock + historical GfData fusion + Sidecar JSON round-trip & atomic write
+    SidecarProgress sc{};
+    sc.record_seen(705);
+    sc.record_kill(705);
+    sc.record_named_kill(705, 95);
+    sc.record_named_kill(705, 62);
+    sc.record_named_kill(705, 80); // slower than 62 -> keep 62
+    assert(sc.best_clear_time_for(705) == 62);
+    assert(format_clear_time(62) == "1:02");
+    assert(format_clear_time(3665) == "1:01:05");
+    sc.achievements.push_back("first_unique");
+    sc.wardrobe_unlocks.push_back("rex_master");
+
+    const std::string json = serialize_sidecar_json(sc);
+    SidecarProgress parsed{};
+    assert(parse_sidecar_json(json, parsed));
+    assert(parsed.schema_version == 1);
+    assert(parsed.monsters.size() == 1);
+    assert(parsed.monsters.at(705).kills == 1);
+    assert(parsed.monsters.at(705).named_kills == 3);
+    assert(parsed.monsters.at(705).best_clear_time == 62);
+    assert(parsed.achievements.size() == 1 && parsed.achievements[0] == "first_unique");
+    assert(parsed.wardrobe_unlocks.size() == 1 && parsed.wardrobe_unlocks[0] == "rex_master");
+
+    // Atomic file round-trip in temp directory + sibling path invariant
+    const auto tmp_save = std::filesystem::temp_directory_path() / "xc2_test_save_301";
+    const auto codex_p = codex_progress_path_for(tmp_save);
+    assert(path_to_u8(codex_p).find("xc2_test_save_301_codex") != std::string::npos);
+    assert(save_sidecar_atomic(codex_p, sc));
+    SidecarProgress reloaded{};
+    assert(load_sidecar_file(codex_p, reloaded));
+    assert(reloaded.monsters.at(705) == sc.monsters.at(705));
+    std::error_code ec;
+    std::filesystem::remove_all(codex_p.parent_path(), ec);
+
+    // Historical GfData fusion & binary .sav read-only parser
+    std::vector<uint8_t> fake_sav(kSaveFileHeaderBias + kBaseOffNgPlus + 64u, 0);
+    std::memcpy(fake_sav.data(), &kBf2SaveMagic, 4);
+    const uint16_t sf = 6015;
+    std::memcpy(fake_sav.data() + kSaveFileHeaderBias + kBaseOffScenarioFlag, &sf, 2);
+    fake_sav[kSaveFileHeaderBias + kBaseOffNgPlus] = 0;
+    // Owned Blade 1025 in slot 3, unowned Blade 1026 in slot 4
+    const uint16_t one16 = 1, b1025 = 1025, b1026 = 1026;
+    std::memcpy(fake_sav.data() + kSaveFileHeaderBias + kBaseOffBladeTable + 3 * kBladeSlotStride + 0, &one16, 2);
+    std::memcpy(fake_sav.data() + kSaveFileHeaderBias + kBaseOffBladeTable + 3 * kBladeSlotStride + 6, &b1025, 2);
+    std::memcpy(fake_sav.data() + kSaveFileHeaderBias + kBaseOffBladeTable + 4 * kBladeSlotStride + 6, &b1026, 2);
+    // BookID 10 -> 19 native kills; BookID 11 -> seen bit only
+    const uint32_t k19 = 19;
+    std::memcpy(fake_sav.data() + kSaveFileHeaderBias + kBaseOffBookKills + (10 + kBookKillIndexBias) * 4, &k19, 4);
+    const uint32_t bit_idx = kBookSeenBitBase + 11;
+    const uint32_t word_val = 1u << (bit_idx & 31u);
+    std::memcpy(fake_sav.data() + kSaveFileHeaderBias + kBaseOffBookSeenBits + (bit_idx >> 5u) * 4, &word_val, 4);
+
+    LiveProgressSnapshot from_sav{};
+    assert(parse_bf2_save_codex_progress(fake_sav.data(), fake_sav.size(), from_sav));
+    assert(from_sav.valid && !from_sav.in_game && from_sav.chapter == 6 && !from_sav.ng_plus);
+    assert(from_sav.owns_blade(1025) && !from_sav.owns_blade(1026));
+    assert(from_sav.native_kills_for(10) == 19 && from_sav.native_seen_for(11));
+
+    // Fusion picks max(sidecar, native) and unlocks encountered/defeated late-story monsters
+    assert(effective_monster_kills(705, 10, sc, from_sav) == 19); // native 19 > sidecar 3
+    assert(effective_monster_kills(705, 99, sc, from_sav) == 3);  // sidecar 3 > native 0
+    world::Entry late_mon{};
+    late_mon.config = 999;
+    late_mon.book = 50;
+    late_mon.scenarioMin = 9001; // Ch9
+    assert(!evaluate_monster_unlock(late_mon, sc, from_sav, false).unlocked);
+    assert(evaluate_monster_unlock(late_mon, sc, from_sav, true).unlocked);
+    late_mon.book = 11; // seen in native .sav -> unlocked even at Ch6!
+    assert(evaluate_monster_unlock(late_mon, sc, from_sav, false).unlocked);
+}
+
 int main() {
     test_world();
+    test_codex_progress();
     assert(plain("[System:Color name=x ]Test[/System:Color]\r\n[ML:icon icon=ZR ]") == "Test\n[ZR]");
     assert(plain("[other] or [") == "[other] or [");
     Bytes b(164);

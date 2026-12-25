@@ -1,0 +1,756 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Pure host-testable World Codex spoiler-protection, read-only save progress snapshot,
+// and independent sidecar kill-counter JSON persistence (<save_root>_codex/progress.json).
+// Zero Guest dependencies; never mutates any .sav file.
+#pragma once
+
+#ifndef _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
+#define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
+#endif
+
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+#pragma push_macro("min")
+#pragma push_macro("max")
+#undef min
+#undef max
+
+#include "xc2_world_codex.h"
+
+namespace xc2::codex {
+
+namespace stdfs = std::filesystem;
+
+// Verified Retail 3.0.1 read-only offsets inside GfData.base_save_data (file offset = base + 0x10).
+constexpr uint32_t kBf2SaveMagic        = 0x0003a15bu;
+constexpr size_t   kSaveFileHeaderBias  = 0x000010u;
+constexpr size_t   kBaseOffDrivers      = 0x000040u;  // 16 drivers, stride 0x5a0 (+0x0C is_joined, +0x0E driver_id)
+constexpr size_t   kDriverStride        = 0x0005a0u;
+constexpr size_t   kDriverCount         = 16u;
+constexpr size_t   kBaseOffBladeTable   = 0x005a2cu;  // 422 slots, stride 0x8a4 (+0 u16 acquired, +6 u16 blade_id)
+constexpr size_t   kBladeSlotStride     = 0x0008a4u;
+constexpr size_t   kBladeSlotCount      = 422u;
+constexpr size_t   kBaseOffBookSeenBits = 0x0fbbc4u;  // 1-bit flag at bit index (0xbdce + book_id)
+constexpr uint32_t kBookSeenBitBase     = 0x00bdceu;
+constexpr size_t   kBaseOffScenarioFlag = 0x104bc6u;  // u16 ScenarioFlag
+constexpr size_t   kBaseOffBookKills    = 0x1063c4u;  // u32 kills at + (book_id + 322) * 4
+constexpr uint32_t kBookKillIndexBias   = 322u;
+constexpr size_t   kBaseOffNgPlus       = 0x10ae81u;  // u8 NG+ flag (!= 0)
+constexpr uint32_t kMaxBookId           = 1000u;
+
+inline std::string path_to_u8(const stdfs::path& p) {
+    const auto s = p.u8string();
+    return std::string(s.begin(), s.end());
+}
+
+inline stdfs::path u8_to_path(const std::string& s) {
+    return stdfs::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+
+// Sibling directory `<save_root>_codex/progress.json` — strictly outside `<save_root>`, never touches `.sav`.
+inline stdfs::path codex_root_for(const stdfs::path& save_root) {
+    stdfs::path p = save_root;
+    if (!p.has_filename()) p = p.parent_path();
+    return p.parent_path() / u8_to_path(path_to_u8(p.filename()) + "_codex");
+}
+
+inline stdfs::path codex_progress_path_for(const stdfs::path& save_root) {
+    return codex_root_for(save_root) / u8_to_path("progress.json");
+}
+
+inline uint32_t chapter_from_scenario(uint16_t scenario_flag) {
+    if (scenario_flag == 0u) return 1u;
+    const uint32_t ch = static_cast<uint32_t>(scenario_flag) / 1000u;
+    return (ch >= 1u && ch <= 20u) ? ch : 1u;
+}
+
+struct LiveProgressSnapshot {
+    bool valid = false;
+    bool in_game = false;
+    bool is_torna = false;
+    uint16_t scenario_flag = 0;
+    uint32_t chapter = 1;
+    bool ng_plus = false;
+    std::unordered_set<uint16_t> joined_drivers;
+    std::unordered_set<uint16_t> owned_blades;
+    std::unordered_map<uint32_t, uint32_t> native_book_kills;
+    std::unordered_set<uint32_t> native_book_seen;
+
+    uint32_t native_kills_for(uint32_t book_id) const {
+        if (!valid || !book_id) return 0u;
+        auto it = native_book_kills.find(book_id);
+        return (it != native_book_kills.end()) ? it->second : 0u;
+    }
+
+    bool native_seen_for(uint32_t book_id) const {
+        return valid && book_id != 0u && native_book_seen.contains(book_id);
+    }
+
+    bool owns_blade(uint32_t blade_id) const {
+        return valid && blade_id <= 0xFFFFu && owned_blades.contains(static_cast<uint16_t>(blade_id));
+    }
+
+    bool driver_joined(uint32_t driver_id) const {
+        return valid && driver_id <= 0xFFFFu && joined_drivers.contains(static_cast<uint16_t>(driver_id));
+    }
+
+    bool operator==(const LiveProgressSnapshot& o) const {
+        return valid == o.valid &&
+               in_game == o.in_game &&
+               is_torna == o.is_torna &&
+               scenario_flag == o.scenario_flag &&
+               chapter == o.chapter &&
+               ng_plus == o.ng_plus &&
+               joined_drivers == o.joined_drivers &&
+               owned_blades == o.owned_blades &&
+               native_book_kills == o.native_book_kills &&
+               native_book_seen == o.native_book_seen;
+    }
+    bool operator!=(const LiveProgressSnapshot& o) const { return !(*this == o); }
+};
+
+// Pure read-only parser for a bf2savefile.sav memory buffer (header + base_save_data @ +0x10).
+inline bool parse_bf2_save_codex_progress(const uint8_t* data, size_t size, LiveProgressSnapshot& out) {
+    out = {};
+    if (!data || size < kSaveFileHeaderBias + kBaseOffNgPlus + 1u) return false;
+    uint32_t magic = 0;
+    std::memcpy(&magic, data, 4);
+    if (magic != kBf2SaveMagic) return false;
+
+    const uint8_t* base = data + kSaveFileHeaderBias;
+    const size_t base_sz = size - kSaveFileHeaderBias;
+
+    uint16_t sc = 0;
+    std::memcpy(&sc, base + kBaseOffScenarioFlag, 2);
+    out.scenario_flag = sc;
+    out.chapter = chapter_from_scenario(sc);
+    out.ng_plus = (base[kBaseOffNgPlus] != 0u);
+    out.is_torna = false;
+    out.in_game = false;
+
+    for (size_t d = 0; d < kDriverCount; ++d) {
+        const size_t off = kBaseOffDrivers + d * kDriverStride;
+        if (off + 0x10u > base_sz) break;
+        uint16_t joined = 0, did = 0;
+        std::memcpy(&joined, base + off + 0x0Cu, 2);
+        std::memcpy(&did, base + off + 0x0Eu, 2);
+        if (joined != 0u && did >= 1u && did <= 32u) {
+            out.joined_drivers.insert(did);
+        }
+    }
+
+    for (size_t slot = 0; slot < kBladeSlotCount; ++slot) {
+        const size_t off = kBaseOffBladeTable + slot * kBladeSlotStride;
+        if (off + 8u > base_sz) break;
+        uint16_t acq = 0, bid = 0;
+        std::memcpy(&acq, base + off + 0u, 2);
+        std::memcpy(&bid, base + off + 6u, 2);
+        if (acq != 0u && bid != 0u) {
+            out.owned_blades.insert(bid);
+        }
+    }
+
+    const size_t kills_end = kBaseOffBookKills + (static_cast<size_t>(kMaxBookId) + kBookKillIndexBias + 1u) * 4u;
+    if (kills_end <= base_sz) {
+        for (uint32_t bid = 1u; bid <= kMaxBookId; ++bid) {
+            uint32_t k = 0;
+            std::memcpy(&k, base + kBaseOffBookKills + (static_cast<size_t>(bid) + kBookKillIndexBias) * 4u, 4);
+            if (k > 0u && k < 10000000u) {
+                out.native_book_kills.emplace(bid, k);
+            }
+        }
+    }
+
+    const uint32_t max_word = (kBookSeenBitBase + kMaxBookId) >> 5u;
+    if (kBaseOffBookSeenBits + (static_cast<size_t>(max_word) + 1u) * 4u <= base_sz) {
+        for (uint32_t bid = 1u; bid <= kMaxBookId; ++bid) {
+            const uint32_t idx = kBookSeenBitBase + bid;
+            uint32_t word = 0;
+            std::memcpy(&word, base + kBaseOffBookSeenBits + static_cast<size_t>(idx >> 5u) * 4u, 4);
+            if ((word >> (idx & 31u)) & 1u) {
+                out.native_book_seen.insert(bid);
+            }
+        }
+    }
+
+    out.valid = true;
+    return true;
+}
+
+// Read-only stream inspector for a bf2savefile.sav on disk (fallback when on Title Screen).
+inline bool inspect_bf2_save_codex_progress(const stdfs::path& file_path, LiveProgressSnapshot& out) {
+    out = {};
+    std::ifstream in(file_path, std::ios::binary);
+    if (!in) return false;
+    in.seekg(0, std::ios::end);
+    const std::streamoff fsize = in.tellg();
+    const size_t need = kSaveFileHeaderBias + kBaseOffNgPlus + 1u;
+    if (fsize < static_cast<std::streamoff>(need) || fsize > 8 * 1024 * 1024) return false;
+    std::vector<uint8_t> buf(static_cast<size_t>(fsize));
+    in.seekg(0, std::ios::beg);
+    if (!in.read(reinterpret_cast<char*>(buf.data()), fsize)) return false;
+    return parse_bf2_save_codex_progress(buf.data(), buf.size(), out);
+}
+
+// ---- Sidecar Progress File (<save_root>_codex/progress.json) ----
+
+struct MonsterRecord {
+    uint32_t kills = 0;
+    uint32_t named_kills = 0;
+    uint32_t seen = 0;
+    uint32_t best_clear_time = 0;  // best Unique Monster clear time from ev+32 (0 = none)
+
+    bool operator==(const MonsterRecord& o) const {
+        return kills == o.kills && named_kills == o.named_kills &&
+               seen == o.seen && best_clear_time == o.best_clear_time;
+    }
+};
+
+struct SidecarProgress {
+    uint32_t schema_version = 1;
+    std::map<uint32_t, MonsterRecord> monsters;  // keyed by CHR_EnArrange config (enemy_id)
+    std::vector<std::string> achievements;       // reserved for future achievement system
+    std::vector<std::string> wardrobe_unlocks;   // reserved for future F2 wardrobe integration
+
+    uint32_t kills_for(uint32_t config_id) const {
+        auto it = monsters.find(config_id);
+        if (it == monsters.end()) return 0u;
+        return (std::max)(it->second.kills, it->second.named_kills);
+    }
+
+    bool seen_for(uint32_t config_id) const {
+        auto it = monsters.find(config_id);
+        if (it == monsters.end()) return false;
+        return it->second.seen > 0u || it->second.kills > 0u || it->second.named_kills > 0u;
+    }
+
+    uint32_t best_clear_time_for(uint32_t config_id) const {
+        auto it = monsters.find(config_id);
+        return (it != monsters.end()) ? it->second.best_clear_time : 0u;
+    }
+
+    void record_seen(uint32_t enemy_id) {
+        if (!enemy_id) return;
+        auto& r = monsters[enemy_id];
+        if (r.seen == 0u) r.seen = 1u;
+    }
+
+    void record_kill(uint32_t enemy_id) {
+        if (!enemy_id) return;
+        auto& r = monsters[enemy_id];
+        ++r.kills;
+        if (r.seen == 0u) r.seen = 1u;
+    }
+
+    void record_named_kill(uint32_t enemy_id, uint32_t clear_time) {
+        if (!enemy_id) return;
+        auto& r = monsters[enemy_id];
+        ++r.named_kills;
+        if (r.seen == 0u) r.seen = 1u;
+        if (clear_time > 0u && (r.best_clear_time == 0u || clear_time < r.best_clear_time)) {
+            r.best_clear_time = clear_time;
+        }
+    }
+};
+
+// Merges live/sidecar per-config kill counts with historical GfData BookID counts so existing
+// long-play saves light up immediately without ever writing back to `.sav`.
+inline uint32_t effective_monster_kills(uint32_t config_id, uint32_t book_id,
+                                        const SidecarProgress& sidecar,
+                                        const LiveProgressSnapshot& prog) {
+    const uint32_t sk = sidecar.kills_for(config_id);
+    const uint32_t nk = prog.native_kills_for(book_id);
+    return (std::max)(sk, nk);
+}
+
+inline bool effective_monster_seen(uint32_t config_id, uint32_t book_id,
+                                   const SidecarProgress& sidecar,
+                                   const LiveProgressSnapshot& prog) {
+    return sidecar.seen_for(config_id) || prog.native_seen_for(book_id) ||
+           effective_monster_kills(config_id, book_id, sidecar, prog) > 0u;
+}
+
+inline std::string format_clear_time(uint32_t raw_sec) {
+    if (raw_sec == 0u) return {};
+    char buf[48]{};
+    const uint32_t h = raw_sec / 3600u;
+    const uint32_t m = (raw_sec % 3600u) / 60u;
+    const uint32_t s = raw_sec % 60u;
+    if (h > 0u) {
+        std::snprintf(buf, sizeof buf, "%u:%02u:%02u", h, m, s);
+    } else {
+        std::snprintf(buf, sizeof buf, "%u:%02u", m, s);
+    }
+    return buf;
+}
+
+// ---- Minimal Self-Contained JSON Serializer & Parser for SidecarProgress ----
+
+inline std::string json_escape(const std::string& in) {
+    std::string out;
+    out.reserve(in.size() + 4);
+    for (unsigned char c : in) {
+        switch (c) {
+            case '\"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c >= 0x20u) out.push_back(static_cast<char>(c));
+                break;
+        }
+    }
+    return out;
+}
+
+inline std::string serialize_sidecar_json(const SidecarProgress& p) {
+    std::ostringstream os;
+    os << "{\n";
+    os << "  \"schema_version\": " << p.schema_version << ",\n";
+    os << "  \"monsters\": {\n";
+    size_t mi = 0;
+    for (const auto& [id, rec] : p.monsters) {
+        os << "    \"" << id << "\": {"
+           << "\"kills\": " << rec.kills
+           << ", \"named_kills\": " << rec.named_kills
+           << ", \"seen\": " << rec.seen
+           << ", \"best_clear_time\": " << rec.best_clear_time << "}";
+        if (++mi < p.monsters.size()) os << ",";
+        os << "\n";
+    }
+    os << "  },\n";
+
+    os << "  \"achievements\": [";
+    for (size_t i = 0; i < p.achievements.size(); ++i) {
+        if (i) os << ", ";
+        os << "\"" << json_escape(p.achievements[i]) << "\"";
+    }
+    os << "],\n";
+
+    os << "  \"wardrobe_unlocks\": [";
+    for (size_t i = 0; i < p.wardrobe_unlocks.size(); ++i) {
+        if (i) os << ", ";
+        os << "\"" << json_escape(p.wardrobe_unlocks[i]) << "\"";
+    }
+    os << "]\n";
+    os << "}\n";
+    return os.str();
+}
+
+namespace detail {
+struct JsonCursor {
+    const std::string& s;
+    size_t pos = 0;
+
+    void skip_ws() {
+        while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
+    }
+    bool consume(char ch) {
+        skip_ws();
+        if (pos < s.size() && s[pos] == ch) {
+            ++pos;
+            return true;
+        }
+        return false;
+    }
+    bool parse_string(std::string& out) {
+        skip_ws();
+        if (pos >= s.size() || s[pos] != '\"') return false;
+        ++pos;
+        out.clear();
+        while (pos < s.size()) {
+            char c = s[pos++];
+            if (c == '\"') return true;
+            if (c == '\\' && pos < s.size()) {
+                char e = s[pos++];
+                switch (e) {
+                    case '\"': out.push_back('\"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/':  out.push_back('/');  break;
+                    case 'n':  out.push_back('\n'); break;
+                    case 'r':  out.push_back('\r'); break;
+                    case 't':  out.push_back('\t'); break;
+                    default:   out.push_back(e);    break;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+    bool parse_u32(uint32_t& out) {
+        skip_ws();
+        if (pos >= s.size() || !std::isdigit(static_cast<unsigned char>(s[pos]))) return false;
+        uint64_t val = 0;
+        while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
+            val = val * 10u + static_cast<uint64_t>(s[pos++] - '0');
+            if (val > 0xFFFFFFFFull) val = 0xFFFFFFFFull;
+        }
+        out = static_cast<uint32_t>(val);
+        return true;
+    }
+    bool skip_value() {
+        skip_ws();
+        if (pos >= s.size()) return false;
+        const char c = s[pos];
+        if (c == '\"') {
+            std::string dummy;
+            return parse_string(dummy);
+        }
+        if (c == '{') {
+            ++pos;
+            if (consume('}')) return true;
+            for (;;) {
+                std::string k;
+                if (!parse_string(k) || !consume(':') || !skip_value()) return false;
+                if (consume('}')) return true;
+                if (!consume(',')) return false;
+            }
+        }
+        if (c == '[') {
+            ++pos;
+            if (consume(']')) return true;
+            for (;;) {
+                if (!skip_value()) return false;
+                if (consume(']')) return true;
+                if (!consume(',')) return false;
+            }
+        }
+        while (pos < s.size() && !std::isspace(static_cast<unsigned char>(s[pos])) &&
+               s[pos] != ',' && s[pos] != '}' && s[pos] != ']') {
+            ++pos;
+        }
+        return true;
+    }
+    bool parse_string_array(std::vector<std::string>& out) {
+        out.clear();
+        if (!consume('[')) return false;
+        if (consume(']')) return true;
+        for (;;) {
+            std::string v;
+            if (!parse_string(v)) return false;
+            out.push_back(std::move(v));
+            if (consume(']')) return true;
+            if (!consume(',')) return false;
+        }
+    }
+    bool parse_monster_record(MonsterRecord& rec) {
+        rec = {};
+        if (!consume('{')) return false;
+        if (consume('}')) return true;
+        for (;;) {
+            std::string k;
+            if (!parse_string(k) || !consume(':')) return false;
+            if (k == "kills") {
+                if (!parse_u32(rec.kills)) return false;
+            } else if (k == "named_kills") {
+                if (!parse_u32(rec.named_kills)) return false;
+            } else if (k == "seen") {
+                if (!parse_u32(rec.seen)) return false;
+            } else if (k == "best_clear_time") {
+                if (!parse_u32(rec.best_clear_time)) return false;
+            } else {
+                if (!skip_value()) return false;
+            }
+            if (consume('}')) return true;
+            if (!consume(',')) return false;
+        }
+    }
+};
+}  // namespace detail
+
+inline bool parse_sidecar_json(const std::string& text, SidecarProgress& out) {
+    out = {};
+    detail::JsonCursor cur{text, 0};
+    if (!cur.consume('{')) return false;
+    if (cur.consume('}')) return true;
+    for (;;) {
+        std::string key;
+        if (!cur.parse_string(key) || !cur.consume(':')) return false;
+        if (key == "schema_version") {
+            if (!cur.parse_u32(out.schema_version)) return false;
+        } else if (key == "monsters") {
+            if (!cur.consume('{')) return false;
+            if (!cur.consume('}')) {
+                for (;;) {
+                    std::string id_str;
+                    if (!cur.parse_string(id_str) || !cur.consume(':')) return false;
+                    MonsterRecord rec{};
+                    if (!cur.parse_monster_record(rec)) return false;
+                    uint32_t id = 0;
+                    bool ok_id = !id_str.empty();
+                    for (unsigned char ch : id_str) {
+                        if (!std::isdigit(ch)) { ok_id = false; break; }
+                        id = id * 10u + static_cast<uint32_t>(ch - '0');
+                    }
+                    if (ok_id && id > 0u) out.monsters[id] = rec;
+                    if (cur.consume('}')) break;
+                    if (!cur.consume(',')) return false;
+                }
+            }
+        } else if (key == "achievements") {
+            if (!cur.parse_string_array(out.achievements)) return false;
+        } else if (key == "wardrobe_unlocks") {
+            if (!cur.parse_string_array(out.wardrobe_unlocks)) return false;
+        } else {
+            if (!cur.skip_value()) return false;
+        }
+        if (cur.consume('}')) return true;
+        if (!cur.consume(',')) return false;
+    }
+}
+
+inline bool load_sidecar_file(const stdfs::path& path, SidecarProgress& out) {
+    out = {};
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return parse_sidecar_json(ss.str(), out);
+}
+
+inline bool save_sidecar_atomic(const stdfs::path& path, const SidecarProgress& p) {
+    std::error_code ec;
+    if (path.has_parent_path()) {
+        stdfs::create_directories(path.parent_path(), ec);
+        if (ec) return false;
+    }
+    const stdfs::path tmp = u8_to_path(path_to_u8(path) + ".tmp");
+    const std::string body = serialize_sidecar_json(p);
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(body.data(), static_cast<std::streamsize>(body.size()));
+        out.flush();
+        if (!out) return false;
+    }
+#ifdef _WIN32
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        stdfs::remove(tmp, ec);
+        return false;
+    }
+    return true;
+#else
+    stdfs::rename(tmp, path, ec);
+    if (ec) {
+        stdfs::remove(tmp, ec);
+        return false;
+    }
+    return true;
+#endif
+}
+
+// ---- Spoiler-Protection Evaluation Rules (§1182) ----
+
+struct UnlockResult {
+    bool unlocked = true;
+    std::string reason_cn;
+    std::string reason_en;
+
+    const std::string& reason(bool english) const { return english ? reason_en : reason_cn; }
+};
+
+inline UnlockResult evaluate_driver_unlock(uint32_t driver_id, bool is_torna_driver,
+                                           const LiveProgressSnapshot& prog, bool free_view) {
+    if (free_view) return {true, {}, {}};
+    if (is_torna_driver || (driver_id >= 17u && driver_id <= 19u)) {
+        if (prog.is_torna || (prog.valid && (prog.chapter >= 7u || prog.ng_plus))) {
+            return {true, {}, {}};
+        }
+        return {false,
+                "进入《黄金之国伊拉》或本篇推进至第 7 章后解锁",
+                "Unlocks in Torna DLC or Chapter 7 of the main story"};
+    }
+    switch (driver_id) {
+        case 1: case 2: case 4: case 7: case 8:
+            return {true, {}, {}};
+        case 5:  // Vandham
+            if (prog.valid && (prog.chapter >= 3u || prog.ng_plus || prog.driver_joined(5u)))
+                return {true, {}, {}};
+            return {false, "本篇推进至第 3 章后解锁", "Unlocks in Chapter 3"};
+        case 6:  // Morag
+            if (prog.valid && (prog.chapter >= 4u || prog.ng_plus || prog.driver_joined(6u)))
+                return {true, {}, {}};
+            return {false, "本篇推进至第 4 章后解锁", "Unlocks in Chapter 4"};
+        case 3:  // Zeke
+            if (prog.valid && (prog.chapter >= 5u || prog.ng_plus || prog.driver_joined(3u)))
+                return {true, {}, {}};
+            return {false, "本篇推进至第 5 章后解锁", "Unlocks in Chapter 5"};
+        default:
+            return {true, {}, {}};
+    }
+}
+
+inline UnlockResult evaluate_driver_outfit_unlock(uint32_t driver_id, const std::string& model_path,
+                                                  const LiveProgressSnapshot& prog, bool free_view) {
+    if (free_view) return {true, {}, {}};
+    if (driver_id == 1u && model_path == "pc/pc000102") {
+        if (prog.valid && (prog.chapter >= 8u || prog.ng_plus)) return {true, {}, {}};
+        return {false,
+                "本篇推进至第 8 章或二周目后解锁（莱克斯觉醒造型）",
+                "Unlocks in Chapter 8 or New Game+ (Master Driver)"};
+    }
+    return {true, {}, {}};
+}
+
+inline UnlockResult evaluate_blade_unlock(uint32_t blade_id, guide::world::BladeGroup group,
+                                          const LiveProgressSnapshot& prog, bool free_view) {
+    if (free_view) return {true, {}, {}};
+    using BG = guide::world::BladeGroup;
+    if (group == BG::Common || blade_id == 1001u || blade_id == 1004u || blade_id == 1005u) {
+        return {true, {}, {}};
+    }
+    const bool owned = prog.owns_blade(blade_id);
+    if (owned) return {true, {}, {}};
+
+    if (blade_id == 1002u) {  // Mythra
+        if (prog.is_torna || (prog.valid && (prog.chapter >= 3u || prog.ng_plus)))
+            return {true, {}, {}};
+        return {false, "推进至第 3 章、进入伊拉篇或持有该异刃后解锁", "Unlocks in Chapter 3, Torna, or once owned"};
+    }
+    if (blade_id == 1006u || blade_id == 1008u || blade_id == 1009u) {  // Poppi QT / Brighid / Aegaeon
+        if (prog.valid && (prog.chapter >= 4u || prog.ng_plus))
+            return {true, {}, {}};
+        return {false, "本篇推进至第 4 章或持有该异刃后解锁", "Unlocks in Chapter 4 or once owned"};
+    }
+    if (blade_id == 1010u) {  // Pandoria
+        if (prog.valid && (prog.chapter >= 5u || prog.ng_plus))
+            return {true, {}, {}};
+        return {false, "本篇推进至第 5 章或持有该异刃后解锁", "Unlocks in Chapter 5 or once owned"};
+    }
+    if (blade_id == 1014u) {  // Roc
+        if (prog.valid && (prog.chapter >= 6u || prog.ng_plus))
+            return {true, {}, {}};
+        return {false, "本篇推进至第 6 章或持有该异刃后解锁", "Unlocks in Chapter 6 or once owned"};
+    }
+    if (blade_id == 1011u) {  // Nia (Blade)
+        if (prog.valid && (prog.chapter >= 7u || prog.ng_plus))
+            return {true, {}, {}};
+        return {false, "本篇推进至第 7 章或二周目后解锁", "Unlocks in Chapter 7 or New Game+"};
+    }
+    if (blade_id == 1003u || blade_id == 1007u) {  // Pneuma / Poppi QTpi
+        if (prog.valid && (prog.chapter >= 8u || prog.ng_plus))
+            return {true, {}, {}};
+        return {false, "本篇推进至第 8 章或二周目后解锁", "Unlocks in Chapter 8 or New Game+"};
+    }
+    if (group == BG::TornaNg || (blade_id >= 1042u && blade_id <= 1048u)) {
+        if (prog.valid && prog.ng_plus) return {true, {}, {}};
+        return {false, "二周目（NG+）或同调持有该异刃后解锁", "Unlocks in New Game+ or upon resonating"};
+    }
+    if (group == BG::TornaVanguard || (blade_id >= 1127u && blade_id <= 1132u)) {
+        if (prog.is_torna || (prog.valid && (prog.chapter >= 7u || prog.ng_plus)))
+            return {true, {}, {}};
+        return {false, "进入《黄金之国伊拉》或本篇推进至第 7 章后解锁", "Unlocks in Torna DLC or Chapter 7"};
+    }
+    if (group == BG::Rare || group == BG::Dlc) {
+        if (prog.valid && prog.ng_plus) return {true, {}, {}};
+        return {false, "同调/获得该异刃或进入二周目后解锁", "Unlocks upon resonating or in New Game+"};
+    }
+    return {true, {}, {}};
+}
+
+inline UnlockResult evaluate_blade_outfit_unlock(uint32_t blade_id, const std::string& model_path,
+                                                 const LiveProgressSnapshot& prog, bool free_view) {
+    if (free_view) return {true, {}, {}};
+    if (model_path == "bl/bl000902") {  // Pandoria without glasses
+        if (prog.valid && (prog.chapter >= 8u || prog.ng_plus)) return {true, {}, {}};
+        return {false, "本篇推进至第 8 章或二周目后解锁（彩歌摘镜造型）", "Unlocks in Chapter 8 or New Game+ (No Glasses)"};
+    }
+    if (model_path == "bl/bl900001") {  // Herald berserk form
+        if (prog.owns_blade(1040u) || (prog.valid && prog.ng_plus)) return {true, {}, {}};
+        return {false, "获得异刃「产土」或二周目后解锁（失控真身）", "Unlocks after obtaining Herald or in New Game+"};
+    }
+    if (model_path == "bl/bl400202") {  // Corvin story variant
+        if (prog.owns_blade(1108u) || (prog.valid && prog.ng_plus)) return {true, {}, {}};
+        return {false, "获得异刃「十字」或二周目后解锁（剧情造型）", "Unlocks after obtaining Corvin or in New Game+"};
+    }
+    (void)blade_id;
+    return {true, {}, {}};
+}
+
+inline UnlockResult evaluate_weapon_unlock(const guide::world::WeaponEntry& we,
+                                           const std::vector<guide::world::BladeEntry>& blades,
+                                           const LiveProgressSnapshot& prog, bool free_view) {
+    if (free_view || !we.is_exclusive || we.exclusive_owner_id == 0u) {
+        return {true, {}, {}};
+    }
+    if (we.owner_is_driver) {
+        const bool is_torna = (we.exclusive_owner_id >= 17u && we.exclusive_owner_id <= 19u);
+        return evaluate_driver_unlock(we.exclusive_owner_id, is_torna, prog, false);
+    }
+    guide::world::BladeGroup grp = guide::world::BladeGroup::Story;
+    bool found = false;
+    for (const auto& b : blades) {
+        if (b.id == we.exclusive_owner_id) {
+            grp = b.group;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        if (we.exclusive_owner_id >= 1015u && we.exclusive_owner_id <= 1041u) grp = guide::world::BladeGroup::Rare;
+        else if (we.exclusive_owner_id >= 1042u && we.exclusive_owner_id <= 1048u) grp = guide::world::BladeGroup::TornaNg;
+        else if (we.exclusive_owner_id >= 1127u && we.exclusive_owner_id <= 1132u) grp = guide::world::BladeGroup::TornaVanguard;
+        else if (we.exclusive_owner_id >= 1104u && we.exclusive_owner_id <= 1120u) grp = guide::world::BladeGroup::Dlc;
+    }
+    return evaluate_blade_unlock(we.exclusive_owner_id, grp, prog, false);
+}
+
+inline UnlockResult evaluate_monster_unlock(const guide::world::Entry& e,
+                                            const SidecarProgress& sidecar,
+                                            const LiveProgressSnapshot& prog, bool free_view) {
+    if (free_view) return {true, {}, {}};
+    if (effective_monster_seen(e.config, e.book, sidecar, prog)) {
+        return {true, {}, {}};
+    }
+    if (prog.valid && prog.ng_plus) {
+        return {true, {}, {}};
+    }
+    if (e.scenarioMin > 0u) {
+        const uint32_t req_ch = chapter_from_scenario(static_cast<uint16_t>((std::min)(e.scenarioMin, 65535u)));
+        if (!e.torna) {
+            const uint32_t cur_sc = (prog.valid && !prog.is_torna) ? static_cast<uint32_t>(prog.scenario_flag) : 0u;
+            if (prog.valid && !prog.is_torna) {
+                if (e.scenarioMin > cur_sc) {
+                    return {false,
+                            "推进至第 " + std::to_string(req_ch) + " 章或遭遇/讨伐该怪物后解锁",
+                            "Unlocks in Chapter " + std::to_string(req_ch) + " or upon encounter/defeat"};
+                }
+            } else if (!prog.valid && req_ch > 1u) {
+                return {false,
+                        "推进至第 " + std::to_string(req_ch) + " 章或遭遇/讨伐该怪物后解锁",
+                        "Unlocks in Chapter " + std::to_string(req_ch) + " or upon encounter/defeat"};
+            }
+        } else if (prog.valid && prog.is_torna && e.scenarioMin > prog.scenario_flag) {
+            return {false,
+                    "推进《黄金之国伊拉》剧情或遭遇/讨伐该怪物后解锁",
+                    "Unlocks further in Torna DLC or upon encounter/defeat"};
+        }
+    }
+    return {true, {}, {}};
+}
+
+}  // namespace xc2::codex
+
+#pragma pop_macro("max")
+#pragma pop_macro("min")
