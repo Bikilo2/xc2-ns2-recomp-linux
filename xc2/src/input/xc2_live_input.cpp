@@ -720,6 +720,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             hp.pad_rs_down = (pb & btn(kBtnStickR)) != 0;
             hp.reset_view_down = down('R');
             hp.pure_view_down = down('H');
+            hp.voice_drawer_down = down('V');
             if (own) {
                 POINT pt{};
                 RECT rc{};

@@ -105,6 +105,7 @@ add_library(xc2_rt SHARED
     "${XC2_ROOT}/xc2/src/voice/xc2_voice_renderer.cpp"
     "${XC2_ROOT}/xc2/src/voice/xc2_voice_hooks.cpp"
     "${XC2_ROOT}/xc2/src/voice/xc2_voice_overlay.cpp"
+    "${XC2_ROOT}/xc2/src/voice/xc2_voice_player.cpp"
     src/xc2_rt.def)
 target_include_directories(xc2_rt PRIVATE
     "${XC2_ROOT}/xc2/src"
@@ -120,6 +121,10 @@ target_include_directories(xc2_rt PRIVATE
     "${GFX}/_deps/vma-src/include"
     "${GFX}/_deps/sdl3-src/include")
 target_compile_definitions(xc2_rt PRIVATE XC2_RT_DLL=1 XC2_MODULES_7=1 XC2_BUILD_STAMP="${XC2_BUILD_STAMP}")
+if(NXRT_FFMPEG_DIR AND EXISTS "${NXRT_FFMPEG_DIR}/include/libavcodec/avcodec.h")
+    target_include_directories(xc2_rt PRIVATE "${NXRT_FFMPEG_DIR}/include")
+    target_compile_definitions(xc2_rt PRIVATE XC2_HAVE_FFMPEG=1)
+endif()
 # libvorbis reaches the DLL through nxrt: runtime/cmake/media_deps.cmake links it PUBLIC, and nxrt is linked below.
 
 set(ONTOS_LIB "${XC2_ROOT}/crates/ontos/target/x86_64-pc-windows-msvc/release/conduit_ontos.lib")

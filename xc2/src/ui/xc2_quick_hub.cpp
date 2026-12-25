@@ -77,6 +77,7 @@ struct QueuedAction {
     bool action_l = false;
     bool reset_view = false;
     bool toggle_pure_view = false;
+    bool toggle_voice_drawer = false;
     bool mouse_click = false;
     bool mouse_down = false;
     bool mouse_pan_click = false;
@@ -146,6 +147,7 @@ struct HubState {
     bool prev_l = false;
     bool prev_r = false;
     bool prev_pure = false;
+    bool prev_voice = false;
     bool prev_ls = false;
     bool prev_rs = false;
     bool ls_used_for_pan = false;
@@ -542,7 +544,7 @@ void poll_quick_hub_input(const RawHubPoll& raw) {
 
     if (!raw.focused) {
         s.prev_language = s.prev_f2 = s.prev_esc = s.prev_enter = s.prev_tab_prev = s.prev_tab_next = false;
-        s.prev_x = s.prev_y = s.prev_l = s.prev_r = s.prev_pure = s.prev_ls = s.prev_rs = false;
+        s.prev_x = s.prev_y = s.prev_l = s.prev_r = s.prev_pure = s.prev_voice = s.prev_ls = s.prev_rs = false;
         s.ls_used_for_pan = false;
         s.prev_a = s.prev_b = s.prev_lmb = s.prev_pan_mb = false;
         s.stick_x_gate.reset(); s.stick_y_gate.reset();
@@ -563,6 +565,7 @@ void poll_quick_hub_input(const RawHubPoll& raw) {
     const bool l_edge = raw.action_l_down && !s.prev_l;
     const bool r_edge = raw.reset_view_down && !s.prev_r;
     const bool pure_key_edge = raw.pure_view_down && !s.prev_pure;
+    const bool voice_edge = raw.voice_drawer_down && !s.prev_voice;
     const bool rs_edge = raw.pad_rs_down && !s.prev_rs;
     if (raw.pad_ls_down && (std::abs(raw.stick_lx) > 6500 || std::abs(raw.stick_ly) > 6500)) {
         s.ls_used_for_pan = true;
@@ -584,6 +587,7 @@ void poll_quick_hub_input(const RawHubPoll& raw) {
     s.prev_l = raw.action_l_down;
     s.prev_r = raw.reset_view_down;
     s.prev_pure = raw.pure_view_down;
+    s.prev_voice = raw.voice_drawer_down;
     s.prev_ls = raw.pad_ls_down;
     s.prev_rs = raw.pad_rs_down;
     s.prev_a = raw.pad_a_down;
@@ -623,7 +627,7 @@ void poll_quick_hub_input(const RawHubPoll& raw) {
     const bool pure_edge = pure_key_edge || ls_tap_edge;
     const bool wheel_evt = std::fabs(raw.mouse_wheel_y) > 0.001f;
     const bool any_event = language_edge || rs_edge || tab_prev_edge || tab_next_edge || up_edge || down_edge || left_edge || right_edge ||
-                           enter_edge || a_edge || esc_edge || b_edge || x_edge || y_edge || l_edge || r_edge || pure_edge ||
+                           enter_edge || a_edge || esc_edge || b_edge || x_edge || y_edge || l_edge || r_edge || pure_edge || voice_edge ||
                            lmb_edge || pan_mb_edge || wheel_evt;
 
     auto norm_stick = [](int16_t v) -> float {
@@ -661,6 +665,7 @@ void poll_quick_hub_input(const RawHubPoll& raw) {
         qa.action_l = l_edge;
         qa.reset_view = r_edge;
         qa.toggle_pure_view = pure_edge;
+        qa.toggle_voice_drawer = voice_edge;
         qa.mouse_click = lmb_edge;
         qa.mouse_down = raw.mouse_left_down;
         qa.mouse_pan_click = pan_mb_edge;
@@ -897,6 +902,7 @@ void tick_quick_hub(float dt_sec) {
             ev.action_l = qa.action_l;
             ev.reset_view = qa.reset_view || (qa.pad_rs_click && is_codex_tab);
             ev.toggle_pure_view = qa.toggle_pure_view;
+            ev.toggle_voice_drawer = qa.toggle_voice_drawer;
             ev.mouse_in_safe = in_safe;
             ev.mouse_x = mx;
             ev.mouse_y = my;

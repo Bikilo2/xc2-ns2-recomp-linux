@@ -37,6 +37,14 @@ enum class ExpressionMode : uint8_t {
     Neutral = 7,    // Base rest expression (+ natural blinking)
 };
 
+enum class VoiceMood : uint8_t {
+    None = 0,
+    Warm = 1,
+    Fierce = 2,
+    Shout = 3,
+    Wince = 4,
+};
+
 enum class AnimCategory : uint8_t {
     Idle = 0,
     BattleIdle = 1,
@@ -145,6 +153,7 @@ void set_studio_theme(StudioTheme theme);
 void cycle_studio_theme(int delta = 1);
 void set_expression_mode(ExpressionMode mode);
 void cycle_expression_mode(int delta = 1);
+void set_voice_lip_sync(bool speaking, float envelope_01, VoiceMood mood = VoiceMood::None);
 void reset_camera();
 void orbit(float dyaw_rad, float dpitch_rad);
 void pan(float dright_norm, float dup_norm);

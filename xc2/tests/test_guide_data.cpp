@@ -2,6 +2,7 @@
 // Synthetic host tests, no game archive required.
 #include "../src/ui/xc2_codex_progress.h"
 #include "../src/ui/xc2_world_codex.h"
+#include "../src/voice/xc2_voice_curation.h"
 #include <cassert>
 #include <cstdio>
 #include <filesystem>
@@ -368,9 +369,168 @@ static void test_codex_progress() {
     assert(evaluate_monster_unlock(late_mon, sc, from_sav, false).unlocked);
 }
 
+static void test_voice_curation() {
+    using namespace xc2::voice;
+    // 1. Wwise FNV-1 32-bit hashes verified against 3.0.1 jp.pck / en.pck
+    assert(fnv1_32("Voice_voice") == 0x63d3a09au);
+    assert(fnv1_32("VOICE_VOICE") == 0x63d3a09au);
+    assert(fnv1_32("Voice_voice_ira") == 0xcb72c985u);
+
+    // 2. Event name parsing (8-digit, 9-digit, suffixed takes, invalid names)
+    uint16_t sp = 0, nn = 0;
+    uint8_t kk = 0;
+    assert(parse_voice_event_meta("voice_01440101_Play", sp, kk, nn) && sp == 1 && kk == 44 && nn == 1);
+    assert(parse_voice_event_meta("voice_701440302_Play", sp, kk, nn) && sp == 701 && kk == 44 && nn == 3);
+    assert(parse_voice_event_meta("voice_15530101a_Play", sp, kk, nn) && sp == 15 && kk == 53 && nn == 1);
+    assert(parse_voice_event_meta("voice_504840103_Play", sp, kk, nn) && sp == 504 && kk == 84 && nn == 1);
+    assert(!parse_voice_event_meta("mock_banter_1", sp, kk, nn));
+    assert(!parse_voice_event_meta("blade_change_Play", sp, kk, nn));
+
+    // 3. Curation, official MnuVoice pinning, grunt exclusion, (kk,nn) dedup, mood & pose hints
+    std::unordered_map<std::string, CueEntry> cues;
+    auto add = [&](const char *k, uint16_t sid, VoicePriority pr, float dur, const char *txt) {
+        CueEntry c{};
+        c.key = k;
+        c.speaker_id = sid;
+        c.priority = pr;
+        c.duration_sec = dur;
+        c.text_full = txt;
+        cues[k] = std::move(c);
+    };
+    add("voice_11050401_Play", 11, VoicePriority::P1_Tactical, 2.2f, "Official battle showcase line.");
+    add("voice_11840102_Play", 11, VoicePriority::P0_StoryAndBanter, 3.6f, "Official bond growth showcase line.");
+    add("voice_11440101_Play", 11, VoicePriority::P0_StoryAndBanter, 5.1f, "Long post-battle banter take 1 with full personality.");
+    add("voice_11440102_Play", 11, VoicePriority::P0_StoryAndBanter, 4.8f, "Long post-battle banter take 2 same nn group.");
+    add("voice_11440201_Play", 11, VoicePriority::P0_StoryAndBanter, 4.9f, "Second distinct banter conversation.");
+    add("voice_11880101_Play", 11, VoicePriority::P0_StoryAndBanter, 4.3f, "Favorite pouch item long dialogue line.");
+    add("voice_11350101_Play", 11, VoicePriority::P1_Tactical, 2.6f, "Special attack declaration line!");
+    add("voice_11390101_Play", 11, VoicePriority::P1_Tactical, 1.5f, "Signature battle art callout!");
+    add("voice_11080101_Play", 11, VoicePriority::P1_Tactical, 1.9f, "Danger warning low HP line!");
+    add("voice_11500101_Play", 11, VoicePriority::P3_Blacklist, 0.3f, "Hah!");
+    add("voice_11460101_Play", 11, VoicePriority::P1_Tactical, 0.6f, "Rex!");
+    add("voice_01440101_Play", 1,  VoicePriority::P0_StoryAndBanter, 5.0f, "Other speaker line ignored.");
+    add("mock_banter_1",       11, VoicePriority::P0_StoryAndBanter, 3.0f, "Mock cue ignored.");
+
+    const std::array<std::string, 3> menu_v = {"voice_11050401_Play", "voice_11840102_Play", ""};
+    const auto cur = curate_speaker_voices(11, cues, menu_v, [](const std::string &) { return true; });
+    assert(cur.all.size() == 11); // excludes speaker 1 & mock_banter_1
+    assert(cur.all_idx.size() == 11);
+    assert(cur.featured_idx.size() >= 6);
+    // Official MnuVoice1 and MnuVoice2 must be pinned first
+    assert(cur.all[cur.featured_idx[0]].event_name == "voice_11050401_Play" && cur.all[cur.featured_idx[0]].is_official_menu);
+    assert(cur.all[cur.featured_idx[1]].event_name == "voice_11840102_Play" && cur.all[cur.featured_idx[1]].is_official_menu);
+    // Grunts (KK=50, P3) and micro name call (KK=46, 0.6s) excluded from Featured, Daily, Combat
+    for (size_t idx : cur.featured_idx) {
+        assert(cur.all[idx].kk != 50 && cur.all[idx].kk != 46);
+    }
+    for (size_t idx : cur.daily_idx) {
+        assert(cur.all[idx].kk != 50 && cur.all[idx].kk != 46);
+    }
+    for (size_t idx : cur.combat_idx) {
+        assert(cur.all[idx].kk != 50 && cur.all[idx].kk != 46);
+    }
+    // Banter nn=1 should be deduplicated in Featured (take 1 picked, take 2 skipped)
+    int banter_nn1 = 0;
+    for (size_t idx : cur.featured_idx) {
+        if (cur.all[idx].kk == 44 && cur.all[idx].nn == 1) ++banter_nn1;
+    }
+    assert(banter_nn1 == 1);
+    // Mood & Pose hint checks
+    assert(mood_for_kk(35) == VoiceMood::Shout && pose_hint_for_kk(35) == VoicePoseHint::Special);
+    assert(mood_for_kk(39) == VoiceMood::Shout && pose_hint_for_kk(39) == VoicePoseHint::Art);
+    assert(mood_for_kk(8)  == VoiceMood::Wince && pose_hint_for_kk(8)  == VoicePoseHint::Hit);
+    assert(mood_for_kk(44) == VoiceMood::Warm  && pose_hint_for_kk(44) == VoicePoseHint::None);
+    assert(mood_for_kk(5)  == VoiceMood::Fierce && pose_hint_for_kk(5) == VoicePoseHint::BattleIdle);
+
+    // 4. Synthetic AKPK + BKHD v154 HIRC + WEM Opus 0x3041 binary parser tests
+    Bytes akpk(0x1C + 4 + 24 + 24, 0);
+    std::memcpy(akpk.data(), "AKPK", 4);
+    set(akpk, 4, static_cast<uint32_t>(akpk.size() - 8));
+    set(akpk, 8, 1);
+    set(akpk, 12, 4);  // lang_sz
+    set(akpk, 16, 24); // bnk_sz (cnt=1 + 20B)
+    set(akpk, 20, 24); // stm_sz (cnt=1 + 20B)
+    const size_t boff = 0x1C + 4;
+    set(akpk, boff, 1);
+    set(akpk, boff + 4, fnv1_32("Voice_voice"));
+    set(akpk, boff + 8, 16);   // mult
+    set(akpk, boff + 12, 128); // sz
+    set(akpk, boff + 16, 10);  // off -> 160
+    const size_t soff = boff + 24;
+    set(akpk, soff, 1);
+    set(akpk, soff + 4, 77777u);
+    set(akpk, soff + 8, 4);    // mult
+    set(akpk, soff + 12, 512); // sz
+    set(akpk, soff + 16, 100); // off -> 400
+    AkpkIndex aidx;
+    assert(parse_akpk_header(akpk.data(), akpk.size(), aidx));
+    assert(aidx.banks.at(fnv1_32("Voice_voice")).offset == 160 && aidx.banks.at(fnv1_32("Voice_voice")).size == 128);
+    assert(aidx.wems.at(77777u).offset == 400 && aidx.wems.at(77777u).size == 512);
+    AkpkIndex bad_idx;
+    assert(!parse_akpk_header(akpk.data(), 12, bad_idx));
+
+    // Synthetic BKHD v154 + HIRC (Event 4 -> Action 3 -> Sound 2 -> WEM 77777)
+    Bytes bnk;
+    auto push_u8 = [&](uint8_t v) { bnk.push_back(v); };
+    auto push_u32 = [&](uint32_t v) {
+        const size_t at = bnk.size();
+        bnk.resize(at + 4);
+        std::memcpy(bnk.data() + at, &v, 4);
+    };
+    auto push_tag = [&](const char *t) { for (int i = 0; i < 4; ++i) bnk.push_back(static_cast<uint8_t>(t[i])); };
+    push_tag("BKHD"); push_u32(8); push_u32(154); push_u32(fnv1_32("Voice_voice"));
+    // HIRC body: count=3, Event(oid=hash, body=[1, action_id=10]), Action(oid=10, body=[0,0, sound_id=20]), Sound(oid=20, body=[0,0,0,0, 1, wem=77777])
+    const uint32_t ev_h = fnv1_32("voice_11050401_Play");
+    const uint32_t hirc_sz = 4 + (5 + 4 + 5) + (5 + 4 + 6) + (5 + 4 + 9);
+    push_tag("HIRC"); push_u32(hirc_sz); push_u32(3);
+    push_u8(4); push_u32(4 + 5); push_u32(ev_h); push_u8(1); push_u32(10);
+    push_u8(3); push_u32(4 + 6); push_u32(10); push_u8(0); push_u8(0); push_u32(20);
+    push_u8(2); push_u32(4 + 9); push_u32(20); push_u32(0); push_u8(1); push_u32(77777u);
+    std::unordered_map<uint32_t, AkpkEntry> ev_map;
+    assert(parse_bnk_events(bnk.data(), bnk.size(), aidx.wems, ev_map) == 1);
+    assert(ev_map.at(ev_h).offset == 400 && ev_map.at(ev_h).size == 512);
+
+    // Synthetic WEM Opus (0x3041)
+    Bytes wem;
+    auto wpush_u16 = [&](uint16_t v) { wem.push_back(uint8_t(v & 0xFF)); wem.push_back(uint8_t(v >> 8)); };
+    auto wpush_u32 = [&](uint32_t v) { const size_t at = wem.size(); wem.resize(at + 4); std::memcpy(wem.data() + at, &v, 4); };
+    auto wpush_tag = [&](const char *t) { for (int i = 0; i < 4; ++i) wem.push_back(static_cast<uint8_t>(t[i])); };
+    wpush_tag("RIFF"); wpush_u32(0); wpush_tag("WAVE");
+    wpush_tag("fmt "); wpush_u32(34);
+    wpush_u16(0x3041); wpush_u16(1); wpush_u32(48000); wpush_u32(0); wpush_u16(0); wpush_u16(0); wpush_u16(0);
+    wpush_u16(960); wpush_u32(0); wpush_u32(96000); wpush_u32(0); wpush_u16(312);
+    wpush_tag("seek"); wpush_u32(4); wpush_u16(12); wpush_u16(14);
+    wpush_tag("data"); wpush_u32(26); wem.resize(wem.size() + 26, 0xAA);
+    WemOpusInfo wi;
+    assert(parse_wem_opus(wem.data(), wem.size(), wi));
+    assert(wi.channels == 1 && wi.sample_rate == 48000 && wi.pre_skip == 312 && wi.total_samples == 96000);
+    assert(wi.packet_sizes.size() == 2 && wi.packet_sizes[0] == 12 && wi.packet_sizes[1] == 14);
+    assert(wi.duration_sec > 1.99f && wi.duration_sec < 2.01f);
+
+    // 5. Neutral featured tag ("精选" / "Featured") + no-subtitle-pack graceful audio-only fallback
+    assert(std::string(kk_tag_label(5, true, false)) == "精选");
+    assert(std::string(kk_tag_label(5, true, true)) == "Featured");
+    const std::unordered_set<std::string> fake_pck_events = {
+        "voice_15120101_Play",
+        "voice_15840101a_Play",
+        "voice_15440101a_Play",
+        "voice_15350101a_Play",
+    };
+    const std::array<std::string, 3> poppi_mv = {"voice_15120101_Play", "", ""};
+    const auto fb = build_pack_only_voices(15, poppi_mv, false, [&](const std::string &ev) {
+        return fake_pck_events.count(ev) != 0;
+    });
+    assert(fb.subtitle_pack_missing);
+    assert(fb.all.size() == 4);
+    assert(fb.featured_idx.size() == 4);
+    assert(!fb.daily_idx.empty() && !fb.combat_idx.empty());
+    assert(fb.all[fb.featured_idx[0]].event_name == "voice_15120101_Play" && fb.all[fb.featured_idx[0]].is_official_menu);
+}
+
 int main() {
     test_world();
     test_codex_progress();
+    test_voice_curation();
     assert(plain("[System:Color name=x ]Test[/System:Color]\r\n[ML:icon icon=ZR ]") == "Test\n[ZR]");
     assert(plain("[other] or [") == "[other] or [");
     Bytes b(164);

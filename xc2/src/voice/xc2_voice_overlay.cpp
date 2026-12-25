@@ -10,7 +10,10 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "nxrt/config.h"
@@ -66,6 +69,9 @@ struct VoiceRuntime {
     std::string           toast_text;
 
     VoiceDatabase     db;
+    std::string       loaded_lang;
+    std::mutex        alt_db_mu;
+    std::unordered_map<std::string, std::unique_ptr<VoiceDatabase>> alt_dbs;
     VoiceDirector     director;
     VoiceRenderer     renderer;
     VoiceMemoryPoller poller;
@@ -142,35 +148,7 @@ void push_mock_event(const char* name) {
     rt().director.push_event(ev);
 }
 
-}  // namespace
-
-void init(uint64_t main_base) {
-    auto& r = rt();
-    r.main_base.store(main_base, std::memory_order_relaxed);
-    r.enabled.store(nxrt::config_get_bool("xc2", "voice_subtitles", true), std::memory_order_relaxed);
-    r.debug.store(nxrt::config_get_bool("xc2", "voice_debug", false), std::memory_order_relaxed);
-
-    const std::string density_str = nxrt::config_get_str("xc2", "voice_density", "full");
-    VoiceDensity density = VoiceDensity::Full;
-    if (density_str == "minimal")        density = VoiceDensity::Minimal;
-    else if (density_str == "balanced")  density = VoiceDensity::Balanced;
-
-    r.db.clear();
-    // Search next to executable first, then current working directory
-    const std::string lang = nxrt::config_get_str("xc2", "voice_lang", "zh_hans");
-    // The stem is used verbatim as <stem>.json, so any language code works. The UI language only picks
-    // the label set and the toast text, and it has three options: Japanese, Chinese, and "English" for
-    // everything else. A French, German, Spanish, Italian, Korean or custom pack therefore gets the
-    // Latin label set instead of falling through to Chinese.
-    VoiceUILang ui_lang = VoiceUILang::Zh;
-    if (lang == "en" || lang.rfind("en_", 0) == 0 || lang.rfind("en-", 0) == 0) {
-        ui_lang = VoiceUILang::En;
-    } else if (lang == "ja" || lang == "jp" || lang.rfind("ja_", 0) == 0) {
-        ui_lang = VoiceUILang::Ja;
-    } else if (lang.rfind("zh", 0) != 0) {
-        ui_lang = VoiceUILang::En;
-    }
-    r.ui_lang = ui_lang;
+bool try_load_voice_db_lang(const std::string& lang, VoiceDatabase& dst, std::string* loaded_path_out = nullptr) {
     std::vector<std::string> lang_stems = {lang};
     if (lang == "zh_hans") lang_stems.push_back("zh_cn");
     else if (lang == "zh_cn") lang_stems.push_back("zh_hans");
@@ -189,21 +167,64 @@ void init(uint64_t main_base) {
         candidates.push_back("voice_subtitles\\" + stem + ".json");
         candidates.push_back("assets\\voice_subtitles\\" + stem + ".json");
     }
-    bool loaded_ext = false;
     for (const auto& p : candidates) {
         std::error_code ec;
         if (std::filesystem::exists(p, ec)) {
             std::string err;
-            if (r.db.load_json_file(p, &err)) {
-                NXLOG_I(kTag, "loaded external voice DB '%s' (%zu speakers, %zu cues)",
-                        p.c_str(), r.db.speaker_count(), r.db.cue_count());
-                loaded_ext = true;
-                break;
+            if (dst.load_json_file(p, &err)) {
+                if (loaded_path_out) *loaded_path_out = p;
+                return true;
             } else {
                 NXLOG_W(kTag, "failed to parse voice DB '%s': %s", p.c_str(), err.c_str());
             }
         }
     }
+    return false;
+}
+
+}  // namespace
+
+void init(uint64_t main_base) {
+    auto& r = rt();
+    r.main_base.store(main_base, std::memory_order_relaxed);
+    r.enabled.store(nxrt::config_get_bool("xc2", "voice_subtitles", true), std::memory_order_relaxed);
+    r.debug.store(nxrt::config_get_bool("xc2", "voice_debug", false), std::memory_order_relaxed);
+
+    const std::string density_str = nxrt::config_get_str("xc2", "voice_density", "full");
+    VoiceDensity density = VoiceDensity::Full;
+    if (density_str == "minimal")        density = VoiceDensity::Minimal;
+    else if (density_str == "balanced")  density = VoiceDensity::Balanced;
+
+    r.db.clear();
+    {
+        std::lock_guard lk(r.alt_db_mu);
+        r.alt_dbs.clear();
+    }
+    // Search next to executable first, then current working directory
+    const std::string lang = nxrt::config_get_str("xc2", "voice_lang", "zh_hans");
+    r.loaded_lang = lang;
+    // The stem is used verbatim as <stem>.json, so any language code works. The UI language only picks
+    // the label set and the toast text, and it has three options: Japanese, Chinese, and "English" for
+    // everything else. A French, German, Spanish, Italian, Korean or custom pack therefore gets the
+    // Latin label set instead of falling through to Chinese.
+    VoiceUILang ui_lang = VoiceUILang::Zh;
+    if (lang == "en" || lang.rfind("en_", 0) == 0 || lang.rfind("en-", 0) == 0) {
+        ui_lang = VoiceUILang::En;
+    } else if (lang == "ja" || lang == "jp" || lang.rfind("ja_", 0) == 0) {
+        ui_lang = VoiceUILang::Ja;
+    } else if (lang.rfind("zh", 0) != 0) {
+        ui_lang = VoiceUILang::En;
+    }
+    r.ui_lang = ui_lang;
+
+    std::string loaded_path;
+    const bool loaded_ext = try_load_voice_db_lang(lang, r.db, &loaded_path);
+    if (loaded_ext) {
+        NXLOG_I(kTag, "loaded external voice DB '%s' (%zu speakers, %zu cues)",
+                loaded_path.c_str(), r.db.speaker_count(), r.db.cue_count());
+    }
+    char exe_buf[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, exe_buf, MAX_PATH);
     r.db.seed_mock_entries();
     // Word-wrap budget: how many lines one card / the bottom bar may use before it truncates. Packs
     // keep their full dialogue and the renderer fills this many lines instead of shortening the text.
@@ -233,6 +254,36 @@ void shutdown() {
     rt().poller.reset();
     rt().director.clear_active();
     rt().main_base.store(0, std::memory_order_relaxed);
+}
+
+const VoiceDatabase& database() {
+    return rt().db;
+}
+
+const VoiceDatabase& database_for_lang(const std::string& lang_stem) {
+    auto& r = rt();
+    if (lang_stem.empty() || lang_stem == r.loaded_lang) return r.db;
+    std::lock_guard lk(r.alt_db_mu);
+    auto it = r.alt_dbs.find(lang_stem);
+    if (it != r.alt_dbs.end()) {
+        return (it->second && it->second->cue_count() > 0) ? *it->second : r.db;
+    }
+    auto alt = std::make_unique<VoiceDatabase>();
+    std::string loaded_path;
+    if (try_load_voice_db_lang(lang_stem, *alt, &loaded_path)) {
+        NXLOG_I(kTag, "lazy-loaded alternate voice DB '%s' for F2 (%zu cues)",
+                loaded_path.c_str(), alt->cue_count());
+        const VoiceDatabase& ref = *alt;
+        r.alt_dbs.emplace(lang_stem, std::move(alt));
+        return ref;
+    }
+    // Cache empty sentinel so missing packs are not re-probed every frame.
+    r.alt_dbs.emplace(lang_stem, std::make_unique<VoiceDatabase>());
+    return r.db;
+}
+
+VoiceUILang ui_language() {
+    return rt().ui_lang;
 }
 
 void toggle() {

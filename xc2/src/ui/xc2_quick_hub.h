@@ -44,6 +44,7 @@ struct HubInputEvent {
     bool zoom_out = false;      // Pad ZL
     bool reset_view = false;    // Keyboard R / Pad R3 (in 3D Codex)
     bool toggle_pure_view = false;  // Keyboard H / Pad L3 tap
+    bool toggle_voice_drawer = false; // Keyboard V (Voice Studio drawer in 3D Codex)
     float dt_sec = 0.016f;
     float now_sec = 0.f;        // monotonic UI clock for double-click detection
 };
@@ -95,6 +96,7 @@ struct RawHubPoll {
     bool pad_rs_down = false;
     bool reset_view_down = false;
     bool pure_view_down = false;
+    bool voice_drawer_down = false;
     bool mouse_valid = false;
     float mouse_nx = -1.f;
     float mouse_ny = -1.f;

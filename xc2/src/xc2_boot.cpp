@@ -73,6 +73,7 @@ struct Xc2PgoFlushArm {
 #include "xc2_wardrobe.h"
 #include "xc2_weapon_transmog.h"
 #include "voice/xc2_voice_overlay.h"
+#include "voice/xc2_voice_player.h"
 
 #include "aegis/xc2_dual_aegis.h"
 #include "boot/xc2_shader_prepare.h"
@@ -692,6 +693,7 @@ int main(int argc, char **argv) {
     nxrt::kernel::main_thread_release();
     xc2::codex_tracker::shutdown();
     xc2::saves::shutdown();
+    xc2::voice::player::shutdown();
     xc2::studio::shutdown();
     xc2::ui::shutdown_quick_hub();
     xc2::prompts::shutdown();

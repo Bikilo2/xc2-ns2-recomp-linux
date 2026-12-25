@@ -126,6 +126,7 @@ struct DriverEntry {
     std::string mount_r_out, mount_l_out;
     std::string mount_r_in, mount_l_in;
     uint32_t hp99{}, str99{}, eth99{}, dex99{}, agi99{}, lck99{};
+    uint16_t voice_id = 0; // CHR_Dr.Voice (Wwise speaker_id, e.g. 1=Rex, 701=Lora)
 };
 
 struct BladeEntry {
@@ -150,6 +151,8 @@ struct BladeEntry {
     std::string mount_r_in, mount_l_in;
     uint8_t orb_num = 0;
     int8_t p_armor = 0, e_armor = 0;
+    uint16_t voice_id = 0;                   // CHR_Bl.Voice (Wwise speaker_id, e.g. 11=Pyra, 54=KOS-MOS)
+    std::array<std::string, 3> menu_voices{}; // CHR_Bl.MnuVoice1..3 ("voice_<id>_Play")
 };
 
 struct WeaponEntry {
@@ -1140,6 +1143,23 @@ inline Index load_index() {
                 }
             };
 
+            auto parse_voice_id_str = [](const std::string &s) -> uint16_t {
+                if (s.empty()) return 0;
+                uint32_t v = 0;
+                for (char ch : s) {
+                    if (ch < '0' || ch > '9') return 0;
+                    v = v * 10u + static_cast<uint32_t>(ch - '0');
+                }
+                return (v > 0 && v < 1000u) ? static_cast<uint16_t>(v) : 0u;
+            };
+            auto fmt_menu_voice = [](const std::string &s) -> std::string {
+                if (s.size() < 8) return {};
+                for (char ch : s) {
+                    if (ch < '0' || ch > '9') return {};
+                }
+                return "voice_" + s + "_Play";
+            };
+
             // 1. Drivers (Main Story 8 + Torna 3 = 11 Drivers)
             static constexpr uint32_t kDriverOrder[] = {1, 2, 4, 6, 3, 5, 7, 8, 17, 18, 19};
             for (uint32_t did : kDriverOrder) {
@@ -1165,6 +1185,7 @@ inline Index load_index() {
                 d.dex99 = chr_dr.number(r, "DexLv99");
                 d.agi99 = chr_dr.number(r, "AgilityLv99");
                 d.lck99 = chr_dr.number(r, "LuckLv99");
+                d.voice_id = parse_voice_id_str(chr_dr.text(r, "Voice"));
 
                 const uint32_t db1 = chr_dr.number(r, "DefBlade1");
                 uint32_t bwt = 0;
@@ -1299,6 +1320,14 @@ inline Index load_index() {
                 b.orb_num = static_cast<uint8_t>(chr_bl.number(br, "OrbNum"));
                 b.p_armor = signed_i8(chr_bl.number(br, "PArmor"));
                 b.e_armor = signed_i8(chr_bl.number(br, "EArmor"));
+                b.voice_id = parse_voice_id_str(chr_bl.text(br, "Voice"));
+                if (b.voice_id == 0 && sp.torna_dr_id && sp.torna_dr_id >= chr_dr.first &&
+                    sp.torna_dr_id - chr_dr.first < chr_dr.count) {
+                    b.voice_id = parse_voice_id_str(chr_dr.text(sp.torna_dr_id - chr_dr.first, "Voice"));
+                }
+                b.menu_voices[0] = fmt_menu_voice(chr_bl.text(br, "MnuVoice1"));
+                b.menu_voices[1] = fmt_menu_voice(chr_bl.text(br, "MnuVoice2"));
+                b.menu_voices[2] = fmt_menu_voice(chr_bl.text(br, "MnuVoice3"));
                 sc.blades.push_back(std::move(b));
             }
 

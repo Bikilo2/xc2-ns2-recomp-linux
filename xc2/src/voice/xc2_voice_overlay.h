@@ -4,12 +4,20 @@
 #include <cstdint>
 
 #include "nxrt/overlay.h"
+#include "xc2_voice_db.h"
 
 namespace xc2::voice {
 
 // Initialize with guest main module base (0x7100000000) and read [xc2] voice_* config keys.
 void init(uint64_t main_base);
 void shutdown();
+
+// Read-only access to the loaded voice subtitle database and UI language (for F2 Voice Studio).
+const VoiceDatabase& database();
+// Lazily loads & caches an alternate language subtitle pack (e.g. "en" or "zh_hans") on demand,
+// falling back to the primary database() if that pack is not installed.
+const VoiceDatabase& database_for_lang(const std::string& lang_stem);
+VoiceUILang ui_language();
 
 // Toggle voice subtitles live (F5), Voice Log history panel (Ctrl+F5), and density preset (Shift+F5).
 void toggle();

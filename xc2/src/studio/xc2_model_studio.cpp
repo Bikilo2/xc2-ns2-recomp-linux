@@ -1490,9 +1490,10 @@ public:
             }
         }
 
-        // 3.5) Advance adaptive micro-expression engine (natural blink + mood morphs/FC_* bones + eye saccade).
-        // Strictly idle (0.00 ms GPU) when body animation is paused and no expression transition is active.
-        if (b.has_facial && (b.anim_playing || b.facial.transition_rem > 0.f || !b.facial.morphs_initialized)) {
+        // 3.5) Advance adaptive micro-expression engine (natural blink + mood morphs/FC_* bones + eye saccade + voice lip-sync).
+        // Strictly idle (0.00 ms GPU) when body animation is paused, silent, and no expression transition is active.
+        if (b.has_facial && (b.anim_playing || b.facial.transition_rem > 0.f || !b.facial.morphs_initialized ||
+                             voice_speaking_ || voice_env_smooth_ > 1e-3f)) {
             bool facial_dirty = false;
             advance_facial_state_locked(b, dt, facial_dirty);
             if (facial_dirty) {
@@ -1875,6 +1876,23 @@ public:
             advance_facial_state_locked(*it->second, 0.016f, changed);
             apply_facial_to_bundle_locked(*it->second);
             dirty_.store(true, std::memory_order_release);
+        }
+    }
+
+    void set_voice_lip_sync(bool speaking, float envelope_01, VoiceMood mood) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const bool was_speaking = voice_speaking_;
+        voice_speaking_ = speaking;
+        voice_env_ = speaking ? std::clamp(envelope_01, 0.f, 1.f) : 0.f;
+        voice_mood_ = speaking ? mood : VoiceMood::None;
+        if (was_speaking != speaking) {
+            auto it = gpu_cache_.find(active_gpu_key_);
+            if (it != gpu_cache_.end() && it->second->has_facial) {
+                it->second->facial.transition_rem = std::max(it->second->facial.transition_rem, speaking ? 0.20f : 0.28f);
+                if (!speaking) {
+                    dirty_.store(true, std::memory_order_release);
+                }
+            }
         }
     }
 
@@ -2520,8 +2538,20 @@ private:
         }
 
         const bool playing = b.anim_playing;
+        const bool alive = playing || voice_speaking_;
         if (fs.transition_rem > 0.f) {
             fs.transition_rem = std::max(0.f, fs.transition_rem - dt);
+        }
+        // Smooth live voice RMS envelope (snappy attack, organic release) for natural speech lip-sync.
+        if (voice_speaking_) {
+            const float rate = (voice_env_ > voice_env_smooth_) ? 30.f : 15.f;
+            const float kv = 1.f - std::exp(-rate * std::max(dt, 0.004f));
+            voice_env_smooth_ += (voice_env_ - voice_env_smooth_) * kv;
+            voice_phase_ = std::fmod(voice_phase_ + dt * (10.5f + 5.5f * voice_env_smooth_), 2.0f * kPi);
+        } else if (voice_env_smooth_ > 0.f) {
+            const float kv = 1.f - std::exp(-18.f * std::max(dt, 0.004f));
+            voice_env_smooth_ *= (1.f - kv);
+            if (voice_env_smooth_ < 1e-3f) voice_env_smooth_ = 0.f;
         }
 
         // 1) Check embedded morph tracks on the currently playing body clip (e.g. damage/down/knockback/dead/rise).
@@ -2541,7 +2571,7 @@ private:
               (ids.mabu_mabusi >= 0 && clip_morphs[static_cast<size_t>(ids.mabu_mabusi)] > 0.45f)));
 
         float blink_w = 0.f;
-        if (playing) {
+        if (alive) {
             fs.breathe_phase = std::fmod(fs.breathe_phase + dt * 1.45f, 2.0f * kPi);
             if (suppress_blink) {
                 fs.blink_phase = -1.f;
@@ -2585,13 +2615,14 @@ private:
             } else {
                 fs.gaze_timer -= dt;
                 if (fs.gaze_timer <= 0.f) {
-                    fs.gaze_timer = 2.2f + fs.next_rand01() * 2.6f;
-                    if (fs.next_rand01() < 0.58f) {
+                    fs.gaze_timer = (voice_speaking_ ? 1.8f : 2.2f) + fs.next_rand01() * 2.4f;
+                    if (fs.next_rand01() < (voice_speaking_ ? 0.72f : 0.58f)) {
                         fs.gaze_goal_yaw = 0.f;
                         fs.gaze_goal_pitch = 0.f;
                     } else {
-                        fs.gaze_goal_yaw = (fs.next_rand01() * 2.f - 1.f) * 0.036f;   // +/- 2.0 deg
-                        fs.gaze_goal_pitch = (fs.next_rand01() * 2.f - 1.f) * 0.017f; // +/- 1.0 deg
+                        const float spread = voice_speaking_ ? 0.55f : 1.0f;
+                        fs.gaze_goal_yaw = (fs.next_rand01() * 2.f - 1.f) * 0.036f * spread;   // +/- 2.0 deg
+                        fs.gaze_goal_pitch = (fs.next_rand01() * 2.f - 1.f) * 0.017f * spread; // +/- 1.0 deg
                     }
                 }
             }
@@ -2701,6 +2732,18 @@ private:
             if (has_clip_morphs != 0) {
                 // Honor official hand-authored clip morph tracks (damage / knockback / down / dead / rise) at 100%!
                 goal_m = clip_morphs;
+            } else if (voice_speaking_ && voice_mood_ != VoiceMood::None) {
+                // Voice-driven adaptive mood while speaking in Auto mode.
+                if (voice_mood_ == VoiceMood::Warm) {
+                    const float smile_w = (0.72f + 0.06f * breathe) * (1.f - 0.30f * voice_env_smooth_);
+                    apply_smile_mood(smile_w);
+                } else if (voice_mood_ == VoiceMood::Fierce) {
+                    apply_battle_morphs(0.78f);
+                } else if (voice_mood_ == VoiceMood::Shout) {
+                    apply_battle_morphs(0.96f);
+                } else if (voice_mood_ == VoiceMood::Wince) {
+                    apply_wince_mood(0.58f);
+                }
             } else if (b.active_cat == static_cast<int8_t>(AnimCategory::Idle)) {
                 const bool is_fidget = (b.active_entry != b.idle_base_entry &&
                                         std::find(b.idle_fidget_entries.begin(), b.idle_fidget_entries.end(),
@@ -2780,9 +2823,45 @@ private:
             }
         }
 
-        // Smooth interpolation (~0.14 s for mood shifts; snappy for fast blink close).
+        // Real-time RMS voice lip-sync overlay (works seamlessly on both Morph Target and FC_* bone-only characters).
+        const bool lip_active = voice_speaking_ || voice_env_smooth_ > 1e-3f;
+        if (lip_active && voice_env_smooth_ > 1e-3f) {
+            const float amp = std::clamp(voice_env_smooth_, 0.f, 1.f);
+            const float syl = 0.5f + 0.5f * std::sin(voice_phase_);
+            if (has_rich) {
+                // Relax static closed-mouth frown while speaking so jaw/lip morphs stay natural.
+                if (ids.mouth_oko_l >= 0) goal_m[static_cast<size_t>(ids.mouth_oko_l)] *= (1.f - 0.85f * amp);
+                if (ids.mouth_oko_r >= 0) goal_m[static_cast<size_t>(ids.mouth_oko_r)] *= (1.f - 0.85f * amp);
+                if (ids.mouth_talk >= 0) {
+                    add_m(ids.mouth_talk, amp * (0.66f + 0.28f * syl));
+                } else if (ids.mouth_open >= 0) {
+                    add_m(ids.mouth_open, amp * (0.64f + 0.26f * syl));
+                }
+                if (ids.mouth_open >= 0 && ids.mouth_open != ids.mouth_talk) {
+                    add_m(ids.mouth_open, amp * (0.22f + 0.16f * syl));
+                }
+                if (ids.mouth_o >= 0) {
+                    add_m(ids.mouth_o, amp * 0.26f * (1.f - syl));
+                }
+                if (voice_mood_ == VoiceMood::Shout && amp > 0.45f) {
+                    add_m(ids.mouth_shout, (amp - 0.45f) * 1.15f);
+                }
+            } else if (fi.has_lip_talk) {
+                goal_lip = std::max(goal_lip, std::clamp(amp * 1.15f, 0.f, 1.0f));
+                const float ldur = fi.lip_talk_duration;
+                if (ldur > 0.08f) {
+                    const float u = 0.15f + 0.70f * (0.5f + 0.5f * std::sin(voice_phase_ * 0.65f));
+                    target_lip_time = ldur * u;
+                } else {
+                    target_lip_time = fi.lip_talk_peak_sec;
+                }
+            }
+        }
+
+        // Smooth interpolation (~0.14 s for mood shifts; snappy for fast blink close and voice lip-sync).
         const float k_mood = (!fs.morphs_initialized) ? 1.f : (1.f - std::exp(-16.f * std::max(dt, 0.008f)));
         const float k_fast = (!fs.morphs_initialized || blink_w > 0.05f) ? 1.f : k_mood;
+        const float k_lip  = (!fs.morphs_initialized) ? 1.f : (1.f - std::exp(-34.f * std::max(dt, 0.008f)));
 
         auto blend_scalar = [&](float& cur, float goal, float k) {
             const float next = cur + (goal - cur) * k;
@@ -2791,15 +2870,18 @@ private:
         };
         blend_scalar(fs.w_close, goal_close, k_fast);
         blend_scalar(fs.w_battle, goal_battle, k_mood);
-        blend_scalar(fs.w_lip, goal_lip, k_mood);
+        blend_scalar(fs.w_lip, goal_lip, lip_active ? k_lip : k_mood);
         blend_scalar(fs.w_surprise, goal_surprise, k_mood);
         blend_scalar(fs.bone_smile, goal_bone_smile, k_mood);
+        if (lip_active && std::fabs(target_lip_time - fs.lip_time) > 1e-3f) out_changed = true;
         fs.lip_time = target_lip_time;
 
         for (uint32_t i = 0; i < mc; ++i) {
-            const bool is_lid = (static_cast<int32_t>(i) == ids.mabu_close_l ||
-                                 static_cast<int32_t>(i) == ids.mabu_close_r);
-            const float k = is_lid ? k_fast : k_mood;
+            const int32_t ii = static_cast<int32_t>(i);
+            const bool is_lid = (ii == ids.mabu_close_l || ii == ids.mabu_close_r);
+            const bool is_lip_m = lip_active && (ii == ids.mouth_talk || ii == ids.mouth_open ||
+                                                 ii == ids.mouth_o || ii == ids.mouth_shout);
+            const float k = is_lid ? k_fast : (is_lip_m ? k_lip : k_mood);
             const float next = fs.cur_morphs[i] + (goal_m[i] - fs.cur_morphs[i]) * k;
             if (std::fabs(next - fs.cur_morphs[i]) > 2e-4f) out_changed = true;
             fs.cur_morphs[i] = (std::fabs(goal_m[i] - next) < 5e-4f) ? goal_m[i] : next;
@@ -2808,8 +2890,8 @@ private:
             fs.morphs_initialized = true;
             out_changed = true;
         }
-        if (playing && (std::fabs(fs.gaze_yaw - fs.gaze_goal_yaw) > 1e-4f ||
-                        std::fabs(fs.gaze_pitch - fs.gaze_goal_pitch) > 1e-4f)) {
+        if (alive && (std::fabs(fs.gaze_yaw - fs.gaze_goal_yaw) > 1e-4f ||
+                      std::fabs(fs.gaze_pitch - fs.gaze_goal_pitch) > 1e-4f)) {
             out_changed = true;
         }
     }
@@ -4944,6 +5026,11 @@ private:
     CameraMode camera_mode_ = CameraMode::Studio;
     StudioTheme theme_ = StudioTheme::Obsidian;
     ExpressionMode expression_mode_ = ExpressionMode::Auto;
+    bool voice_speaking_ = false;
+    float voice_env_ = 0.f;
+    float voice_env_smooth_ = 0.f;
+    float voice_phase_ = 0.f;
+    VoiceMood voice_mood_ = VoiceMood::None;
     bool root_lock_ = false;
     float theme_time_ = 0.f;
     float viewport_aspect_ = static_cast<float>(kViewportW) / static_cast<float>(kViewportH);
@@ -5071,6 +5158,9 @@ void set_studio_theme(StudioTheme theme) { studio().set_studio_theme(theme); }
 void cycle_studio_theme(int delta) { studio().cycle_studio_theme(delta); }
 void set_expression_mode(ExpressionMode mode) { studio().set_expression_mode(mode); }
 void cycle_expression_mode(int delta) { studio().cycle_expression_mode(delta); }
+void set_voice_lip_sync(bool speaking, float envelope_01, VoiceMood mood) {
+    studio().set_voice_lip_sync(speaking, envelope_01, mood);
+}
 void reset_camera() { studio().reset_camera(); }
 void orbit(float dyaw_rad, float dpitch_rad) { studio().orbit(dyaw_rad, dpitch_rad); }
 void pan(float dright_norm, float dup_norm) { studio().pan(dright_norm, dup_norm); }

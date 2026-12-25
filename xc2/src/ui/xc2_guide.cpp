@@ -7,6 +7,9 @@
 #include "xc2_quick_hub.h"
 #include "../saves/xc2_save_slots.h"
 #include "../studio/xc2_model_studio.h"
+#include "../voice/xc2_voice_curation.h"
+#include "../voice/xc2_voice_overlay.h"
+#include "../voice/xc2_voice_player.h"
 #include "../xc2_nav_overlay.h"
 #include "nxrt/config.h"
 #include "nxrt/log.h"
@@ -98,6 +101,63 @@ void label(const Canvas &c, float x, float y, float size, uint32_t color, std::s
         s += "…";
     }
     c.text(x, y, font, color, s.c_str());
+}
+
+// Wrap UTF-8 text into up to 2 display lines fitting maxw (ellipsizing only if line 2 overflows).
+std::pair<std::string, std::string> wrap_two_lines(const Canvas &c, float size, const std::string &src, float maxw) {
+    const float font = size * c.scale;
+    if (maxw <= 16.f || width(c, font, src) <= maxw) return {src, {}};
+    std::string l1, l2;
+    size_t i = 0;
+    size_t last_space_pos = std::string::npos;
+    while (i < src.size()) {
+        size_t end = i + 1;
+        while (end < src.size() && (src[end] & 0xc0) == 0x80) ++end;
+        const std::string ch = src.substr(i, end - i);
+        if (ch == "\n") {
+            i = end;
+            break;
+        }
+        if (!l1.empty() && width(c, font, l1 + ch) > maxw) {
+            if (ui::hub_english() && last_space_pos != std::string::npos && last_space_pos > l1.size() / 2) {
+                const size_t cut = last_space_pos;
+                l2 = l1.substr(cut + 1);
+                l1.resize(cut);
+            }
+            break;
+        }
+        if (ch == " ") last_space_pos = l1.size();
+        l1 += ch;
+        i = end;
+    }
+    if (i < src.size()) {
+        l2 += src.substr(i);
+        for (char &ch : l2) {
+            if (ch == '\n' || ch == '\r') ch = ' ';
+        }
+        while (!l2.empty() && l2.front() == ' ') l2.erase(l2.begin());
+    }
+    if (!l2.empty() && width(c, font, l2) > maxw) {
+        const float tail = width(c, font, "…");
+        while (!l2.empty() && width(c, font, l2) + tail > maxw) {
+            size_t k = l2.size() - 1;
+            while (k && (l2[k] & 0xc0) == 0x80) --k;
+            l2.resize(k);
+        }
+        l2 += "…";
+    }
+    return {l1, l2};
+}
+
+studio::VoiceMood to_studio_mood(voice::VoiceMood m) {
+    switch (m) {
+    case voice::VoiceMood::Warm:   return studio::VoiceMood::Warm;
+    case voice::VoiceMood::Fierce: return studio::VoiceMood::Fierce;
+    case voice::VoiceMood::Shout:  return studio::VoiceMood::Shout;
+    case voice::VoiceMood::Wince:  return studio::VoiceMood::Wince;
+    case voice::VoiceMood::Neutral:
+    default:                       return studio::VoiceMood::None;
+    }
 }
 
 // Respect authored line breaks, fitting long translations without splitting UTF-8 code points.
@@ -659,7 +719,14 @@ struct WorldLayout {
     Rect view;
     Rect btn_full, btn_head, btn_reset, btn_pure;
     std::array<Rect, 3> btn_cam_mode; // Studio / Confront / Resonance
-    Rect btn_root_lock, btn_theme, btn_expr;
+    Rect btn_root_lock, btn_theme, btn_expr, btn_voice;
+    // Voice Studio drawer & floating subtitle bar (Drivers / Blades)
+    Rect voice_drawer, voice_lang_jp, voice_lang_en, voice_pose_sync;
+    Rect voice_vol_down, voice_vol_up, voice_stop, voice_close;
+    std::array<Rect, 4> voice_tab;
+    Rect voice_list, voice_sub_bar, voice_sub_stop;
+    float voice_row_pitch = 48.f;
+    int voice_visible = 5;
     std::array<Rect, 3> stance_btns; // Drawn / Sheathed / Unarmed
     Rect outfit_prev, outfit_box, outfit_next;
     // Animation bar inside studio viewport
@@ -765,10 +832,64 @@ struct WorldLayout {
         btn_cam_mode[1] = {btn_cam_mode[2].x - mw - 3 * s, by2, mw, bh2};
         btn_cam_mode[0] = {btn_cam_mode[1].x - mw - 3 * s, by2, mw, bh2};
         btn_expr        = {btn_cam_mode[0].x - ew - 4 * s, by2, ew, bh2};
+        btn_voice       = {btn_expr.x - 66 * s - 4 * s, by2, 66 * s, bh2};
         layout_anim_bar(vr, s);
     }
 
+    void layout_voice_overlay(Rect vr, float s, bool has_facial, bool voice_playing, bool no_sub_banner = false) {
+        const float vw = 66 * s, bh2 = 22 * s;
+        const float anchor_x = has_facial ? btn_expr.x : btn_cam_mode[0].x;
+        btn_voice = {anchor_x - vw - 4 * s, btn_theme.y, vw, bh2};
+
+        const float sub_h = 48 * s;
+        voice_sub_bar = {vr.x + 10 * s, anim_bar.y - sub_h - 6 * s, vr.w - 20 * s, sub_h};
+        voice_sub_stop = {voice_sub_bar.x + voice_sub_bar.w - 30 * s, voice_sub_bar.y + 4 * s, 24 * s, 18 * s};
+
+        const float dw = std::clamp(vr.w * 0.41f, 276 * s, 360 * s);
+        const float dx = vr.x + vr.w - dw - 8 * s;
+        const float dy = btn_theme.y + btn_theme.h + 6 * s;
+        const float bot = (voice_playing ? voice_sub_bar.y : anim_bar.y) - 6 * s;
+        const float dh = std::max(120 * s, bot - dy);
+        voice_drawer = {dx, dy, dw, dh};
+
+        const float pad = 7 * s;
+        const float r1y = dy + 6 * s;
+        const float r1h = 22 * s;
+        float tx = dx + pad;
+        auto take_top = [&](float w) {
+            Rect rr{tx, r1y, w * s, r1h};
+            tx += (w + 3.f) * s;
+            return rr;
+        };
+        voice_lang_jp   = take_top(38);
+        voice_lang_en   = take_top(38);
+        voice_pose_sync = take_top(66);
+        voice_close     = {dx + dw - pad - 22 * s, r1y, 22 * s, r1h};
+        voice_stop      = {voice_close.x - 26 * s - 3 * s, r1y, 26 * s, r1h};
+        voice_vol_up    = {voice_stop.x - 20 * s - 3 * s, r1y, 20 * s, r1h};
+        voice_vol_down  = {voice_vol_up.x - 20 * s - 2 * s, r1y, 20 * s, r1h};
+
+        const float r2y = r1y + r1h + 5 * s;
+        const float r2h = 21 * s;
+        const float tw4 = (dw - 2 * pad - 9 * s) / 4.f;
+        for (int i = 0; i < 4; ++i) {
+            voice_tab[i] = {dx + pad + i * (tw4 + 3 * s), r2y, tw4, r2h};
+        }
+
+        const float banner_h = no_sub_banner ? 18 * s : 0.f;
+        const float ly = r2y + r2h + 6 * s + banner_h;
+        voice_list = {dx + pad, ly, dw - 2 * pad, std::max(44 * s, dy + dh - ly - 6 * s)};
+        voice_row_pitch = 44 * s;
+        voice_visible = std::max(1, static_cast<int>(voice_list.h / voice_row_pitch));
+    }
+
+    Rect voice_row(int j) const {
+        return {voice_list.x, voice_list.y + voice_row_pitch * j, voice_list.w - 6 * s_cached, voice_row_pitch - 4 * s_cached};
+    }
+    float s_cached = 1.f;
+
     void layout_anim_bar(Rect vr, float s) {
+        s_cached = s;
         const float ah = 24 * s;
         const float ay = vr.y + vr.h - ah - 7 * s;
         anim_bar = {vr.x + 8 * s, ay, vr.w - 16 * s, ah};
@@ -992,6 +1113,16 @@ struct WorldPanel {
     bool pure_view = false;
     bool free_view = false;
     bool free_view_loaded = false;
+    // Voice Studio state (Drivers / Blades)
+    bool voice_drawer_open = false;
+    bool voice_pose_sync = true; // Optional Combat/Special action pose sync toggle
+    voice::VoiceFilter voice_filter = voice::VoiceFilter::Featured;
+    int voice_scroll = 0;
+    uint16_t voice_cached_speaker = 0;
+    bool voice_cached_en = false;
+    std::array<std::string, 3> voice_cached_menu{};
+    voice::CuratedSpeakerVoices cur_voices{};
+    voice::player::PlayStatus voice_st{};
     codex::LiveProgressSnapshot live_prog{};
     codex::SidecarProgress sidecar_prog{};
     uint64_t live_prog_rev = ~0ull;
@@ -1386,7 +1517,154 @@ struct WorldPanel {
         return e.route;
     }
 
+    void stop_voice_playback() {
+        voice::player::stop();
+        studio::set_voice_lip_sync(false, 0.f, studio::VoiceMood::None);
+        voice_st.playing = false;
+        voice_st.lip_envelope = 0.f;
+        voice_st.elapsed_sec = 0.f;
+    }
+
+    bool current_character_voice_meta(uint16_t &out_sp, std::array<std::string, 3> &out_menu,
+                                      std::string &out_name, uint32_t &out_color) const {
+        out_sp = 0;
+        out_menu = {};
+        out_name.clear();
+        out_color = cyan;
+        if (!loaded) return false;
+        const bool en = ui::hub_english();
+        if (mode == 3 && !visible_drivers.empty()) {
+            const auto &d = index.showcase.drivers[visible_drivers[std::clamp(driver_selected, 0, static_cast<int>(visible_drivers.size()) - 1)]];
+            if (!driver_unlock(d).unlocked || d.voice_id == 0) return false;
+            out_sp = d.voice_id;
+            out_name = d.name.get(en);
+            out_color = d.torna ? cyan : gold;
+            return true;
+        }
+        if (mode == 4 && !visible_blades.empty()) {
+            const auto &b = index.showcase.blades[visible_blades[std::clamp(blade_selected, 0, static_cast<int>(visible_blades.size()) - 1)]];
+            if (!blade_unlock(b).unlocked || b.voice_id == 0) return false;
+            out_sp = b.voice_id;
+            out_menu = b.menu_voices;
+            out_name = b.name.get(en);
+            out_color = element_color(b.element);
+            return true;
+        }
+        return false;
+    }
+
+    const voice::VoiceDatabase &active_voice_db(bool en) const {
+        if (en) {
+            return (voice::ui_language() == voice::VoiceUILang::En)
+                       ? voice::database()
+                       : voice::database_for_lang("en");
+        }
+        return (voice::ui_language() == voice::VoiceUILang::Zh)
+                   ? voice::database()
+                   : voice::database_for_lang("zh_hans");
+    }
+
+    void sync_voice_for_current() {
+        uint16_t sp = 0;
+        std::array<std::string, 3> mvs{};
+        std::string nm;
+        uint32_t col = cyan;
+        const bool en = ui::hub_english();
+        const bool ok = active && current_character_voice_meta(sp, mvs, nm, col);
+        if (!ok || sp == 0) {
+            if (voice_st.playing || voice_cached_speaker != 0) stop_voice_playback();
+            voice_drawer_open = false;
+            voice_cached_speaker = 0;
+            voice_cached_en = en;
+            voice_cached_menu = {};
+            cur_voices = {};
+            voice_scroll = 0;
+            return;
+        }
+        const bool speaker_changed = (sp != voice_cached_speaker || mvs != voice_cached_menu);
+        const bool lang_changed = (en != voice_cached_en);
+        if (speaker_changed || lang_changed) {
+            if (speaker_changed && voice_st.playing && voice_st.speaker_id != sp) {
+                stop_voice_playback();
+            }
+            voice_cached_speaker = sp;
+            voice_cached_en = en;
+            voice_cached_menu = mvs;
+            if (speaker_changed) voice_scroll = 0;
+            const auto &db = active_voice_db(en);
+            cur_voices = voice::curate_speaker_voices(sp, db.cues(), mvs, [](const std::string &) { return true; });
+            if (cur_voices.empty() && voice::player::has_any_pack()) {
+                // Graceful audio-only fallback when no voice_subtitles/*.json pack is installed.
+                cur_voices = voice::build_pack_only_voices(sp, mvs, en, [](const std::string &ev) {
+                    return voice::player::has_event(ev);
+                });
+            }
+            if (cur_voices.empty()) {
+                voice_drawer_open = false;
+            }
+            // Live-switch the active floating subtitle bar text & speaker name without interrupting audio!
+            if (lang_changed && voice_st.playing && voice_st.speaker_id == sp) {
+                std::string new_sub;
+                if (const auto *cue = db.find_cue(voice_st.event_name.c_str(), 0)) {
+                    new_sub = !cue->text_full.empty() ? cue->text_full : cue->text_compact;
+                } else {
+                    for (const auto &ln : cur_voices.all) {
+                        if (ln.event_name == voice_st.event_name) {
+                            new_sub = ln.text;
+                            break;
+                        }
+                    }
+                }
+                voice::player::update_display_text(nm, new_sub);
+                voice_st = voice::player::status();
+            }
+        }
+    }
+
+    bool voice_available_for_current() const {
+        return (mode == 3 || mode == 4) && voice_cached_speaker != 0 && !cur_voices.empty() && selected_entry_unlocked();
+    }
+
+    void play_voice_line(const voice::CuratedVoiceLine &line) {
+        uint16_t sp = 0;
+        std::array<std::string, 3> mvs{};
+        std::string nm;
+        uint32_t col = cyan;
+        if (!current_character_voice_meta(sp, mvs, nm, col)) return;
+
+        voice::player::ensure_indexed();
+        voice::player::PlayRequest req{};
+        req.event_name    = line.event_name;
+        req.speaker_id    = sp;
+        req.speaker_name  = nm;
+        req.speaker_color = col;
+        req.subtitle      = line.text;
+        req.duration_hint = line.duration_sec;
+        req.mood          = line.mood;
+        voice::player::play(req);
+        voice_st = voice::player::status();
+        studio::set_voice_lip_sync(voice_st.playing, voice_st.lip_envelope, to_studio_mood(voice_st.mood));
+
+        // Optional combat/special pose sync toggle (only triggers if user enabled it & clip category exists).
+        if (voice_pose_sync && line.pose_hint != voice::VoicePoseHint::None) {
+            studio::AnimCategory target_cat = studio::AnimCategory::BattleIdle;
+            switch (line.pose_hint) {
+            case voice::VoicePoseHint::Special:    target_cat = studio::AnimCategory::Special; break;
+            case voice::VoicePoseHint::Art:        target_cat = studio::AnimCategory::Art; break;
+            case voice::VoicePoseHint::Hit:        target_cat = studio::AnimCategory::Hit; break;
+            case voice::VoicePoseHint::BattleIdle:
+            default:                               target_cat = studio::AnimCategory::BattleIdle; break;
+            }
+            const auto st_now = studio::status();
+            if (st_now.has_model && (st_now.avail_cats & (1u << static_cast<uint8_t>(target_cat))) != 0) {
+                studio::select_anim_category(target_cat);
+                studio::set_anim_playing(true);
+            }
+        }
+    }
+
     void sync_studio_selection() {
+        sync_voice_for_current();
         if (!active || mode == 1 || mode == 2) {
             pure_view = false;
             studio::set_active(false);
@@ -1737,6 +2015,8 @@ struct WorldPanel {
         visible_sources.clear();
         filter(0);
         if (!value) {
+            stop_voice_playback();
+            voice_drawer_open = false;
             studio::set_active(false);
         } else {
             if (!loaded && !job.valid()) {
@@ -1758,6 +2038,12 @@ struct WorldPanel {
         nav::expire_world_pin(live.token);
         if (!active)
             return;
+        if ((mode == 3 || mode == 4) && voice_cached_speaker != 0 && ui::hub_english() != voice_cached_en) {
+            sync_voice_for_current();
+        }
+        voice::player::tick();
+        voice_st = voice::player::status();
+        studio::set_voice_lip_sync(voice_st.playing, voice_st.lip_envelope, to_studio_mood(voice_st.mood));
         studio::tick(dt_sec);
         studio::pump_portraits();
         refresh_progress(false);
@@ -1945,6 +2231,10 @@ struct WorldPanel {
             pure_view = false;
             return true;
         }
+        if (voice_drawer_open && e.cancel) {
+            voice_drawer_open = false;
+            return true;
+        }
 
         if (!pure_view) {
             if (e.action_l) {
@@ -1973,15 +2263,108 @@ struct WorldPanel {
                                      ? Rect{r.x + 2 * s, r.y + 2 * s, r.w - 4 * s, r.h - 4 * s}
                                      : ((mode >= 3) ? w.showcase_view(l, s) : w.view);
         w.layout_view_controls(active_view, s);
+        const bool has_facial_now = studio::status().has_facial;
+        w.layout_voice_overlay(active_view, s, has_facial_now, voice_st.playing, cur_voices.subtitle_pack_missing);
+        const bool voice_avail = voice_available_for_current();
         if (studio_visible) {
             if (active_view.h > 10.f) {
                 studio::set_viewport_aspect(active_view.w / active_view.h);
             }
             if (e.toggle_pure_view || clicked(w.btn_pure)) {
                 pure_view = !pure_view;
+                if (pure_view) voice_drawer_open = false;
                 dragging = false;
                 panning = false;
                 return false;
+            }
+            if (voice_avail && (e.toggle_voice_drawer || ((mode == 3 || mode == 4) && !pure_view && e.action_x) ||
+                                clicked(w.btn_voice))) {
+                voice_drawer_open = !voice_drawer_open;
+                if (voice_drawer_open) {
+                    voice::player::ensure_indexed();
+                    voice_st = voice::player::status();
+                }
+                dragging = false;
+                panning = false;
+                return false;
+            }
+            if (voice_st.playing && clicked(w.voice_sub_stop)) {
+                stop_voice_playback();
+                return false;
+            }
+            if (voice_drawer_open && voice_avail) {
+                if (clicked(w.voice_close)) {
+                    voice_drawer_open = false;
+                    return false;
+                }
+                if (clicked(w.voice_stop)) {
+                    stop_voice_playback();
+                    return false;
+                }
+                if (clicked(w.voice_pose_sync)) {
+                    voice_pose_sync = !voice_pose_sync;
+                    return false;
+                }
+                auto switch_voice_lang = [&](voice::player::AudioLang target_lang) {
+                    voice::player::ensure_indexed();
+                    const auto prev_st = voice::player::status();
+                    voice::player::set_audio_lang(target_lang);
+                    voice_st = voice::player::status();
+                    // If currently speaking and lang actually switched, seamlessly replay the same line in the new voice!
+                    if (prev_st.playing && voice_st.audio_lang == target_lang && prev_st.audio_lang != target_lang) {
+                        for (const auto &ln : cur_voices.all) {
+                            if (ln.event_name == prev_st.event_name) {
+                                play_voice_line(ln);
+                                break;
+                            }
+                        }
+                    }
+                };
+                if (clicked(w.voice_lang_jp)) {
+                    switch_voice_lang(voice::player::AudioLang::Jp);
+                    return false;
+                }
+                if (clicked(w.voice_lang_en)) {
+                    switch_voice_lang(voice::player::AudioLang::En);
+                    return false;
+                }
+                if (clicked(w.voice_vol_down)) {
+                    voice::player::set_volume(voice::player::volume() - 0.15f);
+                    voice_st = voice::player::status();
+                    return false;
+                }
+                if (clicked(w.voice_vol_up)) {
+                    voice::player::set_volume(voice::player::volume() + 0.15f);
+                    voice_st = voice::player::status();
+                    return false;
+                }
+                for (int fi = 0; fi < 4; ++fi) {
+                    if (clicked(w.voice_tab[fi])) {
+                        voice_filter = static_cast<voice::VoiceFilter>(fi);
+                        voice_scroll = 0;
+                        return false;
+                    }
+                }
+                const auto &vlist = cur_voices.indices_for(voice_filter);
+                const int vmax = std::max(0, static_cast<int>(vlist.size()) - w.voice_visible);
+                voice_scroll = std::clamp(voice_scroll, 0, vmax);
+                if (std::fabs(e.mouse_wheel_y) > 0.001f && in_rect(w.voice_drawer)) {
+                    const int step = (e.mouse_wheel_y < 0.f) ? 2 : -2;
+                    voice_scroll = std::clamp(voice_scroll + step, 0, vmax);
+                    return false;
+                }
+                if (e.mouse_click && in_rect(w.voice_list)) {
+                    for (int j = 0; j < w.voice_visible && voice_scroll + j < static_cast<int>(vlist.size()); ++j) {
+                        if (in_rect(w.voice_row(j))) {
+                            play_voice_line(cur_voices.all[vlist[static_cast<size_t>(voice_scroll + j)]]);
+                            return false;
+                        }
+                    }
+                    return false;
+                }
+                if (e.mouse_click && in_rect(w.voice_drawer)) {
+                    return false;
+                }
             }
             if (clicked(w.btn_full))  { studio::set_camera_preset(studio::CameraPreset::Full); return false; }
             if (clicked(w.btn_head))  { studio::set_camera_preset(studio::CameraPreset::Head); return false; }
@@ -2048,7 +2431,10 @@ struct WorldPanel {
                                      in_rect(w.btn_reset) || in_rect(w.btn_pure) ||
                                      in_rect(w.btn_cam_mode[0]) || in_rect(w.btn_cam_mode[1]) ||
                                      in_rect(w.btn_cam_mode[2]) || in_rect(w.btn_root_lock) ||
-                                     in_rect(w.btn_theme) || (has_facial && in_rect(w.btn_expr));
+                                     in_rect(w.btn_theme) || (has_facial && in_rect(w.btn_expr)) ||
+                                     (voice_avail && in_rect(w.btn_voice)) ||
+                                     (voice_drawer_open && voice_avail && in_rect(w.voice_drawer)) ||
+                                     (voice_st.playing && in_rect(w.voice_sub_bar));
             // Mouse Left Drag = Orbit (Double-click = Smooth Reset)
             if (e.mouse_click && in_rect(active_view) && !on_controls) {
                 if (e.now_sec - last_view_click_sec < 0.32f) {
@@ -2077,7 +2463,7 @@ struct WorldPanel {
             }
 
             // Mouse Right or Middle Drag = Intuitive Screen-Space Pan
-            if (e.mouse_pan_click && in_rect(active_view)) {
+            if (e.mouse_pan_click && in_rect(active_view) && !on_controls) {
                 panning = true;
                 pan_x = e.mouse_x;
                 pan_y = e.mouse_y;
@@ -2512,6 +2898,8 @@ struct WorldPanel {
                               const std::string &header_top, const std::string &header_title) const {
         w.layout_view_controls(vr, s);
         const auto st = studio::status();
+        w.layout_voice_overlay(vr, s, st.has_facial, voice_st.playing, cur_voices.subtitle_pack_missing);
+        const bool voice_avail = voice_available_for_current();
         if (st.tex_handle && st.has_model) {
             // Edge-to-edge full-bleed 4x MSAA studio render (aspect matches vr dynamically).
             nxrt::gfx::SdfDrawParams vp{};
@@ -2545,7 +2933,7 @@ struct WorldPanel {
         }
 
         // Top-left floating title over clean backdrop (no heavy nested border)
-        const float row2_left_x = st.has_facial ? w.btn_expr.x : w.btn_cam_mode[0].x;
+        const float row2_left_x = voice_avail ? w.btn_voice.x : (st.has_facial ? w.btn_expr.x : w.btn_cam_mode[0].x);
         const float right_ctrl_x = std::min(w.btn_full.x, row2_left_x);
         const float title_maxw = std::max(120 * s, right_ctrl_x - vr.x - 24 * s);
         c.text_outlined(vr.x + 14 * s, vr.y + 8 * s, 12.5f * s, cyan, 0x040B14E0u, header_top.c_str());
@@ -2562,7 +2950,13 @@ struct WorldPanel {
         mini_pill(w.btn_reset, tr("复位", "Reset"), false);
         mini_pill(w.btn_pure,  pure_view ? tr("退出 H", "Exit H") : tr("纯享 H", "Pure H"), pure_view);
 
-        // Row 2: Micro-Expression (characters only) + Camera Mode + Follow/Root-Lock + Procedural Studio Theme
+        // Row 2: Voice Studio (Drivers/Blades) + Micro-Expression (characters only) + Camera Mode + Follow/Root-Lock + Theme
+        if (voice_avail) {
+            const char *vlbl = voice_st.playing ? tr("语音·播", "Playing")
+                             : voice_drawer_open ? tr("语音·开", "Voice*")
+                                                 : tr("语音 V", "Voice V");
+            mini_pill(w.btn_voice, vlbl, voice_drawer_open || voice_st.playing);
+        }
         if (st.has_facial) {
             const char *expr_lbl =
                 (st.expression_mode == studio::ExpressionMode::Smile)    ? tr("神态·微笑", "Smile")
@@ -2589,14 +2983,222 @@ struct WorldPanel {
                                                          : tr("以太光环", "Aether");
         mini_pill(w.btn_theme, theme_lbl, st.theme != studio::StudioTheme::Obsidian);
 
-        // Subtle camera control hint floating above bottom capsule in Pure-View
+        // Subtle camera control hint floating above bottom capsule (or above subtitle bar when speaking) in Pure-View
         if (pure_view) {
             const char *hint = tr(
-                "左键/右摇杆: 旋转   ·   右/中键/左摇杆: 平移   ·   滚轮/ZL·ZR: 缩放   ·   双击/R/RS: 复位   ·   [H/B] 退出纯享",
-                "LMB/R-Stick: Orbit  ·  RMB/MMB/L-Stick: Pan  ·  Wheel/ZL·ZR: Zoom  ·  DblClick/R/RS: Reset  ·  [H/B] Exit");
-            const float hy = w.anim_bar.y - 22 * s;
+                "左键/右摇杆: 旋转   ·   右/中键/左摇杆: 平移   ·   滚轮/ZL·ZR: 缩放   ·   双击/R/RS: 复位   ·   [V] 语音   ·   [H/B] 退出纯享",
+                "LMB/R-Stick: Orbit  ·  RMB/MMB/L-Stick: Pan  ·  Wheel/ZL·ZR: Zoom  ·  DblClick/R/RS: Reset  ·  [V] Voice  ·  [H/B] Exit");
+            const float hy = (voice_st.playing ? w.voice_sub_bar.y : w.anim_bar.y) - 22 * s;
             pill(c, {vr.x + 10 * s, hy, vr.w - 20 * s, 19 * s}, false, alpha * 0.72f);
             label(c, vr.x + 18 * s, hy + 3 * s, 11, dim, hint, vr.w - 36 * s);
+        }
+
+        // Collapsible translucent Voice Studio Drawer (right side of 3D viewport)
+        if (voice_drawer_open && voice_avail) {
+            const bool en = ui::hub_english();
+            nxrt::gfx::SdfDrawParams dp{};
+            dp.mode = nxrt::gfx::SdfMode::ChamferBox;
+            dp.x = w.voice_drawer.x; dp.y = w.voice_drawer.y;
+            dp.w = w.voice_drawer.w; dp.h = w.voice_drawer.h;
+            dp.bevel_px = 8 * s;
+            dp.border_px = 1.0f * s;
+            dp.alpha = alpha * 0.94f;
+            dp.fill_rgba0 = 0x0A1A28E8u;
+            dp.fill_rgba1 = 0x06111CEEu;
+            dp.border_rgba = 0x5EA8C488u;
+            c.emit_sdf(dp);
+
+            const bool jp_on = (voice_st.audio_lang == voice::player::AudioLang::Jp);
+            const bool jp_ok = !voice_st.indexed || voice_st.jp_available;
+            const bool en_ok = !voice_st.indexed || voice_st.en_available;
+            mini_pill(w.voice_lang_jp, tr("日配", "JP"), jp_on && jp_ok, jp_ok);
+            mini_pill(w.voice_lang_en, tr("英配", "EN"), !jp_on && en_ok, en_ok);
+            mini_pill(w.voice_pose_sync,
+                      voice_pose_sync ? tr("联动动作", "Pose On") : tr("保持姿态", "Pose Off"),
+                      voice_pose_sync);
+            mini_pill(w.voice_vol_down, "-", false, voice_st.volume > 0.05f);
+            mini_pill(w.voice_vol_up,   "+", false, voice_st.volume < 0.99f);
+            mini_pill(w.voice_stop,     "■", voice_st.playing, voice_st.playing);
+            mini_pill(w.voice_close,    "×", false);
+
+            static constexpr const char *kTabCN[4] = {"精选", "日常", "战斗", "全部"};
+            static constexpr const char *kTabEN[4] = {"Best", "Daily", "Btl", "All"};
+            for (int fi = 0; fi < 4; ++fi) {
+                const auto f = static_cast<voice::VoiceFilter>(fi);
+                const size_t cnt = cur_voices.indices_for(f).size();
+                std::string tlbl = std::string(en ? kTabEN[fi] : kTabCN[fi]);
+                if (fi == static_cast<int>(voice_filter)) {
+                    tlbl += " " + std::to_string(cnt);
+                }
+                mini_pill(w.voice_tab[fi], tlbl, fi == static_cast<int>(voice_filter), cnt > 0);
+            }
+
+            if (cur_voices.subtitle_pack_missing) {
+                const float by = w.voice_tab[0].y + w.voice_tab[0].h + 4 * s;
+                label(c, w.voice_list.x + 2 * s, by, 10.f, dim,
+                      tr("未检测到字幕包 · 纯语音试听（启动器可导入字幕）",
+                         "No subtitle pack · Audio-only (import via Launcher)"),
+                      w.voice_list.w - 4 * s);
+            }
+
+            const auto &vlist = cur_voices.indices_for(voice_filter);
+            const int total_v = static_cast<int>(vlist.size());
+            const int vbase = std::clamp(voice_scroll, 0, std::max(0, total_v - w.voice_visible));
+            if (total_v == 0) {
+                label(c, w.voice_list.x + 8 * s, w.voice_list.y + 14 * s, 12, dim,
+                      tr("当前分类暂无台词。", "No lines in this category."), w.voice_list.w - 16 * s);
+            } else {
+                for (int j = 0; j < w.voice_visible && vbase + j < total_v; ++j) {
+                    const auto &ln = cur_voices.all[vlist[static_cast<size_t>(vbase + j)]];
+                    const bool is_play = voice_st.playing && voice_st.event_name == ln.event_name;
+                    const Rect rr = w.voice_row(j);
+
+                    nxrt::gfx::SdfDrawParams rp{};
+                    rp.mode = nxrt::gfx::SdfMode::ChamferBox;
+                    rp.x = rr.x; rp.y = rr.y; rp.w = rr.w; rp.h = rr.h;
+                    rp.bevel_px = 5 * s;
+                    rp.border_px = is_play ? 1.2f * s : 0.8f * s;
+                    rp.alpha = alpha * 0.92f;
+                    rp.fill_rgba0 = is_play ? 0x1E455CEEu : 0x0F2435D4u;
+                    rp.fill_rgba1 = is_play ? 0x133044F0u : 0x0A1A28DCu;
+                    rp.border_rgba = is_play ? gold : (ln.is_official_menu ? 0xF5D27A66u : 0x45738C55u);
+                    c.emit_sdf(rp);
+
+                    // Top micro header: tag badge + duration + playing equalizer pulse
+                    const char *tag_s = voice::kk_tag_label(ln.kk, ln.is_official_menu, en);
+                    const uint32_t tag_col = ln.is_official_menu ? gold
+                                           : (ln.primary_group == voice::VoiceFilter::Combat ? 0xFF9682FFu : cyan);
+                    label(c, rr.x + 7 * s, rr.y + 3 * s, 10.f, tag_col, tag_s, rr.w * 0.55f);
+
+                    char dur_buf[32]{};
+                    if (ln.duration_sec > 0.05f) {
+                        std::snprintf(dur_buf, sizeof dur_buf, "%s%.1fs", is_play ? "▶ " : "", ln.duration_sec);
+                    } else {
+                        std::snprintf(dur_buf, sizeof dur_buf, "%s", is_play ? "▶" : "");
+                    }
+                    const float dw_txt = width(c, 10.f * s, dur_buf);
+                    label(c, rr.x + rr.w - dw_txt - 8 * s, rr.y + 3 * s, 10.f, is_play ? gold : dim, dur_buf, dw_txt + 4 * s);
+
+                    // 2-line wrapped dialogue text
+                    auto [l1, l2] = wrap_two_lines(c, 11.0f, ln.text, rr.w - 14 * s);
+                    c.text(rr.x + 7 * s, rr.y + 15.f * s, 11.0f * s, is_play ? gold : white, l1.c_str());
+                    if (!l2.empty()) {
+                        c.text(rr.x + 7 * s, rr.y + 26.5f * s, 11.0f * s, is_play ? 0xFBE5A6FFu : 0xC6DCEEFFu, l2.c_str());
+                    }
+                }
+                // Slim scrollbar indicator on right edge of voice list
+                auto fill_bar = [&](float x0, float y0, float w0, float h0, uint32_t col, float rad = 1.f) {
+                    if (w0 <= 0.5f || h0 <= 0.5f) return;
+                    nxrt::gfx::SdfDrawParams bp{};
+                    bp.mode = nxrt::gfx::SdfMode::ChamferBox;
+                    bp.x = x0; bp.y = y0; bp.w = w0; bp.h = h0;
+                    bp.bevel_px = rad * s;
+                    bp.border_px = 0.f;
+                    bp.alpha = alpha;
+                    bp.fill_rgba0 = col;
+                    bp.fill_rgba1 = col;
+                    bp.border_rgba = 0u;
+                    c.emit_sdf(bp);
+                };
+                if (total_v > w.voice_visible) {
+                    const float sx = w.voice_list.x + w.voice_list.w - 3.5f * s;
+                    const float sh = w.voice_list.h;
+                    const float frac = static_cast<float>(w.voice_visible) / static_cast<float>(total_v);
+                    const float thumb_h = std::max(20 * s, sh * frac);
+                    const float pos_frac = static_cast<float>(vbase) / static_cast<float>(std::max(1, total_v - w.voice_visible));
+                    const float thumb_y = w.voice_list.y + (sh - thumb_h) * pos_frac;
+                    fill_bar(sx, w.voice_list.y, 2.5f * s, sh, 0x26445866u);
+                    fill_bar(sx, thumb_y, 2.5f * s, thumb_h, 0x70DEEDBBu);
+                }
+            }
+        }
+
+        // Cinematic floating subtitle bar (persists even when drawer is collapsed or in [H] Pure View)
+        if (voice_st.playing) {
+            const Rect sb = w.voice_sub_bar;
+            const uint32_t acc = voice_st.speaker_color ? voice_st.speaker_color : cyan;
+            nxrt::gfx::SdfDrawParams sp{};
+            sp.mode = nxrt::gfx::SdfMode::ChamferBox;
+            sp.x = sb.x; sp.y = sb.y; sp.w = sb.w; sp.h = sb.h;
+            sp.bevel_px = 7 * s;
+            sp.border_px = 1.0f * s;
+            sp.alpha = alpha * 0.94f;
+            sp.fill_rgba0 = 0x091624ECu;
+            sp.fill_rgba1 = 0x050E18F2u;
+            sp.border_rgba = (acc & 0xFFFFFF00u) | 0x88u;
+            c.emit_sdf(sp);
+
+            auto fill_bar = [&](float x0, float y0, float w0, float h0, uint32_t col, float rad = 1.f) {
+                if (w0 <= 0.5f || h0 <= 0.5f) return;
+                nxrt::gfx::SdfDrawParams bp{};
+                bp.mode = nxrt::gfx::SdfMode::ChamferBox;
+                bp.x = x0; bp.y = y0; bp.w = w0; bp.h = h0;
+                bp.bevel_px = rad * s;
+                bp.border_px = 0.f;
+                bp.alpha = alpha;
+                bp.fill_rgba0 = col;
+                bp.fill_rgba1 = col;
+                bp.border_rgba = 0u;
+                c.emit_sdf(bp);
+            };
+
+            // Left speaker accent stripe
+            fill_bar(sb.x + 5 * s, sb.y + 6 * s, 3.5f * s, sb.h - 14 * s, acc, 1.5f);
+
+            // Header: speaker name + [JP/EN] + live RMS equalizer bars + timer + stop button
+            const char *albl = (voice_st.audio_lang == voice::player::AudioLang::En) ? "[EN]" : "[JP]";
+            const std::string hdr = voice_st.speaker_name + "  " + albl;
+            const float hdr_x = sb.x + 15 * s;
+            c.text_outlined(hdr_x, sb.y + 4 * s, 11.5f * s, acc, 0x040B14E0u, hdr.c_str());
+
+            // 3 animated equalizer bars driven by live lip_envelope
+            const float eq_x = hdr_x + width(c, 11.5f * s, hdr) + 10 * s;
+            const float env = std::clamp(voice_st.lip_envelope, 0.f, 1.f);
+            const float eq_base_y = sb.y + 16 * s;
+            const float bars[3] = {
+                std::max(2.5f, (3.f + 10.f * env * 0.85f)) * s,
+                std::max(2.5f, (3.f + 11.f * env)) * s,
+                std::max(2.5f, (3.f + 9.f * env * 0.72f)) * s,
+            };
+            for (int bi = 0; bi < 3; ++bi) {
+                const float bx = eq_x + bi * 4.5f * s;
+                fill_bar(bx, eq_base_y - bars[bi], 2.6f * s, bars[bi], gold);
+            }
+
+            char tbuf[48]{};
+            std::snprintf(tbuf, sizeof tbuf, "%.1f / %.1fs  ·  %d%%",
+                          voice_st.elapsed_sec, voice_st.duration_sec,
+                          static_cast<int>(voice_st.volume * 100.f + 0.5f));
+            const float tw_t = width(c, 10.5f * s, tbuf);
+            label(c, w.voice_sub_stop.x - tw_t - 8 * s, sb.y + 5.5f * s, 10.5f, dim, tbuf, tw_t + 4 * s);
+            mini_pill(w.voice_sub_stop, "■", true);
+
+            // Subtitle text (up to 2 crisp wrapped lines)
+            const float sub_maxw = sb.w - 28 * s;
+            std::string sub_disp = voice_st.subtitle;
+            if (cur_voices.subtitle_pack_missing) {
+                sub_disp += tr("  ·  未检测到字幕包（可于启动器导入 voice_subtitles/）",
+                               "  ·  No subtitle pack (import voice_subtitles/ for text)");
+            }
+            auto [sl1, sl2] = wrap_two_lines(c, 12.8f, sub_disp, sub_maxw);
+            if (sl2.empty()) {
+                c.text_outlined(hdr_x, sb.y + 22 * s, 13.f * s, white, 0x040B14E0u, sl1.c_str());
+            } else {
+                c.text_outlined(hdr_x, sb.y + 18.5f * s, 11.5f * s, white, 0x040B14E0u, sl1.c_str());
+                c.text_outlined(hdr_x, sb.y + 31.5f * s, 11.5f * s, 0xD8ECF8FFu, 0x040B14E0u, sl2.c_str());
+            }
+
+            // Thin bottom playback progress bar
+            const float prog = (voice_st.duration_sec > 0.05f)
+                                   ? std::clamp(voice_st.elapsed_sec / voice_st.duration_sec, 0.f, 1.f)
+                                   : 0.f;
+            const float px0 = sb.x + 8 * s;
+            const float pw = sb.w - 16 * s;
+            const float py0 = sb.y + sb.h - 4.5f * s;
+            fill_bar(px0, py0, pw, 2.2f * s, 0x26445866u);
+            if (prog > 0.002f) {
+                fill_bar(px0, py0, pw * prog, 2.2f * s, gold);
+            }
         }
 
         // Bottom floating translucent .mot capsule
@@ -3744,11 +4346,11 @@ void init() {
     d.id = "world_codex";
     d.title = "世界图鉴";
     d.subtitle = "怪物、掉落、采集与御刃者 / 异刃 / 武器全展柜";
-    d.footer_hint = "[-/L] 分类  [左键/右摇杆] 旋转  [右中键/L3+左摇杆] 平移  [滚轮/ZL·ZR] 缩放  [R/RS] 复位  [H/L3] 纯享";
+    d.footer_hint = "[-/L] 分类  [左键/右摇杆] 旋转  [右中键/L3+左摇杆] 平移  [滚轮/ZL·ZR] 缩放  [R/RS] 复位  [V] 语音  [H/L3] 纯享";
     d.title_en = "World Codex";
     d.subtitle_en = "Monsters, Drops, Gather & Drivers / Blades / Weapons";
     d.footer_en =
-        "[-/L] Mode  [LMB/R-Stick] Orbit  [RMB/L3+L-Stick] Pan  [Wheel/ZL·ZR] Zoom  [R/RS] Reset  [H/L3] Pure";
+        "[-/L] Mode  [LMB/R-Stick] Orbit  [RMB/L3+L-Stick] Pan  [Wheel/ZL·ZR] Zoom  [R/RS] Reset  [V] Voice  [H/L3] Pure";
     d.order = 30;
     bind_panel(d, std::make_shared<WorldPanel>());
 }
