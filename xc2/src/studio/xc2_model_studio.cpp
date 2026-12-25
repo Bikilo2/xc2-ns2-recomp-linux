@@ -53,7 +53,7 @@ constexpr uint32_t kPortraitAtlasDim = kPortraitDim * kPortraitAtlasCols;       
 constexpr uint32_t kPortraitUploadsPerFrame = 4;
 constexpr VkDeviceSize kPortraitByteSize = static_cast<VkDeviceSize>(kPortraitDim) * kPortraitDim * 4u;
 constexpr uint32_t kUboSlots = 3;
-constexpr uint32_t kUboStride = 256; // >= max(sizeof(StudioUbo)=128, minUniformBufferOffsetAlignment)
+constexpr uint32_t kUboStride = 512; // >= max(sizeof(StudioUbo)=304, minUniformBufferOffsetAlignment)
 constexpr size_t kMaxResidentModels = 4;
 constexpr float kPi = 3.14159265358979323846f;
 
@@ -140,6 +140,174 @@ Mat4 mat4_ortho_vk(float half_extent, float znear, float zfar) {
     return m;
 }
 
+struct Quat {
+    float x = 0.f, y = 0.f, z = 0.f, w = 1.f;
+};
+
+struct Trs {
+    Vec3 t{};
+    Quat q{};
+    Vec3 s{1.f, 1.f, 1.f};
+};
+
+Quat quat_norm(Quat q) {
+    const float l = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    return l > 1e-6f ? Quat{q.x / l, q.y / l, q.z / l, q.w / l} : Quat{0.f, 0.f, 0.f, 1.f};
+}
+
+Quat quat_slerp_shortest(Quat a, Quat b, float w) {
+    float d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    if (d < 0.f) {
+        d = -d;
+        b = {-b.x, -b.y, -b.z, -b.w};
+    }
+    if (d > 0.9995f) {
+        return quat_norm({
+            a.x + (b.x - a.x) * w,
+            a.y + (b.y - a.y) * w,
+            a.z + (b.z - a.z) * w,
+            a.w + (b.w - a.w) * w,
+        });
+    }
+    const float theta = std::acos(std::clamp(d, -1.f, 1.f));
+    const float s = std::sin(theta);
+    if (s < 1e-6f) return a;
+    const float wa = std::sin((1.f - w) * theta) / s;
+    const float wb = std::sin(w * theta) / s;
+    return quat_norm({
+        a.x * wa + b.x * wb,
+        a.y * wa + b.y * wb,
+        a.z * wa + b.z * wb,
+        a.w * wa + b.w * wb,
+    });
+}
+
+Mat4 mat4_inverse_affine(const Mat4& m) {
+    const float a00 = m[0], a10 = m[1], a20 = m[2];
+    const float a01 = m[4], a11 = m[5], a21 = m[6];
+    const float a02 = m[8], a12 = m[9], a22 = m[10];
+    const float c00 = a11 * a22 - a12 * a21;
+    const float c01 = a12 * a20 - a10 * a22;
+    const float c02 = a10 * a21 - a11 * a20;
+    const float det = a00 * c00 + a01 * c01 + a02 * c02;
+    if (std::fabs(det) < 1e-10f || !std::isfinite(det)) return mat4_identity();
+    const float inv_d = 1.0f / det;
+    const float i00 = c00 * inv_d;
+    const float i01 = (a02 * a21 - a01 * a22) * inv_d;
+    const float i02 = (a01 * a12 - a02 * a11) * inv_d;
+    const float i10 = c01 * inv_d;
+    const float i11 = (a00 * a22 - a02 * a20) * inv_d;
+    const float i12 = (a02 * a10 - a00 * a12) * inv_d;
+    const float i20 = c02 * inv_d;
+    const float i21 = (a01 * a20 - a00 * a21) * inv_d;
+    const float i22 = (a00 * a11 - a01 * a10) * inv_d;
+    const float tx = m[12], ty = m[13], tz = m[14];
+    Mat4 r = mat4_identity();
+    r[0] = i00; r[1] = i10; r[2]  = i20;
+    r[4] = i01; r[5] = i11; r[6]  = i21;
+    r[8] = i02; r[9] = i12; r[10] = i22;
+    r[12] = -(i00 * tx + i01 * ty + i02 * tz);
+    r[13] = -(i10 * tx + i11 * ty + i12 * tz);
+    r[14] = -(i20 * tx + i21 * ty + i22 * tz);
+    return r;
+}
+
+Trs mat4_to_trs(const Mat4& m) {
+    Trs out{};
+    out.t = {m[12], m[13], m[14]};
+    Vec3 c0{m[0], m[1], m[2]};
+    Vec3 c1{m[4], m[5], m[6]};
+    Vec3 c2{m[8], m[9], m[10]};
+    float sx = std::sqrt(dot3(c0, c0));
+    float sy = std::sqrt(dot3(c1, c1));
+    float sz = std::sqrt(dot3(c2, c2));
+    if (sx < 1e-6f || sy < 1e-6f || sz < 1e-6f) {
+        out.s = {sx, sy, sz};
+        return out;
+    }
+    Vec3 r0 = c0 * (1.f / sx);
+    Vec3 r1 = c1 * (1.f / sy);
+    Vec3 r2 = c2 * (1.f / sz);
+    if (dot3(cross3(r0, r1), r2) < 0.f) {
+        sz = -sz;
+        r2 = r2 * -1.f;
+    }
+    out.s = {sx, sy, sz};
+    // Shepperd's method: columns r0, r1, r2 -> R(row,col): m00=r0.x, m10=r0.y, m20=r0.z, ...
+    const float m00 = r0.x, m01 = r1.x, m02 = r2.x;
+    const float m10 = r0.y, m11 = r1.y, m12 = r2.y;
+    const float m20 = r0.z, m21 = r1.z, m22 = r2.z;
+    const float tr = m00 + m11 + m22;
+    Quat q{};
+    if (tr > 0.f) {
+        const float S = std::sqrt(tr + 1.0f) * 2.0f;
+        q = {(m21 - m12) / S, (m02 - m20) / S, (m10 - m01) / S, 0.25f * S};
+    } else if (m00 > m11 && m00 > m22) {
+        const float S = std::sqrt(std::max(1e-8f, 1.0f + m00 - m11 - m22)) * 2.0f;
+        q = {0.25f * S, (m01 + m10) / S, (m02 + m20) / S, (m21 - m12) / S};
+    } else if (m11 > m22) {
+        const float S = std::sqrt(std::max(1e-8f, 1.0f + m11 - m00 - m22)) * 2.0f;
+        q = {(m01 + m10) / S, 0.25f * S, (m12 + m21) / S, (m02 - m20) / S};
+    } else {
+        const float S = std::sqrt(std::max(1e-8f, 1.0f + m22 - m00 - m11)) * 2.0f;
+        q = {(m02 + m20) / S, (m12 + m21) / S, 0.25f * S, (m10 - m01) / S};
+    }
+    out.q = quat_norm(q);
+    return out;
+}
+
+Mat4 trs_to_mat4(const Trs& tr) {
+    const Quat q = quat_norm(tr.q);
+    const float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
+    const float xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
+    const float wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
+    Mat4 m = mat4_identity();
+    m[0]  = (1.f - 2.f * (yy + zz)) * tr.s.x;
+    m[1]  = (2.f * (xy + wz))       * tr.s.x;
+    m[2]  = (2.f * (xz - wy))       * tr.s.x;
+    m[4]  = (2.f * (xy - wz))       * tr.s.y;
+    m[5]  = (1.f - 2.f * (xx + zz)) * tr.s.y;
+    m[6]  = (2.f * (yz + wx))       * tr.s.y;
+    m[8]  = (2.f * (xz + wy))       * tr.s.z;
+    m[9]  = (2.f * (yz - wx))       * tr.s.z;
+    m[10] = (1.f - 2.f * (xx + yy)) * tr.s.z;
+    m[12] = tr.t.x;
+    m[13] = tr.t.y;
+    m[14] = tr.t.z;
+    return m;
+}
+
+Trs trs_blend(const Trs& a, const Trs& b, float w) {
+    return {
+        a.t + (b.t - a.t) * w,
+        quat_slerp_shortest(a.q, b.q, w),
+        a.s + (b.s - a.s) * w,
+    };
+}
+
+// Implicit critically-damped 2nd-order spring (unconditionally stable for any dt).
+void damp_spring_1d(float& x, float& v, float target, float omega, float dt) {
+    const float f = 1.0f + 2.0f * dt * omega;
+    const float oo = omega * omega;
+    const float hoo = dt * oo;
+    const float hhoo = dt * hoo;
+    const float det_inv = 1.0f / (f + hhoo);
+    const float next_x = (f * x + dt * v + hhoo * target) * det_inv;
+    const float next_v = (v + hoo * (target - x)) * det_inv;
+    x = next_x;
+    v = next_v;
+}
+
+float smoothstep01(float u) {
+    u = std::clamp(u, 0.f, 1.f);
+    return u * u * (3.f - 2.f * u);
+}
+
+float smootherstep01(float u) {
+    u = std::clamp(u, 0.f, 1.f);
+    return u * u * u * (u * (u * 6.f - 15.f) + 10.f);
+}
+
 struct StudioUbo {
     float view_proj[16];
     float light_vp[16];
@@ -148,8 +316,14 @@ struct StudioUbo {
     float fill_dir[4];
     float rim_dir[4];
     float shadow_info[4]; // x=enabled, y=inv_res, z=normal_bias, w=depth_bias
+    float key_color[4];   // rgb=key tint, w=env_spec_boost
+    float fill_color[4];  // rgb=fill tint, w=shadow_floor_bias
+    float rim_color[4];   // rgb=rim tint, w=0
+    float amb_ground[4];  // rgb=hemi ground ambient, w=0
+    float amb_sky[4];     // rgb=hemi sky ambient, w=0
+    float theme_info[4];  // x=theme_id(0..3), y=time_sec, z=cam_yaw, w=cam_pitch
 };
-static_assert(sizeof(StudioUbo) == 208);
+static_assert(sizeof(StudioUbo) == 304);
 
 struct StudioPush {
     float model_xform[16];
@@ -163,8 +337,9 @@ static_assert(sizeof(StudioPush) == 128);
 struct StagePush {
     float center_rad[4];    // xyz = world center on floor, w = stage radius
     float shadow_params[4]; // x = footprint_rx, y = footprint_rz, z = pulse, w = shadow_strength
+    float foot_offset[4];   // xy = live foot XZ offset from stage center, z = foot height, w = 0
 };
-static_assert(sizeof(StagePush) == 32);
+static_assert(sizeof(StagePush) == 48);
 
 VkFormat to_vk_format(OntosPixelFormat fmt) {
     switch (fmt) {
@@ -276,6 +451,10 @@ struct DecodedBundle {
     Vec3 bounds_max{};
     Vec3 head_pos{};
     bool has_head = false;
+    int32_t head_bone_idx = -1;
+    Vec3 rest_head_pos{};
+    int32_t track_bone_idx = -1;
+    Vec3 rest_track_pos{};
     bool ok = false;
 };
 
@@ -286,6 +465,9 @@ struct GpuPart {
     nxrt::gfx::Buffer bone_ssbo;
     uint32_t bone_count = 0;
     VkDeviceSize bone_stride = 256;
+    std::vector<int32_t> bone_parents;
+    std::vector<Mat4> bone_inv_binds;
+    std::vector<uint32_t> bone_topo;
     std::vector<float> cur_skin_mats;
     std::vector<float> cur_model_mats;
     std::array<bool, kUboSlots> slot_bones_dirty = {false, false, false};
@@ -349,6 +531,22 @@ struct GpuBundle {
     Vec3 bounds_max{};
     Vec3 head_pos{};
     bool has_head = false;
+    int32_t head_bone_idx = -1;
+    Vec3 rest_head_pos{};
+    int32_t track_bone_idx = -1;
+    Vec3 rest_track_pos{};
+    bool is_rigged_actor = false;
+    Vec3 live_raw_delta{};
+    Vec3 live_root_shift{};
+    Vec3 live_world_delta{};
+    Vec3 clip_strike_xz{};
+    float clip_max_y = 0.f;
+    std::vector<Trs> blend_from_local;
+    float blend_elapsed = 0.f;
+    float blend_duration = 0.f;
+    bool blend_active() const {
+        return blend_duration > 0.f && blend_elapsed < blend_duration && !blend_from_local.empty();
+    }
     bool portrait_captured = false;
     std::vector<AnimEntry> entries;
     std::array<std::vector<int32_t>, 5> cat_entries; // indices into `entries`
@@ -890,6 +1088,8 @@ public:
             auto it = gpu_cache_.find(active_gpu_key_);
             if (it != gpu_cache_.end()) it->second->anim_playing = false;
             cam_moving_ = false;
+            resonance_active_ = false;
+            resonance_orbit_ = false;
         } else if (active && !prev) {
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -912,7 +1112,39 @@ public:
         const float dt = std::clamp(dt_sec, 0.f, 0.1f);
         std::lock_guard<std::mutex> lk(mu_);
 
-        // Smooth 0.25 s inertial camera damping (stops marking dirty once settled -> 0.00 ms GPU).
+        auto it = gpu_cache_.find(active_gpu_key_);
+        GpuBundle* active_b = (it != gpu_cache_.end()) ? it->second.get() : nullptr;
+
+        bool any_motion = false;
+
+        // 1) Advance Resonance choreographed reveal / gentle cinematic orbit (yields on manual drag).
+        if (active_b && camera_mode_ == CameraMode::Resonance) {
+            if (resonance_active_) {
+                resonance_t_ = std::min(1.0f, resonance_t_ + dt / 3.2f);
+                const float u_arc = smoothstep01(resonance_t_);
+                const float u_pull = smootherstep01(std::clamp((resonance_t_ - 0.14f) / 0.86f, 0.f, 1.f));
+                cam_target_ = res_start_target_ + (res_end_target_ - res_start_target_) * u_pull;
+                cam_yaw_ = res_start_yaw_ + (res_end_yaw_ - res_start_yaw_) * u_arc;
+                cam_pitch_ = res_start_pitch_ + (res_end_pitch_ - res_start_pitch_) * u_pull;
+                cam_dist_ = res_start_dist_ + (res_end_dist_ - res_start_dist_) * u_pull;
+                goal_target_ = cam_target_;
+                goal_yaw_ = cam_yaw_;
+                goal_pitch_ = cam_pitch_;
+                goal_dist_ = cam_dist_;
+                cam_moving_ = false;
+                any_motion = true;
+                if (resonance_t_ >= 1.0f) {
+                    resonance_active_ = false;
+                    resonance_orbit_ = true;
+                }
+            } else if (resonance_orbit_ && (active_b->anim_playing || active_b->hover_on_stage)) {
+                cam_yaw_ += 0.14f * dt;
+                goal_yaw_ = cam_yaw_;
+                any_motion = true;
+            }
+        }
+
+        // 2) Smooth 0.25 s inertial camera damping (stops marking dirty once settled -> 0.00 ms GPU).
         if (cam_moving_) {
             const float k = 1.0f - std::exp(-16.0f * dt);
             cam_yaw_ += (goal_yaw_ - cam_yaw_) * k;
@@ -933,60 +1165,145 @@ public:
                 cam_target_ = goal_target_;
                 cam_moving_ = false;
             }
-            dirty_.store(true, std::memory_order_release);
+            any_motion = true;
         }
 
-        auto it = gpu_cache_.find(active_gpu_key_);
-        if (it == gpu_cache_.end()) return;
-        GpuBundle& b = *it->second;
+        if (!active_b) {
+            if (any_motion) dirty_.store(true, std::memory_order_release);
+            return;
+        }
+        GpuBundle& b = *active_b;
+
         if (b.hover_on_stage) {
             b.hover_phase = std::fmod(b.hover_phase + dt * 1.65f, 2.0f * kPi);
-            dirty_.store(true, std::memory_order_release);
+            any_motion = true;
         }
-        if (!b.anim_playing || b.active_entry < 0 || static_cast<size_t>(b.active_entry) >= b.entries.size() ||
-            !b.main_part.asset)
-            return;
 
-        const auto& ae = b.entries[static_cast<size_t>(b.active_entry)];
-        if (ae.total_duration <= 0.001f) return;
-
-        b.clip_time += dt;
-        if (b.clip_time >= ae.total_duration) {
-            if (b.living_idle_mode && b.idle_base_entry >= 0 &&
-                static_cast<size_t>(b.idle_base_entry) < b.entries.size()) {
-                if (b.active_entry == b.idle_base_entry) {
-                    b.clip_time = std::fmod(b.clip_time, ae.total_duration);
-                    if (!b.idle_fidget_entries.empty() && ++b.idle_loop_count >= 2u) {
-                        // Official XC2 living-character idle: after 2 base idle cycles, play next uniqueA/B/C!
-                        b.idle_loop_count = 0;
-                        b.active_entry = b.idle_fidget_entries[b.next_fidget_idx % b.idle_fidget_entries.size()];
-                        b.next_fidget_idx = (b.next_fidget_idx + 1u) % b.idle_fidget_entries.size();
-                        b.active_cat = 0;
+        // 3) Advance live .mot playback + 0.25–0.36 s local-TRS pose crossfade on transitions.
+        if (b.anim_playing && b.active_entry >= 0 && static_cast<size_t>(b.active_entry) < b.entries.size() &&
+            b.main_part.asset) {
+            const auto& ae = b.entries[static_cast<size_t>(b.active_entry)];
+            if (ae.total_duration > 0.001f) {
+                if (b.blend_active()) {
+                    b.blend_elapsed += dt;
+                    if (b.blend_elapsed >= b.blend_duration) {
+                        b.blend_duration = 0.f;
+                        b.blend_from_local.clear();
+                    }
+                }
+                b.clip_time += dt;
+                if (b.clip_time >= ae.total_duration) {
+                    if (b.living_idle_mode && b.idle_base_entry >= 0 &&
+                        static_cast<size_t>(b.idle_base_entry) < b.entries.size()) {
+                        if (b.active_entry == b.idle_base_entry) {
+                            b.clip_time = std::fmod(b.clip_time, ae.total_duration);
+                            if (!b.idle_fidget_entries.empty() && ++b.idle_loop_count >= 2u) {
+                                // Official XC2 living-character idle: after 2 base idle cycles, blend into next uniqueA/B/C!
+                                begin_pose_blend_locked(b, 0.28f);
+                                b.idle_loop_count = 0;
+                                b.active_entry = b.idle_fidget_entries[b.next_fidget_idx % b.idle_fidget_entries.size()];
+                                b.next_fidget_idx = (b.next_fidget_idx + 1u) % b.idle_fidget_entries.size();
+                                b.active_cat = 0;
+                                b.clip_time = 0.f;
+                                b.active_stage = 0;
+                            }
+                        } else {
+                            // Finished uniqueA/B/C fidget -> smoothly crossfade back to base idle breathing!
+                            begin_pose_blend_locked(b, 0.28f);
+                            b.active_entry = b.idle_base_entry;
+                            b.active_cat = 0;
+                            b.idle_loop_count = 0;
+                            b.clip_time = 0.f;
+                            b.active_stage = 0;
+                        }
+                    } else if (ae.loop) {
+                        b.clip_time = std::fmod(b.clip_time, ae.total_duration);
+                    } else if (b.rest_return_entry >= 0 && b.rest_return_entry != b.active_entry &&
+                               static_cast<size_t>(b.rest_return_entry) < b.entries.size()) {
+                        // Multi-stage Art / Special / Hit finished -> graceful 0.26-0.36 s crossfade back to btidle!
+                        const float hdisp = std::hypot(b.live_raw_delta.x, b.live_raw_delta.z);
+                        const float blend_dur = std::clamp(0.26f + hdisp * 0.04f, 0.26f, 0.36f);
+                        begin_pose_blend_locked(b, blend_dur);
+                        b.active_entry = b.rest_return_entry;
+                        b.active_cat = infer_entry_category(b, b.active_entry);
                         b.clip_time = 0.f;
                         b.active_stage = 0;
+                        scan_clip_strike_apex_locked(b);
+                    } else {
+                        b.clip_time = std::fmod(b.clip_time, ae.total_duration);
                     }
-                } else {
-                    // Finished uniqueA/B/C fidget -> smoothly return to base idle breathing!
-                    b.active_entry = b.idle_base_entry;
-                    b.active_cat = 0;
-                    b.idle_loop_count = 0;
-                    b.clip_time = 0.f;
-                    b.active_stage = 0;
                 }
-            } else if (ae.loop) {
-                b.clip_time = std::fmod(b.clip_time, ae.total_duration);
-            } else if (b.rest_return_entry >= 0 && b.rest_return_entry != b.active_entry &&
-                       static_cast<size_t>(b.rest_return_entry) < b.entries.size()) {
-                // Multi-stage Art / Special / Hit finished -> smoothly return to btidle!
-                b.active_entry = b.rest_return_entry;
-                b.active_cat = infer_entry_category(b, b.active_entry);
-                b.clip_time = 0.f;
-                b.active_stage = 0;
-            } else {
-                b.clip_time = std::fmod(b.clip_time, ae.total_duration);
+                eval_bundle_pose_locked(b);
+                any_motion = true;
             }
         }
-        eval_bundle_pose_locked(b);
+
+        // 4) Critically-damped spring follow camera chasing 100% live 3D torso/head displacement
+        //    (full vertical Y follow + aerial distance pullback so sky-high Specials never crop the character).
+        const Vec3 follow_goal = b.is_rigged_actor ? b.live_world_delta : Vec3{0.f, 0.f, 0.f};
+        const float elev = std::max(0.f, follow_goal.y);
+        const float hdisp = std::hypot(follow_goal.x, follow_goal.z);
+        float boost_goal = 0.f;
+        if (b.is_rigged_actor && !resonance_active_ && !(camera_mode_ == CameraMode::Confront && confront_anchored_)) {
+            const float boost_h = (hdisp > model_radius_ * 0.45f)
+                ? std::min(model_radius_ * 0.68f, (hdisp - model_radius_ * 0.45f) * 0.30f)
+                : 0.f;
+            const float boost_y = (elev > 0.20f)
+                ? std::min(model_radius_ * 1.40f, (elev - 0.20f) * 0.50f)
+                : 0.f;
+            boost_goal = std::max(boost_h, boost_y);
+        }
+        const float eps_f = std::max(1e-4f, model_radius_ * 2.5e-4f);
+        const Vec3 fd = follow_goal - follow_offset_;
+        const bool follow_busy = std::sqrt(dot3(fd, fd)) > eps_f ||
+                                 std::sqrt(dot3(follow_vel_, follow_vel_)) > eps_f ||
+                                 std::fabs(boost_goal - follow_dist_boost_) > eps_f ||
+                                 std::fabs(follow_boost_vel_) > eps_f;
+        if (follow_busy) {
+            const float omega_xz = (camera_mode_ == CameraMode::Confront) ? 14.5f : 12.5f;
+            const float omega_y = 18.5f; // snappy zero-overshoot vertical tracking for rapid skyward leaps
+            damp_spring_1d(follow_offset_.x, follow_vel_.x, follow_goal.x, omega_xz, dt);
+            damp_spring_1d(follow_offset_.y, follow_vel_.y, follow_goal.y, omega_y, dt);
+            damp_spring_1d(follow_offset_.z, follow_vel_.z, follow_goal.z, omega_xz, dt);
+            damp_spring_1d(follow_dist_boost_, follow_boost_vel_, boost_goal, 7.5f, dt);
+
+            const Vec3 fd2 = follow_goal - follow_offset_;
+            if (std::sqrt(dot3(fd2, fd2)) < eps_f &&
+                std::sqrt(dot3(follow_vel_, follow_vel_)) < eps_f * 2.f &&
+                std::fabs(boost_goal - follow_dist_boost_) < eps_f &&
+                std::fabs(follow_boost_vel_) < eps_f * 2.f) {
+                follow_offset_ = follow_goal;
+                follow_vel_ = {0.f, 0.f, 0.f};
+                follow_dist_boost_ = boost_goal;
+                follow_boost_vel_ = 0.f;
+            }
+            any_motion = true;
+        }
+
+        // 5) Confront mode: anchor camera eye dead-ahead at the defender/impact position (受击位置)
+        //    so lunging Arts/Specials charge straight into the lens instead of drifting off to the side.
+        if (camera_mode_ == CameraMode::Confront && confront_anchored_) {
+            const Vec3 goal_eye = compute_confront_eye_goal_locked(b);
+            const Vec3 ed = goal_eye - confront_eye_;
+            if (std::sqrt(dot3(ed, ed)) > eps_f || std::sqrt(dot3(confront_eye_vel_, confront_eye_vel_)) > eps_f) {
+                damp_spring_1d(confront_eye_.x, confront_eye_vel_.x, goal_eye.x, 10.5f, dt);
+                damp_spring_1d(confront_eye_.y, confront_eye_vel_.y, goal_eye.y, 14.0f, dt);
+                damp_spring_1d(confront_eye_.z, confront_eye_vel_.z, goal_eye.z, 10.5f, dt);
+                const Vec3 ed2 = goal_eye - confront_eye_;
+                if (std::sqrt(dot3(ed2, ed2)) < eps_f &&
+                    std::sqrt(dot3(confront_eye_vel_, confront_eye_vel_)) < eps_f * 2.f) {
+                    confront_eye_ = goal_eye;
+                    confront_eye_vel_ = {};
+                }
+                any_motion = true;
+            }
+        }
+
+        // Advance procedural studio background clock ONLY while active motion exists (0.00 ms GPU when paused!).
+        if (any_motion) {
+            theme_time_ = std::fmod(theme_time_ + dt, 3600.f);
+            dirty_.store(true, std::memory_order_release);
+        }
     }
 
     void toggle_anim_playing() {
@@ -1026,6 +1343,8 @@ public:
         const float dur = b.entries[static_cast<size_t>(b.active_entry)].total_duration;
         if (dur <= 0.001f) return;
         b.anim_playing = false;
+        b.blend_duration = 0.f;
+        b.blend_from_local.clear();
         b.clip_time = std::fmod(b.clip_time + static_cast<float>(frames) / 30.0f, dur);
         if (b.clip_time < 0.f) b.clip_time += dur;
         eval_bundle_pose_locked(b);
@@ -1044,6 +1363,14 @@ public:
             const auto& ae = b.entries[static_cast<size_t>(cur)];
             if (ae.total_duration > 0.001f || tries + 1 == n) break;
         }
+        const bool playable = b.entries[static_cast<size_t>(cur)].total_duration > 0.001f;
+        if (cur != b.active_entry && playable) begin_pose_blend_locked(b, 0.25f);
+        else if (!playable) {
+            b.blend_duration = 0.f;
+            b.blend_from_local.clear();
+            b.clip_strike_xz = {};
+            b.clip_max_y = 0.f;
+        }
         b.active_entry = cur;
         b.active_cat = infer_entry_category(b, cur);
         b.living_idle_mode = (cur == b.idle_base_entry) ||
@@ -1052,7 +1379,8 @@ public:
         b.idle_loop_count = 0;
         b.clip_time = 0.f;
         b.active_stage = 0;
-        b.anim_playing = b.entries[static_cast<size_t>(cur)].total_duration > 0.001f;
+        b.anim_playing = playable;
+        scan_clip_strike_apex_locked(b);
         eval_bundle_pose_locked(b);
     }
 
@@ -1070,6 +1398,15 @@ public:
             const size_t idx = static_cast<size_t>(pos - list.begin());
             next_entry = list[(idx + 1) % list.size()];
         }
+        const bool playable = (next_entry >= 0 && static_cast<size_t>(next_entry) < b.entries.size() &&
+                               b.entries[static_cast<size_t>(next_entry)].total_duration > 0.001f);
+        if (playable) begin_pose_blend_locked(b, 0.25f);
+        else {
+            b.blend_duration = 0.f;
+            b.blend_from_local.clear();
+            b.clip_strike_xz = {};
+            b.clip_max_y = 0.f;
+        }
         b.active_entry = next_entry;
         b.active_cat = static_cast<int8_t>(ci);
         b.living_idle_mode = (cat == AnimCategory::Idle) &&
@@ -1081,6 +1418,7 @@ public:
         b.active_stage = 0;
         b.anim_playing = (next_entry >= 0 && static_cast<size_t>(next_entry) < b.entries.size() &&
                           b.entries[static_cast<size_t>(next_entry)].total_duration > 0.001f);
+        scan_clip_strike_apex_locked(b);
         eval_bundle_pose_locked(b);
     }
 
@@ -1099,6 +1437,10 @@ public:
             active_gpu_key_ = req.key;
             auto& b = *it->second;
             b.last_use = ++lru_clock_;
+            b.blend_duration = 0.f;
+            b.blend_from_local.clear();
+            b.clip_strike_xz = {};
+            b.clip_max_y = 0.f;
             // Resume living idle loop cleanly when revisiting a cached model.
             if (b.idle_base_entry >= 0 && static_cast<size_t>(b.idle_base_entry) < b.entries.size()) {
                 b.active_entry = b.idle_base_entry;
@@ -1112,9 +1454,11 @@ public:
                 eval_bundle_pose_locked(b);
             } else {
                 b.anim_playing = false;
+                update_live_track_delta_locked(b);
             }
             loading_ = false;
-            apply_default_camera_locked(b, CameraPreset::Full, /*snap=*/true);
+            reset_follow_spring_locked();
+            apply_camera_for_active_mode_locked(b, /*snap=*/true);
             dirty_.store(true, std::memory_order_release);
             return;
         }
@@ -1139,6 +1483,11 @@ public:
     void set_camera_preset(CameraPreset preset) {
         std::lock_guard<std::mutex> lk(mu_);
         preset_ = preset;
+        resonance_active_ = false;
+        resonance_orbit_ = false;
+        if (camera_mode_ != CameraMode::Studio) {
+            camera_mode_ = CameraMode::Studio;
+        }
         auto it = gpu_cache_.find(active_gpu_key_);
         if (it != gpu_cache_.end()) {
             apply_default_camera_locked(*it->second, preset, /*snap=*/false);
@@ -1146,12 +1495,83 @@ public:
         }
     }
 
+    void set_camera_mode(CameraMode mode) {
+        std::lock_guard<std::mutex> lk(mu_);
+        camera_mode_ = mode;
+        auto it = gpu_cache_.find(active_gpu_key_);
+        if (it != gpu_cache_.end()) {
+            apply_camera_for_active_mode_locked(*it->second, /*snap=*/false);
+            dirty_.store(true, std::memory_order_release);
+        }
+    }
+
+    void set_root_lock(bool locked) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (root_lock_ == locked) return;
+        root_lock_ = locked;
+        auto it = gpu_cache_.find(active_gpu_key_);
+        if (it != gpu_cache_.end()) {
+            update_live_track_delta_locked(*it->second);
+            dirty_.store(true, std::memory_order_release);
+        }
+    }
+
+    void toggle_root_lock() {
+        std::lock_guard<std::mutex> lk(mu_);
+        root_lock_ = !root_lock_;
+        auto it = gpu_cache_.find(active_gpu_key_);
+        if (it != gpu_cache_.end()) {
+            update_live_track_delta_locked(*it->second);
+            dirty_.store(true, std::memory_order_release);
+        }
+    }
+
+    void set_studio_theme(StudioTheme theme) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto clamped = static_cast<StudioTheme>(static_cast<uint8_t>(theme) % 4u);
+        if (theme_ == clamped) return;
+        theme_ = clamped;
+        dirty_.store(true, std::memory_order_release);
+    }
+
+    void cycle_studio_theme(int delta) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const int cur = static_cast<int>(theme_);
+        theme_ = static_cast<StudioTheme>((cur + (delta % 4) + 4) % 4);
+        dirty_.store(true, std::memory_order_release);
+    }
+
     void reset_camera() {
-        set_camera_preset(preset_);
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = gpu_cache_.find(active_gpu_key_);
+        if (it != gpu_cache_.end()) {
+            apply_camera_for_active_mode_locked(*it->second, /*snap=*/false);
+            dirty_.store(true, std::memory_order_release);
+        }
+    }
+
+    void release_confront_anchor_locked() {
+        if (camera_mode_ == CameraMode::Confront && confront_anchored_) {
+            const Vec3 cur_target = base_center_ + follow_offset_;
+            const Vec3 diff = confront_eye_ - cur_target;
+            const float d = std::max(cam_min_dist_, std::sqrt(dot3(diff, diff)));
+            cam_target_ = base_center_;
+            goal_target_ = base_center_;
+            cam_dist_ = std::clamp(d, cam_min_dist_, cam_max_dist_);
+            goal_dist_ = cam_dist_;
+            cam_yaw_ = std::atan2(diff.x, diff.z);
+            goal_yaw_ = cam_yaw_;
+            cam_pitch_ = std::asin(std::clamp(diff.y / d, -0.95f, 0.95f));
+            goal_pitch_ = cam_pitch_;
+            confront_anchored_ = false;
+        }
     }
 
     void orbit(float dyaw_rad, float dpitch_rad) {
         std::lock_guard<std::mutex> lk(mu_);
+        resonance_active_ = false;
+        resonance_orbit_ = false;
+        release_confront_anchor_locked();
         goal_yaw_ += dyaw_rad;
         goal_pitch_ = std::clamp(goal_pitch_ + dpitch_rad, -1.30f, 1.35f);
         cam_moving_ = true;
@@ -1160,6 +1580,9 @@ public:
 
     void pan(float dright_norm, float dup_norm) {
         std::lock_guard<std::mutex> lk(mu_);
+        resonance_active_ = false;
+        resonance_orbit_ = false;
+        release_confront_anchor_locked();
         const float cp = std::cos(goal_pitch_), sp = std::sin(goal_pitch_);
         const float cy = std::cos(goal_yaw_), sy = std::sin(goal_yaw_);
         const Vec3 eye_dir = norm3(Vec3{-cp * sy, -sp, -cp * cy});
@@ -1180,6 +1603,9 @@ public:
 
     void zoom(float wheel_steps) {
         std::lock_guard<std::mutex> lk(mu_);
+        resonance_active_ = false;
+        resonance_orbit_ = false;
+        release_confront_anchor_locked();
         const float factor = std::pow(0.86f, wheel_steps);
         goal_dist_ = std::clamp(goal_dist_ * factor, cam_min_dist_, cam_max_dist_);
         cam_moving_ = true;
@@ -1193,12 +1619,17 @@ public:
         s.loading = loading_;
         s.failed = failed_;
         s.preset = preset_;
+        s.camera_mode = camera_mode_;
+        s.theme = theme_;
+        s.root_lock = root_lock_;
         s.active_key = current_req_key_;
         s.msaa_samples = static_cast<uint32_t>(msaa_samples_);
         auto it = gpu_cache_.find(active_gpu_key_);
         if (it != gpu_cache_.end()) {
             const auto& b = *it->second;
             s.has_model = true;
+            s.can_root_lock = b.is_rigged_actor;
+            s.blend_active = b.blend_active();
             s.vert_count = b.main_part.vert_count;
             s.submesh_count = static_cast<uint32_t>(b.main_part.submeshes.size());
             s.tex_count = static_cast<uint32_t>(b.main_part.textures.size());
@@ -1313,8 +1744,33 @@ private:
                     const float* m = bundle->main_part->model_mats.data() + static_cast<size_t>(bi) * 16u;
                     bundle->head_pos = {m[12], m[13], m[14]};
                     bundle->has_head = true;
+                    bundle->head_bone_idx = bi;
+                    bundle->rest_head_pos = bundle->head_pos;
                     break;
                 }
+            }
+            // Prefer true anatomical torso/pelvis bones BEFORE BDAT CenterBone (which on some XC2
+            // characters is a ground-pinned locator like EX_center that stays at Y=0 during aerial leaps!).
+            const char* track_candidates[] = {
+                "JU_spB", "JU_spA", "JU_hip", "JU_spine", "JU_pelvis",
+                req.center_bone.empty() ? nullptr : req.center_bone.c_str(),
+                "JU_head", "head", "JU_root", "root"
+            };
+            for (const char* bname : track_candidates) {
+                if (!bname) continue;
+                const int32_t bi = ontos_find_bone(bundle->main_part->asset, bname);
+                if (bi >= 0 && static_cast<size_t>(bi + 1) * 16u <= bundle->main_part->model_mats.size()) {
+                    const float* m = bundle->main_part->model_mats.data() + static_cast<size_t>(bi) * 16u;
+                    bundle->track_bone_idx = bi;
+                    bundle->rest_track_pos = {m[12], m[13], m[14]};
+                    break;
+                }
+            }
+            if (bundle->track_bone_idx < 0 && bundle->main_part->info.bone_count > 0 &&
+                bundle->main_part->model_mats.size() >= 16u) {
+                bundle->track_bone_idx = 0;
+                const float* m = bundle->main_part->model_mats.data();
+                bundle->rest_track_pos = {m[12], m[13], m[14]};
             }
             auto setup_attach = [&](DecodedAttach& dst, const std::string& mpath, const std::string& motpath,
                                     const std::string& csuf, const std::string& bone, const std::string& fbone,
@@ -1442,6 +1898,199 @@ private:
         }
     }
 
+    static void extract_local_trs(const GpuPart& p, std::vector<Trs>& out) {
+        const uint32_t nb = p.bone_count;
+        out.resize(nb);
+        if (nb == 0 || p.cur_model_mats.size() < static_cast<size_t>(nb) * 16u) return;
+        std::vector<Mat4> inv_models(nb);
+        for (uint32_t i = 0; i < nb; ++i) {
+            Mat4 m{};
+            std::memcpy(m.data(), p.cur_model_mats.data() + static_cast<size_t>(i) * 16u, 64);
+            inv_models[i] = mat4_inverse_affine(m);
+        }
+        for (uint32_t i = 0; i < nb; ++i) {
+            Mat4 m{};
+            std::memcpy(m.data(), p.cur_model_mats.data() + static_cast<size_t>(i) * 16u, 64);
+            const int32_t par = (i < p.bone_parents.size()) ? p.bone_parents[i] : -1;
+            const Mat4 local = (par >= 0 && static_cast<uint32_t>(par) < nb)
+                                   ? mat4_mul(inv_models[static_cast<uint32_t>(par)], m)
+                                   : m;
+            out[i] = mat4_to_trs(local);
+        }
+    }
+
+    void begin_pose_blend_locked(GpuBundle& b, float duration) {
+        if (duration <= 0.01f || b.main_part.bone_count == 0 ||
+            b.main_part.cur_model_mats.size() < static_cast<size_t>(b.main_part.bone_count) * 16u ||
+            b.main_part.bone_inv_binds.size() != b.main_part.bone_count) {
+            b.blend_duration = 0.f;
+            b.blend_from_local.clear();
+            b.clip_strike_xz = {};
+            b.clip_max_y = 0.f;
+            return;
+        }
+        extract_local_trs(b.main_part, b.blend_from_local);
+        b.blend_elapsed = 0.f;
+        b.blend_duration = duration;
+    }
+
+    void update_live_track_delta_locked(GpuBundle& b) {
+        if (!b.is_rigged_actor || b.track_bone_idx < 0 ||
+            static_cast<size_t>(b.track_bone_idx + 1) * 16u > b.main_part.cur_model_mats.size()) {
+            b.live_raw_delta = {};
+            b.live_root_shift = {};
+            b.live_world_delta = {};
+            return;
+        }
+        const float max_d = std::max(18.0f, model_radius_ * 24.0f);
+        auto clamp_delta = [&](Vec3 v) -> Vec3 {
+            if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) return {};
+            const float len = std::sqrt(dot3(v, v));
+            return (len > max_d) ? (v * (max_d / len)) : v;
+        };
+        const float* m = b.main_part.cur_model_mats.data() + static_cast<size_t>(b.track_bone_idx) * 16u;
+        Vec3 d_track = clamp_delta({m[12] - b.rest_track_pos.x, m[13] - b.rest_track_pos.y, m[14] - b.rest_track_pos.z});
+        Vec3 raw = d_track;
+        if (b.head_bone_idx >= 0 && b.head_bone_idx != b.track_bone_idx &&
+            static_cast<size_t>(b.head_bone_idx + 1) * 16u <= b.main_part.cur_model_mats.size()) {
+            const float* hm = b.main_part.cur_model_mats.data() + static_cast<size_t>(b.head_bone_idx) * 16u;
+            const Vec3 d_head = clamp_delta({hm[12] - b.rest_head_pos.x, hm[13] - b.rest_head_pos.y, hm[14] - b.rest_head_pos.z});
+            if (dot3(d_track, d_track) < 0.08f * 0.08f && dot3(d_head, d_head) > 0.30f * 0.30f) {
+                // Fallback if track bone stayed grounded while character jumped/flew.
+                raw = d_head;
+            } else {
+                // Blend torso + head 50/50 vertically so upright leaps track 100% Y and flips stay centered.
+                raw = {
+                    d_track.x * 0.70f + d_head.x * 0.30f,
+                    d_track.y * 0.50f + d_head.y * 0.50f,
+                    d_track.z * 0.70f + d_head.z * 0.30f,
+                };
+            }
+        }
+        b.live_raw_delta = raw;
+        if (root_lock_) {
+            const float hlen = std::hypot(raw.x, raw.z);
+            const float deadzone = std::clamp(model_radius_ * 0.12f, 0.08f, 0.20f);
+            if (hlen > deadzone) {
+                const float excess = (hlen - deadzone) / hlen;
+                b.live_root_shift = {-raw.x * excess, 0.f, -raw.z * excess};
+            } else {
+                b.live_root_shift = {};
+            }
+        } else {
+            b.live_root_shift = {};
+        }
+        b.live_world_delta = b.live_raw_delta + b.live_root_shift;
+    }
+
+    void scan_clip_strike_apex_locked(GpuBundle& b) {
+        b.clip_strike_xz = {};
+        b.clip_max_y = 0.f;
+        if (!b.is_rigged_actor || !b.main_part.asset || b.track_bone_idx < 0 ||
+            b.active_entry < 0 || static_cast<size_t>(b.active_entry) >= b.entries.size()) {
+            return;
+        }
+        const auto& ae = b.entries[static_cast<size_t>(b.active_entry)];
+        if (ae.loop || ae.total_duration <= 0.05f) return;
+
+        const uint32_t nb = b.main_part.bone_count;
+        std::vector<float> tmp_models(static_cast<size_t>(nb) * 16u);
+        constexpr int kSamples = 14;
+        float best_z = -1e9f;
+        Vec3 best_z_xz{};
+        float best_r = 0.f;
+        Vec3 best_r_xz{};
+        float max_y = 0.f;
+        for (int si = 0; si <= kSamples; ++si) {
+            const float t_glob = ae.total_duration * (static_cast<float>(si) / static_cast<float>(kSamples));
+            int32_t raw_clip = -1;
+            float local_t = t_glob;
+            float acc = 0.f;
+            for (size_t k = 0; k < ae.segments.size(); ++k) {
+                const float sd = ae.seg_durations[k];
+                if (t_glob <= acc + sd || k + 1 == ae.segments.size()) {
+                    raw_clip = ae.segments[k];
+                    local_t = std::clamp(t_glob - acc, 0.f, sd);
+                    break;
+                }
+                acc += sd;
+            }
+            if (raw_clip < 0) continue;
+            if (ontos_eval_pose(b.main_part.asset, raw_clip, local_t, nullptr, tmp_models.data(), nb) != ONTOS_OK)
+                continue;
+            const float* m = tmp_models.data() + static_cast<size_t>(b.track_bone_idx) * 16u;
+            const float dx = m[12] - b.rest_track_pos.x;
+            const float dy = m[13] - b.rest_track_pos.y;
+            const float dz = m[14] - b.rest_track_pos.z;
+            if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz)) continue;
+            const float max_d = std::max(18.0f, model_radius_ * 24.0f);
+            if (std::sqrt(dx * dx + dy * dy + dz * dz) > max_d) continue;
+            max_y = std::max(max_y, dy);
+            if (dz > best_z) {
+                best_z = dz;
+                best_z_xz = {dx, 0.f, dz};
+            }
+            const float r = std::hypot(dx, dz);
+            if (r > best_r) {
+                best_r = r;
+                best_r_xz = {dx, 0.f, dz};
+            }
+        }
+        b.clip_max_y = max_y;
+        // Prefer the forward (+Z) strike apex so backsteps never place the Confront camera behind the character.
+        if (best_z > 0.30f) {
+            b.clip_strike_xz = best_z_xz;
+        } else if (best_r > 0.45f) {
+            b.clip_strike_xz = best_r_xz;
+        }
+    }
+
+    Vec3 compute_confront_eye_goal_locked(const GpuBundle& b) const {
+        const float base_stand = std::max(0.75f, model_radius_ * 2.25f);
+        float dir_x = 0.f;
+        float dir_z = 1.f;
+        float strike_x = 0.f;
+        float strike_z = 0.f;
+        float stand_dist = base_stand;
+
+        if (b.is_rigged_actor && !root_lock_) {
+            const float slen = std::hypot(b.clip_strike_xz.x, b.clip_strike_xz.z);
+            if (slen > 0.30f) {
+                dir_x = b.clip_strike_xz.x / slen;
+                dir_z = b.clip_strike_xz.z / slen;
+                strike_x = b.clip_strike_xz.x;
+                strike_z = b.clip_strike_xz.z;
+                stand_dist = std::max(0.85f, model_radius_ * 2.00f);
+            }
+        }
+
+        // Fixed defender / impact position (受击位置) directly ahead of the character's lunge line.
+        float ex = base_center_.x + strike_x + dir_x * stand_dist;
+        float ez = base_center_.z + strike_z + dir_z * stand_dist;
+
+        // If the character rises high in the air, lift and back up gently along the front axis so full body stays framed.
+        const float elev = std::max(0.f, follow_offset_.y);
+        float ey = base_center_.y - model_radius_ * 0.14f;
+        if (elev > 0.30f) {
+            ey += (elev - 0.30f) * 0.80f;
+            const float extra_back = std::min(model_radius_ * 1.45f, (elev - 0.30f) * 0.55f);
+            ex += dir_x * extra_back;
+            ez += dir_z * extra_back;
+        }
+
+        // Real-time near-plane cushion strictly along the attack axis (never sideways!) if a frame overshoots strike apex.
+        const float min_gap = std::max(0.78f, model_radius_ * 1.60f);
+        const float live_x = base_center_.x + follow_offset_.x;
+        const float live_z = base_center_.z + follow_offset_.z;
+        const float along = (ex - live_x) * dir_x + (ez - live_z) * dir_z;
+        if (along < min_gap) {
+            const float push = min_gap - along;
+            ex += dir_x * push;
+            ez += dir_z * push;
+        }
+        return {ex, ey, ez};
+    }
+
     void eval_bundle_pose_locked(GpuBundle& b) {
         if (!b.main_part.asset || !b.main_part.bone_count) return;
         const uint32_t nb = b.main_part.bone_count;
@@ -1471,7 +2120,29 @@ private:
         if (ontos_eval_pose(b.main_part.asset, raw_clip, local_time,
                             b.main_part.cur_skin_mats.data(), b.main_part.cur_model_mats.data(),
                             nb) == ONTOS_OK) {
+            if (b.blend_active() && b.blend_from_local.size() == nb &&
+                b.main_part.bone_inv_binds.size() == nb && b.main_part.bone_topo.size() == nb) {
+                const float w = smoothstep01(b.blend_elapsed / b.blend_duration);
+                std::vector<Trs> target_local;
+                extract_local_trs(b.main_part, target_local);
+                std::vector<Mat4> blended_models(nb, mat4_identity());
+                for (uint32_t bi : b.main_part.bone_topo) {
+                    const Mat4 loc = trs_to_mat4(trs_blend(b.blend_from_local[bi], target_local[bi], w));
+                    const int32_t par = (bi < b.main_part.bone_parents.size()) ? b.main_part.bone_parents[bi] : -1;
+                    blended_models[bi] = (par >= 0 && static_cast<uint32_t>(par) < nb)
+                                             ? mat4_mul(blended_models[static_cast<uint32_t>(par)], loc)
+                                             : loc;
+                }
+                for (uint32_t bi = 0; bi < nb; ++bi) {
+                    const Mat4 sk = mat4_mul(blended_models[bi], b.main_part.bone_inv_binds[bi]);
+                    std::memcpy(b.main_part.cur_model_mats.data() + static_cast<size_t>(bi) * 16u,
+                                blended_models[bi].data(), 64);
+                    std::memcpy(b.main_part.cur_skin_mats.data() + static_cast<size_t>(bi) * 16u,
+                                sk.data(), 64);
+                }
+            }
             b.main_part.slot_bones_dirty = {true, true, true};
+            update_live_track_delta_locked(b);
             for (auto& att : b.attaches) {
                 if (!att.active || att.fixed_xform || att.bone_idx < 0 ||
                     static_cast<size_t>(att.bone_idx + 1) * 16u > b.main_part.cur_model_mats.size())
@@ -1511,8 +2182,14 @@ private:
         dirty_.store(true, std::memory_order_release);
     }
 
-    void apply_default_camera_locked(const GpuBundle& b, CameraPreset preset, bool snap) {
-        preset_ = preset;
+    void reset_follow_spring_locked() {
+        follow_offset_ = {};
+        follow_vel_ = {};
+        follow_dist_boost_ = 0.f;
+        follow_boost_vel_ = 0.f;
+    }
+
+    void refresh_model_metrics_locked(const GpuBundle& b) {
         const Vec3 size = b.bounds_max - b.bounds_min;
         const float radius = std::max(0.25f, 0.5f * std::sqrt(dot3(size, size)));
         const Vec3 center = (b.bounds_min + b.bounds_max) * 0.5f;
@@ -1524,17 +2201,25 @@ private:
         }
         cam_min_dist_ = std::max(0.18f, radius * 0.28f);
         cam_max_dist_ = std::max(4.0f, radius * 6.0f);
+    }
+
+    void apply_default_camera_locked(const GpuBundle& b, CameraPreset preset, bool snap) {
+        preset_ = preset;
+        resonance_active_ = false;
+        resonance_orbit_ = false;
+        confront_anchored_ = false;
+        refresh_model_metrics_locked(b);
 
         if (preset == CameraPreset::Head && b.has_head) {
             goal_target_ = b.head_pos;
             goal_yaw_ = 0.22f;
             goal_pitch_ = 0.06f;
-            goal_dist_ = std::clamp(radius * 0.78f, 0.40f, radius * 1.38f);
+            goal_dist_ = std::clamp(model_radius_ * 0.78f, 0.40f, model_radius_ * 1.38f);
         } else {
             goal_target_ = base_center_;
             goal_yaw_ = -0.35f;
             goal_pitch_ = b.hover_on_stage ? 0.18f : 0.14f;
-            goal_dist_ = std::max(0.75f, radius * (b.hover_on_stage ? 2.52f : 2.38f));
+            goal_dist_ = std::max(0.75f, model_radius_ * (b.hover_on_stage ? 2.52f : 2.38f));
         }
 
         if (snap) {
@@ -1546,6 +2231,77 @@ private:
         } else {
             cam_moving_ = true;
         }
+    }
+
+    void start_resonance_sweep_locked(const GpuBundle& b) {
+        refresh_model_metrics_locked(b);
+        resonance_active_ = true;
+        resonance_orbit_ = false;
+        resonance_t_ = 0.f;
+        res_start_target_ = b.has_head
+            ? (b.head_pos * 0.72f + base_center_ * 0.28f)
+            : (base_center_ + Vec3{0.f, model_radius_ * 0.30f, 0.f});
+        res_start_yaw_ = 0.62f;
+        res_start_pitch_ = -0.08f;
+        res_start_dist_ = std::clamp(model_radius_ * 0.92f, 0.42f, model_radius_ * 1.28f);
+
+        res_end_target_ = base_center_;
+        res_end_yaw_ = -0.36f;
+        res_end_pitch_ = b.hover_on_stage ? 0.18f : 0.13f;
+        res_end_dist_ = std::max(0.75f, model_radius_ * (b.hover_on_stage ? 2.55f : 2.42f));
+
+        cam_target_ = res_start_target_;
+        cam_yaw_ = res_start_yaw_;
+        cam_pitch_ = res_start_pitch_;
+        cam_dist_ = res_start_dist_;
+        goal_target_ = cam_target_;
+        goal_yaw_ = cam_yaw_;
+        goal_pitch_ = cam_pitch_;
+        goal_dist_ = cam_dist_;
+        cam_moving_ = false;
+    }
+
+    void apply_camera_for_active_mode_locked(const GpuBundle& b, bool snap) {
+        if (camera_mode_ == CameraMode::Resonance) {
+            confront_anchored_ = false;
+            start_resonance_sweep_locked(b);
+            return;
+        }
+        if (camera_mode_ == CameraMode::Confront) {
+            const bool was_anchored = confront_anchored_;
+            resonance_active_ = false;
+            resonance_orbit_ = false;
+            refresh_model_metrics_locked(b);
+            confront_anchored_ = true;
+            const Vec3 goal_eye = compute_confront_eye_goal_locked(b);
+            if (snap) {
+                confront_eye_ = goal_eye;
+                confront_eye_vel_ = {};
+            } else if (!was_anchored) {
+                // Start smooth transition from current orbit eye into the fixed impact position.
+                const float cp = std::cos(cam_pitch_), sp = std::sin(cam_pitch_);
+                const float cy = std::cos(cam_yaw_), sy = std::sin(cam_yaw_);
+                const Vec3 cur_tgt = cam_target_ + follow_offset_;
+                confront_eye_ = {
+                    cur_tgt.x + cam_dist_ * cp * sy,
+                    cur_tgt.y + cam_dist_ * sp,
+                    cur_tgt.z + cam_dist_ * cp * cy,
+                };
+                confront_eye_vel_ = {};
+            }
+            cam_target_ = base_center_;
+            goal_target_ = base_center_;
+            cam_yaw_ = 0.f;
+            goal_yaw_ = 0.f;
+            cam_pitch_ = -0.07f;
+            goal_pitch_ = -0.07f;
+            cam_dist_ = std::max(0.75f, model_radius_ * 2.25f);
+            goal_dist_ = cam_dist_;
+            cam_moving_ = false;
+            return;
+        }
+        confront_anchored_ = false;
+        apply_default_camera_locked(b, snap ? CameraPreset::Full : preset_, snap);
     }
 
     bool init_gpu(nxrt::gfx::Device& dev) {
@@ -1634,8 +2390,10 @@ private:
         stage_pli.pPushConstantRanges = &stage_pcr;
         if (vkCreatePipelineLayout(d, &stage_pli, nullptr, &stage_pipe_layout_) != VK_SUCCESS) return false;
 
-        // Backdrop pipeline layout (no sets, no push constants)
+        // Backdrop pipeline layout (shares Dynamic StudioUbo for theme_info & parallax)
         VkPipelineLayoutCreateInfo bg_pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        bg_pli.setLayoutCount = 1;
+        bg_pli.pSetLayouts = &stage_ds_layout_;
         if (vkCreatePipelineLayout(d, &bg_pli, nullptr, &bg_pipe_layout_) != VK_SUCCESS) return false;
 
         VkDescriptorPoolSize pool_sizes[3] = {
@@ -2217,6 +2975,37 @@ private:
         dst.cur_skin_mats = src.skin_mats;
         dst.cur_model_mats = src.model_mats;
         dst.slot_bones_dirty = {false, false, false};
+        dst.bone_parents.clear();
+        dst.bone_inv_binds.clear();
+        dst.bone_topo.clear();
+        if (info.bone_count > 0 && info.bones) {
+            dst.bone_parents.resize(info.bone_count, -1);
+            dst.bone_inv_binds.resize(info.bone_count, mat4_identity());
+            for (uint32_t bi = 0; bi < info.bone_count; ++bi) {
+                dst.bone_parents[bi] = info.bones[bi].parent_index;
+                std::memcpy(dst.bone_inv_binds[bi].data(), info.bones[bi].inv_bind_mat, 64);
+            }
+            std::vector<uint8_t> visited(info.bone_count, 0);
+            dst.bone_topo.reserve(info.bone_count);
+            for (uint32_t pass = 0; pass < info.bone_count && dst.bone_topo.size() < info.bone_count; ++pass) {
+                bool progress = false;
+                for (uint32_t bi = 0; bi < info.bone_count; ++bi) {
+                    if (visited[bi]) continue;
+                    const int32_t par = dst.bone_parents[bi];
+                    if (par < 0 || static_cast<uint32_t>(par) >= info.bone_count || visited[static_cast<uint32_t>(par)]) {
+                        visited[bi] = 1;
+                        dst.bone_topo.push_back(bi);
+                        progress = true;
+                    }
+                }
+                if (!progress) {
+                    for (uint32_t bi = 0; bi < info.bone_count; ++bi) {
+                        if (!visited[bi]) dst.bone_topo.push_back(bi);
+                    }
+                    break;
+                }
+            }
+        }
 
         const VkDeviceSize vb_sz = static_cast<VkDeviceSize>(info.vertex_count) * sizeof(OntosVertex);
         const VkDeviceSize ib_sz = static_cast<VkDeviceSize>(info.index_count) * sizeof(uint32_t);
@@ -2486,7 +3275,7 @@ private:
         }
     }
 
-    void draw_studio_stage(VkCommandBuffer cb, const GpuBundle& b, uint32_t ubo_dyn_offset) {
+    void draw_studio_stage(VkCommandBuffer cb, const GpuBundle& b, uint32_t ubo_dyn_offset, Vec3 foot_delta) {
         if (!pipe_stage_ || !stage_ds_) return;
         const Vec3 size = b.bounds_max - b.bounds_min;
         const float cx = (b.bounds_min.x + b.bounds_max.x) * 0.5f;
@@ -2505,6 +3294,10 @@ private:
         sp.shadow_params[1] = std::max(0.18f, size.z * 0.44f) * sh_scale;
         sp.shadow_params[2] = b.hover_on_stage ? (0.68f + 0.14f * bob_s) : 0.f;
         sp.shadow_params[3] = b.hover_on_stage ? (0.42f - 0.06f * bob_s) : 0.72f;
+        sp.foot_offset[0] = foot_delta.x;
+        sp.foot_offset[1] = foot_delta.z;
+        sp.foot_offset[2] = std::max(0.f, foot_delta.y);
+        sp.foot_offset[3] = 0.f;
 
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_stage_);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, stage_pipe_layout_, 0, 1,
@@ -2514,25 +3307,24 @@ private:
         vkCmdDraw(cb, 6, 1, 0, 0);
     }
 
-    void write_camera_ubo(nxrt::gfx::Device& dev, uint32_t ubo_slot, Vec3 target, float yaw, float pitch, float dist,
-                          float aspect, const Vec3* shadow_center = nullptr, float shadow_radius = 0.f) {
-        const float cp = std::cos(pitch), sp = std::sin(pitch);
-        const float cy = std::cos(yaw), sy = std::sin(yaw);
-        const Vec3 eye = {
-            target.x + dist * cp * sy,
-            target.y + dist * sp,
-            target.z + dist * cp * cy,
-        };
+    void write_camera_ubo_eye(nxrt::gfx::Device& dev, uint32_t ubo_slot, Vec3 eye, Vec3 target,
+                              float yaw_hint, float pitch_hint, float aspect,
+                              const Vec3* shadow_center = nullptr, float shadow_radius = 0.f,
+                              StudioTheme theme = StudioTheme::Aether, float theme_time = 0.f) {
+        const Vec3 diff = eye - target;
+        const float dist = std::max(0.15f, std::sqrt(dot3(diff, diff)));
         const Mat4 view = mat4_look_at(eye, target, {0.f, 1.f, 0.f});
         const Mat4 proj = mat4_perspective_vk(38.0f * kPi / 180.0f, aspect, std::max(0.02f, dist * 0.02f), std::max(50.f, dist * 20.f));
         const Mat4 vp = mat4_mul(proj, view);
 
-        // Classic 3/4 sculptural studio lighting (energy-conserving with albedo / PI in shader):
-        // Warm 3/4 side-key + restrained cool opposite fill + crisp silhouette back-rim.
+        // Theme-tuned 3/4 sculptural studio lighting (strictly energy-conserving with albedo / PI in shader).
         const Vec3 fwd = norm3(target - eye);
         const Vec3 right = norm3(cross3(fwd, {0.f, 1.f, 0.f}));
         const Vec3 up = cross3(right, fwd);
-        const Vec3 key_l = norm3((right * 0.78f) + (up * 0.58f) - (fwd * 0.56f));
+        const bool is_obsidian = (theme == StudioTheme::Obsidian);
+        const Vec3 key_l = is_obsidian
+            ? norm3((right * 0.68f) + (up * 0.78f) - (fwd * 0.44f))
+            : norm3((right * 0.78f) + (up * 0.58f) - (fwd * 0.56f));
         const Vec3 fill_l = norm3((right * -0.84f) + (up * 0.22f) - (fwd * 0.30f));
         const Vec3 rim_l = norm3((right * -0.35f) + (up * 0.58f) + (fwd * 0.85f));
 
@@ -2540,7 +3332,7 @@ private:
         std::memcpy(ubo.view_proj, vp.data(), 64);
         Mat4 lvp = mat4_identity();
         if (shadow_center && shadow_radius > 0.01f) {
-            const float sr = std::max(0.25f, shadow_radius * 1.22f);
+            const float sr = std::max(0.25f, shadow_radius * 1.24f);
             const Vec3 l_eye = *shadow_center + key_l * (sr * 2.2f);
             const Vec3 l_up = (std::fabs(key_l.y) > 0.92f) ? Vec3{0.f, 0.f, 1.f} : Vec3{0.f, 1.f, 0.f};
             const Mat4 l_view = mat4_look_at(l_eye, *shadow_center, l_up);
@@ -2553,12 +3345,75 @@ private:
         }
         std::memcpy(ubo.light_vp, lvp.data(), 64);
         ubo.cam_pos[0] = eye.x; ubo.cam_pos[1] = eye.y; ubo.cam_pos[2] = eye.z; ubo.cam_pos[3] = 1.f;
-        ubo.key_dir[0] = key_l.x; ubo.key_dir[1] = key_l.y; ubo.key_dir[2] = key_l.z; ubo.key_dir[3] = 2.65f;
-        ubo.fill_dir[0] = fill_l.x; ubo.fill_dir[1] = fill_l.y; ubo.fill_dir[2] = fill_l.z; ubo.fill_dir[3] = 0.74f;
-        ubo.rim_dir[0] = rim_l.x; ubo.rim_dir[1] = rim_l.y; ubo.rim_dir[2] = rim_l.z; ubo.rim_dir[3] = 0.26f;
+        ubo.key_dir[0] = key_l.x; ubo.key_dir[1] = key_l.y; ubo.key_dir[2] = key_l.z;
+        ubo.fill_dir[0] = fill_l.x; ubo.fill_dir[1] = fill_l.y; ubo.fill_dir[2] = fill_l.z;
+        ubo.rim_dir[0] = rim_l.x; ubo.rim_dir[1] = rim_l.y; ubo.rim_dir[2] = rim_l.z;
+
+        switch (theme) {
+        case StudioTheme::Resonance:
+            ubo.key_dir[3] = 2.55f;
+            ubo.fill_dir[3] = 0.82f;
+            ubo.rim_dir[3] = 0.42f;
+            ubo.key_color[0]  = 0.96f; ubo.key_color[1]  = 0.98f; ubo.key_color[2]  = 1.00f; ubo.key_color[3]  = 1.18f;
+            ubo.fill_color[0] = 0.54f; ubo.fill_color[1] = 0.78f; ubo.fill_color[2] = 1.00f; ubo.fill_color[3] = -0.04f;
+            ubo.rim_color[0]  = 0.38f; ubo.rim_color[1]  = 0.90f; ubo.rim_color[2]  = 1.00f; ubo.rim_color[3]  = 0.f;
+            ubo.amb_ground[0] = 0.032f; ubo.amb_ground[1] = 0.068f; ubo.amb_ground[2] = 0.115f;
+            ubo.amb_sky[0]    = 0.105f; ubo.amb_sky[1]    = 0.185f; ubo.amb_sky[2]    = 0.285f;
+            break;
+        case StudioTheme::CloudSea:
+            ubo.key_dir[3] = 2.72f;
+            ubo.fill_dir[3] = 0.92f;
+            ubo.rim_dir[3] = 0.24f;
+            ubo.key_color[0]  = 1.00f; ubo.key_color[1]  = 0.96f; ubo.key_color[2]  = 0.86f; ubo.key_color[3]  = 0.95f;
+            ubo.fill_color[0] = 0.76f; ubo.fill_color[1] = 0.89f; ubo.fill_color[2] = 1.00f; ubo.fill_color[3] = 0.10f;
+            ubo.rim_color[0]  = 0.98f; ubo.rim_color[1]  = 0.94f; ubo.rim_color[2]  = 0.84f; ubo.rim_color[3]  = 0.f;
+            ubo.amb_ground[0] = 0.135f; ubo.amb_ground[1] = 0.155f; ubo.amb_ground[2] = 0.175f;
+            ubo.amb_sky[0]    = 0.175f; ubo.amb_sky[1]    = 0.245f; ubo.amb_sky[2]    = 0.345f;
+            break;
+        case StudioTheme::Obsidian:
+            ubo.key_dir[3] = 2.95f;
+            ubo.fill_dir[3] = 0.42f;
+            ubo.rim_dir[3] = 0.36f;
+            ubo.key_color[0]  = 1.00f; ubo.key_color[1]  = 0.93f; ubo.key_color[2]  = 0.82f; ubo.key_color[3]  = 1.38f;
+            ubo.fill_color[0] = 0.62f; ubo.fill_color[1] = 0.70f; ubo.fill_color[2] = 0.82f; ubo.fill_color[3] = -0.08f;
+            ubo.rim_color[0]  = 0.96f; ubo.rim_color[1]  = 0.82f; ubo.rim_color[2]  = 0.56f; ubo.rim_color[3]  = 0.f;
+            ubo.amb_ground[0] = 0.022f; ubo.amb_ground[1] = 0.024f; ubo.amb_ground[2] = 0.028f;
+            ubo.amb_sky[0]    = 0.078f; ubo.amb_sky[1]    = 0.082f; ubo.amb_sky[2]    = 0.090f;
+            break;
+        case StudioTheme::Aether:
+        default:
+            ubo.key_dir[3] = 2.65f;
+            ubo.fill_dir[3] = 0.74f;
+            ubo.rim_dir[3] = 0.26f;
+            ubo.key_color[0]  = 1.00f; ubo.key_color[1]  = 0.95f; ubo.key_color[2]  = 0.88f; ubo.key_color[3]  = 1.00f;
+            ubo.fill_color[0] = 0.74f; ubo.fill_color[1] = 0.86f; ubo.fill_color[2] = 1.00f; ubo.fill_color[3] = 0.00f;
+            ubo.rim_color[0]  = 0.56f; ubo.rim_color[1]  = 0.80f; ubo.rim_color[2]  = 0.94f; ubo.rim_color[3]  = 0.f;
+            ubo.amb_ground[0] = 0.055f; ubo.amb_ground[1] = 0.072f; ubo.amb_ground[2] = 0.098f;
+            ubo.amb_sky[0]    = 0.165f; ubo.amb_sky[1]    = 0.195f; ubo.amb_sky[2]    = 0.235f;
+            break;
+        }
+        ubo.theme_info[0] = static_cast<float>(static_cast<uint8_t>(theme));
+        ubo.theme_info[1] = theme_time;
+        ubo.theme_info[2] = yaw_hint;
+        ubo.theme_info[3] = pitch_hint;
+
         std::memcpy(static_cast<uint8_t*>(ubo_buf_.mapped) + static_cast<size_t>(ubo_slot) * kUboStride,
                     &ubo, sizeof(ubo));
         dev.flush_buffer(ubo_buf_);
+    }
+
+    void write_camera_ubo(nxrt::gfx::Device& dev, uint32_t ubo_slot, Vec3 target, float yaw, float pitch, float dist,
+                          float aspect, const Vec3* shadow_center = nullptr, float shadow_radius = 0.f,
+                          StudioTheme theme = StudioTheme::Aether, float theme_time = 0.f) {
+        const float cp = std::cos(pitch), sp = std::sin(pitch);
+        const float cy = std::cos(yaw), sy = std::sin(yaw);
+        const Vec3 eye = {
+            target.x + dist * cp * sy,
+            target.y + dist * sp,
+            target.z + dist * cp * cy,
+        };
+        write_camera_ubo_eye(dev, ubo_slot, eye, target, yaw, pitch, aspect,
+                             shadow_center, shadow_radius, theme, theme_time);
     }
 
     void capture_portrait_once(nxrt::gfx::Device& dev, GpuBundle& b) {
@@ -2829,6 +3684,10 @@ private:
                 gb->bounds_max = ready->bounds_max;
                 gb->head_pos = ready->head_pos;
                 gb->has_head = ready->has_head;
+                gb->head_bone_idx = ready->head_bone_idx;
+                gb->rest_head_pos = ready->rest_head_pos;
+                gb->track_bone_idx = ready->track_bone_idx;
+                gb->rest_track_pos = ready->rest_track_pos;
                 gb->lock_weapon_drawn_pose = ready->lock_weapon_drawn_pose;
                 gb->hover_on_stage = ready->hover_on_stage;
                 gb->hover_phase = 0.f;
@@ -2838,6 +3697,7 @@ private:
                     gb->hover_drop = std::clamp(span * 0.27f, 0.24f, 0.58f);
                 }
                 bool ok = upload_gpu_part(dev, *ready->main_part, gb->main_part, true, ready->is_character);
+                gb->is_rigged_actor = ok && !gb->hover_on_stage && gb->main_part.bone_count >= 4 && gb->track_bone_idx >= 0;
                 int att_cnt = 0;
                 if (ok) {
                     for (size_t ai = 0; ai < 2u; ++ai) {
@@ -2872,7 +3732,26 @@ private:
                     active_gpu_key_ = key;
                     loading_ = false;
                     failed_ = false;
-                    apply_default_camera_locked(*ptr, CameraPreset::Full, /*snap=*/true);
+                    // Align rest_track_pos & rest_head_pos with the initial active entry's t=0 pose to avoid startup offset.
+                    if (ptr->is_rigged_actor && ptr->active_entry >= 0) {
+                        eval_bundle_pose_locked(*ptr);
+                        if (ptr->track_bone_idx >= 0 &&
+                            static_cast<size_t>(ptr->track_bone_idx + 1) * 16u <= ptr->main_part.cur_model_mats.size()) {
+                            const float* m = ptr->main_part.cur_model_mats.data() + static_cast<size_t>(ptr->track_bone_idx) * 16u;
+                            ptr->rest_track_pos = {m[12], m[13], m[14]};
+                        }
+                        if (ptr->head_bone_idx >= 0 &&
+                            static_cast<size_t>(ptr->head_bone_idx + 1) * 16u <= ptr->main_part.cur_model_mats.size()) {
+                            const float* hm = ptr->main_part.cur_model_mats.data() + static_cast<size_t>(ptr->head_bone_idx) * 16u;
+                            ptr->rest_head_pos = {hm[12], hm[13], hm[14]};
+                        }
+                        ptr->live_raw_delta = {};
+                        ptr->live_root_shift = {};
+                        ptr->live_world_delta = {};
+                        scan_clip_strike_apex_locked(*ptr);
+                    }
+                    reset_follow_spring_locked();
+                    apply_camera_for_active_mode_locked(*ptr, /*snap=*/true);
                     dirty_.store(true, std::memory_order_release);
                     NXLOG_I(kTag, "uploaded GPU model '%s' (verts=%u, texs=%zu, entries=%zu, attaches=%d)",
                             key.c_str(), ptr->main_part.vert_count, ptr->main_part.textures.size(),
@@ -2897,19 +3776,36 @@ private:
         if (!dirty_.exchange(false, std::memory_order_acq_rel)) return;
 
         Vec3 target{};
+        Vec3 fixed_eye{};
+        bool use_fixed_eye = false;
         float yaw = 0.f, pitch = 0.f, dist = 3.f, aspect = static_cast<float>(kViewportW) / static_cast<float>(kViewportH);
+        StudioTheme cur_theme = StudioTheme::Obsidian;
+        float cur_theme_time = 0.f;
+        Vec3 foot_delta{};
         GpuBundle* active = nullptr;
         {
             std::lock_guard<std::mutex> lk(mu_);
             aspect = viewport_aspect_;
+            cur_theme = theme_;
+            cur_theme_time = theme_time_;
             auto it = gpu_cache_.find(active_gpu_key_);
             if (it != gpu_cache_.end()) {
                 active = it->second.get();
                 active->last_use = ++lru_clock_;
-                target = cam_target_;
-                yaw = cam_yaw_;
-                pitch = cam_pitch_;
-                dist = cam_dist_;
+                if (camera_mode_ == CameraMode::Confront && confront_anchored_) {
+                    use_fixed_eye = true;
+                    fixed_eye = confront_eye_;
+                    target = base_center_ + follow_offset_;
+                    const Vec3 diff = fixed_eye - target;
+                    const float dd = std::max(0.15f, std::sqrt(dot3(diff, diff)));
+                    yaw = std::atan2(diff.x, diff.z);
+                    pitch = std::asin(std::clamp(diff.y / dd, -0.95f, 0.95f));
+                } else {
+                    target = cam_target_ + follow_offset_;
+                    yaw = cam_yaw_;
+                    pitch = cam_pitch_;
+                    dist = std::clamp(cam_dist_ + follow_dist_boost_, cam_min_dist_, cam_max_dist_ * 1.80f);
+                }
             }
         }
 
@@ -2927,6 +3823,11 @@ private:
                 hover_y = std::sin(active->hover_phase) * bob_amp;
                 main_xform[13] += hover_y;
             }
+            const Vec3 root_shift = active->live_root_shift;
+            main_xform[12] += root_shift.x;
+            main_xform[14] += root_shift.z;
+            foot_delta = active->live_world_delta;
+
             auto sync_bones = [&](GpuPart& gp) {
                 if (gp.slot_bones_dirty[ubo_slot] && gp.bone_ssbo && !gp.cur_skin_mats.empty()) {
                     const size_t bytes = std::min<size_t>(gp.cur_skin_mats.size() * sizeof(float),
@@ -2945,12 +3846,25 @@ private:
                     attach_xforms[ai] = att.xform;
                     if (active->hover_on_stage && att.fixed_xform) {
                         attach_xforms[ai][13] += hover_y;
+                    } else if (!att.fixed_xform) {
+                        attach_xforms[ai][12] += root_shift.x;
+                        attach_xforms[ai][14] += root_shift.z;
                     }
                     attach_visible[ai] = !att.hidden_pose;
                 }
             }
-            const Vec3 shadow_ctr = (active->bounds_min + active->bounds_max) * 0.5f + Vec3{0.f, hover_y, 0.f};
-            write_camera_ubo(dev, ubo_slot, target, yaw, pitch, dist, aspect, &shadow_ctr, model_radius_);
+            const Vec3 shadow_ctr = (active->bounds_min + active->bounds_max) * 0.5f
+                                  + active->live_world_delta + Vec3{0.f, hover_y, 0.f};
+            if (use_fixed_eye) {
+                write_camera_ubo_eye(dev, ubo_slot, fixed_eye, target, yaw, pitch, aspect,
+                                     &shadow_ctr, model_radius_, cur_theme, cur_theme_time);
+            } else {
+                write_camera_ubo(dev, ubo_slot, target, yaw, pitch, dist, aspect,
+                                 &shadow_ctr, model_radius_, cur_theme, cur_theme_time);
+            }
+        } else {
+            write_camera_ubo(dev, ubo_slot, target, yaw, pitch, dist, aspect,
+                             nullptr, 0.f, cur_theme, cur_theme_time);
         }
 
         // Shadow Pass: lightweight 1024x1024 key-light depth map (only runs on dirty frames -> 0.00 ms when static)
@@ -3041,9 +3955,11 @@ private:
         vkCmdSetViewport(cb, 0, 1, &vp);
         vkCmdSetScissor(cb, 0, 1, &sc);
 
-        // Pass 0: Radial studio cyclorama backdrop
-        if (pipe_bg_) {
+        // Pass 0: Theme-aware procedural studio backdrop
+        if (pipe_bg_ && stage_ds_) {
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_bg_);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, bg_pipe_layout_, 0, 1,
+                                    &stage_ds_, 1, &ubo_off);
             vkCmdDraw(cb, 3, 1, 0, 0);
         }
 
@@ -3059,8 +3975,8 @@ private:
             };
             // Pass 1: Opaque + Alpha-Test geometry (GGX PBR + SPM + GLO)
             draw_pass(0);
-            // Pass 1.5: 3D Aether Light-Ring Pedestal + Soft Contact Shadow (depth-tested against opaque feet)
-            draw_studio_stage(cb, *active, ubo_off);
+            // Pass 1.5: Theme-aware 3D Studio Pedestal + Live Contact Shadow (depth-tested against opaque feet)
+            draw_studio_stage(cb, *active, ubo_off, foot_delta);
             // Pass 2: Standard translucent geometry
             draw_pass(1);
             // Pass 3: Additive VFX / aura geometry
@@ -3097,6 +4013,10 @@ private:
     bool failed_ = false;
 
     CameraPreset preset_ = CameraPreset::Full;
+    CameraMode camera_mode_ = CameraMode::Studio;
+    StudioTheme theme_ = StudioTheme::Obsidian;
+    bool root_lock_ = false;
+    float theme_time_ = 0.f;
     float viewport_aspect_ = static_cast<float>(kViewportW) / static_cast<float>(kViewportH);
     Vec3 base_center_{};
     float model_radius_ = 1.0f;
@@ -3111,6 +4031,30 @@ private:
     bool cam_moving_ = false;
     float cam_min_dist_ = 0.3f;
     float cam_max_dist_ = 20.f;
+
+    // Live spring bone-tracking follow camera state
+    Vec3 follow_offset_{};
+    Vec3 follow_vel_{};
+    float follow_dist_boost_ = 0.f;
+    float follow_boost_vel_ = 0.f;
+
+    // Confront (受击位置) anchored eye state
+    bool confront_anchored_ = false;
+    Vec3 confront_eye_{};
+    Vec3 confront_eye_vel_{};
+
+    // Resonance reveal sweep state
+    bool resonance_active_ = false;
+    bool resonance_orbit_ = false;
+    float resonance_t_ = 0.f;
+    Vec3 res_start_target_{};
+    float res_start_yaw_ = 0.62f;
+    float res_start_pitch_ = -0.08f;
+    float res_start_dist_ = 1.0f;
+    Vec3 res_end_target_{};
+    float res_end_yaw_ = -0.36f;
+    float res_end_pitch_ = 0.13f;
+    float res_end_dist_ = 2.5f;
 
     // GPU objects (owned on render thread)
     nxrt::gfx::Device* dev_ = nullptr;
@@ -3186,6 +4130,11 @@ void tick(float dt_sec) { studio().tick(dt_sec); }
 void request_model(const ModelRequest& req) { studio().request_model(req); }
 void set_viewport_aspect(float aspect) { studio().set_viewport_aspect(aspect); }
 void set_camera_preset(CameraPreset preset) { studio().set_camera_preset(preset); }
+void set_camera_mode(CameraMode mode) { studio().set_camera_mode(mode); }
+void set_root_lock(bool locked) { studio().set_root_lock(locked); }
+void toggle_root_lock() { studio().toggle_root_lock(); }
+void set_studio_theme(StudioTheme theme) { studio().set_studio_theme(theme); }
+void cycle_studio_theme(int delta) { studio().cycle_studio_theme(delta); }
 void reset_camera() { studio().reset_camera(); }
 void orbit(float dyaw_rad, float dpitch_rad) { studio().orbit(dyaw_rad, dpitch_rad); }
 void pan(float dright_norm, float dup_norm) { studio().pan(dright_norm, dup_norm); }

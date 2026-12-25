@@ -29,6 +29,12 @@ layout(set = 0, binding = 0) uniform StudioUbo {
     vec4 fill_dir;
     vec4 rim_dir;
     vec4 shadow_info; // x=enabled, y=inv_res, z=normal_bias, w=depth_bias
+    vec4 key_color;   // rgb=key tint, w=env_spec_boost
+    vec4 fill_color;  // rgb=fill tint, w=shadow_floor_bias
+    vec4 rim_color;   // rgb=rim tint, w=0
+    vec4 amb_ground;  // rgb=hemi ground ambient, w=0
+    vec4 amb_sky;     // rgb=hemi sky ambient, w=0
+    vec4 theme_info;  // x=theme_id(0..3), y=time_sec, z=cam_yaw, w=cam_pitch
 } u;
 
 layout(std430, set = 0, binding = 1) readonly buffer BoneBuf {
@@ -87,6 +93,12 @@ layout(set = 0, binding = 0) uniform StudioUbo {
     vec4 fill_dir;
     vec4 rim_dir;
     vec4 shadow_info;
+    vec4 key_color;
+    vec4 fill_color;
+    vec4 rim_color;
+    vec4 amb_ground;
+    vec4 amb_sky;
+    vec4 theme_info;
 } u;
 
 layout(std430, set = 0, binding = 1) readonly buffer BoneBuf {
@@ -160,6 +172,12 @@ layout(set = 0, binding = 0) uniform StudioUbo {
     vec4 fill_dir;
     vec4 rim_dir;
     vec4 shadow_info; // x=enabled, y=inv_res, z=normal_bias, w=depth_bias
+    vec4 key_color;   // rgb=key tint, w=env_spec_boost
+    vec4 fill_color;  // rgb=fill tint, w=shadow_floor_bias
+    vec4 rim_color;   // rgb=rim tint, w=0
+    vec4 amb_ground;  // rgb=hemi ground ambient, w=0
+    vec4 amb_sky;     // rgb=hemi sky ambient, w=0
+    vec4 theme_info;  // x=theme_id(0..3), y=time_sec, z=cam_yaw, w=cam_pitch
 } u;
 
 layout(set = 0, binding = 2) uniform sampler2D u_albedo;
@@ -294,12 +312,40 @@ float sample_studio_shadow(vec3 world_pos, vec3 N_geom, vec3 L_key) {
 }
 
 vec3 studio_env_reflect(vec3 R, float rough) {
-    // High-contrast photographic studio cyclorama IBL: dark floor & deep slate backdrop with
-    // crisp warm key softbox, cool fill strip, and overhead rim strip so metallic blades gleam vividly.
+    // Theme-aware photographic cyclorama IBL so metallic weapons & armor reflect the active studio.
+    int theme = int(u.theme_info.x + 0.5);
     float h = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
     vec3 ground  = vec3(0.03, 0.045, 0.065);
     vec3 horizon = vec3(0.11, 0.16, 0.21);
     vec3 zenith  = vec3(0.24, 0.30, 0.37);
+    vec3 sb1_col = vec3(1.45, 1.32, 1.14);
+    vec3 sb2_col = vec3(0.52, 0.74, 0.96);
+    vec3 sb3_col = vec3(0.65, 0.78, 0.88);
+    if (theme == 1) {
+        // Resonance Starlit Abyss: deep indigo floor + electric Aether cyan horizon & strips
+        ground  = vec3(0.015, 0.032, 0.068);
+        horizon = vec3(0.065, 0.185, 0.280);
+        zenith  = vec3(0.090, 0.145, 0.265);
+        sb1_col = vec3(1.15, 1.48, 1.65);
+        sb2_col = vec3(0.35, 0.88, 1.20);
+        sb3_col = vec3(0.68, 0.84, 1.25);
+    } else if (theme == 2) {
+        // Cloud Sea Daylight: warm cloud floor reflection + crisp Alrest cerulean sky
+        ground  = vec3(0.20, 0.24, 0.27);
+        horizon = vec3(0.36, 0.48, 0.58);
+        zenith  = vec3(0.16, 0.34, 0.56);
+        sb1_col = vec3(1.55, 1.44, 1.22);
+        sb2_col = vec3(0.68, 0.86, 1.08);
+        sb3_col = vec3(0.88, 0.92, 0.96);
+    } else if (theme == 3) {
+        // Obsidian Lightbox: ultra-dark museum cyclorama with sharp warm-gold & neutral strips
+        ground  = vec3(0.012, 0.013, 0.016);
+        horizon = vec3(0.042, 0.044, 0.048);
+        zenith  = vec3(0.115, 0.118, 0.125);
+        sb1_col = vec3(1.75, 1.50, 1.12);
+        sb2_col = vec3(0.58, 0.64, 0.76);
+        sb3_col = vec3(1.10, 0.98, 0.80);
+    }
     vec3 base_env = mix(ground, horizon, smoothstep(0.0, 0.50, h));
     base_env = mix(base_env, zenith, smoothstep(0.48, 0.96, h));
 
@@ -312,9 +358,9 @@ vec3 studio_env_reflect(vec3 R, float rough) {
     float sb3 = pow(max(dot(R, sb3_dir), 0.0), sharp * 0.85);
     float gloss_w = 1.0 - rough * 0.68;
     return base_env
-         + vec3(1.45, 1.32, 1.14) * sb1 * gloss_w
-         + vec3(0.52, 0.74, 0.96) * sb2 * gloss_w
-         + vec3(0.65, 0.78, 0.88) * sb3 * gloss_w;
+         + sb1_col * sb1 * gloss_w
+         + sb2_col * sb2 * gloss_w
+         + sb3_col * sb3 * gloss_w;
 }
 
 vec3 eval_ggx_light(vec3 N, vec3 V, vec3 L, vec3 light_col, float intensity,
@@ -434,7 +480,7 @@ void main() {
 
     // Soft studio key-light shadow map (eyes exempt, skin gentle, cloth/metal/weapons crisp)
     float raw_shadow = sample_studio_shadow(v_world_pos, N_geom, L_key);
-    float shadow_floor = mix(0.24, 0.58, m3_skin);
+    float shadow_floor = clamp(mix(0.24, 0.58, m3_skin) + u.fill_color.w, 0.12, 0.72);
     float shadow_vis = mix(shadow_floor, 1.0, raw_shadow);
     shadow_vis = mix(shadow_vis, 1.0, m3_eye);
 
@@ -443,8 +489,8 @@ void main() {
     float spec_scale = mix(0.68, 0.22, m3_skin) * (1.0 - m3_hair * 0.55);
     spec_scale = mix(spec_scale, 0.92, m3_metal);
 
-    vec3 key_col  = vec3(1.00, 0.95, 0.88);
-    vec3 fill_col = vec3(0.74, 0.86, 1.00);
+    vec3 key_col  = u.key_color.rgb;
+    vec3 fill_col = u.fill_color.rgb;
 
     vec3 key_lit  = eval_ggx_light(N, V, L_key,  key_col,  u.key_dir.w,  albedo, metal, rough, F0, wrap_amt, spec_scale);
     vec3 fill_lit = eval_ggx_light(N, V, L_fill, fill_col, u.fill_dir.w, albedo, metal, rough, F0, 0.10, spec_scale * 0.65);
@@ -453,11 +499,11 @@ void main() {
 
     // Studio hemisphere diffuse + restrained IBL reflection (strong on metals/weapons, clean on skin/cloth)
     float hemi = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
-    vec3 amb_diff = mix(vec3(0.055, 0.072, 0.098), vec3(0.165, 0.195, 0.235), hemi);
+    vec3 amb_diff = mix(u.amb_ground.rgb, u.amb_sky.rgb, hemi);
     vec3 F_ibl = F_SchlickRoughness(ndv, F0, rough);
     vec3 kD_ibl = (vec3(1.0) - F_ibl) * (1.0 - metal);
     vec3 R = reflect(-V, N);
-    float env_spec_w = mix(0.14 * (1.0 - m3_skin * 0.65), 1.05, metal);
+    float env_spec_w = mix(0.14 * (1.0 - m3_skin * 0.65), 1.05, metal) * max(u.key_color.w, 0.5);
     vec3 env_spec = studio_env_reflect(R, rough) * F_ibl * env_spec_w;
     lit += (kD_ibl * albedo * amb_diff + env_spec) * ao;
 
@@ -532,7 +578,7 @@ void main() {
     // Restrained studio rim light strictly along back-lit silhouette edge
     float fresnel = pow(1.0 - ndv, 4.2);
     float rim_gate = smoothstep(0.02, 0.82, dot(N, L_rim));
-    vec3 rim_tint = mix(vec3(0.56, 0.80, 0.94), mix(albedo, vec3(0.95), 0.5), m3_skin * 0.65);
+    vec3 rim_tint = mix(u.rim_color.rgb, mix(albedo, vec3(0.95), 0.5), m3_skin * 0.65);
     lit += rim_tint * fresnel * rim_gate * u.rim_dir.w * mix(0.42, 0.95, metal) * (1.0 - m3_eye);
 
     // Emissive (*_GLOB RGB color or *_GLO BC4 scalar mask) added before tonemapping
@@ -583,6 +629,22 @@ void main() {
 
 BG_FRAG_GLSL = r"""#version 450
 
+layout(set = 0, binding = 0) uniform StudioUbo {
+    mat4 view_proj;
+    mat4 light_vp;
+    vec4 cam_pos;
+    vec4 key_dir;
+    vec4 fill_dir;
+    vec4 rim_dir;
+    vec4 shadow_info;
+    vec4 key_color;
+    vec4 fill_color;
+    vec4 rim_color;
+    vec4 amb_ground;
+    vec4 amb_sky;
+    vec4 theme_info; // x=theme_id(0..3), y=time_sec, z=cam_yaw, w=cam_pitch
+} u;
+
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 o_color;
 
@@ -595,25 +657,161 @@ vec3 linear_to_srgb(vec3 c) {
                 c.b <= 0.0031308 ? lo.b : hi.b);
 }
 
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm(vec2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 4; ++i) {
+        v += a * vnoise(p);
+        p = p * 2.04 + vec2(17.1, 31.7);
+        a *= 0.5;
+    }
+    return v;
+}
+
+float star_layer(vec2 uv, float scale, float t) {
+    vec2 gv = fract(uv * scale) - 0.5;
+    vec2 id = floor(uv * scale);
+    float rnd = hash21(id);
+    if (rnd < 0.72) return 0.0;
+    vec2 off = vec2(hash21(id + 13.7), hash21(id + 71.3)) - 0.5;
+    vec2 d = gv - off * 0.62;
+    float dist = length(d);
+    float twinkle = 0.65 + 0.35 * sin(t * (1.2 + rnd * 2.5) + rnd * 42.0);
+    float core = exp(-dist * dist * 165.0) * twinkle;
+    float halo = exp(-dist * 11.0) * 0.18 * twinkle;
+    return (core + halo) * smoothstep(0.72, 0.99, rnd);
+}
+
 void main() {
-    // Studio cyclorama radial lighting: luminous teal-slate core fading to obsidian navy corners.
-    vec2 d = (v_uv - vec2(0.50, 0.44)) * vec2(1.18, 1.32);
-    float r = clamp(length(d), 0.0, 1.35);
-    float spot = exp(-r * r * 1.85);
+    int theme = int(u.theme_info.x + 0.5);
+    float t = u.theme_info.y;
+    float yaw = u.theme_info.z;
+    float pitch = u.theme_info.w;
+    vec3 col = vec3(0.0);
 
-    vec3 outer_col = vec3(0.007, 0.015, 0.025);
-    vec3 mid_col   = vec3(0.022, 0.050, 0.070);
-    vec3 core_col  = vec3(0.058, 0.128, 0.162);
+    if (theme == 1) {
+        // Theme 1: Blade Resonance Starlit Abyss (deep sapphire-indigo void + Aether core veil + drifting star motes)
+        vec2 c = v_uv - vec2(0.50, 0.48);
+        vec2 d = c * vec2(1.25, 1.35);
+        float r = length(d);
+        vec3 edge_col = vec3(0.005, 0.009, 0.026);
+        vec3 mid_col  = vec3(0.015, 0.036, 0.088);
+        vec3 core_col = vec3(0.042, 0.145, 0.220);
+        col = mix(edge_col, mid_col, smoothstep(1.30, 0.28, r));
+        col = mix(col, core_col, exp(-r * r * 2.2) * 0.85);
 
-    vec3 col = mix(outer_col, mid_col, smoothstep(1.25, 0.35, r));
-    col = mix(col, core_col, spot * 0.82);
+        // Subtle sweeping Aether aurora rays radiating from center-top
+        float ang = atan(c.y, c.x);
+        float rays = pow(0.5 + 0.5 * sin(ang * 7.0 + yaw * 1.1 + t * 0.18), 4.0) * 0.6
+                   + pow(0.5 + 0.5 * sin(ang * 13.0 - yaw * 0.7 - t * 0.12), 6.0) * 0.4;
+        float ray_mask = smoothstep(0.95, 0.12, r) * smoothstep(0.04, 0.24, r);
+        col += vec3(0.035, 0.125, 0.185) * rays * ray_mask * 0.55;
 
-    // Subtle overhead softbox falloff & lower horizon shelf sheen
-    float top_glow = exp(-pow((v_uv.x - 0.5) * 1.9, 2.0)) * smoothstep(0.45, 0.0, v_uv.y);
-    col += vec3(0.020, 0.038, 0.050) * top_glow;
+        // Parallax cosmic starfield + rising Aether motes (orbit shifts sky naturally)
+        vec2 par = vec2(yaw * 0.14, pitch * 0.10);
+        vec2 aspect_uv = vec2(v_uv.x * 1.77, v_uv.y);
+        float s1 = star_layer(aspect_uv + par * 0.65, 14.0, t);
+        float s2 = star_layer(aspect_uv + par * 1.15 + vec2(0.0, t * 0.012), 26.0, t * 1.3);
+        float s3 = star_layer(aspect_uv + par * 1.65 + vec2(3.1, t * 0.024), 42.0, t * 0.9);
+        col += vec3(0.45, 0.88, 1.00) * s1 * 0.55
+             + vec3(0.75, 0.92, 1.00) * s2 * 0.42
+             + vec3(0.62, 0.78, 1.00) * s3 * 0.28;
 
-    float floor_haze = smoothstep(0.62, 0.96, v_uv.y) * exp(-pow((v_uv.x - 0.5) * 1.8, 2.0));
-    col += vec3(0.010, 0.024, 0.034) * floor_haze;
+        // Subtle nebula whisper
+        float neb = fbm(aspect_uv * 2.6 + par * 1.4 + vec2(t * 0.015, -t * 0.008));
+        col += vec3(0.024, 0.068, 0.125) * smoothstep(0.42, 0.82, neb) * exp(-r * r * 0.8);
+    } else if (theme == 2) {
+        // Theme 2: Alrest Cloud Sea Daylight (rich cerulean sky + luminous layered white-gold cloud sea)
+        float h = clamp(v_uv.y + pitch * 0.16, 0.0, 1.0);
+        vec3 zenith  = vec3(0.024, 0.095, 0.265);
+        vec3 mid_sky = vec3(0.075, 0.245, 0.485);
+        vec3 horizon = vec3(0.245, 0.475, 0.665);
+        col = mix(zenith, mid_sky, smoothstep(0.0, 0.46, h));
+        col = mix(col, horizon, smoothstep(0.40, 0.74, h));
+
+        // Soft upper-right golden daylight glow (aligned with 3/4 key sun)
+        vec2 sun_p = vec2(0.76 - sin(yaw) * 0.08, 0.22 + pitch * 0.12);
+        float sun_d = length((v_uv - sun_p) * vec2(1.45, 1.0));
+        col += vec3(0.42, 0.34, 0.20) * exp(-sun_d * sun_d * 3.8);
+        col += vec3(0.22, 0.20, 0.14) * exp(-sun_d * 2.2) * 0.45;
+
+        // High thin cirrus wisps in upper sky
+        vec2 sky_uv = vec2(v_uv.x * 3.2 + yaw * 0.35 + t * 0.012, v_uv.y * 4.5);
+        float cirrus = fbm(sky_uv);
+        float cirrus_mask = smoothstep(0.56, 0.84, cirrus) * smoothstep(0.04, 0.25, h) * smoothstep(0.68, 0.34, h);
+        col = mix(col, vec3(0.52, 0.66, 0.78), cirrus_mask * 0.42);
+
+        // Lower billowy Cloud Sea waves (depth-layered mist + warm sunlit tops)
+        float sea_base = 0.64 + 0.035 * sin(v_uv.x * 5.2 + yaw * 1.4) + 0.018 * sin(v_uv.x * 11.0 - yaw * 2.1);
+        float cloud_n1 = fbm(vec2(v_uv.x * 4.2 + yaw * 0.55 + t * 0.018, (h - 0.55) * 6.5));
+        float cloud_n2 = fbm(vec2(v_uv.x * 8.5 + yaw * 0.90 - t * 0.012, (h - 0.60) * 10.0));
+        float sea_edge = sea_base - (cloud_n1 - 0.5) * 0.11;
+        float in_sea = smoothstep(sea_edge - 0.04, sea_edge + 0.06, h);
+        vec3 cloud_shadow = vec3(0.23, 0.36, 0.49);
+        vec3 cloud_lit    = vec3(0.64, 0.70, 0.75);
+        vec3 cloud_crest  = vec3(0.84, 0.80, 0.72);
+        float crest = smoothstep(0.42, 0.78, cloud_n1 * 0.65 + cloud_n2 * 0.35);
+        vec3 sea_col = mix(cloud_shadow, cloud_lit, smoothstep(0.95, 0.60, h) * 0.65 + crest * 0.35);
+        sea_col = mix(sea_col, cloud_crest, crest * smoothstep(0.82, 0.62, h) * 0.55);
+        col = mix(col, sea_col, in_sea * 0.92);
+
+        // Gentle atmospheric corner vignette so UI controls remain effortlessly legible
+        float vig = smoothstep(1.38, 0.48, length((v_uv - vec2(0.5)) * vec2(1.15, 1.20)));
+        col *= mix(0.76, 1.0, vig);
+    } else if (theme == 3) {
+        // Theme 3: Obsidian Collector Lightbox (museum charcoal void + crisp overhead spotlight cone + subtle dark-gold floor)
+        vec2 c = v_uv - vec2(0.50, 0.44);
+        float r = length(c * vec2(1.22, 1.32));
+        vec3 outer_col = vec3(0.004, 0.0045, 0.006);
+        vec3 mid_col   = vec3(0.016, 0.017, 0.020);
+        vec3 core_col  = vec3(0.044, 0.042, 0.040);
+        col = mix(outer_col, mid_col, smoothstep(1.15, 0.30, r));
+        col = mix(col, core_col, exp(-r * r * 2.4) * 0.82);
+
+        // Architectural overhead museum spotlight cone
+        float cone_w = mix(0.24, 0.62, clamp(v_uv.y, 0.0, 1.0));
+        float cone = exp(-pow((v_uv.x - 0.50) / cone_w, 2.0) * 2.2) * smoothstep(0.95, 0.0, v_uv.y);
+        col += vec3(0.048, 0.042, 0.032) * cone * 0.75;
+
+        // Subtle warm champagne-gold horizon reflection near the floor shelf
+        float shelf = exp(-pow((v_uv.y - 0.84) * 9.0, 2.0)) * exp(-pow((v_uv.x - 0.5) * 1.9, 2.0));
+        col += vec3(0.026, 0.020, 0.011) * shelf;
+    } else {
+        // Theme 0 (Default): Aether Studio Cyclorama (exact approved 3B teal-slate look)
+        vec2 d = (v_uv - vec2(0.50, 0.44)) * vec2(1.18, 1.32);
+        float r = clamp(length(d), 0.0, 1.35);
+        float spot = exp(-r * r * 1.85);
+
+        vec3 outer_col = vec3(0.007, 0.015, 0.025);
+        vec3 mid_col   = vec3(0.022, 0.050, 0.070);
+        vec3 core_col  = vec3(0.058, 0.128, 0.162);
+
+        col = mix(outer_col, mid_col, smoothstep(1.25, 0.35, r));
+        col = mix(col, core_col, spot * 0.82);
+
+        float top_glow = exp(-pow((v_uv.x - 0.5) * 1.9, 2.0)) * smoothstep(0.45, 0.0, v_uv.y);
+        col += vec3(0.020, 0.038, 0.050) * top_glow;
+
+        float floor_haze = smoothstep(0.62, 0.96, v_uv.y) * exp(-pow((v_uv.x - 0.5) * 1.8, 2.0));
+        col += vec3(0.010, 0.024, 0.034) * floor_haze;
+    }
 
     // Anti-banding dither in sRGB space
     vec3 srgb = linear_to_srgb(col);
@@ -632,11 +830,18 @@ layout(set = 0, binding = 0) uniform StudioUbo {
     vec4 fill_dir;
     vec4 rim_dir;
     vec4 shadow_info;
+    vec4 key_color;
+    vec4 fill_color;
+    vec4 rim_color;
+    vec4 amb_ground;
+    vec4 amb_sky;
+    vec4 theme_info;
 } u;
 
 layout(push_constant) uniform StagePush {
     vec4 center_rad;    // xyz = world center on floor (cx, min_y, cz), w = stage radius
     vec4 shadow_params; // x = footprint_rx, y = footprint_rz, z = hover_glow, w = shadow_strength
+    vec4 foot_offset;   // xy = live foot XZ offset from stage center, z = foot height, w = unused
 } pc;
 
 layout(location = 0) out vec2 v_local_xz;
@@ -659,12 +864,29 @@ void main() {
 
 STAGE_FRAG_GLSL = r"""#version 450
 
+layout(set = 0, binding = 0) uniform StudioUbo {
+    mat4 view_proj;
+    mat4 light_vp;
+    vec4 cam_pos;
+    vec4 key_dir;
+    vec4 fill_dir;
+    vec4 rim_dir;
+    vec4 shadow_info;
+    vec4 key_color;
+    vec4 fill_color;
+    vec4 rim_color;
+    vec4 amb_ground;
+    vec4 amb_sky;
+    vec4 theme_info; // x=theme_id(0..3), y=time_sec, z=cam_yaw, w=cam_pitch
+} u;
+
 layout(location = 0) in vec2 v_local_xz;
 layout(location = 0) out vec4 o_color;
 
 layout(push_constant) uniform StagePush {
     vec4 center_rad;    // xyz = world center on floor, w = stage radius
     vec4 shadow_params; // x = footprint_rx, y = footprint_rz, z = hover_glow, w = shadow_strength
+    vec4 foot_offset;   // xy = live foot XZ offset from stage center, z = foot height, w = unused
 } pc;
 
 vec3 linear_to_srgb(vec3 c) {
@@ -682,46 +904,121 @@ void main() {
         discard;
     }
 
-    // Soft studio turntable disc base fading seamlessly to 0 at edge
+    int theme = int(u.theme_info.x + 0.5);
+    float t = u.theme_info.y;
+
+    // Live elliptical contact / levitation shadow following character XZ displacement & jump height
+    float jump_h = max(pc.foot_offset.z, 0.0);
+    float h_scale = 1.0 + clamp(jump_h * 0.45, 0.0, 0.90);
+    float h_fade = exp(-jump_h * 0.85);
+    vec2 rel_world_xz = v_local_xz * pc.center_rad.w - pc.foot_offset.xy;
+    vec2 foot = rel_world_xz / max(pc.shadow_params.xy * h_scale, vec2(0.16));
+    float f2 = dot(foot, foot);
+    float shadow = exp(-f2 * 1.45) * pc.shadow_params.w * h_fade;
+
     float disc_fade = smoothstep(1.0, 0.72, r);
     float inner_fill = smoothstep(0.92, 0.0, r);
-    vec3 base_col = mix(vec3(0.014, 0.032, 0.048), vec3(0.032, 0.072, 0.095), inner_fill);
-    float alpha = disc_fade * 0.44;
-
-    // Soft elliptical contact / levitation shadow right beneath model footprint
-    vec2 foot = (v_local_xz * pc.center_rad.w) / max(pc.shadow_params.xy, vec2(0.16));
-    float f2 = dot(foot, foot);
-    float shadow = exp(-f2 * 1.45) * pc.shadow_params.w;
-    base_col *= (1.0 - shadow * 0.85);
-    alpha = clamp(alpha + shadow * 0.44, 0.0, 0.92);
-
-    // Subtle upward Aether emitter pool at center when weapon is levitating above stage
     float hover_pool = exp(-r * r * 6.5) * pc.shadow_params.z;
-
-    // Outer Aether luminous cyan ring (crisp line + soft halo)
-    float d_outer = abs(r - 0.84);
-    float ring_outer_core = smoothstep(0.015, 0.002, d_outer);
-    float ring_outer_glow = exp(-d_outer * d_outer * 180.0);
-
-    // Inner XC2 golden-cyan accent ring with subtle 12-segment radial ticks
-    float d_inner = abs(r - 0.62);
     float ang = atan(v_local_xz.y, v_local_xz.x);
-    float seg = smoothstep(-0.15, 0.35, cos(ang * 12.0));
-    float ring_inner_core = smoothstep(0.010, 0.002, d_inner) * mix(0.35, 1.0, seg);
-    float ring_inner_glow = exp(-d_inner * d_inner * 280.0);
 
-    // Subtle concentric hairline at r=0.40
-    float d_mid = abs(r - 0.40);
-    float ring_mid = smoothstep(0.007, 0.001, d_mid) * 0.32;
+    vec3 base_col = vec3(0.0);
+    float alpha = 0.0;
+    vec3 ring_col = vec3(0.0);
+    float ring_a = 0.0;
 
-    vec3 cyan_glow = vec3(0.18, 0.78, 0.94);
-    vec3 gold_glow = vec3(0.95, 0.76, 0.34);
+    if (theme == 1) {
+        // Theme 1: Blade Resonance Magic Circle (luminous sapphire-cyan core-crystal glyph)
+        base_col = mix(vec3(0.010, 0.028, 0.068), vec3(0.025, 0.095, 0.165), inner_fill);
+        alpha = disc_fade * 0.46;
+        base_col *= (1.0 - shadow * 0.82);
+        alpha = clamp(alpha + shadow * 0.40, 0.0, 0.92);
 
-    vec3 ring_col = cyan_glow * (ring_outer_core * 1.15 + ring_outer_glow * 0.45 + ring_mid + hover_pool * 0.42)
-                  + mix(cyan_glow, gold_glow, 0.65) * (ring_inner_core * 0.85 + ring_inner_glow * 0.25);
+        float d_outer = abs(r - 0.88);
+        float d_ring2 = abs(r - 0.72);
+        float d_inner = abs(r - 0.48);
+        float rot_ticks = smoothstep(-0.10, 0.45, cos(ang * 16.0 + t * 0.28));
+        float rot_arc   = smoothstep(0.15, 0.65, cos(ang * 4.0 - t * 0.18));
 
-    float ring_a = clamp(ring_outer_core * 0.85 + ring_outer_glow * 0.42
-                       + ring_inner_core * 0.65 + ring_inner_glow * 0.22 + ring_mid + hover_pool * 0.28, 0.0, 0.92);
+        // Core-crystal diamond motif in center
+        vec2 dp = abs(v_local_xz);
+        float diamond = abs(dp.x * 1.15 + dp.y * 0.85 - 0.42);
+        float diamond_line = smoothstep(0.013, 0.002, diamond) * smoothstep(0.55, 0.35, r);
+
+        float ro_c = smoothstep(0.014, 0.002, d_outer);
+        float ro_g = exp(-d_outer * d_outer * 140.0);
+        float r2_c = smoothstep(0.011, 0.002, d_ring2) * mix(0.28, 1.0, rot_ticks);
+        float r2_g = exp(-d_ring2 * d_ring2 * 220.0);
+        float ri_c = smoothstep(0.009, 0.002, d_inner) * mix(0.35, 1.0, rot_arc);
+
+        vec3 aether_hi = vec3(0.34, 0.90, 1.00);
+        vec3 aether_lo = vec3(0.22, 0.56, 0.98);
+        ring_col = aether_hi * (ro_c * 1.25 + ro_g * 0.55 + diamond_line * 0.85 + hover_pool * 0.52)
+                 + mix(aether_hi, aether_lo, 0.45) * (r2_c * 0.95 + r2_g * 0.32 + ri_c * 0.72);
+        ring_a = clamp(ro_c * 0.90 + ro_g * 0.48 + r2_c * 0.72 + r2_g * 0.25
+                     + ri_c * 0.58 + diamond_line * 0.68 + hover_pool * 0.34, 0.0, 0.94);
+    } else if (theme == 2) {
+        // Theme 2: Cloud Sea Daylight Platform (clean translucent alabaster-gold ring + crisp sky daylight shadow)
+        base_col = mix(vec3(0.18, 0.26, 0.34), vec3(0.36, 0.44, 0.50), inner_fill);
+        alpha = disc_fade * 0.24;
+        base_col *= (1.0 - shadow * 0.76);
+        alpha = clamp(alpha + shadow * 0.46, 0.0, 0.84);
+
+        float d_outer = abs(r - 0.84);
+        float d_inner = abs(r - 0.62);
+        float ro_c = smoothstep(0.014, 0.002, d_outer);
+        float ro_g = exp(-d_outer * d_outer * 220.0);
+        float seg  = smoothstep(-0.15, 0.35, cos(ang * 12.0));
+        float ri_c = smoothstep(0.009, 0.002, d_inner) * mix(0.30, 1.0, seg);
+
+        vec3 warm_ivory = vec3(0.95, 0.92, 0.84);
+        vec3 sun_gold   = vec3(0.96, 0.80, 0.42);
+        ring_col = warm_ivory * (ro_c * 0.85 + ro_g * 0.28 + hover_pool * 0.35)
+                 + sun_gold * (ri_c * 0.68);
+        ring_a = clamp(ro_c * 0.68 + ro_g * 0.24 + ri_c * 0.52 + hover_pool * 0.22, 0.0, 0.82);
+    } else if (theme == 3) {
+        // Theme 3: Obsidian Collector Display Base (brushed dark slate turntable + fine champagne-gold bezel)
+        float brush = 0.96 + 0.04 * sin(r * 160.0);
+        base_col = mix(vec3(0.012, 0.013, 0.016), vec3(0.036, 0.038, 0.042), inner_fill) * brush;
+        alpha = smoothstep(1.0, 0.88, r) * 0.84;
+        base_col *= (1.0 - shadow * 0.88);
+        alpha = clamp(alpha + shadow * 0.14, 0.0, 0.95);
+
+        float d_bezel = abs(r - 0.88);
+        float d_in    = abs(r - 0.83);
+        float b_c = smoothstep(0.011, 0.002, d_bezel);
+        float b_g = exp(-d_bezel * d_bezel * 260.0);
+        float i_c = smoothstep(0.005, 0.001, d_in) * 0.45;
+        vec3 champagne = vec3(0.88, 0.72, 0.42);
+        ring_col = champagne * (b_c * 0.95 + b_g * 0.26 + i_c + hover_pool * 0.32);
+        ring_a = clamp(b_c * 0.88 + b_g * 0.25 + i_c + hover_pool * 0.22, 0.0, 0.92);
+    } else {
+        // Theme 0 (Default): Aether Light-Ring Pedestal (exact approved 3B look)
+        base_col = mix(vec3(0.014, 0.032, 0.048), vec3(0.032, 0.072, 0.095), inner_fill);
+        alpha = disc_fade * 0.44;
+        base_col *= (1.0 - shadow * 0.85);
+        alpha = clamp(alpha + shadow * 0.44, 0.0, 0.92);
+
+        float d_outer = abs(r - 0.84);
+        float ring_outer_core = smoothstep(0.015, 0.002, d_outer);
+        float ring_outer_glow = exp(-d_outer * d_outer * 180.0);
+
+        float d_inner = abs(r - 0.62);
+        float seg = smoothstep(-0.15, 0.35, cos(ang * 12.0));
+        float ring_inner_core = smoothstep(0.010, 0.002, d_inner) * mix(0.35, 1.0, seg);
+        float ring_inner_glow = exp(-d_inner * d_inner * 280.0);
+
+        float d_mid = abs(r - 0.40);
+        float ring_mid = smoothstep(0.007, 0.001, d_mid) * 0.32;
+
+        vec3 cyan_glow = vec3(0.18, 0.78, 0.94);
+        vec3 gold_glow = vec3(0.95, 0.76, 0.34);
+
+        ring_col = cyan_glow * (ring_outer_core * 1.15 + ring_outer_glow * 0.45 + ring_mid + hover_pool * 0.42)
+                 + mix(cyan_glow, gold_glow, 0.65) * (ring_inner_core * 0.85 + ring_inner_glow * 0.25);
+
+        ring_a = clamp(ring_outer_core * 0.85 + ring_outer_glow * 0.42
+                     + ring_inner_core * 0.65 + ring_inner_glow * 0.22 + ring_mid + hover_pool * 0.28, 0.0, 0.92);
+    }
 
     vec3 final_col = base_col + ring_col * (1.0 - shadow * 0.50);
     float final_a = max(alpha, ring_a) * smoothstep(1.0, 0.93, r);

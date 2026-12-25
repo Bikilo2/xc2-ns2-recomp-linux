@@ -13,6 +13,19 @@ enum class CameraPreset : uint8_t {
     Head = 1,
 };
 
+enum class CameraMode : uint8_t {
+    Studio = 0,     // Standard free-orbit studio inspection + spring bone tracking
+    Confront = 1,   // Low-angle front-facing confrontation / opponent POV
+    Resonance = 2,  // Blade Resonance dramatic pull-back reveal + gentle cinematic orbit
+};
+
+enum class StudioTheme : uint8_t {
+    Aether = 0,     // Default deep teal cyclorama + Aether cyan/gold light-ring pedestal
+    Resonance = 1,  // Blade Resonance starlit abyss + luminous core-crystal magic circle
+    CloudSea = 2,   // Alrest cerulean sky + layered sunlit Cloud Sea + soft alabaster disc
+    Obsidian = 3,   // Museum obsidian charcoal lightbox + warm champagne-gold display base
+};
+
 enum class AnimCategory : uint8_t {
     Idle = 0,
     BattleIdle = 1,
@@ -60,6 +73,11 @@ struct ViewportStatus {
     bool failed = false;
     bool has_model = false;
     CameraPreset preset = CameraPreset::Full;
+    CameraMode camera_mode = CameraMode::Studio;
+    StudioTheme theme = StudioTheme::Obsidian;
+    bool root_lock = false;
+    bool can_root_lock = false;
+    bool blend_active = false;
     std::string active_key;
     uint32_t vert_count = 0;
     uint32_t submesh_count = 0;
@@ -94,6 +112,11 @@ void request_model(const ModelRequest& req);
 // Camera interaction (smooth ~0.25 s inertial damping; stops marking dirty once settled -> 0.00 ms GPU).
 void set_viewport_aspect(float aspect);
 void set_camera_preset(CameraPreset preset);
+void set_camera_mode(CameraMode mode);
+void set_root_lock(bool locked);
+void toggle_root_lock();
+void set_studio_theme(StudioTheme theme);
+void cycle_studio_theme(int delta = 1);
 void reset_camera();
 void orbit(float dyaw_rad, float dpitch_rad);
 void pan(float dright_norm, float dup_norm);

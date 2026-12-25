@@ -654,6 +654,8 @@ struct WorldLayout {
     Rect site_prev, site_next;
     Rect view;
     Rect btn_full, btn_head, btn_reset, btn_pure;
+    std::array<Rect, 3> btn_cam_mode; // Studio / Confront / Resonance
+    Rect btn_root_lock, btn_theme;
     std::array<Rect, 3> stance_btns; // Drawn / Sheathed / Unarmed
     Rect outfit_prev, outfit_box, outfit_next;
     // Animation bar inside studio viewport
@@ -741,6 +743,14 @@ struct WorldLayout {
         btn_reset = {btn_pure.x - bw - 4 * s, by, bw, bh};
         btn_head  = {btn_reset.x - bw - 4 * s, by, bw, bh};
         btn_full  = {btn_head.x - bw - 4 * s, by, bw, bh};
+
+        const float bh2 = 22 * s, by2 = by + bh + 4 * s;
+        const float tw = 74 * s, rw = 52 * s, mw = 46 * s;
+        btn_theme       = {vr.x + vr.w - tw - 8 * s, by2, tw, bh2};
+        btn_root_lock   = {btn_theme.x - rw - 4 * s, by2, rw, bh2};
+        btn_cam_mode[2] = {btn_root_lock.x - mw - 4 * s, by2, mw, bh2};
+        btn_cam_mode[1] = {btn_cam_mode[2].x - mw - 3 * s, by2, mw, bh2};
+        btn_cam_mode[0] = {btn_cam_mode[1].x - mw - 3 * s, by2, mw, bh2};
         layout_anim_bar(vr, s);
     }
 
@@ -1754,6 +1764,24 @@ struct WorldPanel {
             if (clicked(w.btn_full))  { studio::set_camera_preset(studio::CameraPreset::Full); return false; }
             if (clicked(w.btn_head))  { studio::set_camera_preset(studio::CameraPreset::Head); return false; }
             if (clicked(w.btn_reset) || e.reset_view) { studio::reset_camera(); return false; }
+            for (int mi = 0; mi < 3; ++mi) {
+                if (clicked(w.btn_cam_mode[mi])) {
+                    studio::set_camera_mode(static_cast<studio::CameraMode>(mi));
+                    return false;
+                }
+            }
+            if (clicked(w.btn_root_lock)) {
+                studio::toggle_root_lock();
+                return false;
+            }
+            if (clicked(w.btn_theme)) {
+                studio::cycle_studio_theme(1);
+                return false;
+            }
+            if (std::fabs(e.mouse_wheel_y) > 0.001f && in_rect(w.btn_theme)) {
+                studio::cycle_studio_theme(e.mouse_wheel_y < 0.f ? 1 : -1);
+                return false;
+            }
 
             // .mot animation player bar clicks
             if (clicked(w.anim_play))   { studio::toggle_anim_playing(); return false; }
@@ -1780,7 +1808,10 @@ struct WorldPanel {
             if (e.zoom_out) studio::zoom(-2.8f * e.dt_sec);
 
             const bool on_controls = in_rect(w.anim_bar) || in_rect(w.btn_full) || in_rect(w.btn_head) ||
-                                     in_rect(w.btn_reset) || in_rect(w.btn_pure);
+                                     in_rect(w.btn_reset) || in_rect(w.btn_pure) ||
+                                     in_rect(w.btn_cam_mode[0]) || in_rect(w.btn_cam_mode[1]) ||
+                                     in_rect(w.btn_cam_mode[2]) || in_rect(w.btn_root_lock) ||
+                                     in_rect(w.btn_theme);
             // Mouse Left Drag = Orbit (Double-click = Smooth Reset)
             if (e.mouse_click && in_rect(active_view) && !on_controls) {
                 if (e.now_sec - last_view_click_sec < 0.32f) {
@@ -2263,7 +2294,8 @@ struct WorldPanel {
         }
 
         // Top-left floating title over clean backdrop (no heavy nested border)
-        const float title_maxw = std::max(120 * s, w.btn_full.x - vr.x - 24 * s);
+        const float right_ctrl_x = std::min(w.btn_full.x, w.btn_cam_mode[0].x);
+        const float title_maxw = std::max(120 * s, right_ctrl_x - vr.x - 24 * s);
         c.text_outlined(vr.x + 14 * s, vr.y + 8 * s, 12.5f * s, cyan, 0x040B14E0u, header_top.c_str());
         label(c, vr.x + 14 * s, vr.y + 24 * s, pure_view ? 22 : 19, gold, header_title, title_maxw);
 
@@ -2273,10 +2305,25 @@ struct WorldPanel {
             label(c, a.x + pad, a.y + (a.h - 13.5f * s) / 2, 11.5f,
                   !enabled ? dim : (focus ? gold : cyan), str, a.w - 2 * pad + 1);
         };
-        mini_pill(w.btn_full,  tr("全身", "Full"),  st.preset == studio::CameraPreset::Full);
-        mini_pill(w.btn_head,  tr("特写", "Head"),  st.preset == studio::CameraPreset::Head);
+        mini_pill(w.btn_full,  tr("全身", "Full"),  st.camera_mode == studio::CameraMode::Studio && st.preset == studio::CameraPreset::Full);
+        mini_pill(w.btn_head,  tr("特写", "Head"),  st.camera_mode == studio::CameraMode::Studio && st.preset == studio::CameraPreset::Head);
         mini_pill(w.btn_reset, tr("复位", "Reset"), false);
         mini_pill(w.btn_pure,  pure_view ? tr("退出 H", "Exit H") : tr("纯享 H", "Pure H"), pure_view);
+
+        // Row 2: Camera Mode (Studio / Confront / Resonance) + Follow/Root-Lock + Procedural Studio Theme
+        mini_pill(w.btn_cam_mode[0], tr("审视", "Std"), st.camera_mode == studio::CameraMode::Studio);
+        mini_pill(w.btn_cam_mode[1], tr("对峙", "Vs"),  st.camera_mode == studio::CameraMode::Confront);
+        mini_pill(w.btn_cam_mode[2], tr("同调", "Res"), st.camera_mode == studio::CameraMode::Resonance);
+        mini_pill(w.btn_root_lock,
+                  st.root_lock ? tr("锁根", "Lock") : tr("跟拍", "Track"),
+                  st.root_lock && st.can_root_lock,
+                  st.can_root_lock);
+        const char *theme_lbl =
+            (st.theme == studio::StudioTheme::Resonance) ? tr("同调星渊", "Abyss")
+          : (st.theme == studio::StudioTheme::CloudSea)  ? tr("云海自然", "Clouds")
+          : (st.theme == studio::StudioTheme::Obsidian)  ? tr("黑曜灯箱", "Obsid")
+                                                         : tr("以太光环", "Aether");
+        mini_pill(w.btn_theme, theme_lbl, st.theme != studio::StudioTheme::Obsidian);
 
         // Subtle camera control hint floating above bottom capsule in Pure-View
         if (pure_view) {
