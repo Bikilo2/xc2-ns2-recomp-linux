@@ -22,6 +22,8 @@ struct ModelRequest {
     std::string center_bone;        // preferred torso center bone (e.g. "JU_spA" / "JU_spB")
     // Optional mounted attachment (e.g. Aegis Sword "wp/wp010101" on "EX_wp_R").
     std::string attach_model_path;
+    std::string attach_motion_path;
+    std::string attach_clip_suffix;
     std::string attach_bone;
 };
 
@@ -60,8 +62,10 @@ ViewportStatus status();
 // Strictly read-only: safe to call inside ModalHub on_draw().
 uint64_t portrait_texture(const std::string& key);
 
-// Called from on_tick() to lazily check disk cache and upload pending portraits on the present thread.
+// Called from on_tick() to lazily check disk cache, queue missing visible portraits for background
+// baking (lower priority than the active 3D viewport), and upload pending portraits on the present thread.
 void preload_portrait(const std::string& key);
+void queue_portrait_bake(const ModelRequest& req);
 void pump_portraits();
 
 // Computes a deterministic model cache key for a monster or blade entry.

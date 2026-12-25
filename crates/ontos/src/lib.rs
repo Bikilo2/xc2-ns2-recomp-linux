@@ -94,6 +94,8 @@ pub struct OntosMaterial {
     pub alpha_blend: u8,
     pub double_sided: u8,
     pub is_outline: u8,
+    pub wrap_u: u8,
+    pub wrap_v: u8,
 }
 
 #[repr(C)]
@@ -154,9 +156,11 @@ pub struct OwnedMaterial {
     pub base_color: [f32; 4],
     pub alpha_test_ref: f32,
     pub has_alpha_test: bool,
-    pub alpha_blend: bool,
+    pub alpha_blend: u8,
     pub double_sided: bool,
     pub is_outline: bool,
+    pub wrap_u: u8,
+    pub wrap_v: u8,
 }
 
 pub struct OwnedBone {
@@ -196,9 +200,11 @@ impl OntosAsset {
                 base_color: m.base_color,
                 alpha_test_ref: m.alpha_test_ref,
                 has_alpha_test: u8::from(m.has_alpha_test),
-                alpha_blend: u8::from(m.alpha_blend),
+                alpha_blend: m.alpha_blend,
                 double_sided: u8::from(m.double_sided),
                 is_outline: u8::from(m.is_outline),
+                wrap_u: m.wrap_u,
+                wrap_v: m.wrap_v,
             })
             .collect();
 
@@ -234,10 +240,11 @@ impl OntosAsset {
 
     pub fn find_clip_by_suffix(&self, suffix: &str) -> Option<usize> {
         let lower = suffix.to_ascii_lowercase();
+        let under = format!("_{lower}");
         self.animations.iter().position(|a| {
             let stem = a.name.split('.').next().unwrap_or(&a.name);
-            let tail = stem.rsplit('_').next().unwrap_or(stem);
-            tail.eq_ignore_ascii_case(&lower) || stem.eq_ignore_ascii_case(&lower)
+            let stem_lo = stem.to_ascii_lowercase();
+            stem_lo == lower || stem_lo.ends_with(&under)
         })
     }
 

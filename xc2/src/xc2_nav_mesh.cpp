@@ -97,7 +97,7 @@ std::string to_lower_ascii(std::string s) {
     return s;
 }
 
-bool load_arh_index(const std::filesystem::path& romfs_dir, ArhIndex& out) {
+bool load_arh_index(const std::filesystem::path& romfs_dir, ArhIndex& out, bool include_models = true) {
     out.loaded = true;
     const auto arh_path = romfs_dir / "bf2.arh";
     out.ard_path = romfs_dir / "bf2.ard";
@@ -208,7 +208,10 @@ bool load_arh_index(const std::filesystem::path& romfs_dir, ArhIndex& out) {
                            full.ends_with("_collection.lvb") || full == "/bdat/common.bdat" ||
                            (full.starts_with("/bdat/") && full.ends_with("/common_ms.bdat")) ||
                            (full.starts_with("/script/jp/tut_btl") && full.ends_with(".sb"));
-        if (!guide && !is_nav && !is_lvb && !is_gmk && !is_common_ms && !is_menu_wilay) continue;
+        const bool is_model = include_models && full.starts_with("/model/") &&
+                              (full.ends_with(".wimdo") || full.ends_with(".wismt") ||
+                               full.ends_with(".arc") || full.ends_with(".mot"));
+        if (!guide && !is_nav && !is_lvb && !is_gmk && !is_common_ms && !is_menu_wilay && !is_model) continue;
 
         const uint8_t* ep = ents + static_cast<size_t>(entry_idx) * 24;
         ArhEntry ae;
@@ -219,7 +222,8 @@ bool load_arh_index(const std::filesystem::path& romfs_dir, ArhIndex& out) {
         out.by_path[full] = ae;
     }
 
-    NXLOG_I(kTag, "indexed %zu navmesh archive files from bf2.arh", out.by_path.size());
+    NXLOG_I(kTag, "indexed %zu archive files from bf2.arh%s",
+            out.by_path.size(), include_models ? " (with /model/)" : " (nav only)");
     return !out.by_path.empty();
 }
 
@@ -1550,7 +1554,7 @@ void worker_loop() {
         if (map_res.empty()) continue;
 
         if (!arh.loaded) {
-            load_arh_index(romfs, arh);
+            load_arh_index(romfs, arh, /*include_models=*/false);
         }
 
         if (mesh.map_res != map_res && failed_map != map_res) {
@@ -2138,14 +2142,15 @@ bool mesh_find_offmap_npc_pos(const std::string& map_res, uint32_t npc_id, NavVe
 bool read_archive_file(const std::string& lower_path, std::vector<uint8_t>& out) {
     out.clear();
     if (lower_path.empty()) return false;
+    const std::string key = to_lower_ascii(lower_path);
     ArhEntry entry;
     std::filesystem::path path;
     {
         std::lock_guard<std::mutex> lk(ws().mu);
         if (!ws().lvb_arh.loaded && !ws().romfs_dir.empty()) {
-            load_arh_index(ws().romfs_dir, ws().lvb_arh);
+            load_arh_index(ws().romfs_dir, ws().lvb_arh, /*include_models=*/true);
         }
-        auto ait = ws().lvb_arh.by_path.find(lower_path);
+        auto ait = ws().lvb_arh.by_path.find(key);
         if (ait == ws().lvb_arh.by_path.end()) return false;
         entry = ait->second;
         path = ws().lvb_arh.ard_path;

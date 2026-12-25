@@ -94,8 +94,9 @@ vec3 linear_to_srgb(vec3 c) {
 
 vec3 perturb_normal(vec3 N, vec3 pos, vec2 uv) {
     vec2 nxy = texture(u_normal, uv).xy * 2.0 - 1.0;
-    float nz = sqrt(max(0.0, 1.0 - dot(nxy, nxy)));
-    vec3 mapN = vec3(nxy, nz);
+    float nz = sqrt(max(0.001, 1.0 - dot(nxy, nxy)));
+    // Match XC2 / codex341 normal strength (0.62, -0.62) for clean surface relief without harsh creases.
+    vec3 mapN = normalize(vec3(nxy.x * 0.62, -nxy.y * 0.62, nz));
 
     vec3 dp1 = dFdx(pos);
     vec3 dp2 = dFdy(pos);
@@ -117,8 +118,23 @@ vec3 perturb_normal(vec3 N, vec3 pos, vec2 uv) {
 
 void main() {
     vec4 tex = texture(u_albedo, v_uv);
-    if (pc.mat_params.z > 0.5 && tex.a < max(pc.mat_params.x, 0.35)) {
-        discard;
+    if (pc.mat_params.z > 0.5) {
+        float ref = (pc.mat_params.x >= 0.99) ? 0.45 : clamp(pc.mat_params.x, 0.35, 0.75);
+        if (tex.a < ref) {
+            discard;
+        }
+    }
+
+    // Additive VFX / aura pass (e.g. Aegis Sword flames): emissive glow weighted by mask & luminance.
+    if (pc.mat_params.w > 1.5) {
+        vec3 glow = srgb_to_linear(tex.rgb) * pc.base_color.rgb * 1.15;
+        float lum = max(tex.r, max(tex.g, tex.b));
+        float a = clamp(tex.a * lum * 0.75, 0.0, 1.0);
+        if (a < 0.01) {
+            discard;
+        }
+        o_color = vec4(linear_to_srgb(clamp(glow, 0.0, 1.0)), a);
+        return;
     }
 
     vec3 albedo = srgb_to_linear(tex.rgb) * pc.base_color.rgb;
@@ -135,36 +151,33 @@ void main() {
     vec3 L_fill = normalize(u.fill_dir.xyz);
     vec3 L_rim = normalize(u.rim_dir.xyz);
 
-    // Soft studio 3-point lighting tuned to match the codex341 visual baseline.
+    // Balanced studio 3-point lighting: keeps pale anime skin & bright hair rich without clipping to white.
     float hemi = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
-    vec3 amb = mix(vec3(0.11, 0.16, 0.20), vec3(0.32, 0.42, 0.46), hemi);
+    vec3 amb = mix(vec3(0.14, 0.16, 0.20), vec3(0.26, 0.29, 0.32), hemi);
 
     float ndl_key = dot(N, L_key);
-    float diff_key = pow(clamp(ndl_key * 0.55 + 0.45, 0.0, 1.0), 1.35) * u.key_dir.w;
+    float diff_key = pow(clamp(ndl_key * 0.52 + 0.48, 0.0, 1.0), 1.25) * u.key_dir.w;
     vec3 H = normalize(L_key + V);
-    float spec = pow(max(dot(N, H), 0.0), 28.0) * 0.22 * max(ndl_key, 0.0) * u.key_dir.w;
+    float spec = pow(max(dot(N, H), 0.0), 32.0) * 0.14 * max(ndl_key, 0.0) * u.key_dir.w;
 
     float diff_fill = max(dot(N, L_fill), 0.0) * u.fill_dir.w;
 
-    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.2);
     float rim_gate = clamp(dot(N, L_rim) * 0.5 + 0.5, 0.0, 1.0);
     float rim = fresnel * rim_gate * u.rim_dir.w;
 
-    vec3 lit = albedo * (amb + vec3(1.00, 0.95, 0.87) * diff_key + vec3(0.62, 0.82, 0.92) * diff_fill)
-             + vec3(1.00, 0.96, 0.90) * spec
-             + vec3(0.60, 0.88, 0.88) * rim;
+    vec3 lit = albedo * (amb + vec3(1.00, 0.96, 0.91) * diff_key + vec3(0.76, 0.88, 0.98) * diff_fill)
+             + vec3(1.00, 0.97, 0.93) * spec
+             + vec3(0.68, 0.88, 0.92) * rim;
 
-    // Gentle highlight compression so bright fur/hair/metal never blows out in SDR or HDR.
+    // Gentle Filmic/ACES shoulder so highlights compress smoothly while preserving skin/hair saturation.
+    lit *= 0.92;
     lit = (lit * (2.51 * lit + 0.03)) / (lit * (2.43 * lit + 0.59) + 0.14);
     lit = clamp(lit, 0.0, 1.0);
 
     float alpha = (pc.mat_params.w > 0.5) ? clamp(tex.a, 0.0, 1.0) : 1.0;
-    if (pc.base_color.a > 0.5) {
-        o_color = vec4(linear_to_srgb(lit), alpha);
-    } else {
-        // Linear Rec.709 Premultiplied Alpha for ConduitRT ModalHub RGBA16F canvas.
-        o_color = vec4(lit * alpha, alpha);
-    }
+    // Both ConduitRT ChamferTex (which applies srgb_eotf + premul) and RGBA8 portrait capture expect straight sRGB.
+    o_color = vec4(linear_to_srgb(lit), alpha);
 }
 """
 

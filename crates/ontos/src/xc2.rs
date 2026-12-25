@@ -12,7 +12,8 @@ use xc3_lib::{
         Msrd, StreamingData, StreamingInner,
     },
     mxmd::{
-        BlendMode, CullMode, Materials, Mxmd, MxmdInner, PackedTextures, Skinning, TextureUsage,
+        BlendMode, CullMode, DepthFunc, Materials, Mxmd, MxmdInner, PackedTextures, Skinning,
+        TextureUsage,
     },
     sar1::Sar1,
     vertex::VertexData,
@@ -177,12 +178,81 @@ fn build_owned_textures_from_packed(packed: Option<&PackedTextures>) -> Result<V
     Ok(out)
 }
 
+struct DecodedRgba {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+enum TexDecodeSource<'a> {
+    Extracted(&'a [ExtractedTexture<Mibl, TextureUsage>]),
+    Packed(Option<&'a PackedTextures>),
+}
+
+impl<'a> TexDecodeSource<'a> {
+    fn decode_rgba8(&self, idx: usize) -> Option<DecodedRgba> {
+        match self {
+            TexDecodeSource::Extracted(list) => {
+                let ext = list.get(idx)?;
+                let surface = ext.surface_final().ok()?;
+                let rgba = surface.as_ref().decode_layers_mipmaps_rgba8(0..1, 0..1).ok()?;
+                Some(DecodedRgba {
+                    width: surface.width,
+                    height: surface.height,
+                    rgba: rgba.data,
+                })
+            }
+            TexDecodeSource::Packed(Some(packed)) => {
+                let pt = packed.textures.get(idx)?;
+                let mibl = Mibl::from_bytes(&pt.mibl_data).ok()?;
+                let img = ImageTexture::from_mibl(&mibl, Some(pt.name.clone()), Some(pt.usage)).ok()?;
+                let rgba = img.to_surface().decode_layers_mipmaps_rgba8(0..1, 0..1).ok()?;
+                Some(DecodedRgba {
+                    width: img.width,
+                    height: img.height,
+                    rgba: rgba.data,
+                })
+            }
+            TexDecodeSource::Packed(None) => None,
+        }
+    }
+}
+
+fn combine_albedo_and_mask(albedo: &DecodedRgba, mask: &DecodedRgba, name: &str) -> OwnedTexture {
+    let w = albedo.width.max(1);
+    let h = albedo.height.max(1);
+    let mw = mask.width.max(1);
+    let mh = mask.height.max(1);
+    let mut out = albedo.rgba.clone();
+    let pixels = (w as usize) * (h as usize);
+    if out.len() >= pixels * 4 && mask.rgba.len() >= (mw as usize) * (mh as usize) * 4 {
+        for y in 0..h as usize {
+            let my = ((y * (mh as usize)) / (h as usize)).min(mh as usize - 1);
+            for x in 0..w as usize {
+                let mx = ((x * (mw as usize)) / (w as usize)).min(mw as usize - 1);
+                let mi = (my * (mw as usize) + mx) * 4;
+                let oi = (y * (w as usize) + x) * 4;
+                // Mask textures store opacity in the R channel (single-channel or grayscale BC1/BC4).
+                out[oi + 3] = mask.rgba[mi];
+            }
+        }
+    }
+    OwnedTexture {
+        name: sanitize_cstr(name),
+        width: w,
+        height: h,
+        format: OntosPixelFormat::Rgba8Unorm,
+        usage: OntosTexUsage::Albedo,
+        data: out,
+    }
+}
+
 /// Extracts VertexData + highest-resolution Mibl textures from a `.wismt` `Msrd`
 /// **without** touching `shader_entry_index` (`spch`).
 fn extract_msrd_spch_free(
     streaming: &StreamingData,
     data: &[u8],
-) -> Result<(VertexData, Vec<OwnedTexture>), String> {
+) -> Result<(VertexData, Vec<OwnedTexture>, Vec<ExtractedTexture<Mibl, TextureUsage>>), String> {
     let stream0 = streaming
         .decompress_stream(0, data)
         .map_err(|e| format!("decompress msrd stream 0: {e}"))?;
@@ -276,7 +346,7 @@ fn extract_msrd_spch_free(
         owned_textures.push(build_owned_texture_from_extracted(ext)?);
     }
 
-    Ok((vertex_data, owned_textures))
+    Ok((vertex_data, owned_textures, extracted))
 }
 
 fn load_skeleton_from_arc(arc_bytes: &[u8], skinning: Option<&Skinning>) -> Option<Skeleton> {
@@ -328,16 +398,19 @@ fn load_animations_from_mot(mot_bytes: &[u8]) -> Vec<Animation> {
 fn build_materials_spch_free(
     materials: &Materials,
     texture_indices: Option<&[u16]>,
-    textures: &[OwnedTexture],
+    textures: &mut Vec<OwnedTexture>,
+    tex_src: &TexDecodeSource<'_>,
 ) -> Vec<OwnedMaterial> {
     let mut out = Vec::with_capacity(materials.materials.len());
+    let base_tex_count = textures.len();
+    let mut combined_cache: HashMap<(usize, usize), i32> = HashMap::new();
     let resolve_tex = |raw_idx: u16| -> i32 {
         let idx = if let Some(remap) = texture_indices {
             remap.get(raw_idx as usize).copied().unwrap_or(raw_idx) as usize
         } else {
             raw_idx as usize
         };
-        if idx < textures.len() {
+        if idx < base_tex_count {
             idx as i32
         } else {
             -1
@@ -351,30 +424,41 @@ fn build_materials_spch_free(
         }
 
         let mut albedo_tex = -1i32;
+        let mut albedo_slot: Option<usize> = None;
         let mut normal_tex = -1i32;
         let mut orm_tex = -1i32;
+        let mut explicit_alp_tex = -1i32;
 
-        for &ti in &bound {
+        for (slot_i, &ti) in bound.iter().enumerate() {
             if ti < 0 {
                 continue;
             }
-            let u = textures[ti as usize].usage;
+            let tinfo = &textures[ti as usize];
+            let u = tinfo.usage;
+            let up = tinfo.name.to_string_lossy().to_ascii_uppercase();
             if albedo_tex < 0 && u == OntosTexUsage::Albedo {
                 albedo_tex = ti;
+                albedo_slot = Some(slot_i);
             } else if normal_tex < 0 && u == OntosTexUsage::Normal {
                 normal_tex = ti;
             } else if orm_tex < 0 && u == OntosTexUsage::Orm {
                 orm_tex = ti;
+            } else if explicit_alp_tex < 0 && (up.contains("_ALP") || up.ends_with("_A")) {
+                // Only explicit alpha textures (*_ALP / *_A); NEVER *_MSK / *_MSKB which are PBR/glow channel masks!
+                explicit_alp_tex = ti;
             }
         }
 
         // Positional fallback when usage tags are generic (standard XC2 slot 0 = albedo, 1 = normal/orm).
         if albedo_tex < 0 {
-            albedo_tex = bound
+            if let Some((slot_i, &ti)) = bound
                 .iter()
-                .copied()
-                .find(|&ti| ti >= 0 && ti != normal_tex)
-                .unwrap_or(-1);
+                .enumerate()
+                .find(|&(_, &ti)| ti >= 0 && ti != normal_tex)
+            {
+                albedo_tex = ti;
+                albedo_slot = Some(slot_i);
+            }
         }
         if normal_tex < 0 {
             normal_tex = bound
@@ -384,13 +468,88 @@ fn build_materials_spch_free(
                 .unwrap_or(-1);
         }
 
+        // Resolve per-material UV addressing from Mxmd SamplerFlags (0=ClampToEdge, 1=Repeat, 2=MirrorRepeat).
+        let (mut wrap_u, mut wrap_v) = (1u8, 1u8);
+        if let (Some(slot_i), Some(samplers)) = (albedo_slot, materials.samplers.as_ref()) {
+            if let Some(tref) = mat.textures.get(slot_i) {
+                if let Some(samp) = samplers.samplers.get(tref.sampler_index as usize) {
+                    let f = samp.flags;
+                    if f.repeat_uvw_3d() {
+                        wrap_u = 1;
+                        wrap_v = 1;
+                    } else {
+                        wrap_u = if f.mirror_u() { 2 } else if f.repeat_u() { 1 } else { 0 };
+                        wrap_v = if f.mirror_v() { 2 } else if f.repeat_v() { 1 } else { 0 };
+                    }
+                }
+            }
+        }
+
         let has_alpha_test = mat.flags.alpha_mask();
-        let alpha_blend = !matches!(
-            mat.state_flags.blend_mode,
-            BlendMode::Disabled | BlendMode::Disabled2
-        );
+        let alpha_blend: u8 = match mat.state_flags.blend_mode {
+            BlendMode::Disabled | BlendMode::Disabled2 => 0,
+            BlendMode::Unk2 | BlendMode::Add => 2, // Additive VFX/aura (e.g. Aegis Sword flames)
+            _ => 1,                                // Standard alpha blend
+        };
+
+        // Authoritative XC2 alpha-mask rule (mirrors xc3_model::material):
+        // - If `alpha_mask && separate_mask`: read R channel of `materials.alpha_test_textures[alpha_test_texture_index]`.
+        // - If `alpha_mask && !separate_mask`: opacity is ALREADY in A channel of `alpha_test_textures[...]` (e.g. BC3 COLB);
+        //   NEVER overwrite it with *_MSKB!
+        // - If `alpha_blend > 0` with an opaque BC1 albedo and an explicit *_ALP/*_A texture (e.g. BLADEAURA_01_ALP):
+        //   combine albedo RGB + *_ALP R-channel so additive/alpha VFX renders cleanly.
+        let mut combine_mask_idx = -1i32;
+        if has_alpha_test && mat.flags.separate_mask() {
+            if let Some(att) = materials
+                .alpha_test_textures
+                .get(mat.alpha_test_texture_index as usize)
+            {
+                combine_mask_idx = resolve_tex(att.texture_index);
+            }
+        } else if alpha_blend > 0
+            && albedo_tex >= 0
+            && textures[albedo_tex as usize].format == OntosPixelFormat::Bc1Unorm
+            && explicit_alp_tex >= 0
+        {
+            combine_mask_idx = explicit_alp_tex;
+        }
+
+        if albedo_tex >= 0 && combine_mask_idx >= 0 && combine_mask_idx != albedo_tex {
+            let pair = (albedo_tex as usize, combine_mask_idx as usize);
+            if let Some(&cached) = combined_cache.get(&pair) {
+                albedo_tex = cached;
+            } else if let (Some(alb_rgba), Some(msk_rgba)) =
+                (tex_src.decode_rgba8(pair.0), tex_src.decode_rgba8(pair.1))
+            {
+                let cname = format!(
+                    "{}+{}",
+                    textures[pair.0].name.to_string_lossy(),
+                    textures[pair.1].name.to_string_lossy()
+                );
+                let new_idx = textures.len() as i32;
+                textures.push(combine_albedo_and_mask(&alb_rgba, &msk_rgba, &cname));
+                combined_cache.insert(pair, new_idx);
+                albedo_tex = new_idx;
+            }
+        }
+
         let double_sided = matches!(mat.state_flags.cull_mode, CullMode::Disabled);
-        let is_outline = mat.name.to_ascii_lowercase().contains("outline");
+        let lower_name = mat.name.to_ascii_lowercase();
+        // Systemic skip rule for non-resting / helper passes in showcase mode:
+        // 1. Inverted-hull toon outline shells (*outline*) and speff z-prepass (*_speff_*)
+        // 2. Stencil-clean duplicate redraws (DepthFunc::Equal)
+        // 3. Runtime-toggled expression/bruise decals (separate_mask + depth_write_mode==2 + ref>=0.99,
+        //    e.g. comedic white-eye shock overlay phong37/PC000101_EYEB and forehead bruise deko_aza_mat)
+        // 4. Cutscene-only bandages (EX_houtai*)
+        let is_expression_decal = has_alpha_test
+            && mat.flags.separate_mask()
+            && mat.state_flags.depth_write_mode == 2
+            && mat.alpha_test_ref >= 0.99;
+        let is_outline = lower_name.contains("outline")
+            || lower_name.contains("_speff_")
+            || matches!(mat.state_flags.depth_func, DepthFunc::Equal)
+            || is_expression_decal
+            || lower_name.starts_with("ex_houtai");
 
         out.push(OwnedMaterial {
             name: sanitize_cstr(&mat.name),
@@ -403,6 +562,8 @@ fn build_materials_spch_free(
             alpha_blend,
             double_sided,
             is_outline,
+            wrap_u,
+            wrap_v,
         });
     }
     out
@@ -422,7 +583,9 @@ pub fn load_xc2_memory(
         skinning_ref,
         lod_data,
         vertex_data,
-        owned_textures,
+        mut owned_textures,
+        extracted_texs,
+        packed_texs_ref,
         texture_indices,
         min_xyz,
         max_xyz,
@@ -433,12 +596,14 @@ pub fn load_xc2_memory(
         Option<LodData>,
         VertexData,
         Vec<OwnedTexture>,
+        Vec<ExtractedTexture<Mibl, TextureUsage>>,
+        Option<&PackedTextures>,
         Option<Vec<u16>>,
         Vec3,
         Vec3,
     ) = match &mxmd.inner {
         MxmdInner::V112(v112) => {
-            let (vdata, texs, tidx) = if let Some(streaming) = &v112.streaming {
+            let (vdata, texs, ext_list, packed_ref, tidx) = if let Some(streaming) = &v112.streaming {
                 match &streaming.inner {
                     StreamingInner::Streaming(_) => {
                         let wismt_bytes =
@@ -448,8 +613,8 @@ pub fn load_xc2_memory(
                         let StreamingInner::Streaming(sdata) = &msrd.streaming.inner else {
                             return Err("expected modern Streaming inner in Msrd".to_string());
                         };
-                        let (vd, tx) = extract_msrd_spch_free(sdata, &msrd.data)?;
-                        (vd, tx, None)
+                        let (vd, tx, ex) = extract_msrd_spch_free(sdata, &msrd.data)?;
+                        (vd, tx, ex, None, None)
                     }
                     StreamingInner::StreamingLegacy(legacy) => {
                         let wismt_bytes = wismt
@@ -465,7 +630,7 @@ pub fn load_xc2_memory(
                         for e in &ext {
                             tx.push(build_owned_texture_from_extracted(e)?);
                         }
-                        (vd, tx, Some(tidx))
+                        (vd, tx, ext, None, Some(tidx))
                     }
                 }
             } else {
@@ -474,7 +639,7 @@ pub fn load_xc2_memory(
                     .clone()
                     .ok_or_else(|| "missing vertex_data in non-streaming MxmdV112".to_string())?;
                 let tx = build_owned_textures_from_packed(v112.packed_textures.as_ref())?;
-                (vd, tx, None)
+                (vd, tx, Vec::new(), v112.packed_textures.as_ref(), None)
             };
 
             let models = v112
@@ -498,13 +663,15 @@ pub fn load_xc2_memory(
                 lod,
                 vdata,
                 texs,
+                ext_list,
+                packed_ref,
                 tidx,
                 v112.models.min_xyz.into(),
                 v112.models.max_xyz.into(),
             )
         }
         MxmdInner::V111(v111) => {
-            let (vdata, texs, tidx) = if let Some(streaming) = &v111.streaming {
+            let (vdata, texs, ext_list, packed_ref, tidx) = if let Some(streaming) = &v111.streaming {
                 match &streaming.inner {
                     StreamingInner::Streaming(_) => {
                         let wismt_bytes =
@@ -514,8 +681,8 @@ pub fn load_xc2_memory(
                         let StreamingInner::Streaming(sdata) = &msrd.streaming.inner else {
                             return Err("expected modern Streaming inner in Msrd".to_string());
                         };
-                        let (vd, tx) = extract_msrd_spch_free(sdata, &msrd.data)?;
-                        (vd, tx, None)
+                        let (vd, tx, ex) = extract_msrd_spch_free(sdata, &msrd.data)?;
+                        (vd, tx, ex, None, None)
                     }
                     StreamingInner::StreamingLegacy(legacy) => {
                         let wismt_bytes = wismt
@@ -531,7 +698,7 @@ pub fn load_xc2_memory(
                         for e in &ext {
                             tx.push(build_owned_texture_from_extracted(e)?);
                         }
-                        (vd, tx, Some(tidx))
+                        (vd, tx, ext, None, Some(tidx))
                     }
                 }
             } else {
@@ -540,7 +707,7 @@ pub fn load_xc2_memory(
                     .clone()
                     .ok_or_else(|| "missing vertex_data in non-streaming MxmdV111".to_string())?;
                 let tx = build_owned_textures_from_packed(v111.packed_textures.as_ref())?;
-                (vd, tx, None)
+                (vd, tx, Vec::new(), v111.packed_textures.as_ref(), None)
             };
 
             let models = v111
@@ -556,6 +723,8 @@ pub fn load_xc2_memory(
                 None,
                 vdata,
                 texs,
+                ext_list,
+                packed_ref,
                 tidx,
                 v111.models.min_xyz.into(),
                 v111.models.max_xyz.into(),
@@ -623,10 +792,16 @@ pub fn load_xc2_memory(
         })
         .unwrap_or_default();
 
+    let tex_src = if !extracted_texs.is_empty() {
+        TexDecodeSource::Extracted(&extracted_texs)
+    } else {
+        TexDecodeSource::Packed(packed_texs_ref)
+    };
     let owned_materials = build_materials_spch_free(
         materials_ref,
         texture_indices.as_deref(),
-        &owned_textures,
+        &mut owned_textures,
+        &tex_src,
     );
 
     // Flatten meshes into unified GPU-ready vertex & index buffers.
@@ -650,13 +825,24 @@ pub fn load_xc2_memory(
             let mut direct_bone_idx: Option<&[[u8; 4]]> = None;
             let mut direct_weights: Option<&[Vec4]> = None;
 
-            for attr in &vb.attributes {
+            // Scan both regular attributes and morph_blend_target (faces/eyebrows/mouths store their
+            // base Position2 + Normal4 in morph_blend_target while UV0/WeightIndex live in attributes).
+            for attr in vb.attributes.iter().chain(vb.morph_blend_target.iter()) {
                 match attr {
-                    AttributeData::Position(v) => positions = Some(v),
-                    AttributeData::Normal(v) | AttributeData::Normal2(v) if normals.is_none() => {
+                    AttributeData::Position(v) | AttributeData::Position2(v)
+                        if positions.is_none() =>
+                    {
+                        positions = Some(v)
+                    }
+                    AttributeData::Normal(v)
+                    | AttributeData::Normal2(v)
+                    | AttributeData::Normal3(v)
+                    | AttributeData::Normal4(v)
+                        if normals.is_none() =>
+                    {
                         normals = Some(v)
                     }
-                    AttributeData::TexCoord0(v) => uv0 = Some(v),
+                    AttributeData::TexCoord0(v) if uv0.is_none() => uv0 = Some(v),
                     AttributeData::WeightIndex(v) | AttributeData::WeightIndex2(v)
                         if weight_idx.is_none() =>
                     {
@@ -682,23 +868,25 @@ pub fn load_xc2_memory(
                 continue;
             }
 
-            // Compute weight buffer start index if indirect WeightIndex is used.
+            // Authoritative xc3_model multi-buffer skinning lookup:
+            // Use `techniques.last()`, `weights.weight_buffer(flags2)`, and `reindex(...)`.
             let tech_type = materials_ref
                 .materials
                 .get(mesh.material_index)
-                .and_then(|m| m.techniques.first())
+                .and_then(|m| m.techniques.last())
                 .map(|t| t.technique_type)
                 .unwrap_or(xc3_lib::mxmd::MaterialTechniqueType::Opaque);
             let lod_idx = mesh.lod_item_index;
-            let weight_start = buffers
-                .weights
-                .as_ref()
-                .map(|w| w.weight_groups.weights_start_index(mesh.flags2.into(), lod_idx, tech_type))
-                .unwrap_or(0);
-            let weight_buf = buffers
-                .weights
-                .as_ref()
-                .and_then(|w| w.weight_buffers.first());
+            let flags2_u32: u32 = mesh.flags2.into();
+            let reindexed_weights = match (weight_idx, buffers.weights.as_ref()) {
+                (Some(wis), Some(w)) => {
+                    let start = w.weight_groups.weights_start_index(flags2_u32, lod_idx, tech_type);
+                    w.weight_buffer(flags2_u32)
+                        .or_else(|| w.weight_buffers.first().cloned())
+                        .map(|wb| wb.reindex(wis, start as u32))
+                }
+                _ => None,
+            };
 
             let vertex_offset = vertices.len() as u32;
             let index_offset = indices.len() as u32;
@@ -716,12 +904,11 @@ pub fn load_xc2_memory(
                 let uv = uv0.and_then(|us| us.get(vi)).copied().unwrap_or(Vec2::ZERO);
 
                 let (raw_bidx, bweights): ([u8; 4], [f32; 4]) =
-                    if let (Some(wis), Some(wb)) = (weight_idx, weight_buf) {
-                        let wi = wis.get(vi).map(|a| a[0] as usize + weight_start).unwrap_or(0);
-                        let bi = wb.bone_indices.get(wi).copied().unwrap_or([0; 4]);
-                        let bw = wb
+                    if let Some(ref rw) = reindexed_weights {
+                        let bi = rw.bone_indices.get(vi).copied().unwrap_or([0; 4]);
+                        let bw = rw
                             .weights
-                            .get(wi)
+                            .get(vi)
                             .map(|w| w.to_array())
                             .unwrap_or([1.0, 0.0, 0.0, 0.0]);
                         (bi, bw)

@@ -205,7 +205,7 @@ struct GpuPart {
         float alpha_test_ref = 0.35f;
         bool has_normal = false;
         bool has_alpha_test = false;
-        bool alpha_blend = false;
+        uint8_t alpha_blend = 0;  // 0 = opaque, 1 = alpha blend, 2 = additive
         bool double_sided = false;
         bool is_outline = false;
     };
@@ -233,6 +233,8 @@ struct PortraitEntry {
     uint64_t tex_handle = 0;
     bool disk_checked = false;
     bool pending_upload = false;
+    bool bake_queued = false;
+    bool bake_failed = false;
     std::vector<uint8_t> rgba;
 };
 
@@ -271,7 +273,7 @@ bool load_portrait_from_disk(const std::string& key, std::vector<uint8_t>& out_r
     f.read(magic, 4);
     f.read(reinterpret_cast<char*>(&w), 4);
     f.read(reinterpret_cast<char*>(&h), 4);
-    if (!f || std::memcmp(magic, "X2PT", 4) != 0 || w != kPortraitDim || h != kPortraitDim) return false;
+    if (!f || std::memcmp(magic, "X2P3", 4) != 0 || w != kPortraitDim || h != kPortraitDim) return false;
     out_rgba.resize(static_cast<size_t>(w) * h * 4u);
     f.read(reinterpret_cast<char*>(out_rgba.data()), static_cast<std::streamsize>(out_rgba.size()));
     return static_cast<bool>(f);
@@ -285,7 +287,7 @@ void save_portrait_to_disk(const std::string& key, const std::vector<uint8_t>& r
     const auto path = dir / (sanitize_filename(key) + ".x2pt");
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f) return;
-    const char magic[4] = {'X', '2', 'P', 'T'};
+    const char magic[4] = {'X', '2', 'P', '3'};
     const uint32_t dim = kPortraitDim;
     f.write(magic, 4);
     f.write(reinterpret_cast<const char*>(&dim), 4);
@@ -427,6 +429,7 @@ public:
         const bool prev = active_.exchange(active, std::memory_order_acq_rel);
         if (active && !prev) {
             dirty_.store(true, std::memory_order_release);
+            cv_.notify_one();
         }
     }
 
@@ -522,6 +525,34 @@ public:
         }
     }
 
+    void queue_portrait_bake(const ModelRequest& req) {
+        if (req.key.empty() || req.model_path.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(portrait_mu_);
+            auto& entry = portraits_[req.key];
+            if (entry.tex_handle || entry.pending_upload || entry.bake_queued || entry.bake_failed) return;
+            if (!entry.disk_checked) {
+                entry.disk_checked = true;
+                std::vector<uint8_t> rgba;
+                if (load_portrait_from_disk(req.key, rgba)) {
+                    entry.rgba = std::move(rgba);
+                    entry.pending_upload = true;
+                    return;
+                }
+            }
+            entry.bake_queued = true;
+        }
+        bool wake = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (portrait_queue_.size() < 64) {
+                portrait_queue_.push_back(req);
+                wake = true;
+            }
+        }
+        if (wake) cv_.notify_one();
+    }
+
     void pump_portraits() {
         // Upload at most 2 cached portraits per tick so frame pacing stays rock-solid.
         int uploaded = 0;
@@ -543,53 +574,92 @@ public:
     }
 
 private:
+    static std::unique_ptr<DecodedBundle> decode_bundle(const ModelRequest& req, uint64_t gen, bool include_attach) {
+        auto bundle = std::make_unique<DecodedBundle>();
+        bundle->key = req.key;
+        bundle->req_gen = gen;
+        bundle->main_part = decode_single_part(req.model_path, req.motion_path, req.clip_suffix);
+        if (bundle->main_part) {
+            compute_skinned_bounds(*bundle->main_part, bundle->bounds_min, bundle->bounds_max);
+            const char* head_candidates[] = {
+                req.head_bone.empty() ? nullptr : req.head_bone.c_str(),
+                "JU_head", "head",
+                req.center_bone.empty() ? nullptr : req.center_bone.c_str(),
+                "JU_spB", "JU_spA"
+            };
+            for (const char* bname : head_candidates) {
+                if (!bname) continue;
+                const int32_t bi = ontos_find_bone(bundle->main_part->asset, bname);
+                if (bi >= 0 && static_cast<size_t>(bi + 1) * 16u <= bundle->main_part->model_mats.size()) {
+                    const float* m = bundle->main_part->model_mats.data() + static_cast<size_t>(bi) * 16u;
+                    bundle->head_pos = {m[12], m[13], m[14]};
+                    bundle->has_head = true;
+                    break;
+                }
+            }
+            if (include_attach && !req.attach_model_path.empty()) {
+                bundle->attach_part = decode_single_part(
+                    req.attach_model_path, req.attach_motion_path, req.attach_clip_suffix);
+                if (bundle->attach_part && !req.attach_bone.empty()) {
+                    const int32_t bi = ontos_find_bone(bundle->main_part->asset, req.attach_bone.c_str());
+                    if (bi >= 0 && static_cast<size_t>(bi + 1) * 16u <= bundle->main_part->model_mats.size()) {
+                        std::memcpy(bundle->attach_xform.data(),
+                                    bundle->main_part->model_mats.data() + static_cast<size_t>(bi) * 16u, 64);
+                    }
+                }
+            }
+            bundle->ok = true;
+        }
+        return bundle;
+    }
+
     void worker_loop() {
         for (;;) {
             ModelRequest req;
             uint64_t gen = 0;
+            bool is_portrait_job = false;
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [this] { return stop_worker_ || has_pending_req_; });
+                cv_.wait(lk, [this] {
+                    return stop_worker_ || has_pending_req_ ||
+                           (active_.load(std::memory_order_acquire) && !ready_portrait_decode_ && !portrait_queue_.empty());
+                });
                 if (stop_worker_) return;
-                req = std::move(pending_req_);
-                has_pending_req_ = false;
-                gen = req_gen_.load(std::memory_order_acquire);
+                if (has_pending_req_) {
+                    req = std::move(pending_req_);
+                    has_pending_req_ = false;
+                    gen = req_gen_.load(std::memory_order_acquire);
+                } else {
+                    req = std::move(portrait_queue_.front());
+                    portrait_queue_.pop_front();
+                    is_portrait_job = true;
+                }
             }
 
-            auto bundle = std::make_unique<DecodedBundle>();
-            bundle->key = req.key;
-            bundle->req_gen = gen;
-            bundle->main_part = decode_single_part(req.model_path, req.motion_path, req.clip_suffix);
-            if (bundle->main_part) {
-                compute_skinned_bounds(*bundle->main_part, bundle->bounds_min, bundle->bounds_max);
-                const char* head_candidates[] = {
-                    req.head_bone.empty() ? nullptr : req.head_bone.c_str(),
-                    "JU_head", "head",
-                    req.center_bone.empty() ? nullptr : req.center_bone.c_str(),
-                    "JU_spB", "JU_spA"
-                };
-                for (const char* bname : head_candidates) {
-                    if (!bname) continue;
-                    const int32_t bi = ontos_find_bone(bundle->main_part->asset, bname);
-                    if (bi >= 0 && static_cast<size_t>(bi + 1) * 16u <= bundle->main_part->model_mats.size()) {
-                        const float* m = bundle->main_part->model_mats.data() + static_cast<size_t>(bi) * 16u;
-                        bundle->head_pos = {m[12], m[13], m[14]};
-                        bundle->has_head = true;
-                        break;
+            if (is_portrait_job) {
+                // Skip if portrait already became available (e.g. user selected this model while queued).
+                bool already_done = false;
+                {
+                    std::lock_guard<std::mutex> plk(portrait_mu_);
+                    auto it = portraits_.find(req.key);
+                    if (it != portraits_.end() && (it->second.tex_handle || it->second.pending_upload)) {
+                        already_done = true;
                     }
                 }
-                if (!req.attach_model_path.empty()) {
-                    bundle->attach_part = decode_single_part(req.attach_model_path, "", "");
-                    if (bundle->attach_part && !req.attach_bone.empty()) {
-                        const int32_t bi = ontos_find_bone(bundle->main_part->asset, req.attach_bone.c_str());
-                        if (bi >= 0 && static_cast<size_t>(bi + 1) * 16u <= bundle->main_part->model_mats.size()) {
-                            std::memcpy(bundle->attach_xform.data(),
-                                        bundle->main_part->model_mats.data() + static_cast<size_t>(bi) * 16u, 64);
-                        }
-                    }
+                if (already_done) continue;
+
+                auto bundle = decode_bundle(req, 0, false);
+                if (!bundle->ok || !bundle->main_part) {
+                    std::lock_guard<std::mutex> plk(portrait_mu_);
+                    portraits_[req.key].bake_failed = true;
+                    continue;
                 }
-                bundle->ok = true;
+                std::lock_guard<std::mutex> lk(mu_);
+                ready_portrait_decode_ = std::move(bundle);
+                continue;
             }
+
+            auto bundle = decode_bundle(req, gen, true);
 
             // Drop stale results if user already switched to another model.
             if (req_gen_.load(std::memory_order_acquire) != gen) continue;
@@ -611,13 +681,13 @@ private:
 
         if (preset == CameraPreset::Head && b.has_head) {
             cam_target_ = b.head_pos;
-            cam_yaw_ = -0.35f;
-            cam_pitch_ = 0.08f;
-            cam_dist_ = std::clamp(radius * 0.85f, 0.45f, radius * 1.45f);
+            cam_yaw_ = 0.22f;
+            cam_pitch_ = 0.06f;
+            cam_dist_ = std::clamp(radius * 0.80f, 0.42f, radius * 1.40f);
         } else {
             cam_target_ = {center.x, b.bounds_min.y + size.y * 0.48f, center.z};
-            cam_yaw_ = -0.45f;
-            cam_pitch_ = 0.14f;
+            cam_yaw_ = -0.35f;
+            cam_pitch_ = 0.12f;
             cam_dist_ = std::max(0.8f, radius * 2.45f);
         }
     }
@@ -627,15 +697,27 @@ private:
         dev_ = &dev;
         VkDevice d = dev.device();
 
-        // Sampler
-        VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-        sci.magFilter = VK_FILTER_LINEAR;
-        sci.minFilter = VK_FILTER_LINEAR;
-        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-        sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-        sci.maxAnisotropy = dev.features().sampler_anisotropy ? 4.0f : 1.0f;
-        sci.anisotropyEnable = dev.features().sampler_anisotropy ? VK_TRUE : VK_FALSE;
-        if (vkCreateSampler(d, &sci, nullptr, &sampler_) != VK_SUCCESS) return false;
+        // 3x3 sampler table indexed by (wrap_u * 3 + wrap_v): 0=ClampToEdge, 1=Repeat, 2=MirrorRepeat.
+        const VkSamplerAddressMode kModes[3] = {
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            VK_SAMPLER_ADDRESS_MODE_REPEAT,
+            VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
+        };
+        for (int u = 0; u < 3; ++u) {
+            for (int v = 0; v < 3; ++v) {
+                VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+                sci.magFilter = VK_FILTER_LINEAR;
+                sci.minFilter = VK_FILTER_LINEAR;
+                sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+                sci.addressModeU = kModes[u];
+                sci.addressModeV = kModes[v];
+                sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                sci.maxAnisotropy = dev.features().sampler_anisotropy ? 4.0f : 1.0f;
+                sci.anisotropyEnable = dev.features().sampler_anisotropy ? VK_TRUE : VK_FALSE;
+                if (vkCreateSampler(d, &sci, nullptr, &samplers_[u * 3 + v]) != VK_SUCCESS) return false;
+            }
+        }
+        sampler_ = samplers_[1 * 3 + 1]; // default Repeat/Repeat
 
         // Descriptor set layout (0=Dynamic UBO, 1=Bone SSBO, 2=Albedo, 3=Normal)
         VkDescriptorSetLayoutBinding binds[4] = {};
@@ -680,7 +762,7 @@ private:
         fs_ = make_mod(kStudioMeshFragSpv, sizeof(kStudioMeshFragSpv));
         if (!vs_ || !fs_) return false;
 
-        auto make_pipe = [&](VkFormat color_fmt, VkCullModeFlags cull, bool blend, bool depth_write) -> VkPipeline {
+        auto make_pipe = [&](VkFormat color_fmt, VkCullModeFlags cull, uint8_t blend_mode, bool depth_write) -> VkPipeline {
             VkPipelineShaderStageCreateInfo stages[2] = {};
             stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs_, "main", nullptr};
             stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs_, "main", nullptr};
@@ -723,13 +805,23 @@ private:
             VkPipelineColorBlendAttachmentState cba = {};
             cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                                  VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-            if (blend) {
+            if (blend_mode == 1) {
+                // Straight-alpha blend matching straight sRGB viewport output.
                 cba.blendEnable = VK_TRUE;
-                cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
                 cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
                 cba.colorBlendOp = VK_BLEND_OP_ADD;
                 cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
                 cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                cba.alphaBlendOp = VK_BLEND_OP_ADD;
+            } else if (blend_mode == 2) {
+                // Additive VFX/aura blend (e.g. Aegis Sword flames).
+                cba.blendEnable = VK_TRUE;
+                cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+                cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                cba.colorBlendOp = VK_BLEND_OP_ADD;
+                cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
                 cba.alphaBlendOp = VK_BLEND_OP_ADD;
             }
             VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
@@ -764,12 +856,13 @@ private:
             return vkCreateGraphicsPipelines(d, VK_NULL_HANDLE, 1, &pci, nullptr, &p) == VK_SUCCESS ? p : VK_NULL_HANDLE;
         };
 
-        pipe_opaque_cull_   = make_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, VK_CULL_MODE_BACK_BIT, false, true);
-        pipe_opaque_nocull_ = make_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, VK_CULL_MODE_NONE,     false, true);
-        pipe_blend_nocull_  = make_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, VK_CULL_MODE_NONE,     true,  false);
-        pipe_port_cull_     = make_pipe(VK_FORMAT_R8G8B8A8_UNORM,      VK_CULL_MODE_BACK_BIT, false, true);
-        pipe_port_nocull_   = make_pipe(VK_FORMAT_R8G8B8A8_UNORM,      VK_CULL_MODE_NONE,     false, true);
-        if (!pipe_opaque_cull_ || !pipe_opaque_nocull_ || !pipe_blend_nocull_ ||
+        pipe_opaque_cull_   = make_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, VK_CULL_MODE_BACK_BIT, 0, true);
+        pipe_opaque_nocull_ = make_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, VK_CULL_MODE_NONE,     0, true);
+        pipe_blend_nocull_  = make_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, VK_CULL_MODE_NONE,     1, false);
+        pipe_add_nocull_    = make_pipe(VK_FORMAT_R16G16B16A16_SFLOAT, VK_CULL_MODE_NONE,     2, false);
+        pipe_port_cull_     = make_pipe(VK_FORMAT_R8G8B8A8_UNORM,      VK_CULL_MODE_BACK_BIT, 0, true);
+        pipe_port_nocull_   = make_pipe(VK_FORMAT_R8G8B8A8_UNORM,      VK_CULL_MODE_NONE,     0, true);
+        if (!pipe_opaque_cull_ || !pipe_opaque_nocull_ || !pipe_blend_nocull_ || !pipe_add_nocull_ ||
             !pipe_port_cull_ || !pipe_port_nocull_) return false;
 
         // Per-slot UBO ring (+ 1 dedicated portrait slot)
@@ -913,7 +1006,7 @@ private:
         if (dummy_normal_) dev.destroy_image(dummy_normal_);
         if (ubo_buf_) dev.destroy_buffer(ubo_buf_);
         VkDevice d = dev.device();
-        for (VkPipeline p : {pipe_opaque_cull_, pipe_opaque_nocull_, pipe_blend_nocull_, pipe_port_cull_, pipe_port_nocull_}) {
+        for (VkPipeline p : {pipe_opaque_cull_, pipe_opaque_nocull_, pipe_blend_nocull_, pipe_add_nocull_, pipe_port_cull_, pipe_port_nocull_}) {
             if (p) vkDestroyPipeline(d, p, nullptr);
         }
         if (vs_) vkDestroyShaderModule(d, vs_, nullptr);
@@ -921,7 +1014,13 @@ private:
         if (desc_pool_) vkDestroyDescriptorPool(d, desc_pool_, nullptr);
         if (pipe_layout_) vkDestroyPipelineLayout(d, pipe_layout_, nullptr);
         if (ds_layout_) vkDestroyDescriptorSetLayout(d, ds_layout_, nullptr);
-        if (sampler_) vkDestroySampler(d, sampler_, nullptr);
+        for (VkSampler& s : samplers_) {
+            if (s) {
+                vkDestroySampler(d, s, nullptr);
+                s = VK_NULL_HANDLE;
+            }
+        }
+        sampler_ = VK_NULL_HANDLE;
         gpu_ready_ = false;
     }
 
@@ -1018,14 +1117,18 @@ private:
             VkImageView alb_v = dummy_white_.view;
             VkImageView nrm_v = dummy_normal_.view;
             auto& mm = dst.materials[i];
+            VkSampler mat_sampler = sampler_;
             if (i < info.material_count) {
                 const auto& sm = info.materials[i];
+                const int su = std::clamp<int>(sm.wrap_u, 0, 2);
+                const int sv = std::clamp<int>(sm.wrap_v, 0, 2);
+                if (samplers_[su * 3 + sv]) mat_sampler = samplers_[su * 3 + sv];
                 mm.base_color[0] = sm.base_color[0] > 0.01f ? sm.base_color[0] : 1.f;
                 mm.base_color[1] = sm.base_color[1] > 0.01f ? sm.base_color[1] : 1.f;
                 mm.base_color[2] = sm.base_color[2] > 0.01f ? sm.base_color[2] : 1.f;
                 mm.alpha_test_ref = sm.alpha_test_ref;
                 mm.has_alpha_test = sm.has_alpha_test != 0;
-                mm.alpha_blend = sm.alpha_blend != 0;
+                mm.alpha_blend = sm.alpha_blend;
                 mm.double_sided = sm.double_sided != 0;
                 mm.is_outline = sm.is_outline != 0;
                 if (sm.albedo_tex >= 0 && static_cast<uint32_t>(sm.albedo_tex) < dst.textures.size() &&
@@ -1041,8 +1144,8 @@ private:
 
             VkDescriptorBufferInfo ubo_bi = {ubo_buf_.buffer, 0, sizeof(StudioUbo)};
             VkDescriptorBufferInfo ssbo_bi = {dst.bone_ssbo.buffer, 0, VK_WHOLE_SIZE};
-            VkDescriptorImageInfo alb_ii = {sampler_, alb_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkDescriptorImageInfo nrm_ii = {sampler_, nrm_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo alb_ii = {mat_sampler, alb_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo nrm_ii = {mat_sampler, nrm_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkWriteDescriptorSet writes[4] = {};
             writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &ubo_bi, nullptr};
             writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ssbo_bi, nullptr};
@@ -1056,7 +1159,7 @@ private:
     }
 
     void draw_gpu_part(VkCommandBuffer cb, const GpuPart& p, const Mat4& xform,
-                       uint32_t ubo_dyn_offset, bool portrait_mode, bool pass_blend) {
+                       uint32_t ubo_dyn_offset, bool portrait_mode, uint8_t pass_mode) {
         if (!p.vbo || !p.ibo || p.mat_sets.empty()) return;
         VkDeviceSize off = 0;
         vkCmdBindVertexBuffers(cb, 0, 1, &p.vbo.buffer, &off);
@@ -1068,13 +1171,15 @@ private:
             const uint32_t mi = sm.material_index < p.materials.size() ? sm.material_index : 0u;
             const auto& mm = p.materials[mi];
             if (mm.is_outline) continue;
-            if (mm.alpha_blend != pass_blend) continue;
-            if (portrait_mode && pass_blend) continue;
+            if (mm.alpha_blend != pass_mode) continue;
+            if (portrait_mode && pass_mode != 0) continue;
 
             VkPipeline want = VK_NULL_HANDLE;
             if (portrait_mode) {
                 want = mm.double_sided ? pipe_port_nocull_ : pipe_port_cull_;
-            } else if (pass_blend) {
+            } else if (pass_mode == 2) {
+                want = pipe_add_nocull_;
+            } else if (pass_mode == 1) {
                 want = pipe_blend_nocull_;
             } else {
                 want = mm.double_sided ? pipe_opaque_nocull_ : pipe_opaque_cull_;
@@ -1092,7 +1197,7 @@ private:
             pc.mat_params[0] = mm.alpha_test_ref;
             pc.mat_params[1] = mm.has_normal ? 1.f : 0.f;
             pc.mat_params[2] = mm.has_alpha_test ? 1.f : 0.f;
-            pc.mat_params[3] = mm.alpha_blend ? 1.f : 0.f;
+            pc.mat_params[3] = static_cast<float>(mm.alpha_blend);
             pc.base_color[0] = mm.base_color[0];
             pc.base_color[1] = mm.base_color[1];
             pc.base_color[2] = mm.base_color[2];
@@ -1126,9 +1231,9 @@ private:
         StudioUbo ubo{};
         std::memcpy(ubo.view_proj, vp.data(), 64);
         ubo.cam_pos[0] = eye.x; ubo.cam_pos[1] = eye.y; ubo.cam_pos[2] = eye.z; ubo.cam_pos[3] = 1.f;
-        ubo.key_dir[0] = key_l.x; ubo.key_dir[1] = key_l.y; ubo.key_dir[2] = key_l.z; ubo.key_dir[3] = 1.35f;
-        ubo.fill_dir[0] = fill_l.x; ubo.fill_dir[1] = fill_l.y; ubo.fill_dir[2] = fill_l.z; ubo.fill_dir[3] = 0.55f;
-        ubo.rim_dir[0] = rim_l.x; ubo.rim_dir[1] = rim_l.y; ubo.rim_dir[2] = rim_l.z; ubo.rim_dir[3] = 0.65f;
+        ubo.key_dir[0] = key_l.x; ubo.key_dir[1] = key_l.y; ubo.key_dir[2] = key_l.z; ubo.key_dir[3] = 0.88f;
+        ubo.fill_dir[0] = fill_l.x; ubo.fill_dir[1] = fill_l.y; ubo.fill_dir[2] = fill_l.z; ubo.fill_dir[3] = 0.34f;
+        ubo.rim_dir[0] = rim_l.x; ubo.rim_dir[1] = rim_l.y; ubo.rim_dir[2] = rim_l.z; ubo.rim_dir[3] = 0.38f;
         std::memcpy(static_cast<uint8_t*>(ubo_buf_.mapped) + static_cast<size_t>(ubo_slot) * kUboStride,
                     &ubo, sizeof(ubo));
         dev.flush_buffer(ubo_buf_);
@@ -1197,7 +1302,7 @@ private:
             VkRect2D sc = {{0, 0}, {kPortraitDim, kPortraitDim}};
             vkCmdSetViewport(cb, 0, 1, &vp);
             vkCmdSetScissor(cb, 0, 1, &sc);
-            draw_gpu_part(cb, b.main_part, mat4_identity(), kUboSlots * kUboStride, true, false);
+            draw_gpu_part(cb, b.main_part, mat4_identity(), kUboSlots * kUboStride, true, 0);
             vkCmdEndRendering(cb);
 
             img_barrier(cb, port_color_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -1249,11 +1354,38 @@ private:
             if (!init_gpu(dev)) return;
         }
 
-        // Pull any freshly decoded model from background worker and upload to GPU.
+        // Pull any freshly decoded model (priority 1: viewport; priority 2: 1 background portrait bake per frame).
         std::unique_ptr<DecodedBundle> ready;
+        std::unique_ptr<DecodedBundle> ready_portrait;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (ready_decode_) ready = std::move(ready_decode_);
+            else if (ready_portrait_decode_) ready_portrait = std::move(ready_portrait_decode_);
+        }
+        if (ready_portrait) {
+            cv_.notify_one();
+            bool skip = false;
+            {
+                std::lock_guard<std::mutex> plk(portrait_mu_);
+                auto it = portraits_.find(ready_portrait->key);
+                if (it != portraits_.end() && (it->second.tex_handle || it->second.pending_upload)) skip = true;
+            }
+            if (!skip && ready_portrait->ok && ready_portrait->main_part) {
+                GpuBundle tmp{};
+                tmp.key = ready_portrait->key;
+                tmp.bounds_min = ready_portrait->bounds_min;
+                tmp.bounds_max = ready_portrait->bounds_max;
+                tmp.head_pos = ready_portrait->head_pos;
+                tmp.has_head = ready_portrait->has_head;
+                if (upload_gpu_part(dev, *ready_portrait->main_part, tmp.main_part)) {
+                    capture_portrait_once(dev, tmp);
+                } else {
+                    std::lock_guard<std::mutex> plk(portrait_mu_);
+                    portraits_[ready_portrait->key].bake_failed = true;
+                }
+                // capture_portrait_once uses submit_once (synchronous on queue), so temp GPU resources are safe to free immediately.
+                destroy_gpu_part(dev, tmp.main_part);
+            }
         }
         if (ready) {
             if (!ready->ok || !ready->main_part) {
@@ -1378,14 +1510,19 @@ private:
 
         if (active) {
             // Pass 1: Opaque + Alpha-Test geometry
-            draw_gpu_part(cb, active->main_part, mat4_identity(), ubo_off, false, false);
+            draw_gpu_part(cb, active->main_part, mat4_identity(), ubo_off, false, 0);
             if (active->has_attach) {
-                draw_gpu_part(cb, active->attach_part, active->attach_xform, ubo_off, false, false);
+                draw_gpu_part(cb, active->attach_part, active->attach_xform, ubo_off, false, 0);
             }
-            // Pass 2: Translucent / additive detail geometry (eyes, glow blades)
-            draw_gpu_part(cb, active->main_part, mat4_identity(), ubo_off, false, true);
+            // Pass 2: Standard translucent geometry
+            draw_gpu_part(cb, active->main_part, mat4_identity(), ubo_off, false, 1);
             if (active->has_attach) {
-                draw_gpu_part(cb, active->attach_part, active->attach_xform, ubo_off, false, true);
+                draw_gpu_part(cb, active->attach_part, active->attach_xform, ubo_off, false, 1);
+            }
+            // Pass 3: Additive VFX / aura geometry (e.g. Aegis Sword flames)
+            draw_gpu_part(cb, active->main_part, mat4_identity(), ubo_off, false, 2);
+            if (active->has_attach) {
+                draw_gpu_part(cb, active->attach_part, active->attach_xform, ubo_off, false, 2);
             }
         }
         vkCmdEndRendering(cb);
@@ -1411,6 +1548,8 @@ private:
     ModelRequest pending_req_;
     bool has_pending_req_ = false;
     std::unique_ptr<DecodedBundle> ready_decode_;
+    std::deque<ModelRequest> portrait_queue_;
+    std::unique_ptr<DecodedBundle> ready_portrait_decode_;
     std::string current_req_key_;
     std::string active_gpu_key_;
     bool loading_ = false;
@@ -1429,6 +1568,7 @@ private:
     bool gpu_ready_ = false;
     bool rt_in_read_layout_ = false;
     VkSampler sampler_ = VK_NULL_HANDLE;
+    std::array<VkSampler, 9> samplers_{};
     VkDescriptorSetLayout ds_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipe_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
@@ -1437,6 +1577,7 @@ private:
     VkPipeline pipe_opaque_cull_ = VK_NULL_HANDLE;
     VkPipeline pipe_opaque_nocull_ = VK_NULL_HANDLE;
     VkPipeline pipe_blend_nocull_ = VK_NULL_HANDLE;
+    VkPipeline pipe_add_nocull_ = VK_NULL_HANDLE;
     VkPipeline pipe_port_cull_ = VK_NULL_HANDLE;
     VkPipeline pipe_port_nocull_ = VK_NULL_HANDLE;
     nxrt::gfx::Buffer ubo_buf_;
@@ -1475,6 +1616,7 @@ void zoom(float wheel_steps) { studio().zoom(wheel_steps); }
 ViewportStatus status() { return studio().status(); }
 uint64_t portrait_texture(const std::string& key) { return studio().portrait_texture(key); }
 void preload_portrait(const std::string& key) { studio().preload_portrait(key); }
+void queue_portrait_bake(const ModelRequest& req) { studio().queue_portrait_bake(req); }
 void pump_portraits() { studio().pump_portraits(); }
 
 std::string make_key(const std::string& model_path, const std::string& attach_model_path) {

@@ -590,11 +590,15 @@ struct WorldPanel {
             studio::ModelRequest req{};
             req.model_path = b.model_path;
             req.motion_path = b.motion_path;
-            req.clip_suffix = b.clip_suffix;
+            // In bl000101_btidle Pyra stands empty-handed behind Rex (right arm folded across chest),
+            // whereas weaponchange_02 holds EX_wp_R cleanly extended out to her right side (0.61m clear of body).
+            req.clip_suffix = blade_weapon ? "weaponchange_02" : b.clip_suffix;
             req.head_bone = "JU_head";
             req.center_bone = "JU_spB";
             if (blade_weapon) {
                 req.attach_model_path = "wp/wp010101";
+                req.attach_motion_path = "wp/wp010101";
+                req.attach_clip_suffix = "btidle";
                 req.attach_bone = "EX_wp_R";
             }
             req.key = studio::make_key(req.model_path, req.attach_model_path);
@@ -767,17 +771,33 @@ struct WorldPanel {
         }
         if (mode == 2) {
             for (const auto &b : kBladeShowcase) {
-                studio::preload_portrait(studio::make_key(b.model_path));
+                studio::ModelRequest preq{};
+                preq.model_path = b.model_path;
+                preq.motion_path = b.motion_path;
+                preq.clip_suffix = b.clip_suffix;
+                preq.head_bone = "JU_head";
+                preq.center_bone = "JU_spB";
+                preq.key = studio::make_key(b.model_path);
+                studio::queue_portrait_bake(preq);
                 studio::preload_portrait(studio::make_key(b.model_path, "wp/wp010101"));
             }
             return;
         }
-        // Preload cached disk portraits for currently visible monster entries (non-blocking).
-        const int base = first(12);
-        for (int j = 0; j < 14 && base + j < count(); ++j) {
-            const auto &row = entry(base + j);
-            if (!row.model.empty())
-                studio::preload_portrait(studio::make_key(row.model));
+        // Automatically bake & cache portraits in the background for the current area (all nearby rows)
+        // or the visible window in full-roster scopes, so portraits populate without manual scrolling.
+        const int base = (scope == 0) ? 0 : first(12);
+        const int limit = (scope == 0) ? count() : std::min(count(), base + 14);
+        for (int j = base; j < limit; ++j) {
+            const auto &row = entry(j);
+            if (row.model.empty()) continue;
+            studio::ModelRequest preq{};
+            preq.model_path = row.model;
+            preq.motion_path = row.motion;
+            preq.clip_suffix = "idle";
+            preq.head_bone = row.headBone.empty() ? "JU_head" : row.headBone;
+            preq.center_bone = row.centerBone;
+            preq.key = studio::make_key(row.model);
+            studio::queue_portrait_bake(preq);
         }
         tracking = nav::collection_pin_name();
         located = map && nav::field_position(map, player.x, player.y, player.z) && world::valid(player);

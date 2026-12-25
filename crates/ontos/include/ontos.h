@@ -68,9 +68,11 @@ typedef struct OntosMaterial {
     float base_color[4];
     float alpha_test_ref;
     uint8_t has_alpha_test;
-    uint8_t alpha_blend;
+    uint8_t alpha_blend;     /* 0 = opaque, 1 = alpha blend, 2 = additive blend */
     uint8_t double_sided;
-    uint8_t is_outline;      /* 1 for inverted-hull *_outline / toon shell meshes */
+    uint8_t is_outline;      /* 1 for skipped outline / stencil-clean / cutscene overlay meshes */
+    uint8_t wrap_u;          /* 0 = ClampToEdge, 1 = Repeat, 2 = MirrorRepeat */
+    uint8_t wrap_v;          /* 0 = ClampToEdge, 1 = Repeat, 2 = MirrorRepeat */
 } OntosMaterial;
 
 typedef struct OntosTexture {
