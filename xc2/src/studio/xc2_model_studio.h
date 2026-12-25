@@ -107,9 +107,15 @@ void select_anim_category(AnimCategory cat);
 
 ViewportStatus status();
 
-// Returns a cached HUD texture handle for `key`'s portrait (0 if not yet uploaded).
-// Strictly read-only: safe to call inside ModalHub on_draw().
-uint64_t portrait_texture(const std::string& key);
+struct PortraitTex {
+    uint64_t handle = 0;
+    float u0 = 0.f, v0 = 0.f, u1 = 1.f, v1 = 1.f;
+    explicit operator bool() const { return handle != 0; }
+};
+
+// Returns a cached HUD portrait atlas handle + UV sub-rect for `key` (handle==0 if not yet uploaded).
+// Strictly read-only wrt Vulkan state: safe to call inside ModalHub on_draw().
+PortraitTex portrait_texture(const std::string& key);
 
 // Called from on_tick() to lazily check disk cache, queue missing visible portraits for background
 // baking (lower priority than the active 3D viewport), and upload pending portraits on the present thread.

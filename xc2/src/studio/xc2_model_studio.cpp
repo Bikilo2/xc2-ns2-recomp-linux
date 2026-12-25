@@ -45,6 +45,12 @@ constexpr const char* kTag = "xc2.studio";
 constexpr uint32_t kViewportW = 1280;
 constexpr uint32_t kViewportH = 720;
 constexpr uint32_t kPortraitDim = 160;
+constexpr uint32_t kPortraitAtlasCols = 16;
+constexpr uint32_t kPortraitAtlasRows = 16;
+constexpr uint32_t kPortraitAtlasSlots = kPortraitAtlasCols * kPortraitAtlasRows; // 256 LRU tiles in ONE ImGui descriptor
+constexpr uint32_t kPortraitAtlasDim = kPortraitDim * kPortraitAtlasCols;         // 2560x2560 RGBA8 (~25 MiB VRAM)
+constexpr uint32_t kPortraitUploadsPerFrame = 4;
+constexpr VkDeviceSize kPortraitByteSize = static_cast<VkDeviceSize>(kPortraitDim) * kPortraitDim * 4u;
 constexpr uint32_t kUboSlots = 3;
 constexpr uint32_t kUboStride = 256; // >= max(sizeof(StudioUbo)=128, minUniformBufferOffsetAlignment)
 constexpr size_t kMaxResidentModels = 4;
@@ -646,12 +652,17 @@ void classify_bundle_clips(GpuBundle& gb) {
 }
 
 struct PortraitEntry {
-    uint64_t tex_handle = 0;
+    int32_t atlas_slot = -1;
     bool disk_checked = false;
     bool pending_upload = false;
     bool bake_queued = false;
     bool bake_failed = false;
     std::vector<uint8_t> rgba;
+};
+
+struct PortraitAtlasSlot {
+    std::string owner_key;
+    uint64_t last_used_frame = 0;
 };
 
 std::filesystem::path portrait_cache_dir() {
@@ -1181,18 +1192,32 @@ public:
         return s;
     }
 
-    uint64_t portrait_texture(const std::string& key) {
-        if (key.empty()) return 0;
+    PortraitTex portrait_texture(const std::string& key) {
+        if (key.empty()) return {};
+        const uint64_t atlas_h = portrait_atlas_handle_.load(std::memory_order_acquire);
+        if (!atlas_h) return {};
         std::lock_guard<std::mutex> lk(portrait_mu_);
         auto it = portraits_.find(key);
-        return (it != portraits_.end()) ? it->second.tex_handle : 0;
+        if (it == portraits_.end() || it->second.atlas_slot < 0) return {};
+        const uint32_t s = static_cast<uint32_t>(it->second.atlas_slot);
+        if (s >= kPortraitAtlasSlots) return {};
+        atlas_slots_[s].last_used_frame = portrait_frame_.load(std::memory_order_relaxed);
+        const uint32_t col = s % kPortraitAtlasCols;
+        const uint32_t row = s / kPortraitAtlasCols;
+        constexpr float kInv = 1.0f / static_cast<float>(kPortraitAtlasDim);
+        constexpr float kHalfPx = 0.5f * kInv;
+        const float x0 = static_cast<float>(col * kPortraitDim) * kInv;
+        const float y0 = static_cast<float>(row * kPortraitDim) * kInv;
+        const float x1 = static_cast<float>((col + 1u) * kPortraitDim) * kInv;
+        const float y1 = static_cast<float>((row + 1u) * kPortraitDim) * kInv;
+        return PortraitTex{atlas_h, x0 + kHalfPx, y0 + kHalfPx, x1 - kHalfPx, y1 - kHalfPx};
     }
 
     void preload_portrait(const std::string& key) {
         if (key.empty()) return;
         std::lock_guard<std::mutex> lk(portrait_mu_);
         auto& entry = portraits_[key];
-        if (entry.tex_handle || entry.disk_checked) return;
+        if (entry.atlas_slot >= 0 || entry.disk_checked) return;
         entry.disk_checked = true;
         std::vector<uint8_t> rgba;
         if (load_portrait_from_disk(key, rgba)) {
@@ -1206,7 +1231,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(portrait_mu_);
             auto& entry = portraits_[req.key];
-            if (entry.tex_handle || entry.pending_upload || entry.bake_queued || entry.bake_failed) return;
+            if (entry.atlas_slot >= 0 || entry.pending_upload || entry.bake_queued || entry.bake_failed) return;
             if (!entry.disk_checked) {
                 entry.disk_checked = true;
                 std::vector<uint8_t> rgba;
@@ -1230,23 +1255,8 @@ public:
     }
 
     void pump_portraits() {
-        // Upload at most 2 cached portraits per tick so frame pacing stays rock-solid.
-        int uploaded = 0;
-        std::lock_guard<std::mutex> lk(portrait_mu_);
-        for (auto& [k, entry] : portraits_) {
-            if (uploaded >= 2) break;
-            if (!entry.tex_handle && entry.pending_upload && !entry.rgba.empty()) {
-                const uint64_t h = nxrt::play::create_hud_texture_rgba8(
-                    kPortraitDim, kPortraitDim, entry.rgba.data(), entry.rgba.size());
-                if (h) {
-                    entry.tex_handle = h;
-                    entry.pending_upload = false;
-                    entry.rgba.clear();
-                    entry.rgba.shrink_to_fit();
-                    ++uploaded;
-                }
-            }
-        }
+        // Portrait uploads are now recorded asynchronously onto the studio's frame command buffer
+        // into the single-descriptor 2560x2560 Portrait Atlas (zero ImGui descriptor churn, zero stalls).
     }
 
 private:
@@ -1372,7 +1382,7 @@ private:
                 {
                     std::lock_guard<std::mutex> plk(portrait_mu_);
                     auto it = portraits_.find(req.key);
-                    if (it != portraits_.end() && (it->second.tex_handle || it->second.pending_upload)) {
+                    if (it != portraits_.end() && (it->second.atlas_slot >= 0 || it->second.pending_upload)) {
                         already_done = true;
                     }
                 }
@@ -1577,13 +1587,13 @@ private:
         if (vkCreatePipelineLayout(d, &bg_pli, nullptr, &bg_pipe_layout_) != VK_SUCCESS) return false;
 
         VkDescriptorPoolSize pool_sizes[3] = {
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 640},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 640},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2560},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1024},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1024},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096},
         };
         VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-        dpi.maxSets = 640;
+        dpi.maxSets = 1024;
         dpi.poolSizeCount = 3;
         dpi.pPoolSizes = pool_sizes;
         if (vkCreateDescriptorPool(d, &dpi, nullptr, &desc_pool_) != VK_SUCCESS) return false;
@@ -1860,7 +1870,16 @@ private:
         did.name = "studio_rt_depth";
         if (dev.create_image(did, &rt_depth_) != VK_SUCCESS) return false;
 
-        // Initialize resolve RT to transparent black so sampling before first model finishes is clean.
+        // Single shared Portrait Atlas (16x16 = 256 LRU tiles of 160x160 -> 2560x2560 RGBA8)
+        // Uses EXACTLY ONE ImGui VkDescriptorSet forever so the 256-slot ImGui pool can never overflow.
+        nxrt::gfx::ImageDesc paid;
+        paid.format = VK_FORMAT_R8G8B8A8_UNORM;
+        paid.width = kPortraitAtlasDim; paid.height = kPortraitAtlasDim;
+        paid.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        paid.name = "studio_portrait_atlas";
+        const bool atlas_ok = (dev.create_image(paid, &portrait_atlas_) == VK_SUCCESS);
+
+        // Initialize resolve RT + Portrait Atlas to clean initial layouts in one submit.
         dev.submit_once([&](VkCommandBuffer cb) {
             img_barrier(cb, rt_color_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
@@ -1881,10 +1900,29 @@ private:
                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            if (atlas_ok && portrait_atlas_) {
+                img_barrier(cb, portrait_atlas_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                VkClearColorValue zero_col = {{0.f, 0.f, 0.f, 0.f}};
+                VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdClearColorImage(cb, portrait_atlas_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero_col, 1, &sr);
+                img_barrier(cb, portrait_atlas_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                            VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            }
         });
         rt_in_read_layout_ = true;
 
         rt_hud_handle_ = nxrt::play::register_external_hud_texture(reinterpret_cast<uint64_t>(rt_color_.view));
+        if (atlas_ok && portrait_atlas_) {
+            const uint64_t ah = nxrt::play::register_external_hud_texture(reinterpret_cast<uint64_t>(portrait_atlas_.view));
+            portrait_atlas_handle_.store(ah, std::memory_order_release);
+            dev.create_buffer(static_cast<VkDeviceSize>(kUboSlots) * kPortraitUploadsPerFrame * kPortraitByteSize,
+                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT, nxrt::gfx::MemoryUse::Upload,
+                              &portrait_upload_buf_, "studio_portrait_upload");
+        }
 
         // Portrait offscreen target (160x160 1x RGBA8 + D32F + readback buffer)
         nxrt::gfx::ImageDesc pid;
@@ -1937,6 +1975,21 @@ private:
             nxrt::play::destroy_hud_texture(rt_hud_handle_);
             rt_hud_handle_ = 0;
         }
+        if (const uint64_t ah = portrait_atlas_handle_.exchange(0, std::memory_order_acq_rel)) {
+            nxrt::play::destroy_hud_texture(ah);
+        }
+        {
+            std::lock_guard<std::mutex> plk(portrait_mu_);
+            for (auto& sl : atlas_slots_) sl = {};
+            for (auto& [k, pe] : portraits_) {
+                pe.atlas_slot = -1;
+                pe.disk_checked = false;
+                pe.pending_upload = false;
+                pe.rgba.clear();
+            }
+        }
+        if (portrait_upload_buf_) dev.destroy_buffer(portrait_upload_buf_);
+        if (portrait_atlas_) dev.destroy_image(portrait_atlas_);
         for (auto& [k, b] : gpu_cache_) {
             destroy_gpu_part(dev, b->main_part);
             for (auto& att : b->attaches) {
@@ -2279,7 +2332,7 @@ private:
         {
             std::lock_guard<std::mutex> plk(portrait_mu_);
             auto& pe = portraits_[b.key];
-            if (pe.tex_handle || pe.pending_upload) return;
+            if (pe.atlas_slot >= 0 || pe.pending_upload) return;
             if (!pe.disk_checked) {
                 pe.disk_checked = true;
                 std::vector<uint8_t> existing;
@@ -2380,6 +2433,96 @@ private:
         }
     }
 
+    void record_portrait_uploads(nxrt::gfx::Device& dev, VkCommandBuffer cb, uint32_t ubo_slot, uint64_t cur_frame) {
+        if (!portrait_atlas_ || !portrait_upload_buf_ || !portrait_upload_buf_.mapped ||
+            !portrait_atlas_handle_.load(std::memory_order_acquire)) {
+            return;
+        }
+        struct CopyJob {
+            uint32_t atlas_slot = 0;
+            VkDeviceSize src_offset = 0;
+        };
+        std::array<CopyJob, kPortraitUploadsPerFrame> jobs{};
+        uint32_t job_count = 0;
+        const VkDeviceSize ring_base = static_cast<VkDeviceSize>(ubo_slot) * kPortraitUploadsPerFrame * kPortraitByteSize;
+        auto* dst_base = static_cast<uint8_t*>(portrait_upload_buf_.mapped);
+
+        {
+            std::lock_guard<std::mutex> plk(portrait_mu_);
+            for (auto& [k, entry] : portraits_) {
+                if (job_count >= kPortraitUploadsPerFrame) break;
+                if (entry.atlas_slot >= 0 || !entry.pending_upload) continue;
+                if (entry.rgba.size() != static_cast<size_t>(kPortraitByteSize)) {
+                    entry.pending_upload = false;
+                    entry.rgba.clear();
+                    continue;
+                }
+
+                // Prefer an empty tile; otherwise recycle the least-recently-used tile idle for >= 6 frames.
+                int32_t chosen = -1;
+                uint64_t best_frame = UINT64_MAX;
+                for (uint32_t si = 0; si < kPortraitAtlasSlots; ++si) {
+                    if (atlas_slots_[si].owner_key.empty()) {
+                        chosen = static_cast<int32_t>(si);
+                        break;
+                    }
+                    if (cur_frame >= atlas_slots_[si].last_used_frame + 6u &&
+                        atlas_slots_[si].last_used_frame < best_frame) {
+                        best_frame = atlas_slots_[si].last_used_frame;
+                        chosen = static_cast<int32_t>(si);
+                    }
+                }
+                if (chosen < 0) break; // All 256 tiles were actively drawn in the last 6 frames; retry next frame.
+
+                auto& slot_rec = atlas_slots_[static_cast<uint32_t>(chosen)];
+                if (!slot_rec.owner_key.empty()) {
+                    auto old_it = portraits_.find(slot_rec.owner_key);
+                    if (old_it != portraits_.end() && old_it->second.atlas_slot == chosen) {
+                        old_it->second.atlas_slot = -1;
+                        old_it->second.disk_checked = false;
+                        old_it->second.bake_queued = false;
+                    }
+                }
+                slot_rec.owner_key = k;
+                slot_rec.last_used_frame = cur_frame;
+
+                const VkDeviceSize off = ring_base + static_cast<VkDeviceSize>(job_count) * kPortraitByteSize;
+                std::memcpy(dst_base + off, entry.rgba.data(), static_cast<size_t>(kPortraitByteSize));
+                entry.atlas_slot = chosen;
+                entry.pending_upload = false;
+                entry.rgba.clear();
+                entry.rgba.shrink_to_fit();
+
+                jobs[job_count++] = {static_cast<uint32_t>(chosen), off};
+            }
+        }
+
+        if (job_count == 0) return;
+        dev.flush_buffer(portrait_upload_buf_);
+
+        img_barrier(cb, portrait_atlas_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+        for (uint32_t ji = 0; ji < job_count; ++ji) {
+            const uint32_t col = jobs[ji].atlas_slot % kPortraitAtlasCols;
+            const uint32_t row = jobs[ji].atlas_slot / kPortraitAtlasCols;
+            VkBufferImageCopy reg = {};
+            reg.bufferOffset = jobs[ji].src_offset;
+            reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            reg.imageOffset = {static_cast<int32_t>(col * kPortraitDim), static_cast<int32_t>(row * kPortraitDim), 0};
+            reg.imageExtent = {kPortraitDim, kPortraitDim, 1};
+            vkCmdCopyBufferToImage(cb, portrait_upload_buf_.buffer, portrait_atlas_.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+        }
+
+        img_barrier(cb, portrait_atlas_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    }
+
     void on_pre_canvas_render(nxrt::gfx::Device& dev, VkCommandBuffer cb, uint32_t slot) {
         // Guardrail #1: zero GPU / CPU work when Quick Hub / Codex is not active!
         if (!active_.load(std::memory_order_acquire)) return;
@@ -2387,6 +2530,7 @@ private:
         if (!gpu_ready_) {
             if (!init_gpu(dev)) return;
         }
+        const uint64_t cur_frame = portrait_frame_.fetch_add(1, std::memory_order_relaxed) + 1u;
 
         std::unique_ptr<DecodedBundle> ready;
         std::unique_ptr<DecodedBundle> ready_portrait;
@@ -2401,7 +2545,7 @@ private:
             {
                 std::lock_guard<std::mutex> plk(portrait_mu_);
                 auto it = portraits_.find(ready_portrait->key);
-                if (it != portraits_.end() && (it->second.tex_handle || it->second.pending_upload)) skip = true;
+                if (it != portraits_.end() && (it->second.atlas_slot >= 0 || it->second.pending_upload)) skip = true;
             }
             if (!skip && ready_portrait->ok && ready_portrait->main_part) {
                 GpuBundle tmp{};
@@ -2470,7 +2614,14 @@ private:
                 }
                 if (ok) {
                     classify_bundle_clips(*gb);
-                    capture_portrait_once(dev, *gb);
+                    // Only auto-capture portrait for canonical list keys (skip #drawn/#sheath/#unarmed viewport stance variants).
+                    const bool is_stance_variant =
+                        gb->key.find("#drawn") != std::string::npos ||
+                        gb->key.find("#sheath") != std::string::npos ||
+                        gb->key.find("#unarmed") != std::string::npos;
+                    if (!is_stance_variant) {
+                        capture_portrait_once(dev, *gb);
+                    }
                     std::lock_guard<std::mutex> lk(mu_);
                     const std::string key = gb->key;
                     GpuBundle* ptr = gb.get();
@@ -2494,6 +2645,10 @@ private:
                 }
             }
         }
+
+        // Stream up to 4 pending portraits into the single-descriptor Portrait Atlas on `cb`
+        // BEFORE the static-model early exit so list thumbnails stay snappy even when paused.
+        record_portrait_uploads(dev, cb, slot % kUboSlots, cur_frame);
 
         // Guardrail #2: dirty-flag skip — 0.00 ms GPU cost when static!
         if (!dirty_.exchange(false, std::memory_order_acq_rel)) return;
@@ -2711,11 +2866,16 @@ private:
     nxrt::gfx::Image port_color_;
     nxrt::gfx::Image port_depth_;
     nxrt::gfx::Buffer port_readback_;
+    nxrt::gfx::Image portrait_atlas_;
+    nxrt::gfx::Buffer portrait_upload_buf_;
+    std::atomic<uint64_t> portrait_atlas_handle_{0};
+    std::atomic<uint64_t> portrait_frame_{0};
 
     uint64_t lru_clock_ = 0;
     std::unordered_map<std::string, std::unique_ptr<GpuBundle>> gpu_cache_;
 
     std::mutex portrait_mu_;
+    std::array<PortraitAtlasSlot, kPortraitAtlasSlots> atlas_slots_{};
     std::unordered_map<std::string, PortraitEntry> portraits_;
 };
 
@@ -2743,7 +2903,7 @@ void step_anim(int frames) { studio().step_anim(frames); }
 void cycle_clip(int delta) { studio().cycle_clip(delta); }
 void select_anim_category(AnimCategory cat) { studio().select_anim_category(cat); }
 ViewportStatus status() { return studio().status(); }
-uint64_t portrait_texture(const std::string& key) { return studio().portrait_texture(key); }
+PortraitTex portrait_texture(const std::string& key) { return studio().portrait_texture(key); }
 void preload_portrait(const std::string& key) { studio().preload_portrait(key); }
 void queue_portrait_bake(const ModelRequest& req) { studio().queue_portrait_bake(req); }
 void pump_portraits() { studio().pump_portraits(); }

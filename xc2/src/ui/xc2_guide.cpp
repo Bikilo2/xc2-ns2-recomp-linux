@@ -2210,19 +2210,20 @@ struct WorldPanel {
         }
     }
 
-    void draw_portrait_badge(const Canvas &c, Rect cell, uint64_t tex, float s, float alpha,
+    void draw_portrait_badge(const Canvas &c, Rect cell, studio::PortraitTex tex, float s, float alpha,
                              bool is_unique = false) const {
         nxrt::gfx::SdfDrawParams p{};
         p.x = cell.x; p.y = cell.y; p.w = cell.w; p.h = cell.h;
         p.bevel_px = 6 * s;
         p.border_px = s;
         p.alpha = alpha;
-        if (tex) {
+        if (tex.handle) {
             p.mode = nxrt::gfx::SdfMode::ChamferTex;
             p.fill_rgba0 = 0xFFFFFFFFu;
             p.fill_rgba1 = 0xFFFFFFFFu;
             p.border_rgba = is_unique ? 0xF5D27ACCu : 0x70DEEDAAu;
-            c.emit_sdf(p, tex);
+            p.u0 = tex.u0; p.v0 = tex.v0; p.u1 = tex.u1; p.v1 = tex.v1;
+            c.emit_sdf(p, tex.handle);
         } else {
             p.mode = nxrt::gfx::SdfMode::ChamferBox;
             p.fill_rgba0 = 0x1D3B47E0u;
@@ -2372,7 +2373,7 @@ struct WorldPanel {
                     auto a = w.monster_row(j);
                     box(c, a, i == driver_selected, alpha);
                     const float psz = a.h - 8 * s;
-                    const uint64_t ptex = d.outfits.empty() ? 0 : studio::portrait_texture(studio::make_key(d.outfits[0].model));
+                    const studio::PortraitTex ptex = d.outfits.empty() ? studio::PortraitTex{} : studio::portrait_texture(studio::make_key(d.outfits[0].model));
                     draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, !d.torna);
                     const float tx = a.x + psz + 12 * s;
                     label(c, tx, a.y + 5 * s, 14.5f, i == driver_selected ? gold : white, d.name.get(en), a.w - (tx - a.x) - 8 * s);
@@ -2455,7 +2456,7 @@ struct WorldPanel {
                     auto a = w.monster_row(j);
                     box(c, a, i == blade_selected, alpha);
                     const float psz = a.h - 8 * s;
-                    const uint64_t ptex = b.outfits.empty() ? 0 : studio::portrait_texture(studio::make_key(b.outfits[0].model));
+                    const studio::PortraitTex ptex = b.outfits.empty() ? studio::PortraitTex{} : studio::portrait_texture(studio::make_key(b.outfits[0].model));
                     draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, b.group == world::BladeGroup::Story);
                     const float tx = a.x + psz + 12 * s;
                     label(c, tx, a.y + 5 * s, 14.5f, i == blade_selected ? gold : white, b.name.get(en), a.w - (tx - a.x) - 8 * s);
@@ -2554,7 +2555,7 @@ struct WorldPanel {
                 const float psz = a.h - 8 * s;
                 const auto pkey = we.is_dual ? studio::make_key(we.model_r, we.model_l + "#pair")
                                              : studio::make_key(!we.model_r.empty() ? we.model_r : we.model_l);
-                const uint64_t ptex = studio::portrait_texture(pkey);
+                const studio::PortraitTex ptex = studio::portrait_texture(pkey);
                 draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, we.is_exclusive);
                 const float tx = a.x + psz + 12 * s;
                 label(c, tx, a.y + 5 * s, 14, i == weapon_selected ? gold : white, we.name.get(en), a.w - (tx - a.x) - 8 * s);
@@ -2686,7 +2687,7 @@ struct WorldPanel {
                 auto a = w.drop_source_row(l, j, s);
                 box(c, a, si == source_selected, alpha);
                 const float psz = a.h - 8 * s;
-                const uint64_t ptex = me.model.empty() ? 0 : studio::portrait_texture(studio::make_key(me.model));
+                const studio::PortraitTex ptex = me.model.empty() ? studio::PortraitTex{} : studio::portrait_texture(studio::make_key(me.model));
                 draw_portrait_badge(c, {a.x + 5 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, me.isUnique);
                 const float tx = a.x + psz + 12 * s;
                 std::string title = (me.isUnique ? (en ? "[U] " : "[冠] ") : "") + me.name.get(en);
@@ -2754,7 +2755,7 @@ struct WorldPanel {
             auto a = w.monster_row(j);
             box(c, a, i == selected, alpha);
             const float psz = a.h - 8 * s;
-            const uint64_t ptex = row.model.empty() ? 0 : studio::portrait_texture(studio::make_key(row.model));
+            const studio::PortraitTex ptex = row.model.empty() ? studio::PortraitTex{} : studio::portrait_texture(studio::make_key(row.model));
             draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, row.isUnique);
             const float tx = a.x + psz + 12 * s;
             const std::string title = (row.isUnique ? (en ? "[U] " : "[冠] ") : "") + row.name.get(en);
