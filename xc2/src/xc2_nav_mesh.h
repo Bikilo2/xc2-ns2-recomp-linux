@@ -77,4 +77,7 @@ struct ArchiveTable {
 // Read an indexed file (e.g. "/menu/image/face.wilay") from the player's own bf2.arh/bf2.ard (decompresses xbc1 if needed).
 bool read_archive_file(const std::string& lower_path, std::vector<uint8_t>& out);
 
+// Fast O(1) existence check against the loaded bf2.arh index (zero disk/decompression I/O).
+bool archive_file_exists(const std::string& lower_path);
+
 }  // namespace xc2::nav

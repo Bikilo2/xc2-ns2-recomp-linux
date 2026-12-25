@@ -2159,4 +2159,14 @@ bool read_archive_file(const std::string& lower_path, std::vector<uint8_t>& out)
     return read_ard_entry(path, entry, out);
 }
 
+bool archive_file_exists(const std::string& lower_path) {
+    if (lower_path.empty()) return false;
+    const std::string key = to_lower_ascii(lower_path);
+    std::lock_guard<std::mutex> lk(ws().mu);
+    if (!ws().lvb_arh.loaded && !ws().romfs_dir.empty()) {
+        load_arh_index(ws().romfs_dir, ws().lvb_arh, /*include_models=*/true);
+    }
+    return ws().lvb_arh.by_path.find(key) != ws().lvb_arh.by_path.end();
+}
+
 }  // namespace xc2::nav

@@ -180,7 +180,7 @@ void img_barrier(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect,
 // (length ~1.05 m) and its flat side normal is local Y (thickness +/-0.03 m), so we align local Y to
 // character `back` and angle local Z diagonally across the upper back behind the cape.
 Mat4 compute_sheath_fallback_xform(const std::vector<float>& model_mats,
-                                   int32_t spine_idx, int32_t head_idx) {
+                                   int32_t spine_idx, int32_t head_idx, bool mirror_left = false) {
     if (spine_idx < 0 || static_cast<size_t>(spine_idx + 1) * 16u > model_mats.size())
         return mat4_identity();
     const float* sp = model_mats.data() + static_cast<size_t>(spine_idx) * 16u;
@@ -197,10 +197,12 @@ Mat4 compute_sheath_fallback_xform(const std::vector<float>& model_mats,
     const Vec3 right = norm3(cross3(up, fwd));
     const Vec3 back = fwd * -1.0f;
 
-    // Centered behind upper spine/cape; flat face parallel to back, blade angled upper-right -> lower-left.
-    const Vec3 origin = p_sp + back * 0.22f + up * 0.04f;
+    // Centered behind upper spine/cape; dual weapons form a clean symmetric X-cross on the back.
+    const float back_off = mirror_left ? 0.25f : 0.22f;
+    const Vec3 origin = p_sp + back * back_off + up * 0.04f;
     const Vec3 axis_y = back;
-    const Vec3 axis_z = norm3(right * 0.60f - up * 0.80f);
+    const float r_sign = mirror_left ? -0.60f : 0.60f;
+    const Vec3 axis_z = norm3(right * r_sign - up * 0.80f);
     const Vec3 axis_x = norm3(cross3(axis_y, axis_z));
     const Vec3 axis_z_ortho = norm3(cross3(axis_x, axis_y));
 
@@ -227,16 +229,23 @@ struct DecodedPart {
     DecodedPart& operator=(const DecodedPart&) = delete;
 };
 
+struct DecodedAttach {
+    std::unique_ptr<DecodedPart> part;
+    Mat4 xform = mat4_identity();
+    int32_t bone_idx = -1;
+    int32_t ref_spine_idx = -1;
+    int32_t sheath_head_idx = -1;
+    bool use_sheath_fallback = false;
+    bool mirror_sheath = false;
+    bool fixed_xform = false; // true for dual_standalone_pair secondary weapon
+};
+
 struct DecodedBundle {
     std::string key;
     uint64_t req_gen = 0;
     std::unique_ptr<DecodedPart> main_part;
-    std::unique_ptr<DecodedPart> attach_part;
-    Mat4 attach_xform = mat4_identity();
-    int32_t attach_bone_idx = -1;
-    int32_t attach_ref_spine_idx = -1;
-    int32_t sheath_head_idx = -1;
-    bool use_sheath_fallback = false;
+    Mat4 main_xform = mat4_identity();
+    std::array<DecodedAttach, 2> attaches;
     bool lock_weapon_drawn_pose = false;
     Vec3 bounds_min{};
     Vec3 bounds_max{};
@@ -285,20 +294,27 @@ struct AnimEntry {
     bool loop = true;
 };
 
+struct GpuAttach {
+    bool active = false;
+    GpuPart part;
+    Mat4 xform = mat4_identity();
+    int32_t bone_idx = -1;
+    int32_t ref_spine_idx = -1;
+    int32_t sheath_head_idx = -1;
+    bool use_sheath_fallback = false;
+    bool mirror_sheath = false;
+    bool fixed_xform = false;
+    bool hidden_pose = false;
+    float duration = 0.f;
+};
+
 struct GpuBundle {
     std::string key;
     uint64_t last_use = 0;
     GpuPart main_part;
-    bool has_attach = false;
-    GpuPart attach_part;
-    Mat4 attach_xform = mat4_identity();
-    int32_t attach_bone_idx = -1;
-    int32_t attach_ref_spine_idx = -1;
-    int32_t sheath_head_idx = -1;
-    bool use_sheath_fallback = false;
+    Mat4 main_xform = mat4_identity();
+    std::array<GpuAttach, 2> attaches;
     bool lock_weapon_drawn_pose = false;
-    bool attach_hidden_pose = false;
-    float attach_duration = 0.f;
     Vec3 bounds_min{};
     Vec3 bounds_max{};
     Vec3 head_pos{};
@@ -336,9 +352,19 @@ inline std::string strip_clip_name(const char* raw) {
     if (us != std::string::npos && us + 1 < s.size()) {
         s = s.substr(us + 1);
     }
-    // Strip secondary pc/bl owner prefix on weapon clips (e.g. "pc000101_btidle" -> "btidle").
-    if (s.size() > 9 && (s.rfind("pc", 0) == 0 || s.rfind("bl", 0) == 0) && s[8] == '_') {
+    // Strip optional hand prefix on weapon clips (e.g. "r_bl001001_arts_00_00" -> "bl001001_arts_00_00").
+    if (s.size() > 2 && (s[0] == 'r' || s[0] == 'l' || s[0] == 'R' || s[0] == 'L') && s[1] == '_') {
+        s = s.substr(2);
+    }
+    // Strip secondary pc/bl/en owner prefix on weapon clips (e.g. "pc000101_btidle" -> "btidle").
+    if (s.size() > 9 &&
+        (s.rfind("pc", 0) == 0 || s.rfind("bl", 0) == 0 || s.rfind("en", 0) == 0) &&
+        s[8] == '_') {
         s = s.substr(9);
+    }
+    // Strip 2-digit weapon-type prefix on Driver/Blade combat clips (e.g. "01_btidle" -> "btidle", "01_arts_00_00" -> "arts_00_00").
+    if (s.size() > 3 && s[0] >= '0' && s[0] <= '9' && s[1] >= '0' && s[1] <= '9' && s[2] == '_') {
+        s = s.substr(3);
     }
     return s;
 }
@@ -612,8 +638,10 @@ void classify_bundle_clips(GpuBundle& gb) {
     gb.anim_playing = multi_frame;
     gb.living_idle_mode = multi_frame && (gb.active_entry == gb.idle_base_entry);
 
-    if (gb.has_attach && gb.attach_part.asset && gb.attach_part.initial_clip >= 0) {
-        gb.attach_duration = ontos_clip_duration(gb.attach_part.asset, static_cast<uint32_t>(gb.attach_part.initial_clip));
+    for (auto& att : gb.attaches) {
+        if (att.active && att.part.asset && att.part.initial_clip >= 0) {
+            att.duration = ontos_clip_duration(att.part.asset, static_cast<uint32_t>(att.part.initial_clip));
+        }
     }
 }
 
@@ -725,6 +753,11 @@ std::unique_ptr<DecodedPart> decode_single_part(const std::string& model_path,
         int32_t clip = -1;
         if (!clip_suffix.empty() && part->info.clip_count > 0) {
             clip = ontos_find_clip(asset, clip_suffix.c_str());
+            if (clip < 0 && clip_suffix == "btidle") {
+                clip = ontos_find_clip(asset, "idle");
+            } else if (clip < 0 && clip_suffix == "idle") {
+                clip = ontos_find_clip(asset, "btidle");
+            }
         }
         part->initial_clip = clip;
         if (ontos_eval_pose(asset, clip, 0.0f, part->skin_mats.data(), part->model_mats.data(),
@@ -1241,33 +1274,69 @@ private:
                     break;
                 }
             }
-            if (include_attach && !req.attach_model_path.empty()) {
-                bundle->attach_part = decode_single_part(
-                    req.attach_model_path, req.attach_motion_path, req.attach_clip_suffix);
-                if (bundle->attach_part) {
-                    int32_t sp_ref = ontos_find_bone(bundle->main_part->asset, "JU_spB");
-                    if (sp_ref < 0) sp_ref = ontos_find_bone(bundle->main_part->asset, "JU_spA");
-                    bundle->attach_ref_spine_idx = sp_ref;
-                    int32_t bi = !req.attach_bone.empty()
-                                     ? ontos_find_bone(bundle->main_part->asset, req.attach_bone.c_str())
-                                     : -1;
-                    if (bi >= 0 && static_cast<size_t>(bi + 1) * 16u <= bundle->main_part->model_mats.size()) {
-                        bundle->attach_bone_idx = bi;
-                        bundle->use_sheath_fallback = false;
-                        std::memcpy(bundle->attach_xform.data(),
-                                    bundle->main_part->model_mats.data() + static_cast<size_t>(bi) * 16u, 64);
-                    } else if (req.attach_sheath_fallback) {
-                        const char* fb = !req.attach_fallback_bone.empty() ? req.attach_fallback_bone.c_str() : "JU_spB";
-                        int32_t sp = ontos_find_bone(bundle->main_part->asset, fb);
-                        if (sp < 0) sp = ontos_find_bone(bundle->main_part->asset, "JU_spA");
-                        int32_t hd = ontos_find_bone(bundle->main_part->asset, "JU_head");
-                        bundle->attach_bone_idx = sp;
-                        bundle->sheath_head_idx = hd;
-                        bundle->use_sheath_fallback = (sp >= 0);
-                        if (bundle->use_sheath_fallback) {
-                            bundle->attach_xform = compute_sheath_fallback_xform(bundle->main_part->model_mats, sp, hd);
-                        }
+            auto setup_attach = [&](DecodedAttach& dst, const std::string& mpath, const std::string& motpath,
+                                    const std::string& csuf, const std::string& bone, const std::string& fbone,
+                                    bool sheath_fb, bool mirror_left) {
+                if (mpath.empty()) return;
+                dst.part = decode_single_part(mpath, motpath, csuf);
+                if (!dst.part) return;
+                dst.mirror_sheath = mirror_left;
+                int32_t sp_ref = ontos_find_bone(bundle->main_part->asset, "JU_spB");
+                if (sp_ref < 0) sp_ref = ontos_find_bone(bundle->main_part->asset, "JU_spA");
+                dst.ref_spine_idx = sp_ref;
+                int32_t bi = !bone.empty() ? ontos_find_bone(bundle->main_part->asset, bone.c_str()) : -1;
+                if (bi >= 0 && static_cast<size_t>(bi + 1) * 16u <= bundle->main_part->model_mats.size()) {
+                    dst.bone_idx = bi;
+                    dst.use_sheath_fallback = false;
+                    std::memcpy(dst.xform.data(),
+                                bundle->main_part->model_mats.data() + static_cast<size_t>(bi) * 16u, 64);
+                } else if (sheath_fb) {
+                    const char* fb = !fbone.empty() ? fbone.c_str() : "JU_spB";
+                    int32_t sp = ontos_find_bone(bundle->main_part->asset, fb);
+                    if (sp < 0) sp = ontos_find_bone(bundle->main_part->asset, "JU_spA");
+                    int32_t hd = ontos_find_bone(bundle->main_part->asset, "JU_head");
+                    dst.bone_idx = sp;
+                    dst.sheath_head_idx = hd;
+                    dst.use_sheath_fallback = (sp >= 0);
+                    if (dst.use_sheath_fallback) {
+                        dst.xform = compute_sheath_fallback_xform(
+                            bundle->main_part->model_mats, sp, hd, mirror_left);
                     }
+                }
+            };
+
+            if (include_attach) {
+                if (req.dual_standalone_pair && !req.attach_l_model_path.empty()) {
+                    // Side-by-side standalone dual-wield weapon showcase (main = R, attaches[1] = L)
+                    auto& sec = bundle->attaches[1];
+                    sec.part = decode_single_part(req.attach_l_model_path, req.attach_l_motion_path,
+                                                  req.attach_l_clip_suffix);
+                    if (sec.part) {
+                        Vec3 smin{}, smax{};
+                        compute_skinned_bounds(*sec.part, smin, smax);
+                        const float mw = bundle->bounds_max.x - bundle->bounds_min.x;
+                        const float sw = smax.x - smin.x;
+                        const float shift = std::clamp(std::max(mw, sw) * 0.52f + 0.14f, 0.24f, 0.90f);
+                        bundle->main_xform = mat4_identity();
+                        bundle->main_xform[12] = shift;
+                        sec.xform = mat4_identity();
+                        sec.xform[12] = -shift;
+                        sec.fixed_xform = true;
+                        // Merge shifted AABBs so studio camera & pedestal frame both weapons cleanly.
+                        bundle->bounds_min.x = std::min(bundle->bounds_min.x + shift, smin.x - shift);
+                        bundle->bounds_max.x = std::max(bundle->bounds_max.x + shift, smax.x - shift);
+                        bundle->bounds_min.y = std::min(bundle->bounds_min.y, smin.y);
+                        bundle->bounds_max.y = std::max(bundle->bounds_max.y, smax.y);
+                        bundle->bounds_min.z = std::min(bundle->bounds_min.z, smin.z);
+                        bundle->bounds_max.z = std::max(bundle->bounds_max.z, smax.z);
+                    }
+                } else {
+                    setup_attach(bundle->attaches[0], req.attach_model_path, req.attach_motion_path,
+                                 req.attach_clip_suffix, req.attach_bone, req.attach_fallback_bone,
+                                 req.attach_sheath_fallback, false);
+                    setup_attach(bundle->attaches[1], req.attach_l_model_path, req.attach_l_motion_path,
+                                 req.attach_l_clip_suffix, req.attach_l_bone, req.attach_l_fallback_bone,
+                                 req.attach_l_sheath_fallback, true);
                 }
             }
             bundle->ok = true;
@@ -1361,36 +1430,40 @@ private:
                             b.main_part.cur_skin_mats.data(), b.main_part.cur_model_mats.data(),
                             nb) == ONTOS_OK) {
             b.main_part.slot_bones_dirty = {true, true, true};
-            if (b.has_attach && b.attach_bone_idx >= 0 &&
-                static_cast<size_t>(b.attach_bone_idx + 1) * 16u <= b.main_part.cur_model_mats.size()) {
-                if (b.use_sheath_fallback) {
-                    b.attach_hidden_pose = false;
-                    b.attach_xform = compute_sheath_fallback_xform(
-                        b.main_part.cur_model_mats, b.attach_bone_idx, b.sheath_head_idx);
+            for (auto& att : b.attaches) {
+                if (!att.active || att.fixed_xform || att.bone_idx < 0 ||
+                    static_cast<size_t>(att.bone_idx + 1) * 16u > b.main_part.cur_model_mats.size())
+                    continue;
+                if (att.use_sheath_fallback) {
+                    att.hidden_pose = false;
+                    att.xform = compute_sheath_fallback_xform(
+                        b.main_part.cur_model_mats, att.bone_idx, att.sheath_head_idx, att.mirror_sheath);
                 } else {
-                    const float* wm = b.main_part.cur_model_mats.data() + static_cast<size_t>(b.attach_bone_idx) * 16u;
-                    std::memcpy(b.attach_xform.data(), wm, 64);
-                    // Systemic guard: hide weapon during Blade toss-away frames where EX_wp_R shoots off-screen (e.g. Y=+11 m).
+                    const float* wm = b.main_part.cur_model_mats.data() + static_cast<size_t>(att.bone_idx) * 16u;
+                    std::memcpy(att.xform.data(), wm, 64);
+                    // Systemic guard: hide weapon during Blade toss-away frames where EX_wp_R/L shoots off-screen.
                     bool tossed = false;
-                    if (b.attach_ref_spine_idx >= 0 &&
-                        static_cast<size_t>(b.attach_ref_spine_idx + 1) * 16u <= b.main_part.cur_model_mats.size()) {
-                        const float* sp = b.main_part.cur_model_mats.data() + static_cast<size_t>(b.attach_ref_spine_idx) * 16u;
+                    if (att.ref_spine_idx >= 0 &&
+                        static_cast<size_t>(att.ref_spine_idx + 1) * 16u <= b.main_part.cur_model_mats.size()) {
+                        const float* sp = b.main_part.cur_model_mats.data() + static_cast<size_t>(att.ref_spine_idx) * 16u;
                         const Vec3 d{wm[12] - sp[12], wm[13] - sp[13], wm[14] - sp[14]};
                         tossed = (dot3(d, d) > 2.2f * 2.2f);
                     }
-                    b.attach_hidden_pose = tossed;
+                    att.hidden_pose = tossed;
                 }
             }
         }
-        if (b.has_attach && b.attach_part.asset && b.attach_part.bone_count > 0 &&
-            b.attach_part.initial_clip >= 0 && b.attach_duration > 0.001f) {
-            const uint32_t anb = b.attach_part.bone_count;
-            if (b.attach_part.cur_skin_mats.size() < static_cast<size_t>(anb) * 16u)
-                b.attach_part.cur_skin_mats.resize(static_cast<size_t>(anb) * 16u);
-            const float at = std::fmod(b.clip_time, b.attach_duration);
-            if (ontos_eval_pose(b.attach_part.asset, b.attach_part.initial_clip, at,
-                                b.attach_part.cur_skin_mats.data(), nullptr, anb) == ONTOS_OK) {
-                b.attach_part.slot_bones_dirty = {true, true, true};
+        for (auto& att : b.attaches) {
+            if (!att.active || !att.part.asset || att.part.bone_count == 0 ||
+                att.part.initial_clip < 0 || att.duration <= 0.001f)
+                continue;
+            const uint32_t anb = att.part.bone_count;
+            if (att.part.cur_skin_mats.size() < static_cast<size_t>(anb) * 16u)
+                att.part.cur_skin_mats.resize(static_cast<size_t>(anb) * 16u);
+            const float at = std::fmod(b.clip_time, att.duration);
+            if (ontos_eval_pose(att.part.asset, att.part.initial_clip, at,
+                                att.part.cur_skin_mats.data(), nullptr, anb) == ONTOS_OK) {
+                att.part.slot_bones_dirty = {true, true, true};
             }
         }
         dirty_.store(true, std::memory_order_release);
@@ -1866,7 +1939,9 @@ private:
         }
         for (auto& [k, b] : gpu_cache_) {
             destroy_gpu_part(dev, b->main_part);
-            if (b->has_attach) destroy_gpu_part(dev, b->attach_part);
+            for (auto& att : b->attaches) {
+                if (att.active) destroy_gpu_part(dev, att.part);
+            }
         }
         gpu_cache_.clear();
         if (port_readback_) dev.destroy_buffer(port_readback_);
@@ -2244,7 +2319,10 @@ private:
             VkRect2D sc = {{0, 0}, {kPortraitDim, kPortraitDim}};
             vkCmdSetViewport(cb, 0, 1, &vp);
             vkCmdSetScissor(cb, 0, 1, &sc);
-            draw_gpu_part(cb, b.main_part, mat4_identity(), kUboSlots * kUboStride, 0, true, 0);
+            draw_gpu_part(cb, b.main_part, b.main_xform, kUboSlots * kUboStride, 0, true, 0);
+            if (b.attaches[1].active && b.attaches[1].fixed_xform) {
+                draw_gpu_part(cb, b.attaches[1].part, b.attaches[1].xform, kUboSlots * kUboStride, 0, true, 0);
+            }
             vkCmdEndRendering(cb);
 
             img_barrier(cb, port_color_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -2342,26 +2420,38 @@ private:
                     if (oldest == gpu_cache_.end()) break;
                     dev.wait_idle();
                     destroy_gpu_part(dev, oldest->second->main_part);
-                    if (oldest->second->has_attach) destroy_gpu_part(dev, oldest->second->attach_part);
+                    for (auto& att : oldest->second->attaches) {
+                        if (att.active) destroy_gpu_part(dev, att.part);
+                    }
                     gpu_cache_.erase(oldest);
                 }
 
                 auto gb = std::make_unique<GpuBundle>();
                 gb->key = ready->key;
                 gb->last_use = ++lru_clock_;
+                gb->main_xform = ready->main_xform;
                 gb->bounds_min = ready->bounds_min;
                 gb->bounds_max = ready->bounds_max;
                 gb->head_pos = ready->head_pos;
                 gb->has_head = ready->has_head;
-                gb->attach_xform = ready->attach_xform;
-                gb->attach_bone_idx = ready->attach_bone_idx;
-                gb->attach_ref_spine_idx = ready->attach_ref_spine_idx;
-                gb->sheath_head_idx = ready->sheath_head_idx;
-                gb->use_sheath_fallback = ready->use_sheath_fallback;
                 gb->lock_weapon_drawn_pose = ready->lock_weapon_drawn_pose;
                 bool ok = upload_gpu_part(dev, *ready->main_part, gb->main_part, true);
-                if (ok && ready->attach_part) {
-                    gb->has_attach = upload_gpu_part(dev, *ready->attach_part, gb->attach_part, true);
+                int att_cnt = 0;
+                if (ok) {
+                    for (size_t ai = 0; ai < 2u; ++ai) {
+                        auto& src_a = ready->attaches[ai];
+                        auto& dst_a = gb->attaches[ai];
+                        if (!src_a.part) continue;
+                        dst_a.xform = src_a.xform;
+                        dst_a.bone_idx = src_a.bone_idx;
+                        dst_a.ref_spine_idx = src_a.ref_spine_idx;
+                        dst_a.sheath_head_idx = src_a.sheath_head_idx;
+                        dst_a.use_sheath_fallback = src_a.use_sheath_fallback;
+                        dst_a.mirror_sheath = src_a.mirror_sheath;
+                        dst_a.fixed_xform = src_a.fixed_xform;
+                        dst_a.active = upload_gpu_part(dev, *src_a.part, dst_a.part, true);
+                        if (dst_a.active) ++att_cnt;
+                    }
                 }
                 if (ok) {
                     classify_bundle_clips(*gb);
@@ -2375,12 +2465,14 @@ private:
                     failed_ = false;
                     apply_default_camera_locked(*ptr, CameraPreset::Full, /*snap=*/true);
                     dirty_.store(true, std::memory_order_release);
-                    NXLOG_I(kTag, "uploaded GPU model '%s' (verts=%u, texs=%zu, entries=%zu, attach=%d)",
+                    NXLOG_I(kTag, "uploaded GPU model '%s' (verts=%u, texs=%zu, entries=%zu, attaches=%d)",
                             key.c_str(), ptr->main_part.vert_count, ptr->main_part.textures.size(),
-                            ptr->entries.size(), int(ptr->has_attach));
+                            ptr->entries.size(), att_cnt);
                 } else {
                     destroy_gpu_part(dev, gb->main_part);
-                    if (gb->has_attach) destroy_gpu_part(dev, gb->attach_part);
+                    for (auto& att : gb->attaches) {
+                        if (att.active) destroy_gpu_part(dev, att.part);
+                    }
                     std::lock_guard<std::mutex> lk(mu_);
                     loading_ = false;
                     failed_ = true;
@@ -2410,10 +2502,12 @@ private:
 
         const uint32_t ubo_slot = slot % kUboSlots;
         const uint32_t ubo_off = ubo_slot * kUboStride;
-        Mat4 attach_xform = mat4_identity();
+        Mat4 main_xform = mat4_identity();
+        std::array<Mat4, 2> attach_xforms = {mat4_identity(), mat4_identity()};
+        std::array<bool, 2> attach_visible = {false, false};
         if (active) {
             std::lock_guard<std::mutex> lk(mu_);
-            attach_xform = active->attach_xform;
+            main_xform = active->main_xform;
             auto sync_bones = [&](GpuPart& gp) {
                 if (gp.slot_bones_dirty[ubo_slot] && gp.bone_ssbo && !gp.cur_skin_mats.empty()) {
                     const size_t bytes = std::min<size_t>(gp.cur_skin_mats.size() * sizeof(float),
@@ -2425,7 +2519,14 @@ private:
                 }
             };
             sync_bones(active->main_part);
-            if (active->has_attach) sync_bones(active->attach_part);
+            for (size_t ai = 0; ai < 2u; ++ai) {
+                auto& att = active->attaches[ai];
+                if (att.active) {
+                    sync_bones(att.part);
+                    attach_xforms[ai] = att.xform;
+                    attach_visible[ai] = !att.hidden_pose;
+                }
+            }
             write_camera_ubo(dev, ubo_slot, target, yaw, pitch, dist, aspect);
         }
 
@@ -2490,25 +2591,23 @@ private:
         }
 
         if (active) {
-            const bool show_attach = active->has_attach && !active->attach_hidden_pose;
+            auto draw_pass = [&](uint8_t pass_mode) {
+                draw_gpu_part(cb, active->main_part, main_xform, ubo_off, ubo_slot, false, pass_mode);
+                for (size_t ai = 0; ai < 2u; ++ai) {
+                    if (attach_visible[ai]) {
+                        draw_gpu_part(cb, active->attaches[ai].part, attach_xforms[ai],
+                                      ubo_off, ubo_slot, false, pass_mode);
+                    }
+                }
+            };
             // Pass 1: Opaque + Alpha-Test geometry (GGX PBR + SPM + GLO)
-            draw_gpu_part(cb, active->main_part, mat4_identity(), ubo_off, ubo_slot, false, 0);
-            if (show_attach) {
-                draw_gpu_part(cb, active->attach_part, attach_xform, ubo_off, ubo_slot, false, 0);
-            }
+            draw_pass(0);
             // Pass 1.5: 3D Aether Light-Ring Pedestal + Soft Contact Shadow (depth-tested against opaque feet)
             draw_studio_stage(cb, *active, ubo_off);
-
             // Pass 2: Standard translucent geometry
-            draw_gpu_part(cb, active->main_part, mat4_identity(), ubo_off, ubo_slot, false, 1);
-            if (show_attach) {
-                draw_gpu_part(cb, active->attach_part, attach_xform, ubo_off, ubo_slot, false, 1);
-            }
+            draw_pass(1);
             // Pass 3: Additive VFX / aura geometry
-            draw_gpu_part(cb, active->main_part, mat4_identity(), ubo_off, ubo_slot, false, 2);
-            if (show_attach) {
-                draw_gpu_part(cb, active->attach_part, attach_xform, ubo_off, ubo_slot, false, 2);
-            }
+            draw_pass(2);
         }
         vkCmdEndRendering(cb);
 

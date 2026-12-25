@@ -167,6 +167,18 @@ static void test_world() {
     assert(idx.drops[0].sources[0].entryIndex == 1 && idx.drops[0].sources[0].prob == 300 && idx.drops[0].sources[0].firstNamed);
     assert(idx.drops[0].sources[1].entryIndex == 0 && idx.drops[0].sources[1].prob == 150 && idx.drops[0].sources[1].isBonus);
     assert(idx.drops[1].itemId == 15010 && idx.drops[1].sources.size() == 1);
+
+    // Phase 3: Drivers / Blades / Weapons pure helpers
+    assert(make_vanguard_motion_stem("bl/bl000101") == "bl/bl000109");
+    assert(make_vanguard_motion_stem("bl/bl302501") == "bl/bl302509");
+    assert(make_vanguard_motion_stem("pc/pc700101").empty());
+    assert(make_driver_battle_motion_stem("pc/pc000101", 1) == "pc/pc000101_01");
+    assert(make_driver_battle_motion_stem("np/np100101", 18) == "np/np100101_18");
+    assert(make_driver_battle_motion_stem("pc/pc000101", 0).empty());
+    assert(driver_mount_row_id(1) == 1 && driver_mount_row_id(8) == 8);
+    assert(driver_mount_row_id(17) == 14 && driver_mount_row_id(25) == 22);
+    assert(driver_mount_row_id(15) == 0);
+    assert(clean_msg_line("Skye Bennett\n  Shino Shimoji ") == "Skye Bennett Shino Shimoji");
 }
 
 int main() {

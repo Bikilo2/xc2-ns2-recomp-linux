@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "xc2_guide_data.h"
+#include "../xc2_wardrobe_logic.h"
 #include <array>
+#include <cstdio>
 #include <optional>
 #include <span>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace xc2::guide::world {
 using Table = nav::ArchiveTable;
@@ -87,13 +92,146 @@ struct DropEntry {
     Text name;
     std::vector<DropSource> sources;
 };
+enum class BladeGroup : uint8_t {
+    Story = 0,
+    Rare = 1,
+    TornaNg = 2,
+    Dlc = 3,
+    TornaVanguard = 4,
+    Common = 5,
+};
+
+struct OutfitVariant {
+    std::string model;
+    std::string motion_override; // optional; empty = use character base motion
+    Text name;
+    bool is_default = false;
+    bool is_ns2 = false;
+};
+
+struct DriverEntry {
+    uint32_t id = 0; // CHR_Dr row id
+    bool torna = false;
+    Text name;
+    std::vector<OutfitVariant> outfits;
+    std::string base_motion;
+    std::string battle_motion; // <mot>_<wt:02d> for main-game drivers, base_motion for Torna
+    std::string head_bone;
+    std::string center_bone;
+    uint8_t wpn_type = 0;
+    uint8_t role = 0; // 1=TNK, 2=ATK, 3=HLR
+    Text wpn_type_name;
+    std::string wpn_r_model, wpn_r_motion;
+    std::string wpn_l_model, wpn_l_motion;
+    std::string mount_r_out, mount_l_out;
+    std::string mount_r_in, mount_l_in;
+    uint32_t hp99{}, str99{}, eth99{}, dex99{}, agi99{}, lck99{};
+};
+
+struct BladeEntry {
+    uint32_t id = 0; // CHR_Bl row id
+    BladeGroup group = BladeGroup::Story;
+    bool torna = false;
+    uint8_t element = 0; // 0..8
+    uint8_t role = 0;    // 1=TNK, 2=ATK, 3=HLR (from ITM_PcWpnType.Role)
+    uint8_t wpn_type = 0;
+    Text name;
+    Text wpn_type_name;
+    Text cast;        // Voice actor from menu_cast_name
+    Text illustrator; // Illustrator from menu_ilust_name
+    std::vector<OutfitVariant> outfits;
+    std::string base_motion;
+    std::string drawn_motion; // *09.mot Vanguard combat motion when available
+    std::string head_bone;
+    std::string center_bone;
+    std::string wpn_r_model, wpn_r_motion;
+    std::string wpn_l_model, wpn_l_motion;
+    std::string mount_r_out, mount_l_out;
+    std::string mount_r_in, mount_l_in;
+    uint8_t orb_num = 0;
+    int8_t p_armor = 0, e_armor = 0;
+};
+
+struct WeaponEntry {
+    uint8_t wpn_type = 0;
+    uint8_t role = 0; // 1=TNK, 2=ATK, 3=HLR
+    uint16_t rsc_r = 0;
+    uint16_t rsc_l = 0;
+    bool is_exclusive = false;
+    bool is_dual = false;
+    uint16_t damage = 0;
+    uint16_t crit_rate = 0;
+    uint16_t guard_rate = 0;
+    Text name;
+    Text wpn_type_name;
+    Text source_tag; // Exclusive Blade name or Core Chip name(s)
+    std::string model_r, motion_r;
+    std::string model_l, motion_l;
+};
+
+struct WeaponTypeInfo {
+    uint8_t id = 0;
+    uint8_t role = 0;
+    Text name;
+};
+
+struct ShowcaseIndex {
+    std::vector<DriverEntry> drivers;
+    std::vector<BladeEntry> blades;
+    std::vector<WeaponEntry> weapons;
+    std::vector<WeaponTypeInfo> weapon_types;
+};
+
 struct Index {
     std::vector<Entry> entries;
     std::vector<DropEntry> drops;
     std::array<Text, 9> categories;
     std::map<uint32_t, std::vector<Landmark>> landmarks;
     std::map<uint32_t, std::string> resources;
+    ShowcaseIndex showcase;
 };
+
+inline std::string make_vanguard_motion_stem(const std::string &base_mot) {
+    if (base_mot.size() >= 4 && base_mot.rfind("bl/", 0) == 0) {
+        return base_mot.substr(0, base_mot.size() - 2) + "09";
+    }
+    return {};
+}
+
+inline std::string make_driver_battle_motion_stem(const std::string &base_mot, uint32_t wt_motion) {
+    if (base_mot.empty() || !wt_motion || wt_motion > 99u) return {};
+    char buf[16]{};
+    std::snprintf(buf, sizeof buf, "_%02u", wt_motion);
+    return base_mot + buf;
+}
+
+inline uint32_t driver_mount_row_id(uint32_t dr_id) {
+    if (dr_id >= 1u && dr_id <= 13u) return dr_id;
+    if (dr_id >= 17u && dr_id <= 25u) return dr_id - 3u; // MT#14..22 map to Torna CHR_Dr#17..25
+    return 0u;
+}
+
+inline std::string clean_msg_line(std::string s) {
+    s = plain(s);
+    for (char &ch : s) {
+        if (ch == '\n' || ch == '\r') ch = ' ';
+    }
+    // Collapse consecutive spaces
+    std::string out;
+    out.reserve(s.size());
+    bool prev_sp = false;
+    for (char ch : s) {
+        if (ch == ' ') {
+            if (!out.empty() && !prev_sp) out.push_back(' ');
+            prev_sp = true;
+        } else {
+            out.push_back(ch);
+            prev_sp = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
 
 inline int8_t signed_i8(uint32_t v) {
     return static_cast<int8_t>(v & 0xFFu);
@@ -838,6 +976,476 @@ inline Index load_index() {
         return a.config < b.config;
     });
     build_drop_index(index);
+
+    // Phase 3: Populate Drivers, Full Blades, and Full Weapons showcase catalog from the already-read BDATs.
+    {
+        auto &sc = index.showcase;
+        Table chr_dr, chr_bl, chr_ir, rsc_wpn, rsc_mnt, itm_wpn, itm_wt, itm_chip;
+        Table itm_pceq, itm_orb, itm_hana;
+        Table dr_cn, dr_en, bl_cn, bl_en, wpn_cn, wpn_en, wt_cn, wt_en, chip_cn, chip_en;
+        Table cast_cn, cast_en, ilust_cn, ilust_en;
+
+        const bool has_core = chr_dr.load(common, "CHR_Dr") && chr_bl.load(common, "CHR_Bl") &&
+                              rsc_wpn.load(common, "RSC_PcWpn") && itm_wpn.load(common, "ITM_PcWpn") &&
+                              itm_wt.load(common, "ITM_PcWpnType");
+        if (has_core) {
+            chr_ir.load(common, "CHR_Ir");
+            rsc_mnt.load(common, "RSC_PcWpnMount");
+            itm_chip.load(common, "ITM_PcWpnChip");
+            itm_pceq.load(common, "ITM_PcEquip");
+            itm_orb.load(common, "ITM_OrbEquip");
+            itm_hana.load(common, "ITM_HanaAssist");
+
+            dr_cn.load(ms_cn, "chr_dr_ms");          dr_en.load(ms_gb, "chr_dr_ms");
+            bl_cn.load(ms_cn, "chr_bl_ms");          bl_en.load(ms_gb, "chr_bl_ms");
+            wpn_cn.load(ms_cn, "itm_pcwpn_ms");      wpn_en.load(ms_gb, "itm_pcwpn_ms");
+            wt_cn.load(ms_cn, "itm_pcwpntype_ms");   wt_en.load(ms_gb, "itm_pcwpntype_ms");
+            chip_cn.load(ms_cn, "itm_pcwpnchip_ms"); chip_en.load(ms_gb, "itm_pcwpnchip_ms");
+            cast_cn.load(ms_cn, "menu_cast_name");   cast_en.load(ms_gb, "menu_cast_name");
+            ilust_cn.load(ms_cn, "menu_ilust_name"); ilust_en.load(ms_gb, "menu_ilust_name");
+
+            auto ms_pair = [](const Table &tcn, const Table &ten, uint32_t id) -> Text {
+                Text t{};
+                if (!id) return t;
+                if (tcn.count && id >= tcn.first && id - tcn.first < tcn.count)
+                    t.cn = clean_msg_line(tcn.text(id - tcn.first, "name"));
+                if (ten.count && id >= ten.first && id - ten.first < ten.count)
+                    t.en = clean_msg_line(ten.text(id - ten.first, "name"));
+                if (t.cn.empty()) t.cn = t.en;
+                if (t.en.empty()) t.en = t.cn;
+                return t;
+            };
+            auto model_ok = [](const std::string &stem) -> bool {
+                return !stem.empty() && nav::archive_file_exists("/model/" + stem + ".wimdo");
+            };
+            auto mot_ok = [](const std::string &stem) -> bool {
+                return !stem.empty() && nav::archive_file_exists("/model/" + stem + ".mot");
+            };
+            auto rsc_resolve = [&](uint32_t rsc_id, std::string &out_m, std::string &out_mot) -> bool {
+                if (!rsc_id || rsc_id < rsc_wpn.first || rsc_id - rsc_wpn.first >= rsc_wpn.count) return false;
+                const uint32_t row = rsc_id - rsc_wpn.first;
+                std::string m = rsc_wpn.text(row, "Model");
+                if (!model_ok(m)) return false;
+                std::string mot = rsc_wpn.text(row, "Motion");
+                if (!mot_ok(mot)) mot.clear();
+                out_m = std::move(m);
+                out_mot = std::move(mot);
+                return true;
+            };
+            auto wt_info = [&](uint32_t wt_id, uint8_t &out_role, uint32_t &out_mot) -> Text {
+                out_role = 0;
+                out_mot = 0;
+                if (!wt_id || wt_id < itm_wt.first || wt_id - itm_wt.first >= itm_wt.count) return {};
+                const uint32_t r = wt_id - itm_wt.first;
+                out_role = static_cast<uint8_t>(itm_wt.number(r, "Role"));
+                out_mot = itm_wt.number(r, "Motion");
+                return ms_pair(wt_cn, wt_en, itm_wt.number(r, "Name"));
+            };
+            auto mount_bone = [&](uint32_t mount_row_id, uint32_t wt_id, bool is_left, bool is_out) -> std::string {
+                if (!rsc_mnt.count || !mount_row_id || !wt_id || wt_id > 38u ||
+                    mount_row_id < rsc_mnt.first || mount_row_id - rsc_mnt.first >= rsc_mnt.count)
+                    return {};
+                char col[24]{};
+                std::snprintf(col, sizeof col, "Wpn%02u%c%s", wt_id, is_left ? 'l' : 'r', is_out ? "Out" : "In");
+                return rsc_mnt.text(mount_row_id - rsc_mnt.first, col);
+            };
+            auto resolve_blade_wpns = [&](uint32_t bl_id, uint32_t &out_wt, uint16_t &out_rr, uint16_t &out_rl) {
+                out_wt = 0; out_rr = 0; out_rl = 0;
+                if (!bl_id || bl_id < chr_bl.first || bl_id - chr_bl.first >= chr_bl.count) return;
+                const uint32_t br = bl_id - chr_bl.first;
+                out_wt = chr_bl.number(br, "WeaponType");
+                const uint32_t pr = chr_bl.number(br, "PrivateWpnR");
+                const uint32_t pl = chr_bl.number(br, "PrivateWpnL");
+                const uint32_t dw = chr_bl.number(br, "DefWeapon");
+                uint32_t wr = 0, wl = 0;
+                if (dw && dw >= itm_wpn.first && dw - itm_wpn.first < itm_wpn.count) {
+                    wr = itm_wpn.number(dw - itm_wpn.first, "RscR");
+                    wl = itm_wpn.number(dw - itm_wpn.first, "RscL");
+                }
+                if (pr || pl) {
+                    out_rr = static_cast<uint16_t>(pr);
+                    out_rl = static_cast<uint16_t>(pl);
+                } else {
+                    out_rr = static_cast<uint16_t>(wr);
+                    out_rl = static_cast<uint16_t>(wl);
+                }
+            };
+            auto append_wardrobe_outfits = [&](wardrobe::Kind kind, uint32_t cid, std::vector<OutfitVariant> &dst) {
+                const int widx = wardrobe::find_character(kind, cid);
+                if (widx < 0) return;
+                const auto &wch = wardrobe::kCharacters[widx];
+                for (uint8_t oi = 0; oi < wch.outfit_count; ++oi) {
+                    const auto &o = wch.outfits[oi];
+                    std::string m;
+                    if (o.source == wardrobe::Source::DriverModel2) {
+                        if (cid >= chr_dr.first && cid - chr_dr.first < chr_dr.count)
+                            m = chr_dr.text(cid - chr_dr.first, "Model2");
+                    } else if (o.source == wardrobe::Source::PcEquip) {
+                        if (itm_pceq.count && o.item_id >= itm_pceq.first && o.item_id - itm_pceq.first < itm_pceq.count)
+                            m = itm_pceq.text(o.item_id - itm_pceq.first, "Model");
+                    } else if (o.source == wardrobe::Source::PcEquipAlt) {
+                        if (itm_pceq.count && o.item_id >= itm_pceq.first && o.item_id - itm_pceq.first < itm_pceq.count) {
+                            m = itm_pceq.text(o.item_id - itm_pceq.first, "Model");
+                            if (wardrobe::morag_alt_model(cid, true, m)) m = "pc/pc110602";
+                        }
+                    } else if (o.source == wardrobe::Source::OrbEquip) {
+                        if (itm_orb.count && o.item_id >= itm_orb.first && o.item_id - itm_orb.first < itm_orb.count)
+                            m = itm_orb.text(o.item_id - itm_orb.first, "Model");
+                    } else if (o.source == wardrobe::Source::HanaAssist) {
+                        if (itm_hana.count && o.item_id >= itm_hana.first && o.item_id - itm_hana.first < itm_hana.count)
+                            m = itm_hana.text(o.item_id - itm_hana.first, "Model");
+                    }
+                    if (!model_ok(m)) continue;
+                    const bool dup = std::any_of(dst.begin(), dst.end(),
+                                                 [&](const OutfitVariant &v) { return v.model == m; });
+                    if (dup) continue;
+                    const bool is_ns2 = (o.item_id == 17427u || o.item_id == 17428u);
+                    Text oname{o.name_zh, o.name_en};
+                    if (is_ns2) {
+                        oname.cn += " (NS2)";
+                        oname.en += " (NS2)";
+                    }
+                    dst.push_back({std::move(m), {}, std::move(oname), false, is_ns2});
+                }
+            };
+
+            // 1. Drivers (Main Story 8 + Torna 3 = 11 Drivers)
+            static constexpr uint32_t kDriverOrder[] = {1, 2, 4, 6, 3, 5, 7, 8, 17, 18, 19};
+            for (uint32_t did : kDriverOrder) {
+                if (did < chr_dr.first || did - chr_dr.first >= chr_dr.count) continue;
+                const uint32_t r = did - chr_dr.first;
+                const std::string m1 = chr_dr.text(r, "Model");
+                if (!model_ok(m1)) continue;
+                DriverEntry d{};
+                d.id = did;
+                d.torna = (chr_dr.number(r, "IraParam") != 0u);
+                d.name = ms_pair(dr_cn, dr_en, chr_dr.number(r, "Name"));
+                if (d.name.cn.empty()) continue;
+                d.outfits.push_back({m1, {}, {"经典造型", "Classic"}, true, false});
+                append_wardrobe_outfits(wardrobe::Kind::Driver, did, d.outfits);
+                d.base_motion = chr_dr.text(r, "Motion");
+                if (!mot_ok(d.base_motion)) d.base_motion.clear();
+                d.head_bone = "JU_head";
+                d.center_bone = chr_dr.text(r, "CenterBone");
+                if (d.center_bone.empty()) d.center_bone = "JU_spB";
+                d.hp99  = chr_dr.number(r, "HpMaxLv99");
+                d.str99 = chr_dr.number(r, "StrengthLv99");
+                d.eth99 = chr_dr.number(r, "PowEtherLv99");
+                d.dex99 = chr_dr.number(r, "DexLv99");
+                d.agi99 = chr_dr.number(r, "AgilityLv99");
+                d.lck99 = chr_dr.number(r, "LuckLv99");
+
+                const uint32_t db1 = chr_dr.number(r, "DefBlade1");
+                uint32_t bwt = 0;
+                uint16_t rr = 0, rl = 0;
+                resolve_blade_wpns(db1, bwt, rr, rl);
+                d.wpn_type = static_cast<uint8_t>(bwt);
+                uint32_t wt_mot = 0;
+                d.wpn_type_name = wt_info(bwt, d.role, wt_mot);
+                rsc_resolve(rr, d.wpn_r_model, d.wpn_r_motion);
+                rsc_resolve(rl, d.wpn_l_model, d.wpn_l_motion);
+
+                const std::string bmot = make_driver_battle_motion_stem(d.base_motion, wt_mot);
+                d.battle_motion = mot_ok(bmot) ? bmot : d.base_motion;
+
+                const uint32_t mrow = driver_mount_row_id(did);
+                d.mount_r_out = mount_bone(mrow, bwt, false, true);
+                d.mount_l_out = mount_bone(mrow, bwt, true, true);
+                d.mount_r_in  = mount_bone(mrow, bwt, false, false);
+                d.mount_l_in  = mount_bone(mrow, bwt, true, false);
+                if (d.mount_r_out.empty()) d.mount_r_out = "EX_wp_R";
+                if (d.mount_l_out.empty()) d.mount_l_out = "EX_wp_L";
+                sc.drivers.push_back(std::move(d));
+            }
+
+            // 2. Blades (Story 12 + Rare 27 + Torna NG+ 7 + DLC 9 + Torna Vanguard 6 + Common 4 = 65 Blades)
+            struct BladeSpec {
+                uint32_t id;
+                BladeGroup group;
+                uint32_t torna_dr_id; // nonzero for Torna Vanguard Blades (CHR_Dr#20..25)
+                const char *override_cn;
+                const char *override_en;
+            };
+            std::vector<BladeSpec> bspecs;
+            for (uint32_t id : {1001u, 1002u, 1003u, 1004u, 1005u, 1006u, 1007u, 1008u, 1009u, 1010u, 1011u, 1014u}) {
+                bspecs.push_back({id, BladeGroup::Story, 0u,
+                                  id == 1003u ? "灵" : nullptr,
+                                  id == 1003u ? "Pneuma" : nullptr});
+            }
+            for (uint32_t id = 1015u; id <= 1041u; ++id)
+                bspecs.push_back({id, BladeGroup::Rare, 0u, nullptr, nullptr});
+            for (uint32_t id = 1042u; id <= 1048u; ++id)
+                bspecs.push_back({id, BladeGroup::TornaNg, 0u, nullptr, nullptr});
+            for (uint32_t id : {1104u, 1105u, 1106u, 1107u, 1108u, 1109u, 1111u, 1113u, 1114u})
+                bspecs.push_back({id, BladeGroup::Dlc, 0u, nullptr, nullptr});
+            for (uint32_t k = 0; k < 6u; ++k) {
+                const uint32_t bid = 1127u + k;
+                const uint32_t did = 20u + k;
+                bspecs.push_back({bid, BladeGroup::TornaVanguard, did, nullptr, nullptr});
+            }
+            bspecs.push_back({1051u, BladeGroup::Common, 0u, "普通异刃 · 男性", "Common Blade · Male"});
+            bspecs.push_back({1065u, BladeGroup::Common, 0u, "普通异刃 · 女性", "Common Blade · Female"});
+            bspecs.push_back({1058u, BladeGroup::Common, 0u, "普通异刃 · 巨汉", "Common Blade · Brute"});
+            bspecs.push_back({1072u, BladeGroup::Common, 0u, "普通异刃 · 兽型", "Common Blade · Beast"});
+
+            std::unordered_map<uint32_t, Text> blade_names_by_id;
+            for (const auto &sp : bspecs) {
+                if (sp.id < chr_bl.first || sp.id - chr_bl.first >= chr_bl.count) continue;
+                const uint32_t br = sp.id - chr_bl.first;
+                const std::string m1 = chr_bl.text(br, "Model");
+                if (!model_ok(m1)) continue;
+
+                BladeEntry b{};
+                b.id = sp.id;
+                b.group = sp.group;
+                b.torna = (sp.group == BladeGroup::TornaVanguard);
+                b.element = static_cast<uint8_t>(chr_bl.number(br, "Atr"));
+                if (sp.override_cn && sp.override_en) {
+                    b.name = {sp.override_cn, sp.override_en};
+                } else if (sp.torna_dr_id && sp.torna_dr_id >= chr_dr.first &&
+                           sp.torna_dr_id - chr_dr.first < chr_dr.count) {
+                    b.name = ms_pair(dr_cn, dr_en, chr_dr.number(sp.torna_dr_id - chr_dr.first, "Name"));
+                    if (sp.id == 1129u || sp.id == 1131u || sp.id == 1132u) {
+                        b.name.cn += "（伊拉）";
+                        b.name.en += " (Torna)";
+                    }
+                } else {
+                    b.name = ms_pair(bl_cn, bl_en, chr_bl.number(br, "Name"));
+                }
+                if (b.name.cn.empty()) continue;
+                blade_names_by_id[b.id] = b.name;
+
+                b.outfits.push_back({m1, {}, {"经典造型", "Classic"}, true, false});
+                append_wardrobe_outfits(wardrobe::Kind::Blade, b.id, b.outfits);
+                // Story/special alternate models present in bf2.arh (Pandoria glasses off, Herald unmasked, Corvin alt, Torna Mythra Massive Melee)
+                if (b.id == 1010u && model_ok("bl/bl000902"))
+                    b.outfits.push_back({"bl/bl000902", {}, {"摘下眼镜", "No Glasses"}, false, false});
+                if (b.id == 1040u && model_ok("bl/bl900001"))
+                    b.outfits.push_back({"bl/bl900001", {}, {"失控真身", "Berserk Form"}, false, false});
+                if (b.id == 1108u && model_ok("bl/bl400202"))
+                    b.outfits.push_back({"bl/bl400202", {}, {"剧情造型", "Story Variant"}, false, false});
+                if (b.id == 1129u && model_ok("pc/pc710601"))
+                    b.outfits.push_back({"pc/pc710601", {}, {"多人战斗专用服装", "Massive Melee"}, false, false});
+
+                b.base_motion = chr_bl.text(br, "Motion");
+                if (!mot_ok(b.base_motion)) b.base_motion.clear();
+                const std::string vmot = make_vanguard_motion_stem(b.base_motion);
+                b.drawn_motion = mot_ok(vmot) ? vmot : b.base_motion;
+
+                b.head_bone = "JU_head";
+                b.center_bone = chr_bl.text(br, "CenterBone");
+                if (b.center_bone.empty()) b.center_bone = "JU_spB";
+
+                uint32_t bwt = 0;
+                uint16_t rr = 0, rl = 0;
+                resolve_blade_wpns(b.id, bwt, rr, rl);
+                b.wpn_type = static_cast<uint8_t>(bwt);
+                uint32_t wt_mot = 0;
+                b.wpn_type_name = wt_info(bwt, b.role, wt_mot);
+                rsc_resolve(rr, b.wpn_r_model, b.wpn_r_motion);
+                rsc_resolve(rl, b.wpn_l_model, b.wpn_l_motion);
+
+                b.mount_r_out = chr_bl.text(br, "WpnrOut");
+                b.mount_l_out = chr_bl.text(br, "WpnlOut");
+                if (sp.torna_dr_id) {
+                    const uint32_t mrow = driver_mount_row_id(sp.torna_dr_id);
+                    const std::string mr_out = mount_bone(mrow, bwt, false, true);
+                    const std::string ml_out = mount_bone(mrow, bwt, true, true);
+                    if (!mr_out.empty()) b.mount_r_out = mr_out;
+                    if (!ml_out.empty()) b.mount_l_out = ml_out;
+                    b.mount_r_in = mount_bone(mrow, bwt, false, false);
+                    b.mount_l_in = mount_bone(mrow, bwt, true, false);
+                }
+                if (b.mount_r_out.empty()) b.mount_r_out = "EX_wp_R";
+                if (b.mount_l_out.empty()) b.mount_l_out = "EX_wp_L";
+
+                // Torna Vanguard rows in CHR_Bl carry placeholder Cast/Ilust on 1127/1128/1130; only show audited main Cast/Ilust
+                if (sp.group != BladeGroup::Common &&
+                    !(sp.group == BladeGroup::TornaVanguard && (sp.id == 1127u || sp.id == 1128u || sp.id == 1130u))) {
+                    b.cast = ms_pair(cast_cn, cast_en, chr_bl.number(br, "MnuCastName"));
+                    b.illustrator = ms_pair(ilust_cn, ilust_en, chr_bl.number(br, "MnuIlustName"));
+                }
+                b.orb_num = static_cast<uint8_t>(chr_bl.number(br, "OrbNum"));
+                b.p_armor = signed_i8(chr_bl.number(br, "PArmor"));
+                b.e_armor = signed_i8(chr_bl.number(br, "EArmor"));
+                sc.blades.push_back(std::move(b));
+            }
+
+            // 3. Weapons (All audited unique ITM_PcWpn + Core Chip + Exclusive Blade weapon appearances)
+            std::unordered_map<uint32_t, std::vector<Text>> chip_sources_by_wpn;
+            std::unordered_set<uint32_t> usable_wpn_ids;
+            if (itm_chip.count) {
+                for (uint32_t ci = 0; ci < itm_chip.count; ++ci) {
+                    const Text cname = ms_pair(chip_cn, chip_en, itm_chip.number(ci, "Name"));
+                    for (int k = 1; k <= 38; ++k) {
+                        char col[24]{};
+                        std::snprintf(col, sizeof col, "CreateWpn%d", k);
+                        const uint32_t wid = itm_chip.number(ci, col);
+                        if (!wid) continue;
+                        usable_wpn_ids.insert(wid);
+                        if (!cname.cn.empty()) chip_sources_by_wpn[wid].push_back(cname);
+                    }
+                }
+            }
+            for (const auto &sp : bspecs) {
+                if (sp.id < chr_bl.first || sp.id - chr_bl.first >= chr_bl.count) continue;
+                const uint32_t dw = chr_bl.number(sp.id - chr_bl.first, "DefWeapon");
+                if (dw) usable_wpn_ids.insert(dw);
+            }
+
+            using WpnKey = std::tuple<uint8_t, uint16_t, uint16_t>;
+            std::map<WpnKey, WeaponEntry> wpn_map;
+
+            auto add_weapon_skin = [&](uint8_t wt, uint16_t rr, uint16_t rl, bool excl,
+                                       uint16_t dmg, uint16_t crit, uint16_t grd,
+                                       const Text &name, const Text &src_tag) {
+                std::string mr, motr, ml, motl;
+                const bool ok_r = rsc_resolve(rr, mr, motr);
+                const bool ok_l = rsc_resolve(rl, ml, motl);
+                if (!ok_r && !ok_l) return;
+                const WpnKey key{wt, ok_r ? rr : 0u, ok_l ? rl : 0u};
+                auto it = wpn_map.find(key);
+                if (it == wpn_map.end()) {
+                    WeaponEntry we{};
+                    we.wpn_type = wt;
+                    uint32_t dummy_mot = 0;
+                    we.wpn_type_name = wt_info(wt, we.role, dummy_mot);
+                    we.rsc_r = ok_r ? rr : 0u;
+                    we.rsc_l = ok_l ? rl : 0u;
+                    we.is_exclusive = excl;
+                    we.is_dual = ok_r && ok_l;
+                    we.damage = dmg;
+                    we.crit_rate = crit;
+                    we.guard_rate = grd;
+                    we.name = name;
+                    we.source_tag = src_tag;
+                    we.model_r = std::move(mr);
+                    we.motion_r = std::move(motr);
+                    we.model_l = std::move(ml);
+                    we.motion_l = std::move(motl);
+                    wpn_map.emplace(key, std::move(we));
+                } else {
+                    auto &ex = it->second;
+                    if (excl) ex.is_exclusive = true;
+                    if (dmg > ex.damage) {
+                        ex.damage = dmg;
+                        ex.crit_rate = crit;
+                        ex.guard_rate = grd;
+                    }
+                    if (ex.name.cn.empty() && !name.cn.empty()) ex.name = name;
+                    if (ex.source_tag.cn.empty() && !src_tag.cn.empty()) ex.source_tag = src_tag;
+                }
+            };
+
+            // 3a. Exclusive Blade & Torna Driver private weapons first (guaranteed proper ownership tags)
+            auto add_exclusive_from_blade = [&](uint32_t bl_id, const Text &owner, bool is_rare_generic_dw) {
+                if (bl_id < chr_bl.first || bl_id - chr_bl.first >= chr_bl.count) return;
+                const uint32_t br = bl_id - chr_bl.first;
+                const uint8_t wt = static_cast<uint8_t>(chr_bl.number(br, "WeaponType"));
+                const uint16_t pr = static_cast<uint16_t>(chr_bl.number(br, "PrivateWpnR"));
+                const uint16_t pl = static_cast<uint16_t>(chr_bl.number(br, "PrivateWpnL"));
+                const uint32_t dw = chr_bl.number(br, "DefWeapon");
+                uint16_t dmg = 0, crit = 0, grd = 0, wr = 0, wl = 0;
+                Text dw_name{};
+                if (dw && dw >= itm_wpn.first && dw - itm_wpn.first < itm_wpn.count) {
+                    const uint32_t wrow = dw - itm_wpn.first;
+                    dmg = static_cast<uint16_t>(itm_wpn.number(wrow, "Damage"));
+                    crit = static_cast<uint16_t>(itm_wpn.number(wrow, "CriRate"));
+                    grd = static_cast<uint16_t>(itm_wpn.number(wrow, "GuardRate"));
+                    wr = static_cast<uint16_t>(itm_wpn.number(wrow, "RscR"));
+                    wl = static_cast<uint16_t>(itm_wpn.number(wrow, "RscL"));
+                    dw_name = ms_pair(wpn_cn, wpn_en, itm_wpn.number(wrow, "Name"));
+                }
+                const uint16_t rr = (pr || pl) ? pr : wr;
+                const uint16_t rl = (pr || pl) ? pl : wl;
+                if (!rr && !rl) return;
+                Text wname = !dw_name.cn.empty() ? dw_name : owner;
+                Text tag{owner.cn.empty() ? "专属武器" : ("专属 · " + owner.cn),
+                         owner.en.empty() ? "Signature" : ("Signature · " + owner.en)};
+                if (is_rare_generic_dw && !owner.cn.empty() && !dw_name.cn.empty()) {
+                    wname = {owner.cn + "的专属武器", owner.en + "'s Signature"};
+                }
+                add_weapon_skin(wt, rr, rl, true, dmg, crit, grd, wname, tag);
+            };
+            for (const auto &sp : bspecs) {
+                if (sp.group == BladeGroup::Common || sp.id < chr_bl.first || sp.id - chr_bl.first >= chr_bl.count)
+                    continue;
+                const uint32_t br = sp.id - chr_bl.first;
+                if (!chr_bl.number(br, "PrivateWpnR") && !chr_bl.number(br, "PrivateWpnL")) continue;
+                const auto bnit = blade_names_by_id.find(sp.id);
+                const Text owner = (bnit != blade_names_by_id.end()) ? bnit->second : Text{};
+                add_exclusive_from_blade(sp.id, owner, sp.id >= 1014u && sp.id <= 1041u);
+            }
+            // Torna Drivers (Lora/Addam/Hugo -> DefBlade1 1124..1126) & Story Jin (1013)
+            for (const auto &d : sc.drivers) {
+                if (!d.torna && d.id != 7u) continue;
+                if (d.id < chr_dr.first || d.id - chr_dr.first >= chr_dr.count) continue;
+                const uint32_t db1 = chr_dr.number(d.id - chr_dr.first, "DefBlade1");
+                if (db1) add_exclusive_from_blade(db1, d.name, false);
+            }
+            // 3b. All Core Chip & Default Weapons from ITM_PcWpn
+            for (uint32_t i = 0; i < itm_wpn.count; ++i) {
+                const uint32_t wid = itm_wpn.first + i;
+                if (!usable_wpn_ids.contains(wid)) continue;
+                const uint8_t wt = static_cast<uint8_t>(itm_wpn.number(i, "WpnType"));
+                const uint16_t rr = static_cast<uint16_t>(itm_wpn.number(i, "RscR"));
+                const uint16_t rl = static_cast<uint16_t>(itm_wpn.number(i, "RscL"));
+                if (!wt || (!rr && !rl)) continue;
+                Text wname = ms_pair(wpn_cn, wpn_en, itm_wpn.number(i, "Name"));
+                if (wname.cn.empty()) continue;
+                Text src{};
+                if (auto cit = chip_sources_by_wpn.find(wid); cit != chip_sources_by_wpn.end() && !cit->second.empty()) {
+                    const size_t lim = std::min<size_t>(2u, cit->second.size());
+                    for (size_t k = 0; k < lim; ++k) {
+                        if (k) { src.cn += " / "; src.en += " / "; }
+                        src.cn += cit->second[k].cn;
+                        src.en += cit->second[k].en;
+                    }
+                    if (cit->second.size() > lim) {
+                        src.cn += " 等";
+                        src.en += " +";
+                    }
+                } else {
+                    src = {"初始武器", "Default"};
+                }
+                add_weapon_skin(wt, rr, rl, false,
+                                static_cast<uint16_t>(itm_wpn.number(i, "Damage")),
+                                static_cast<uint16_t>(itm_wpn.number(i, "CriRate")),
+                                static_cast<uint16_t>(itm_wpn.number(i, "GuardRate")),
+                                wname, src);
+            }
+
+            // Disambiguate identical display names inside the same weapon type and collect active WeaponTypes
+            std::map<std::pair<uint8_t, std::string>, int> wcn_cnt, wen_cnt;
+            std::set<uint8_t> seen_wt;
+            for (const auto &[k, we] : wpn_map) {
+                seen_wt.insert(we.wpn_type);
+                ++wcn_cnt[{we.wpn_type, we.name.cn}];
+                ++wen_cnt[{we.wpn_type, we.name.en}];
+            }
+            sc.weapons.reserve(wpn_map.size());
+            for (auto &[k, we] : wpn_map) {
+                if (wcn_cnt[{we.wpn_type, we.name.cn}] > 1)
+                    we.name.cn += " (#" + std::to_string(we.rsc_r ? we.rsc_r : we.rsc_l) + ")";
+                if (wen_cnt[{we.wpn_type, we.name.en}] > 1)
+                    we.name.en += " (#" + std::to_string(we.rsc_r ? we.rsc_r : we.rsc_l) + ")";
+                sc.weapons.push_back(std::move(we));
+            }
+            std::stable_sort(sc.weapons.begin(), sc.weapons.end(), [](const WeaponEntry &a, const WeaponEntry &b) {
+                if (a.wpn_type != b.wpn_type) return a.wpn_type < b.wpn_type;
+                if (a.is_exclusive != b.is_exclusive) return a.is_exclusive > b.is_exclusive;
+                if (a.rsc_r != b.rsc_r) return a.rsc_r < b.rsc_r;
+                return a.rsc_l < b.rsc_l;
+            });
+            for (uint8_t wt : seen_wt) {
+                uint8_t role = 0;
+                uint32_t dummy_mot = 0;
+                Text nm = wt_info(wt, role, dummy_mot);
+                if (nm.cn.empty()) nm = {"类型 #" + std::to_string(wt), "Type #" + std::to_string(wt)};
+                sc.weapon_types.push_back({wt, role, std::move(nm)});
+            }
+        }
+    }
     return index;
 }
 } // namespace xc2::guide::world

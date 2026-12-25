@@ -41,6 +41,15 @@ struct ModelRequest {
     std::string attach_bone;
     std::string attach_fallback_bone;
     bool attach_sheath_fallback = false;
+    // Optional second attachment for dual-wield weapons (e.g. Twin Rings / Whipswords / Dual Scythes on EX_wp_L)
+    // or side-by-side standalone dual weapon showcase when dual_standalone_pair is true.
+    std::string attach_l_model_path;
+    std::string attach_l_motion_path;
+    std::string attach_l_clip_suffix;
+    std::string attach_l_bone;
+    std::string attach_l_fallback_bone;
+    bool attach_l_sheath_fallback = false;
+    bool dual_standalone_pair = false;
     bool lock_weapon_drawn_pose = false;
 };
 
