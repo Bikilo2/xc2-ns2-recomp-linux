@@ -13,6 +13,14 @@ enum class CameraPreset : uint8_t {
     Head = 1,
 };
 
+enum class AnimCategory : uint8_t {
+    Idle = 0,
+    BattleIdle = 1,
+    Art = 2,
+    Special = 3,
+    Hit = 4,
+};
+
 struct ModelRequest {
     std::string key;                // stable cache key (e.g. "en/en010211|idle")
     std::string model_path;         // archive path stem under /model/ (e.g. "en/en010211", "bl/bl140101")
@@ -38,6 +46,12 @@ struct ViewportStatus {
     uint32_t submesh_count = 0;
     uint32_t tex_count = 0;
     uint32_t clip_count = 0;
+    int32_t clip_index = -1;
+    float clip_time = 0.f;
+    float clip_duration = 0.f;
+    bool anim_playing = false;
+    uint8_t avail_cats = 0;         // bitmask of (1u << uint8_t(AnimCategory))
+    std::string clip_name;
 };
 
 // Starts background decode worker and registers the Pre-Canvas Vulkan render hook. Idempotent.
@@ -47,6 +61,9 @@ void shutdown();
 // Toggle active visibility (when false, pre-canvas hook returns immediately with 0 GPU work).
 void set_active(bool active);
 
+// Advances live .mot animation when playing (strictly 0 CPU/GPU cost when paused or inactive).
+void tick(float dt_sec);
+
 // Requests a model to be loaded asynchronously and displayed in the 3D viewport.
 void request_model(const ModelRequest& req);
 
@@ -55,6 +72,13 @@ void set_camera_preset(CameraPreset preset);
 void reset_camera();
 void orbit(float dyaw_rad, float dpitch_rad);
 void zoom(float wheel_steps);
+
+// Real-time .mot animation controls (only marks dirty while playing or on single-frame step).
+void toggle_anim_playing();
+void set_anim_playing(bool playing);
+void step_anim(int frames);
+void cycle_clip(int delta);
+void select_anim_category(AnimCategory cat);
 
 ViewportStatus status();
 

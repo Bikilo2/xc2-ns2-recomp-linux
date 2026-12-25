@@ -196,7 +196,7 @@ struct Panel {
         located = false;
         selected = page = 0;
     }
-    void tick() {
+    void tick(float = 0.f) {
         std::lock_guard guard(mu);
         if (!active)
             return;
@@ -490,41 +490,176 @@ struct Panel {
 using ui::tr;
 using world::Target;
 
+constexpr uint32_t amber = 0xF5A855FFu, mint = 0x7CE8B5FFu;
+
+const char *element_name(uint8_t atr, bool en) {
+    static constexpr const char *cn[] = {"无", "火", "水", "风", "地", "雷", "冰", "光", "暗"};
+    static constexpr const char *gb[] = {"None", "Fire", "Water", "Wind", "Earth", "Electric", "Ice", "Light", "Dark"};
+    return atr < 9 ? (en ? gb[atr] : cn[atr]) : (en ? "None" : "无");
+}
+
+uint8_t element_weakness(uint8_t atr) {
+    static constexpr uint8_t opp[] = {0, 2, 1, 6, 5, 4, 3, 8, 7};
+    return atr < 9 ? opp[atr] : 0;
+}
+
+const char *item_kind_label(world::ItemKind k, bool en) {
+    switch (k) {
+    case world::ItemKind::Accessory:   return en ? "Accessory"   : "饰品";
+    case world::ItemKind::Chip:        return en ? "Core Chip"   : "晶片";
+    case world::ItemKind::AuxCore:     return en ? "Aux Core"    : "辅助核心";
+    case world::ItemKind::Crystal:     return en ? "Crystal"     : "核心水晶";
+    case world::ItemKind::Collectible: return en ? "Collectible" : "收藏";
+    case world::ItemKind::KeyItem:     return en ? "Key Item"    : "贵重品";
+    }
+    return "";
+}
+
+std::string format_combo_bits(uint16_t mask, bool en) {
+    static constexpr const char *cn[] = {"击退", "吹飞", "破防", "倒地", "浮空", "猛击"};
+    static constexpr const char *gb[] = {"Knockback", "Blowdown", "Break", "Topple", "Launch", "Smash"};
+    std::string out;
+    for (int b = 0; b < 6; ++b) {
+        if (!(mask & (1u << b))) continue;
+        if (!out.empty()) out += " · ";
+        out += en ? gb[b] : cn[b];
+    }
+    return out.empty() ? (en ? "None" : "无") : out;
+}
+
+std::string format_prob(uint16_t permille) {
+    if (!permille) return "—";
+    char buf[32]{};
+    if (permille % 10 == 0)
+        std::snprintf(buf, sizeof buf, "%u%%", permille / 10u);
+    else
+        std::snprintf(buf, sizeof buf, "%.1f%%", permille / 10.0f);
+    return buf;
+}
+
 struct WorldLayout {
-    Rect monsters, gathering, blades, body, clear;
+    Rect monsters, drops, gathering, blades, body, clear;
     std::array<Rect, 3> scope;
-    std::array<Rect, 2> target;
+    std::array<Rect, 3> roster; // All / Unique / Normal
+    Rect cat_prev, cat_box, cat_next;
+    Rect monster_list, drop_list;
+    std::array<Rect, 3> subtab; // Nav / Stats / Drops
+    std::array<Rect, 2> target; // Unique: Natural/Grave
+    Rect site_prev, site_next;
     Rect view;
     Rect btn_full, btn_head, btn_reset, btn_weapon;
+    // Animation bar inside studio viewport
+    Rect anim_bar, anim_play, anim_step_b, anim_step_f, anim_prev, anim_clip, anim_next;
+    std::array<Rect, 5> anim_cat;
+    // Drop Lookup right-panel controls
+    Rect drop_inspect, drop_pin;
     float monster_pitch = 52.f;
-    int monster_visible = 10;
+    int monster_visible = 8;
+    float drop_row_pitch = 44.f;
+    int drop_visible = 9;
+    float source_pitch = 48.f;
+    int source_visible = 7;
+
     WorldLayout(Rect r, float s) {
         auto tab = [&](float x, float w) { return Rect{r.x + x * s, r.y, w * s, 34 * s}; };
-        monsters  = tab(0,   148);
-        gathering = tab(156, 134);
-        blades    = tab(298, 168);
-        body = {r.x, r.y + 48 * s, r.w, r.h - 48 * s};
-        scope = {tab(484, 128), tab(620, 126), tab(754, 110)};
-        clear = tab(878, 152);
+        monsters  = tab(0,   116);
+        drops     = tab(122, 112);
+        gathering = tab(240, 96);
+        blades    = tab(342, 114);
+        scope = {tab(472, 108), tab(586, 106), tab(698, 98)};
+        clear = tab(804, 128);
+
+        body = {r.x, r.y + 44 * s, r.w, r.h - 44 * s};
         Layout l(body, s);
+
+        const float lw = l.list.w;
+        const float rw0 = (lw - 10 * s) / 3.f;
+        for (int i = 0; i < 3; ++i)
+            roster[i] = {l.list.x + i * (rw0 + 5 * s), body.y, rw0, 27 * s};
+
+        const float cy = body.y + 32 * s;
+        cat_prev = {l.list.x, cy, 30 * s, 27 * s};
+        cat_next = {l.list.x + lw - 30 * s, cy, 30 * s, 27 * s};
+        cat_box  = {l.list.x + 34 * s, cy, lw - 68 * s, 27 * s};
+
+        monster_list = {l.list.x, body.y + 65 * s, lw, body.h - 65 * s};
         monster_pitch = 52 * s;
-        monster_visible = std::max(1, static_cast<int>(l.list.h / monster_pitch));
-        view = {l.detail.x + 14 * s, l.detail.y + 12 * s, l.detail.w - 28 * s, std::min(372 * s, l.detail.h * 0.56f)};
-        const float bw = 82 * s, bh = 28 * s, by = view.y + 10 * s;
-        btn_reset = {view.x + view.w - bw - 10 * s, by, bw, bh};
-        btn_head  = {btn_reset.x - bw - 6 * s, by, bw, bh};
-        btn_full  = {btn_head.x - bw - 6 * s, by, bw, bh};
-        btn_weapon = {l.detail.x + 22 * s, l.detail.y + l.detail.h - 46 * s, 290 * s, 34 * s};
-        const float info_y = view.y + view.h + 10 * s;
-        const float tw = (l.detail.w - 52 * s) / 2;
-        for (int i = 0; i < 2; i++)
-            target[i] = {l.detail.x + 22 * s + i * (tw + 8 * s), info_y, tw, 34 * s};
+        monster_visible = std::max(1, static_cast<int>(monster_list.h / monster_pitch));
+
+        drop_list = {l.list.x, body.y + 65 * s, lw, body.h - 65 * s};
+        drop_row_pitch = 44 * s;
+        drop_visible = std::max(1, static_cast<int>(drop_list.h / drop_row_pitch));
+
+        view = {l.detail.x + 12 * s, l.detail.y + 10 * s, l.detail.w - 24 * s, std::min(268 * s, l.detail.h * 0.54f)};
+        const float bw = 70 * s, bh = 26 * s, by = view.y + 8 * s;
+        btn_reset = {view.x + view.w - bw - 8 * s, by, bw, bh};
+        btn_head  = {btn_reset.x - bw - 5 * s, by, bw, bh};
+        btn_full  = {btn_head.x - bw - 5 * s, by, bw, bh};
+        btn_weapon = {l.detail.x + 18 * s, l.detail.y + l.detail.h - 44 * s, 276 * s, 32 * s};
+
+        // Compute animation bar inside bottom of studio viewport (reused for blade_view too via helper)
+        layout_anim_bar(view, s);
+
+        const float sub_y = view.y + view.h + 7 * s;
+        const float sw = (l.detail.w - 36 * s) / 3.f;
+        for (int i = 0; i < 3; ++i)
+            subtab[i] = {l.detail.x + 12 * s + i * (sw + 6 * s), sub_y, sw, 28 * s};
+
+        const float info_y = sub_y + 34 * s;
+        const float tw = (l.detail.w - 32 * s) / 2.f;
+        for (int i = 0; i < 2; ++i)
+            target[i] = {l.detail.x + 12 * s + i * (tw + 8 * s), info_y, tw, 28 * s};
+        site_prev = {l.detail.x + 12 * s, info_y, 92 * s, 28 * s};
+        site_next = {l.detail.x + l.detail.w - 104 * s, info_y, 92 * s, 28 * s};
+
+        source_pitch = 48 * s;
+        source_visible = std::max(1, static_cast<int>((l.detail.h - 118 * s) / source_pitch));
+        const float act_y = l.detail.y + l.detail.h - 42 * s;
+        drop_inspect = {l.detail.x + 16 * s, act_y, 176 * s, 32 * s};
+        drop_pin     = {l.detail.x + l.detail.w - 192 * s, act_y, 176 * s, 32 * s};
     }
-    Rect monster_row(const Layout &l, int index) const {
-        return {l.list.x, l.list.y + monster_pitch * index, l.list.w, monster_pitch * 0.90f};
+
+    void layout_anim_bar(Rect vr, float s) {
+        const float ah = 26 * s;
+        const float ay = vr.y + vr.h - ah - 6 * s;
+        anim_bar = {vr.x + 6 * s, ay, vr.w - 12 * s, ah};
+        float x = anim_bar.x + 3 * s;
+        auto take = [&](float w) {
+            Rect r{x, ay, w * s, ah};
+            x += (w + 3.f) * s;
+            return r;
+        };
+        anim_play   = take(34);
+        anim_step_b = take(36);
+        anim_step_f = take(36);
+        anim_prev   = take(24);
+        anim_clip   = take(122);
+        anim_next   = take(24);
+        const float rem = std::max(150.f * s, (anim_bar.x + anim_bar.w - 3 * s) - x);
+        const float cw = (rem - 12 * s) / 5.f;
+        for (int i = 0; i < 5; ++i) {
+            anim_cat[i] = {x + i * (cw + 3 * s), ay, cw, ah};
+        }
+    }
+
+    Rect monster_row(int index) const {
+        return {monster_list.x, monster_list.y + monster_pitch * index, monster_list.w, monster_pitch * 0.90f};
+    }
+    Rect drop_item_row(int index) const {
+        return {drop_list.x, drop_list.y + drop_row_pitch * index, drop_list.w, drop_row_pitch * 0.88f};
+    }
+    Rect drop_source_row(const Layout &l, int index, float s) const {
+        return {l.detail.x + 16 * s, l.detail.y + 62 * s + source_pitch * index, l.detail.w - 32 * s, source_pitch * 0.88f};
+    }
+    Rect monster_drop_row(const Layout &l, int index, float s) const {
+        const float y0 = subtab[0].y + 34 * s;
+        return {l.detail.x + 12 * s, y0 + 27 * s * index, l.detail.w - 24 * s, 24 * s};
     }
     Rect blade_view(const Layout &l, float s) const {
-        return {l.detail.x + 14 * s, l.detail.y + 12 * s, l.detail.w - 28 * s, l.detail.h - 70 * s};
+        return {l.detail.x + 12 * s, l.detail.y + 10 * s, l.detail.w - 24 * s, l.detail.h - 64 * s};
+    }
+    Rect blade_row(const Layout &l, int index) const {
+        return {l.list.x, l.list.y + monster_pitch * index, l.list.w, monster_pitch * 0.90f};
     }
 };
 
@@ -549,7 +684,21 @@ struct WorldPanel {
     std::mutex mu;
     Panel gathering{true};
     bool active = false, loaded = false, failed = false, located = false;
-    int mode = 0; // 0 = Unique Monsters, 1 = Collectibles, 2 = Blade Studio (P1)
+    int mode = 0;          // 0 = Monsters (Unique+Normal), 1 = Drop Lookup, 2 = Collectibles, 3 = Blade Studio
+    int roster_filter = 0; // 0 = All, 1 = Unique, 2 = Normal
+    int cat_filter = -1;   // -1 = All 9 categories, 0..8 = menu_enemy_category
+    int detail_tab = 0;    // 0 = Nav, 1 = Stats, 2 = Drops
+    int monster_drop_sel = 0;
+    int site_idx = 0;      // active spawn site index for Normal monsters (into ordered_sites)
+    std::vector<size_t> ordered_sites;
+
+    // Reverse Drop Lookup state (mode == 1)
+    int drop_kind_filter = -1; // -1 = All, 0..5 = ItemKind
+    std::vector<size_t> visible_drops;
+    int drop_selected = 0;
+    std::vector<size_t> visible_sources; // indices into index.drops[...].sources
+    int source_selected = 0;
+
     int blade_selected = 0;
     bool blade_weapon = true;
     bool spoilers = false;
@@ -580,12 +729,67 @@ struct WorldPanel {
     int first(int vis) const {
         return std::clamp(selected - vis / 2, 0, std::max(0, count() - vis));
     }
+    int drop_first(int vis) const {
+        return std::clamp(drop_selected - vis / 2, 0, std::max(0, static_cast<int>(visible_drops.size()) - vis));
+    }
+    int source_first(int vis) const {
+        return std::clamp(source_selected - vis / 2, 0, std::max(0, static_cast<int>(visible_sources.size()) - vis));
+    }
+    bool local(const world::Entry &e) const { return map && e.map == map && e.torna == field.torna(); }
+
+    void rebuild_ordered_sites() {
+        ordered_sites.clear();
+        site_idx = 0;
+        if (!count()) return;
+        const auto &e = entry(selected);
+        if (e.isUnique || e.sites.empty()) return;
+        for (size_t i = 0; i < e.sites.size(); ++i) {
+            if (!scope && !spoilers && e.sites[i].story) continue;
+            ordered_sites.push_back(i);
+        }
+        if (ordered_sites.empty()) {
+            for (size_t i = 0; i < e.sites.size(); ++i) ordered_sites.push_back(i);
+        }
+        if (local(e) && located) {
+            std::stable_sort(ordered_sites.begin(), ordered_sites.end(), [&](size_t a, size_t b) {
+                const auto &sa = e.sites[a], &sb = e.sites[b];
+                const float da = sa.spawn ? distance(player, *sa.spawn) : 1e9f;
+                const float db = sb.spawn ? distance(player, *sb.spawn) : 1e9f;
+                return da < db;
+            });
+        }
+    }
+
+    const world::Site *active_site() const {
+        if (!count()) return nullptr;
+        const auto &e = entry(selected);
+        if (e.isUnique || ordered_sites.empty()) return nullptr;
+        const size_t si = ordered_sites[std::clamp(site_idx, 0, static_cast<int>(ordered_sites.size()) - 1)];
+        return &e.sites[si];
+    }
+
+    size_t active_site_raw_index() const {
+        if (ordered_sites.empty()) return 0;
+        return ordered_sites[std::clamp(site_idx, 0, static_cast<int>(ordered_sites.size()) - 1)];
+    }
+
+    const std::vector<Point> &active_route() const {
+        static const std::vector<Point> kEmpty;
+        if (!count()) return kEmpty;
+        const auto &e = entry(selected);
+        if (!e.isUnique) {
+            const auto *s = active_site();
+            return s ? s->route : kEmpty;
+        }
+        return e.route;
+    }
+
     void sync_studio_selection() {
-        if (!active || mode == 1) {
+        if (!active || mode == 1 || mode == 2) {
             studio::set_active(false);
             return;
         }
-        if (mode == 2) {
+        if (mode == 3) {
             const auto &b = kBladeShowcase[std::clamp(blade_selected, 0, 1)];
             studio::ModelRequest req{};
             req.model_path = b.model_path;
@@ -625,34 +829,43 @@ struct WorldPanel {
         studio::set_active(true);
         studio::request_model(req);
     }
+
     void choose(int i) {
-        selected = i;
+        selected = count() ? std::clamp(i, 0, count() - 1) : 0;
         patrol = {};
         segment = 0;
+        monster_drop_sel = 0;
+        rebuild_ordered_sites();
         target = Target::Spawn;
         if (count()) {
-            const auto &e = entry(i);
-            if (e.patrol)
-                target = Target::Patrol;
-            if (e.fieldEvidence < world::Evidence::Static && e.tomb)
-                target = Target::Grave;
+            const auto &e = entry(selected);
+            if (e.isUnique) {
+                if (e.patrol)
+                    target = Target::Patrol;
+                if (e.fieldEvidence < world::Evidence::Static && e.tomb)
+                    target = Target::Grave;
+            } else {
+                const auto *s = active_site();
+                target = (s && s->patrol) ? Target::Patrol : Target::Spawn;
+            }
         }
         sync_studio_selection();
     }
-    bool local(const world::Entry &e) const { return map && e.map == map && e.torna == field.torna(); }
+
     void update_patrol() {
         if (!count() || !located || target != Target::Patrol || segment)
             return;
         const auto &e = entry(selected);
-        if (!local(e) || e.route.size() < 2)
+        const auto &rt = active_route();
+        if (!local(e) || rt.size() < 2)
             return;
         if (patrol.choices.empty() || distance(patrol.origin, player) > 4.f) {
             patrol = {};
             patrol.origin = player;
-            patrol.choices = world::choices(e.route, player);
+            patrol.choices = world::choices(rt, player);
             std::vector<Point> goals;
             for (auto p : patrol.choices)
-                goals.push_back(world::along(e.route[p.segment], e.route[p.segment + 1], p.fraction));
+                goals.push_back(world::along(rt[p.segment], rt[p.segment + 1], p.fraction));
             if (goals.empty())
                 return;
             patrol.ticket = nav::request_patrol(e.resource, player, std::move(goals));
@@ -665,15 +878,22 @@ struct WorldPanel {
             patrol.pick = patrol.choices[patrol.connected ? choice : 0];
         }
     }
+
     std::optional<world::RoutePick> route_pick() const {
         if (segment)
             return world::RoutePick{size_t(segment - 1), .5f};
         return located ? patrol.pick : std::nullopt;
     }
+
     std::optional<Point> current() const {
-        return world::destination(entry(selected), target, map, field.torna(), route_pick());
+        const auto &e = entry(selected);
+        if (!e.isUnique)
+            return world::site_destination(e, active_site_raw_index(), map, field.torna(), route_pick());
+        return world::destination(e, target, map, field.torna(), route_pick());
     }
-    const world::Landmark *nearby(const world::Entry &e, std::optional<Point> pos) const {
+
+    const world::Landmark *nearby(const world::Entry &e, std::optional<Point> pos,
+                                  const std::vector<Point> *route_override = nullptr) const {
         auto it = index.landmarks.find(e.map);
         if (it == index.landmarks.end())
             return nullptr;
@@ -689,40 +909,186 @@ struct WorldPanel {
             };
             if (pos)
                 consider(*pos);
+            else if (route_override)
+                for (auto p : *route_override)
+                    consider(p);
             else if (target == Target::Patrol)
                 for (auto p : e.route)
                     consider(p);
         }
         return best;
     }
-    void filter(int next) {
-        const auto keep = count() ? entry(selected).config : 0u;
+
+    bool entry_visible_in_scope(const world::Entry &e) const {
+        return !scope ? (local(e) && !e.story) : (spoilers && e.torna == (scope == 2));
+    }
+
+    void filter_drops(uint32_t prefer_item_id = 0) {
+        const uint32_t keep = prefer_item_id
+                                  ? prefer_item_id
+                                  : (!visible_drops.empty() ? index.drops[visible_drops[drop_selected]].itemId : 0u);
+        visible_drops.clear();
+        int match = 0;
+        for (size_t di = 0; di < index.drops.size(); ++di) {
+            const auto &de = index.drops[di];
+            if (drop_kind_filter >= 0 && static_cast<int>(de.kind) != drop_kind_filter)
+                continue;
+            bool any_src = false;
+            for (const auto &s : de.sources) {
+                if (entry_visible_in_scope(index.entries[s.entryIndex])) {
+                    any_src = true;
+                    break;
+                }
+            }
+            if (!any_src)
+                continue;
+            if (de.itemId == keep)
+                match = static_cast<int>(visible_drops.size());
+            visible_drops.push_back(di);
+        }
+        drop_selected = visible_drops.empty() ? 0 : std::clamp(match, 0, static_cast<int>(visible_drops.size()) - 1);
+        rebuild_drop_sources();
+    }
+
+    void rebuild_drop_sources() {
+        visible_sources.clear();
+        source_selected = 0;
+        if (visible_drops.empty()) return;
+        const auto &de = index.drops[visible_drops[drop_selected]];
+        for (size_t si = 0; si < de.sources.size(); ++si) {
+            if (entry_visible_in_scope(index.entries[de.sources[si].entryIndex]))
+                visible_sources.push_back(si);
+        }
+        // Prefer local-map monsters first when browsing full rosters.
+        std::stable_sort(visible_sources.begin(), visible_sources.end(), [&](size_t a, size_t b) {
+            const bool la = local(index.entries[de.sources[a].entryIndex]);
+            const bool lb = local(index.entries[de.sources[b].entryIndex]);
+            return la > lb;
+        });
+    }
+
+    void filter(int next, uint32_t prefer_config = 0) {
+        const auto keep = prefer_config ? prefer_config : (count() ? entry(selected).config : 0u);
         scope = next;
         visible.clear();
         int match = 0;
         for (size_t i = 0; i < index.entries.size(); ++i) {
             const auto &e = index.entries[i];
-            if (!scope ? (!local(e) || e.story) : (!spoilers || e.torna != (scope == 2)))
+            if (!entry_visible_in_scope(e))
+                continue;
+            if (roster_filter == 1 && !e.isUnique)
+                continue;
+            if (roster_filter == 2 && e.isUnique)
+                continue;
+            if (cat_filter >= 0 && e.stats.category != static_cast<uint8_t>(cat_filter))
                 continue;
             if (e.config == keep)
                 match = count();
             visible.push_back(i);
         }
         choose(match);
+        filter_drops();
     }
+
+    void jump_to_drop_item(uint32_t item_id) {
+        mode = 1;
+        drop_kind_filter = -1;
+        filter_drops(item_id);
+        sync_studio_selection();
+    }
+
+    void jump_to_monster_entry(size_t entry_idx) {
+        if (entry_idx >= index.entries.size()) return;
+        const auto &e = index.entries[entry_idx];
+        mode = 0;
+        roster_filter = 0;
+        cat_filter = -1;
+        detail_tab = 0;
+        if (!entry_visible_in_scope(e)) {
+            spoilers = true;
+            scope = e.torna ? 2 : 1;
+        }
+        filter(scope, e.config);
+    }
+
+    void pin_direct_entry(const world::Entry &e) {
+        if (!local(e)) {
+            ui::push_toast(tr("请先前往目标区域", "Travel to the area first"),
+                           e.area.get(ui::hub_english()));
+            return;
+        }
+        std::optional<Point> pos;
+        const char *tag_cn = " · 刷新区域";
+        const char *tag_en = " · Spawn";
+        if (e.isUnique) {
+            Target t = e.patrol ? Target::Patrol : Target::Spawn;
+            std::optional<world::RoutePick> pk;
+            if (t == Target::Patrol && e.route.size() >= 2) {
+                auto ch = located ? world::choices(e.route, player) : std::vector<world::RoutePick>{{0, 0.f}};
+                if (!ch.empty()) pk = ch.front();
+                tag_cn = " · 巡逻路段";
+                tag_en = " · Patrol";
+            }
+            pos = world::destination(e, t, map, field.torna(), pk);
+            if (!pos && e.tomb) {
+                pos = world::destination(e, Target::Grave, map, field.torna());
+                tag_cn = " · 再战墓碑";
+                tag_en = " · Grave";
+            }
+        } else if (!e.sites.empty()) {
+            size_t best_si = 0;
+            float best_d = 1e9f;
+            for (size_t i = 0; i < e.sites.size(); ++i) {
+                if (!scope && !spoilers && e.sites[i].story) continue;
+                const float d = (located && e.sites[i].spawn) ? distance(player, *e.sites[i].spawn) : float(i);
+                if (d < best_d) {
+                    best_d = d;
+                    best_si = i;
+                }
+            }
+            const auto &s = e.sites[best_si];
+            std::optional<world::RoutePick> pk;
+            if (s.patrol && s.route.size() >= 2) {
+                auto ch = located ? world::choices(s.route, player) : std::vector<world::RoutePick>{{0, 0.f}};
+                if (!ch.empty()) pk = ch.front();
+                tag_cn = " · 巡逻路段";
+                tag_en = " · Patrol";
+            }
+            pos = world::site_destination(e, best_si, map, field.torna(), pk);
+        }
+        if (!pos) {
+            ui::push_toast(tr("暂时无法导航", "Cannot pin here"),
+                           tr("请进入图鉴详情手动选择刷新点", "Open monster details to pick a site."));
+            return;
+        }
+        const auto cn = e.name.cn + tag_cn;
+        const auto en = e.name.en + tag_en;
+        if (saves::codex_field().token != field.token ||
+            !nav::pin_world(field.token, e.resource, pos->x, pos->y, pos->z, cn, en)) {
+            ui::push_toast(tr("暂时无法导航", "Cannot pin here"),
+                           tr("请先确认所在地图", "Check the current area."));
+            return;
+        }
+        ui::push_toast(tr("已钉选图鉴目标", "Codex pin set"), ui::hub_english() ? en : cn);
+        ui::close_quick_hub();
+    }
+
     void opened(bool value) {
         std::lock_guard guard(mu);
         active = value;
         dragging = false;
-        if (mode == 1)
+        if (mode == 2)
             gathering.opened(false);
         mode = 0;
+        detail_tab = 0;
         spoilers = false;
         field = {};
         map = 0;
         located = false;
         tracking.clear();
         visible.clear();
+        visible_drops.clear();
+        visible_sources.clear();
         filter(0);
         if (!value) {
             studio::set_active(false);
@@ -739,12 +1105,14 @@ struct WorldPanel {
             sync_studio_selection();
         }
     }
-    void tick() {
+
+    void tick(float dt_sec) {
         std::lock_guard guard(mu);
         const auto live = saves::codex_field();
         nav::expire_world_pin(live.token);
         if (!active)
             return;
+        studio::tick(dt_sec);
         studio::pump_portraits();
         if (field.token != live.token) {
             field = live;
@@ -758,18 +1126,21 @@ struct WorldPanel {
             try {
                 index = job.get();
                 loaded = !index.entries.empty();
-                NXLOG_I("guide", "world codex: %zu roster entries", index.entries.size());
+                size_t uniq = 0, norm = 0;
+                for (const auto &e : index.entries) (e.isUnique ? uniq : norm)++;
+                NXLOG_I("guide", "world codex: %zu unique, %zu normal, %zu drop items",
+                        uniq, norm, index.drops.size());
             } catch (const std::exception &e) {
                 NXLOG_W("guide", "codex read failed: %s", e.what());
             }
             failed = !loaded;
             filter(scope);
         }
-        if (mode == 1) {
-            gathering.tick();
+        if (mode == 2) {
+            gathering.tick(dt_sec);
             return;
         }
-        if (mode == 2) {
+        if (mode == 3) {
             for (const auto &b : kBladeShowcase) {
                 studio::ModelRequest preq{};
                 preq.model_path = b.model_path;
@@ -783,28 +1154,53 @@ struct WorldPanel {
             }
             return;
         }
-        // Automatically bake & cache portraits in the background for the current area (all nearby rows)
-        // or the visible window in full-roster scopes, so portraits populate without manual scrolling.
-        const int base = (scope == 0) ? 0 : first(12);
-        const int limit = (scope == 0) ? count() : std::min(count(), base + 14);
-        for (int j = base; j < limit; ++j) {
-            const auto &row = entry(j);
-            if (row.model.empty()) continue;
-            studio::ModelRequest preq{};
-            preq.model_path = row.model;
-            preq.motion_path = row.motion;
-            preq.clip_suffix = "idle";
-            preq.head_bone = row.headBone.empty() ? "JU_head" : row.headBone;
-            preq.center_bone = row.centerBone;
-            preq.key = studio::make_key(row.model);
-            studio::queue_portrait_bake(preq);
+        if (mode == 1) {
+            // Queue portraits for visible dropping monsters in Drop Lookup.
+            if (!visible_drops.empty()) {
+                const auto &de = index.drops[visible_drops[drop_selected]];
+                const int sbase = source_first(7);
+                for (int j = sbase; j < std::min<int>(static_cast<int>(visible_sources.size()), sbase + 8); ++j) {
+                    const auto &row = index.entries[de.sources[visible_sources[j]].entryIndex];
+                    if (row.model.empty()) continue;
+                    studio::ModelRequest preq{};
+                    preq.model_path = row.model;
+                    preq.motion_path = row.motion;
+                    preq.clip_suffix = "idle";
+                    preq.head_bone = row.headBone.empty() ? "JU_head" : row.headBone;
+                    preq.center_bone = row.centerBone;
+                    preq.key = studio::make_key(row.model);
+                    studio::queue_portrait_bake(preq);
+                }
+            }
+        } else {
+            // Bake portraits for visible window (capped to avoid flooding queue with 600+ monsters at once).
+            const int base = first(8);
+            const int limit = std::min(count(), base + 12);
+            for (int j = base; j < limit; ++j) {
+                const auto &row = entry(j);
+                if (row.model.empty()) continue;
+                studio::ModelRequest preq{};
+                preq.model_path = row.model;
+                preq.motion_path = row.motion;
+                preq.clip_suffix = "idle";
+                preq.head_bone = row.headBone.empty() ? "JU_head" : row.headBone;
+                preq.center_bone = row.centerBone;
+                preq.key = studio::make_key(row.model);
+                studio::queue_portrait_bake(preq);
+            }
         }
         tracking = nav::collection_pin_name();
+        const bool was_located = located;
         located = map && nav::field_position(map, player.x, player.y, player.z) && world::valid(player);
+        if (located && !was_located && count() && !entry(selected).isUnique) {
+            rebuild_ordered_sites();
+        }
         if (!located)
             patrol = {};
-        update_patrol();
+        if (mode == 0)
+            update_patrol();
     }
+
     void pin() {
         const auto &e = entry(selected);
         const auto pos = current();
@@ -817,7 +1213,8 @@ struct WorldPanel {
                                tr("也可手动切换路段", "You can also select a segment manually."));
             return;
         }
-        const bool grave = target == Target::Grave, moving = target == Target::Patrol;
+        const bool grave = e.isUnique && target == Target::Grave;
+        const bool moving = target == Target::Patrol;
         const auto cn = e.name.cn + (grave ? " · 再战墓碑" : moving ? " · 巡逻路段" : " · 刷新区域");
         const auto en = e.name.en + (grave ? " · Grave" : moving ? " · Patrol" : " · Spawn");
         if (saves::codex_field().token != field.token ||
@@ -829,6 +1226,7 @@ struct WorldPanel {
         ui::push_toast(tr("已钉选图鉴目标", "Codex pin set"), ui::hub_english() ? en : cn);
         ui::close_quick_hub();
     }
+
     bool input(const Event &e, Rect r, float s) {
         std::lock_guard guard(mu);
         if (!active)
@@ -844,32 +1242,48 @@ struct WorldPanel {
         auto switch_mode = [&](int next_mode) {
             if (next_mode == mode) return;
             dragging = false;
-            if (mode == 1) gathering.opened(false);
+            if (mode == 2) gathering.opened(false);
             mode = next_mode;
-            if (mode == 1) gathering.opened(true);
+            if (mode == 2) gathering.opened(true);
+            if (mode == 1) filter_drops();
             sync_studio_selection();
         };
 
         if (e.action_l) {
-            switch_mode((mode + 1) % 3);
+            switch_mode((mode + 1) % 4);
             return false;
         }
-        if (clicked(w.monsters)) { switch_mode(0); return false; }
-        if (clicked(w.gathering)) { switch_mode(1); return false; }
-        if (clicked(w.blades)) { switch_mode(2); return false; }
+        if (clicked(w.monsters))  { switch_mode(0); return false; }
+        if (clicked(w.drops))     { switch_mode(1); return false; }
+        if (clicked(w.gathering)) { switch_mode(2); return false; }
+        if (clicked(w.blades))    { switch_mode(3); return false; }
 
-        if (mode == 1) {
+        if (mode == 2) {
             if (saves::codex_field().token != field.token) return false;
             return gathering.input(e, w.body, s);
         }
 
-        // Shared 3D viewport camera interaction (Monsters mode + Blade Studio mode).
-        const Rect active_view = (mode == 2) ? w.blade_view(l, s) : w.view;
-        const bool studio_visible = (mode == 2) || (loaded && count() > 0 && (!scope || spoilers));
+        // Shared 3D viewport camera + .mot animation controls (Monsters mode + Blade Studio mode).
+        const Rect active_view = (mode == 3) ? w.blade_view(l, s) : w.view;
+        if (mode == 3) w.layout_anim_bar(active_view, s);
+        const bool studio_visible = (mode == 3) || (mode == 0 && loaded && count() > 0 && (!scope || spoilers));
         if (studio_visible) {
-            if (clicked(w.btn_full)) { studio::set_camera_preset(studio::CameraPreset::Full); return false; }
-            if (clicked(w.btn_head)) { studio::set_camera_preset(studio::CameraPreset::Head); return false; }
+            if (clicked(w.btn_full))  { studio::set_camera_preset(studio::CameraPreset::Full); return false; }
+            if (clicked(w.btn_head))  { studio::set_camera_preset(studio::CameraPreset::Head); return false; }
             if (clicked(w.btn_reset) || e.reset_view) { studio::reset_camera(); return false; }
+
+            // .mot animation player bar clicks
+            if (clicked(w.anim_play))   { studio::toggle_anim_playing(); return false; }
+            if (clicked(w.anim_step_b)) { studio::step_anim(-1); return false; }
+            if (clicked(w.anim_step_f)) { studio::step_anim(1); return false; }
+            if (clicked(w.anim_prev))   { studio::cycle_clip(-1); return false; }
+            if (clicked(w.anim_next))   { studio::cycle_clip(1); return false; }
+            for (int c = 0; c < 5; ++c) {
+                if (clicked(w.anim_cat[c])) {
+                    studio::select_anim_category(static_cast<studio::AnimCategory>(c));
+                    return false;
+                }
+            }
 
             if (std::fabs(e.stick_rx) > 0.001f || std::fabs(e.stick_ry) > 0.001f) {
                 studio::orbit(e.stick_rx * 2.4f * e.dt_sec, -e.stick_ry * 1.8f * e.dt_sec);
@@ -877,7 +1291,7 @@ struct WorldPanel {
             if (e.zoom_in) studio::zoom(2.6f * e.dt_sec);
             if (e.zoom_out) studio::zoom(-2.6f * e.dt_sec);
 
-            if (e.mouse_click && in_rect(active_view)) {
+            if (e.mouse_click && in_rect(active_view) && !in_rect(w.anim_bar)) {
                 if (e.now_sec - last_view_click_sec < 0.32f) {
                     studio::reset_camera();
                     last_view_click_sec = -10.f;
@@ -910,10 +1324,10 @@ struct WorldPanel {
             dragging = false;
         }
 
-        if (mode == 2) {
+        if (mode == 3) {
             int next_b = std::clamp(blade_selected + int(e.down) - int(e.up), 0, 1);
             for (int j = 0; j < 2; ++j)
-                if (clicked(w.monster_row(l, j))) next_b = j;
+                if (clicked(w.blade_row(l, j))) next_b = j;
             if (next_b != blade_selected) {
                 blade_selected = next_b;
                 sync_studio_selection();
@@ -942,12 +1356,13 @@ struct WorldPanel {
         }
         if (!loaded)
             return false;
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < 3; ++i) {
             if (clicked(w.scope[i]) || (e.action_y && i == (scope + 1) % 3)) {
                 if (i != scope)
                     filter(i);
                 return false;
             }
+        }
         if (scope && !spoilers) {
             if (e.confirm || clicked(l.action)) {
                 spoilers = true;
@@ -955,44 +1370,160 @@ struct WorldPanel {
             }
             return false;
         }
-        if (!count())
-            return false;
+
         const int wheel = (e.mouse_wheel_y < 0) - (e.mouse_wheel_y > 0);
         const bool detail = e.mouse_in_safe && e.mouse_x >= l.detail.x;
+
+        // Mode 1: Reverse Drop Lookup -> Monster Codex / Map Navigation closure
+        if (mode == 1) {
+            if (clicked(w.cat_prev) || clicked(w.cat_next) || clicked(w.cat_box)) {
+                const int dir = clicked(w.cat_prev) ? -1 : 1;
+                drop_kind_filter = ((drop_kind_filter + 1 + dir + 7) % 7) - 1;
+                filter_drops();
+                return false;
+            }
+            if (visible_drops.empty()) return false;
+            int di = std::clamp(drop_selected + int(e.down) - int(e.up) + (detail ? 0 : wheel),
+                                0, static_cast<int>(visible_drops.size()) - 1);
+            const int dbase = drop_first(w.drop_visible);
+            for (int j = 0; j < w.drop_visible && dbase + j < static_cast<int>(visible_drops.size()); ++j) {
+                if (clicked(w.drop_item_row(j))) di = dbase + j;
+            }
+            if (di != drop_selected) {
+                drop_selected = di;
+                rebuild_drop_sources();
+                return false;
+            }
+            if (!visible_sources.empty()) {
+                int si = std::clamp(source_selected + int(e.right) - int(e.left) + (detail ? wheel : 0),
+                                    0, static_cast<int>(visible_sources.size()) - 1);
+                const int sbase = source_first(w.source_visible);
+                for (int j = 0; j < w.source_visible && sbase + j < static_cast<int>(visible_sources.size()); ++j) {
+                    if (clicked(w.drop_source_row(l, j, s))) si = sbase + j;
+                }
+                source_selected = si;
+                const auto &de = index.drops[visible_drops[drop_selected]];
+                const size_t entry_idx = de.sources[visible_sources[source_selected]].entryIndex;
+                const auto &me = index.entries[entry_idx];
+                if (clicked(w.drop_inspect)) {
+                    jump_to_monster_entry(entry_idx);
+                    return false;
+                }
+                if (clicked(w.drop_pin) || e.confirm) {
+                    if (local(me))
+                        pin_direct_entry(me);
+                    else
+                        jump_to_monster_entry(entry_idx);
+                    return false;
+                }
+            }
+            return false;
+        }
+
+        // Mode 0: Full Monster Codex (Unique + Normal + 9 Categories + Stats + Drops)
+        for (int i = 0; i < 3; ++i) {
+            if (clicked(w.roster[i])) {
+                if (roster_filter != i) {
+                    roster_filter = i;
+                    filter(scope);
+                }
+                return false;
+            }
+        }
+        if (clicked(w.cat_prev) || clicked(w.cat_next) || clicked(w.cat_box)) {
+            const int dir = clicked(w.cat_prev) ? -1 : 1;
+            cat_filter = ((cat_filter + 1 + dir + 10) % 10) - 1;
+            filter(scope);
+            return false;
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (clicked(w.subtab[i])) {
+                detail_tab = i;
+                return false;
+            }
+        }
+        if (!count())
+            return false;
+
         int i = std::clamp(selected + int(e.down) - int(e.up) + (detail ? 0 : wheel), 0, count() - 1);
         const int base = first(w.monster_visible);
         for (int j = 0; j < w.monster_visible && base + j < count(); ++j)
-            if (clicked(w.monster_row(l, j)))
+            if (clicked(w.monster_row(j)))
                 i = base + j;
         if (i != selected) {
             choose(i);
             return false;
         }
+
         const auto &row = entry(selected);
-        const int segments = row.patrol && !row.route.empty() ? int(row.route.size()) - 1 : 0;
-        const auto natural = row.patrol ? Target::Patrol : Target::Spawn;
-        const int delta = int(e.right) - int(e.left) + (detail ? wheel : 0);
-        if (delta) {
-            const int n = segments + 2;
-            const int at = target == Target::Grave ? 1 : segment ? segment + 1 : 0;
-            const int next = (at + delta + n) % n;
-            target = next == 1 ? Target::Grave : natural;
-            segment = next > 1 ? next - 1 : 0;
+        if (detail_tab == 2) {
+            const int nd = static_cast<int>(row.drops.size());
+            if (nd > 0) {
+                const int ddelta = int(e.right) - int(e.left) + (detail ? wheel : 0);
+                monster_drop_sel = std::clamp(monster_drop_sel + ddelta, 0, nd - 1);
+                const int dvis = 5;
+                const int dbase = std::clamp(monster_drop_sel - dvis / 2, 0, std::max(0, nd - dvis));
+                for (int j = 0; j < dvis && dbase + j < nd; ++j) {
+                    if (clicked(w.monster_drop_row(l, j, s))) {
+                        jump_to_drop_item(row.drops[dbase + j].itemId);
+                        return false;
+                    }
+                }
+                if (e.confirm) {
+                    jump_to_drop_item(row.drops[monster_drop_sel].itemId);
+                    return false;
+                }
+            }
+            return false;
         }
-        if (clicked(w.target[0]) || clicked(w.target[1])) {
-            target = clicked(w.target[0]) ? natural : Target::Grave;
-            segment = 0;
+        if (detail_tab == 1) {
+            if (e.left) detail_tab = 0;
+            else if (e.right) detail_tab = 2;
+            return false;
         }
-        if (target == Target::Patrol && segments > 0 && (clicked(l.prev) || clicked(l.next)))
-            segment = (segment + (clicked(l.next) ? 1 : -1) + segments + 1) % (segments + 1);
+
+        // Sub-tab 0: Location & Navigation
+        if (row.isUnique) {
+            const int segments = row.patrol && !row.route.empty() ? int(row.route.size()) - 1 : 0;
+            const auto natural = row.patrol ? Target::Patrol : Target::Spawn;
+            const int delta = int(e.right) - int(e.left) + (detail ? wheel : 0);
+            if (delta) {
+                const int n = segments + 2;
+                const int at = target == Target::Grave ? 1 : segment ? segment + 1 : 0;
+                const int next = (at + delta + n) % n;
+                target = next == 1 ? Target::Grave : natural;
+                segment = next > 1 ? next - 1 : 0;
+            }
+            if (clicked(w.target[0]) || clicked(w.target[1])) {
+                target = clicked(w.target[0]) ? natural : Target::Grave;
+                segment = 0;
+            }
+            if (target == Target::Patrol && segments > 0 && (clicked(l.prev) || clicked(l.next)))
+                segment = (segment + (clicked(l.next) ? 1 : -1) + segments + 1) % (segments + 1);
+        } else {
+            const int nsites = static_cast<int>(ordered_sites.size());
+            if (nsites > 1 && (clicked(w.site_prev) || clicked(w.site_next) || e.left || e.right || (detail && wheel))) {
+                const int sdir = (clicked(w.site_next) || e.right || (detail && wheel > 0)) ? 1 : -1;
+                site_idx = (site_idx + sdir + nsites) % nsites;
+                patrol = {};
+                segment = 0;
+                const auto *as = active_site();
+                target = (as && as->patrol) ? Target::Patrol : Target::Spawn;
+            }
+            const auto *as = active_site();
+            const int segments = (as && as->patrol && !as->route.empty()) ? int(as->route.size()) - 1 : 0;
+            if (target == Target::Patrol && segments > 0 && (clicked(l.prev) || clicked(l.next)))
+                segment = (segment + (clicked(l.next) ? 1 : -1) + segments + 1) % (segments + 1);
+        }
         update_patrol();
         if (e.confirm || clicked(l.action))
             pin();
         return false;
     }
-    void draw_studio_viewport(const Canvas &c, Rect vr, const WorldLayout &w, float s, float alpha,
+
+    void draw_studio_viewport(const Canvas &c, Rect vr, WorldLayout w, float s, float alpha,
                               const std::string &header_top, const std::string &header_title) const {
-        // Dark teal studio stage card
+        w.layout_anim_bar(vr, s);
         nxrt::gfx::SdfDrawParams stage{};
         stage.mode = nxrt::gfx::SdfMode::ChamferBox;
         stage.x = vr.x; stage.y = vr.y; stage.w = vr.w; stage.h = vr.h;
@@ -1006,15 +1537,14 @@ struct WorldPanel {
 
         const auto st = studio::status();
         if (st.tex_handle && st.has_model) {
-            // Preserve exact 4:3 (960x720) aspect ratio inside `vr` so models never stretch.
             const float target_aspect = 4.0f / 3.0f;
-            float dw = vr.w - 8 * s, dh = vr.h - 8 * s;
+            float dw = vr.w - 8 * s, dh = vr.h - 38 * s;
             if (dw / dh > target_aspect) dw = dh * target_aspect;
             else dh = dw / target_aspect;
             nxrt::gfx::SdfDrawParams vp{};
             vp.mode = nxrt::gfx::SdfMode::ChamferTex;
             vp.x = vr.x + (vr.w - dw) * 0.5f;
-            vp.y = vr.y + (vr.h - dh) * 0.5f;
+            vp.y = vr.y + (vr.h - 30 * s - dh) * 0.5f;
             vp.w = dw;
             vp.h = dh;
             vp.bevel_px = 4 * s;
@@ -1028,30 +1558,63 @@ struct WorldPanel {
             const char *msg = st.failed
                 ? tr("模型读取失败，文字与导航仍可正常使用。", "Model unavailable; text and navigation remain active.")
                 : tr("正在解码原生 3D 模型…", "Loading native 3D model…");
-            label(c, vr.x + 24 * s, vr.y + vr.h * 0.48f, 16, dim, msg, vr.w - 48 * s);
+            label(c, vr.x + 24 * s, vr.y + vr.h * 0.44f, 15, dim, msg, vr.w - 48 * s);
         }
 
-        // Top-left floating title overlay
-        label(c, vr.x + 16 * s, vr.y + 12 * s, 14, cyan, header_top, vr.w - 290 * s);
-        label(c, vr.x + 16 * s, vr.y + 34 * s, 22, gold, header_title, vr.w - 290 * s);
+        label(c, vr.x + 14 * s, vr.y + 8 * s, 13, cyan, header_top, vr.w - 245 * s);
+        label(c, vr.x + 14 * s, vr.y + 27 * s, 20, gold, header_title, vr.w - 245 * s);
 
-        // Top-right camera preset buttons (Full / Head / Reset)
-        auto mini_btn = [&](Rect a, const std::string &str, bool focus) {
-            box(c, a, focus, alpha);
-            const float pad = std::max(6 * s, (a.w - width(c, 13 * s, str)) / 2);
-            label(c, a.x + pad, a.y + (a.h - 16 * s) / 2, 13, focus ? gold : cyan, str, a.w - 2 * pad + 1);
+        auto mini_btn = [&](Rect a, const std::string &str, bool focus, bool enabled = true) {
+            box(c, a, focus, alpha * (enabled ? 1.0f : 0.45f));
+            const float pad = std::max(4 * s, (a.w - width(c, 12 * s, str)) / 2);
+            label(c, a.x + pad, a.y + (a.h - 14 * s) / 2, 12,
+                  !enabled ? dim : (focus ? gold : cyan), str, a.w - 2 * pad + 1);
         };
-        mini_btn(w.btn_full, tr("全身", "Full"), st.preset == studio::CameraPreset::Full);
-        mini_btn(w.btn_head, tr("特写", "Head"), st.preset == studio::CameraPreset::Head);
+        mini_btn(w.btn_full,  tr("全身", "Full"),  st.preset == studio::CameraPreset::Full);
+        mini_btn(w.btn_head,  tr("特写", "Head"),  st.preset == studio::CameraPreset::Head);
         mini_btn(w.btn_reset, tr("复位", "Reset"), false);
 
-        // Bottom-right caption
-        const std::string cap = tr("原生模型 / 待机姿态 · 拖动或右摇杆旋转 · 滚轮/ZL·ZR缩放",
-                                   "Native Model / Idle · Drag or R-Stick Orbit · Wheel/ZL·ZR Zoom");
-        const float cw = width(c, 12 * s, cap);
-        label(c, vr.x + vr.w - std::min(cw, vr.w - 24 * s) - 14 * s, vr.y + vr.h - 22 * s, 12, dim, cap, vr.w - 28 * s);
+        // Bottom .mot real-time animation control bar
+        nxrt::gfx::SdfDrawParams bar{};
+        bar.mode = nxrt::gfx::SdfMode::ChamferBox;
+        bar.x = w.anim_bar.x; bar.y = w.anim_bar.y; bar.w = w.anim_bar.w; bar.h = w.anim_bar.h;
+        bar.bevel_px = 5 * s;
+        bar.border_px = s;
+        bar.alpha = alpha * 0.92f;
+        bar.fill_rgba0 = 0x091A28E8u;
+        bar.fill_rgba1 = 0x06121DE8u;
+        bar.border_rgba = 0x3A688088u;
+        c.emit_sdf(bar);
+
+        const bool has_clips = st.has_model && st.clip_count > 0;
+        mini_btn(w.anim_play,   st.anim_playing ? "||" : ">", st.anim_playing, has_clips);
+        mini_btn(w.anim_step_b, "<1f", false, has_clips);
+        mini_btn(w.anim_step_f, "1f>", false, has_clips);
+        mini_btn(w.anim_prev,   "<",   false, has_clips);
+        mini_btn(w.anim_next,   ">",   false, has_clips);
+
+        char clip_lbl[96]{};
+        if (has_clips && st.clip_index >= 0) {
+            std::snprintf(clip_lbl, sizeof clip_lbl, "%s  %.1f/%.1fs",
+                          st.clip_name.empty() ? "clip" : st.clip_name.c_str(),
+                          st.clip_time, st.clip_duration);
+        } else {
+            std::snprintf(clip_lbl, sizeof clip_lbl, "%s", tr("静态姿态", "Static pose"));
+        }
+        label(c, w.anim_clip.x + 4 * s, w.anim_clip.y + 6 * s, 11,
+              st.anim_playing ? gold : white, clip_lbl, w.anim_clip.w - 8 * s);
+
+        static constexpr const char *kCatCN[5] = {"待机", "战斗", "战技", "必杀", "受击"};
+        static constexpr const char *kCatEN[5] = {"Idle", "Btl",  "Art",  "Sp",   "Hit"};
+        const bool en = ui::hub_english();
+        for (int ci = 0; ci < 5; ++ci) {
+            const bool avail = has_clips && ((st.avail_cats & (1u << ci)) != 0);
+            mini_btn(w.anim_cat[ci], en ? kCatEN[ci] : kCatCN[ci], false, avail);
+        }
     }
-    void draw_portrait_badge(const Canvas &c, Rect cell, uint64_t tex, float s, float alpha) const {
+
+    void draw_portrait_badge(const Canvas &c, Rect cell, uint64_t tex, float s, float alpha,
+                             bool is_unique = false) const {
         nxrt::gfx::SdfDrawParams p{};
         p.x = cell.x; p.y = cell.y; p.w = cell.w; p.h = cell.h;
         p.bevel_px = 6 * s;
@@ -1061,16 +1624,17 @@ struct WorldPanel {
             p.mode = nxrt::gfx::SdfMode::ChamferTex;
             p.fill_rgba0 = 0xFFFFFFFFu;
             p.fill_rgba1 = 0xFFFFFFFFu;
-            p.border_rgba = 0x70DEEDAAu;
+            p.border_rgba = is_unique ? 0xF5D27ACCu : 0x70DEEDAAu;
             c.emit_sdf(p, tex);
         } else {
             p.mode = nxrt::gfx::SdfMode::ChamferBox;
             p.fill_rgba0 = 0x1D3B47E0u;
             p.fill_rgba1 = 0x0C1D28E0u;
-            p.border_rgba = 0x47749377u;
+            p.border_rgba = is_unique ? 0xF5D27A88u : 0x47749377u;
             c.emit_sdf(p);
         }
     }
+
     void draw(const Canvas &c, Rect r, float alpha) const {
         if (!active)
             return;
@@ -1078,55 +1642,56 @@ struct WorldPanel {
         const bool en = ui::hub_english();
         WorldLayout w(r, s);
         Layout l(w.body, s);
-        auto button = [&](Rect a, const std::string &str, bool focus = false) {
+        auto button = [&](Rect a, const std::string &str, bool focus = false, float fsz = 14.f) {
             box(c, a, focus, alpha);
-            const float pad = std::max(8 * s, (a.w - width(c, 15 * s, str)) / 2);
-            label(c, a.x + pad, a.y + (a.h - 18 * s) / 2, 15, focus ? gold : cyan, str, a.w - 2 * pad + 1);
+            const float pad = std::max(6 * s, (a.w - width(c, fsz * s, str)) / 2);
+            label(c, a.x + pad, a.y + (a.h - (fsz + 3.f) * s) / 2, fsz, focus ? gold : cyan, str, a.w - 2 * pad + 1);
         };
-        button(w.monsters, tr("冠名怪", "Unique Monsters"), mode == 0);
-        button(w.gathering, tr("采集物", "Collectibles"), mode == 1);
-        button(w.blades, tr("异刃展柜 (P1)", "Blade Studio (P1)"), mode == 2);
+        button(w.monsters,  tr("怪物图鉴", "Monsters"),     mode == 0);
+        button(w.drops,     tr("掉落反查", "Drop Lookup"),  mode == 1);
+        button(w.gathering, tr("采集物",   "Gather"),       mode == 2);
+        button(w.blades,    tr("异刃展柜", "Blades"),       mode == 3);
 
-        if (mode == 1 && field.torna()) {
+        if (mode == 2 && field.torna()) {
             box(c, w.body, false, alpha);
             label(c, r.x + 32 * s, w.body.y + 56 * s, 20, white,
                   tr("采集物图鉴目前支持本篇地图。", "Collectibles are available on main story maps."),
                   r.w - 64 * s);
             return;
         }
-        if (mode == 1) {
-            label(c, r.x + 484 * s, r.y + 7 * s, 16, dim,
+        if (mode == 2) {
+            label(c, r.x + 472 * s, r.y + 7 * s, 15, dim,
                   tr("当前地图  /  选择物品后切换采集点", "Local area  /  Pick an item, then choose a spot."),
-                  r.w - 496 * s);
+                  r.w - 480 * s);
             gathering.draw(c, w.body, alpha);
             return;
         }
-        if (mode == 2) {
-            label(c, r.x + 484 * s, r.y + 7 * s, 15, cyan,
-                  tr("Ontos 原生模型验证  ·  NS2 3.0.1 服装热切与武器挂点",
-                     "Ontos Native Studio  ·  NS2 3.0.1 Outfit Swap & Weapon Mount"),
-                  r.w - 496 * s);
+        if (mode == 3) {
+            label(c, r.x + 472 * s, r.y + 7 * s, 14, cyan,
+                  tr("Ontos 原生模型  ·  3.0.1 服装热切 · 武器挂点 · 动作播放",
+                     "Ontos Native Studio  ·  3.0.1 Outfits · Weapon Mount · Live .mot"),
+                  r.w - 480 * s);
             label(c, r.x, w.body.y + 6 * s, 16, cyan, tr("异刃与造型   2", "Blades & Outfits   2"), l.list.w);
             for (int j = 0; j < 2; ++j) {
                 const auto &b = kBladeShowcase[j];
-                auto a = w.monster_row(l, j);
+                auto a = w.blade_row(l, j);
                 box(c, a, j == blade_selected, alpha);
                 const float psz = a.h - 8 * s;
                 const auto pkey = studio::make_key(b.model_path, blade_weapon ? "wp/wp010101" : "");
                 uint64_t ptex = studio::portrait_texture(pkey);
                 if (!ptex) ptex = studio::portrait_texture(studio::make_key(b.model_path));
-                draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha);
-                label(c, a.x + psz + 16 * s, a.y + 6 * s, 16, j == blade_selected ? gold : white,
-                      en ? b.name_en : b.name_cn, a.w - psz - 24 * s);
-                label(c, a.x + psz + 16 * s, a.y + 26 * s, 12, dim,
-                      en ? b.sub_en : b.sub_cn, a.w - psz - 24 * s);
+                draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, true);
+                label(c, a.x + psz + 14 * s, a.y + 6 * s, 15, j == blade_selected ? gold : white,
+                      en ? b.name_en : b.name_cn, a.w - psz - 22 * s);
+                label(c, a.x + psz + 14 * s, a.y + 26 * s, 12, dim,
+                      en ? b.sub_en : b.sub_cn, a.w - psz - 22 * s);
             }
             box(c, l.detail, false, alpha);
             const auto &cur = kBladeShowcase[std::clamp(blade_selected, 0, 1)];
             const auto st = studio::status();
             char meta[160]{};
             if (st.has_model) {
-                std::snprintf(meta, sizeof meta, "%s   ·   %u verts   ·   %u texs   ·   %u clips",
+                std::snprintf(meta, sizeof meta, "%s  ·  %u verts  ·  %u texs  ·  %u clips",
                               cur.model_path, st.vert_count, st.tex_count, st.clip_count);
             } else {
                 std::snprintf(meta, sizeof meta, "%s", cur.model_path);
@@ -1135,135 +1700,356 @@ struct WorldPanel {
             button(w.btn_weapon,
                    blade_weapon ? tr("圣杯之剑 (EX_wp_R)：已挂载", "Aegis Sword (EX_wp_R): Mounted")
                                 : tr("圣杯之剑 (EX_wp_R)：未挂载", "Aegis Sword (EX_wp_R): Hidden"),
-                   blade_weapon);
-            label(c, w.btn_weapon.x + w.btn_weapon.w + 18 * s, w.btn_weapon.y + 8 * s, 14, dim,
-                  tr("[A / Enter / ←→] 切换武器挂载   [R / 双击] 复位视角",
-                     "[A / Enter / ←→] Toggle Weapon   [R / Double-click] Reset View"),
-                  l.detail.w - w.btn_weapon.w - 64 * s);
+                   blade_weapon, 13.f);
+            label(c, w.btn_weapon.x + w.btn_weapon.w + 14 * s, w.btn_weapon.y + 7 * s, 13, dim,
+                  tr("[A/Enter] 武器挂载   [底部栏] 播放/步进 .mot 动作",
+                     "[A/Enter] Weapon   [Bottom Bar] Play / Step .mot"),
+                  l.detail.w - w.btn_weapon.w - 46 * s);
             return;
         }
 
-        button(w.scope[0], tr("当前区域", "Nearby"), scope == 0);
-        button(w.scope[1], tr("本篇全览", "Main story"), scope == 1);
-        button(w.scope[2], tr("伊拉全览", "Torna"), scope == 2);
+        // Scope buttons + optional Clear Pin (shared by Mode 0 Monsters and Mode 1 Drop Lookup)
+        button(w.scope[0], tr("当前区域", "Nearby"), scope == 0, 13.f);
+        button(w.scope[1], tr("本篇全览", "Main"),   scope == 1, 13.f);
+        button(w.scope[2], tr("伊拉全览", "Torna"),  scope == 2, 13.f);
         if (!tracking.empty())
-            button(w.clear, tr("取消追踪", "Clear pin"));
-        if (!loaded || !count()) {
+            button(w.clear, tr("取消追踪", "Clear pin"), false, 13.f);
+
+        if (!loaded || (scope && !spoilers)) {
             box(c, w.body, false, alpha);
             std::string title, hint;
             if (failed) {
-                title = tr("未能读取冠名名单", "Roster unavailable");
-                hint =
-                    tr("请检查本机游戏资源，重新打开图鉴。", "Check local game files and reopen the codex.");
+                title = tr("未能读取怪物图鉴数据", "Codex data unavailable");
+                hint = tr("请检查本机游戏资源，重新打开图鉴。", "Check local game files and reopen the codex.");
             } else if (!loaded) {
-                title = tr("正在整理世界图鉴…", "Loading world codex…");
+                title = tr("正在整理世界图鉴（冠名 / 普通怪 / 掉落表）…", "Loading World Codex (Monsters & Drops)…");
                 hint = tr("可先浏览采集物或异刃展柜。", "You can browse collectibles or Blade Studio while this loads.");
-            } else if (scope && !spoilers) {
-                title = tr("全览含后期区域与怪物名称", "Spoilers for later areas and encounters");
+            } else {
+                title = tr("全览含后期区域、怪物与掉落信息", "Spoilers for later areas, monsters & drops");
                 hint = tr("本篇与伊拉全览会显示尚未探索的区域和剧情相关目标。",
                           "Full lists reveal unexplored locations and story encounters in both campaigns.");
                 button(l.action, tr("展开全览  ›", "Show full lists  ›"), true);
-            } else {
-                title = map ? tr("本区暂无可公开条目", "No local entries to show")
-                            : tr("等待进入地图", "Waiting for a field map");
-                hint = tr("可主动切换本篇或伊拉全览，查看包含剧透的名单。",
-                          "Choose Main story or Torna to browse the full roster with spoilers.");
             }
-            label(c, r.x + 32 * s, w.body.y + 56 * s, 24, gold, title, r.w - 64 * s);
-            label(c, r.x + 32 * s, w.body.y + 110 * s, 17, white, hint, r.w - 64 * s);
+            label(c, r.x + 32 * s, w.body.y + 56 * s, 23, gold, title, r.w - 64 * s);
+            label(c, r.x + 32 * s, w.body.y + 108 * s, 16, white, hint, r.w - 64 * s);
             return;
         }
-        const auto &e = entry(selected);
-        label(c, r.x, w.body.y + 6 * s, 16, cyan,
-              std::string(tr("等级  ↑    ", "Level  ↑    ")) + std::to_string(selected + 1) + " / " +
-                  std::to_string(count()),
-              l.list.w);
+
+        // ================= Mode 1: Drop Reverse Lookup -> Map Navigation =================
+        if (mode == 1) {
+            label(c, w.drop_list.x, w.body.y + 4 * s, 15, gold,
+                  std::string(tr("掉落道具反查  ", "Drop Reverse Lookup  ")) +
+                      (visible_drops.empty() ? "0" : (std::to_string(drop_selected + 1) + " / " + std::to_string(visible_drops.size()))),
+                  w.drop_list.w);
+
+            button(w.cat_prev, "‹", false, 14.f);
+            button(w.cat_next, "›", false, 14.f);
+            std::string klabel = drop_kind_filter < 0
+                                     ? tr("道具分类：全部", "Kind: All")
+                                     : (std::string(tr("分类：", "Kind: ")) +
+                                        item_kind_label(static_cast<world::ItemKind>(drop_kind_filter), en));
+            box(c, w.cat_box, drop_kind_filter >= 0, alpha);
+            label(c, w.cat_box.x + 10 * s, w.cat_box.y + 6 * s, 13, drop_kind_filter >= 0 ? gold : cyan, klabel, w.cat_box.w - 20 * s);
+
+            if (visible_drops.empty()) {
+                box(c, l.detail, false, alpha);
+                label(c, l.detail.x + 24 * s, l.detail.y + 48 * s, 18, gold,
+                      tr("当前筛选下暂无掉落记录", "No drop entries in this scope"), l.detail.w - 48 * s);
+                label(c, l.detail.x + 24 * s, l.detail.y + 84 * s, 15, dim,
+                      tr("可切换「本篇全览 / 伊拉全览」或切换道具分类。",
+                         "Switch to Main / Torna scope or change the item category filter."),
+                      l.detail.w - 48 * s);
+                return;
+            }
+
+            const int dbase = drop_first(w.drop_visible);
+            for (int j = 0; j < w.drop_visible && dbase + j < static_cast<int>(visible_drops.size()); ++j) {
+                const int idx = dbase + j;
+                const auto &de = index.drops[visible_drops[idx]];
+                auto a = w.drop_item_row(j);
+                box(c, a, idx == drop_selected, alpha);
+                label(c, a.x + 10 * s, a.y + 5 * s, 14, idx == drop_selected ? gold : white,
+                      de.name.get(en), a.w - 20 * s);
+                size_t match_cnt = 0;
+                for (const auto &src : de.sources)
+                    if (entry_visible_in_scope(index.entries[src.entryIndex])) ++match_cnt;
+                label(c, a.x + 10 * s, a.y + 22 * s, 12, cyan,
+                      std::string(item_kind_label(de.kind, en)) + "  ·  " + std::to_string(match_cnt) +
+                          tr(" 种怪物掉落", " monsters"),
+                      a.w - 20 * s);
+            }
+
+            box(c, l.detail, false, alpha);
+            const auto &de = index.drops[visible_drops[drop_selected]];
+            label(c, l.detail.x + 18 * s, l.detail.y + 12 * s, 13, cyan,
+                  std::string(item_kind_label(de.kind, en)) + "   ·   #" + std::to_string(de.itemId) +
+                      "   ·   " + std::to_string(visible_sources.size()) + tr(" 条来源（已审计，不含挑战模式）", " sources (audited, non-MP)"),
+                  l.detail.w - 36 * s);
+            label(c, l.detail.x + 18 * s, l.detail.y + 32 * s, 21, gold, de.name.get(en), l.detail.w - 36 * s);
+
+            const int sbase = source_first(w.source_visible);
+            for (int j = 0; j < w.source_visible && sbase + j < static_cast<int>(visible_sources.size()); ++j) {
+                const int si = sbase + j;
+                const auto &src = de.sources[visible_sources[si]];
+                const auto &me = index.entries[src.entryIndex];
+                auto a = w.drop_source_row(l, j, s);
+                box(c, a, si == source_selected, alpha);
+                const float psz = a.h - 8 * s;
+                const uint64_t ptex = me.model.empty() ? 0 : studio::portrait_texture(studio::make_key(me.model));
+                draw_portrait_badge(c, {a.x + 5 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, me.isUnique);
+                const float tx = a.x + psz + 12 * s;
+                std::string title = (me.isUnique ? (en ? "[U] " : "[冠] ") : "") + me.name.get(en);
+                label(c, tx, a.y + 5 * s, 14, si == source_selected ? gold : white, title, a.w - psz - 135 * s);
+                std::string sub = "Lv " + std::to_string(me.level) + " · " + me.area.get(en);
+                if (local(me)) sub += tr("  [当前区域]", "  [Here]");
+                label(c, tx, a.y + 23 * s, 12, local(me) ? mint : cyan, sub, a.w - psz - 135 * s);
+
+                std::string prob = format_prob(src.prob);
+                if (src.firstNamed) prob += tr(" 首杀", " 1st");
+                if (src.isQuest) prob += tr(" 任务", " Qst");
+                else if (src.isBonus) prob += tr(" 追加", " +");
+                label(c, a.x + a.w - 116 * s, a.y + 12 * s, 13, src.firstNamed ? gold : amber, prob, 110 * s);
+            }
+
+            if (!visible_sources.empty()) {
+                const auto &src = de.sources[visible_sources[source_selected]];
+                const auto &me = index.entries[src.entryIndex];
+                button(w.drop_inspect, tr("查看3D与详情  ›", "Inspect Monster  ›"), false, 13.f);
+                if (local(me)) {
+                    button(w.drop_pin, tr("一键钉选导航  ›", "Pin & Navigate  ›"), true, 13.f);
+                } else {
+                    label(c, w.drop_inspect.x + w.drop_inspect.w + 14 * s, w.drop_inspect.y + 7 * s, 13, dim,
+                          tr("前往 ", "Travel to ") + me.area.get(en) + tr(" 后可一键导航", " to pin directly"),
+                          l.detail.w - w.drop_inspect.w - 48 * s);
+                }
+            }
+            return;
+        }
+
+        // ================= Mode 0: Full Monster Codex (Unique + Normal) =================
+        button(w.roster[0], tr("全部", "All"),    roster_filter == 0, 13.f);
+        button(w.roster[1], tr("冠名", "Unique"), roster_filter == 1, 13.f);
+        button(w.roster[2], tr("普通", "Normal"), roster_filter == 2, 13.f);
+
+        button(w.cat_prev, "‹", false, 14.f);
+        button(w.cat_next, "›", false, 14.f);
+        std::string cat_txt;
+        if (cat_filter < 0) {
+            cat_txt = std::string(tr("9类：全部  ", "Cat: All  ")) + std::to_string(count());
+        } else {
+            const auto &cname = index.categories[cat_filter].get(en);
+            cat_txt = (cname.empty() ? std::to_string(cat_filter + 1) : cname) + "  (" + std::to_string(count()) + ")";
+        }
+        box(c, w.cat_box, cat_filter >= 0, alpha);
+        label(c, w.cat_box.x + 8 * s, w.cat_box.y + 6 * s, 13, cat_filter >= 0 ? gold : cyan, cat_txt, w.cat_box.w - 16 * s);
+
+        if (!count()) {
+            box(c, l.detail, false, alpha);
+            label(c, l.detail.x + 28 * s, l.detail.y + 52 * s, 20, gold,
+                  map ? tr("当前筛选下暂无条目", "No monsters match this filter")
+                      : tr("等待进入地图", "Waiting for a field map"),
+                  l.detail.w - 56 * s);
+            label(c, l.detail.x + 28 * s, l.detail.y + 92 * s, 15, white,
+                  tr("可切换「全部 / 冠名 / 普通」、9 大类别或「本篇 / 伊拉全览」。",
+                     "Try changing All/Unique/Normal, the 9-category filter, or Main/Torna scope."),
+                  l.detail.w - 56 * s);
+            return;
+        }
+
         const int base = first(w.monster_visible);
         for (int j = 0; j < w.monster_visible && base + j < count(); ++j) {
             const auto i = base + j;
             const auto &row = entry(i);
-            auto a = w.monster_row(l, j);
+            auto a = w.monster_row(j);
             box(c, a, i == selected, alpha);
             const float psz = a.h - 8 * s;
             const uint64_t ptex = row.model.empty() ? 0 : studio::portrait_texture(studio::make_key(row.model));
-            draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha);
-            const float tx = a.x + psz + 14 * s;
-            label(c, tx, a.y + 6 * s, 15, i == selected ? gold : white, row.name.get(en), a.w - (tx - a.x) - 10 * s);
-            label(c, tx, a.y + 26 * s, 13, cyan,
-                  "Lv " + std::to_string(row.level) + "  ·  " + row.area.get(en), a.w - (tx - a.x) - 10 * s);
+            draw_portrait_badge(c, {a.x + 6 * s, a.y + 4 * s, psz, psz}, ptex, s, alpha, row.isUnique);
+            const float tx = a.x + psz + 12 * s;
+            const std::string title = (row.isUnique ? (en ? "[U] " : "[冠] ") : "") + row.name.get(en);
+            label(c, tx, a.y + 5 * s, 14, i == selected ? gold : white, title, a.w - (tx - a.x) - 8 * s);
+            std::string sub = "Lv " + std::to_string(row.level);
+            if (!row.stats.genusName.get(en).empty()) sub += " · " + row.stats.genusName.get(en);
+            sub += " · " + row.area.get(en);
+            label(c, tx, a.y + 25 * s, 12, row.isUnique ? amber : cyan, sub, a.w - (tx - a.x) - 8 * s);
         }
 
+        const auto &e = entry(selected);
         box(c, l.detail, false, alpha);
-        const std::string hdr_top = std::string(e.torna ? tr("伊拉", "Torna") : tr("本篇", "Main story")) +
-                                    "   /   " + e.area.get(en) + "     ·     Lv " + std::to_string(e.level);
+        std::string hdr_top = std::string(e.torna ? tr("伊拉", "Torna") : tr("本篇", "Main")) +
+                              " / " + e.area.get(en) + " · Lv " + std::to_string(e.level);
+        if (!e.stats.categoryName.get(en).empty())
+            hdr_top += " · " + e.stats.categoryName.get(en);
+        if (!e.stats.genusName.get(en).empty())
+            hdr_top += "/" + e.stats.genusName.get(en);
         draw_studio_viewport(c, w.view, w, s, alpha, hdr_top, e.name.get(en));
 
-        const float x = l.detail.x + 22 * s, info_y = w.view.y + w.view.h + 10 * s, dw = l.detail.w - 44 * s;
+        // 3 official mnu022_en_book detail subtabs
+        button(w.subtab[0], tr("位置与导航", "Location & Nav"), detail_tab == 0, 13.f);
+        button(w.subtab[1], tr("基本 / 详细属性", "Stats & Resists"), detail_tab == 1, 13.f);
+        button(w.subtab[2],
+               std::string(tr("掉落道具 (", "Drops (")) + std::to_string(e.drops.size()) + ")",
+               detail_tab == 2, 13.f);
+
+        const float x = l.detail.x + 16 * s, info_y = w.subtab[0].y + 34 * s, dw = l.detail.w - 32 * s;
         auto line = [&](float dy, float sz, uint32_t color, const std::string &text) {
             label(c, x, info_y + dy * s, sz, color, text, dw);
         };
-        button(w.target[0], e.patrol ? tr("巡逻路线", "Patrol route") : tr("自然刷新", "Natural spawn"),
-               target != Target::Grave);
-        button(w.target[1], tr("再战墓碑", "Rematch grave"), target == Target::Grave);
-        const bool grave = target == Target::Grave, moving = target == Target::Patrol;
+
+        if (detail_tab == 1) {
+            const auto &st = e.stats;
+            const uint8_t weak = element_weakness(st.element);
+            std::string top = std::string(tr("类别: ", "Cat: ")) +
+                              (st.categoryName.get(en).empty() ? "—" : st.categoryName.get(en)) +
+                              tr("   属种: ", "   Genus: ") +
+                              (st.genusName.get(en).empty() ? "—" : st.genusName.get(en)) +
+                              tr("   属性: ", "   Elem: ") + element_name(st.element, en);
+            if (weak) top += std::string(tr(" (弱点: ", " (Weak: ")) + element_name(weak, en) + ")";
+            line(0, 14, gold, top);
+
+            char b1[128]{}, b2[128]{}, b3[128]{}, b4[128]{}, b5[128]{};
+            std::snprintf(b1, sizeof b1, "HP  %u      %s  %u%%      %s  %u%%",
+                          st.hp, tr("会心", "Crit"), st.critRate, tr("格挡", "Guard"), st.guardRate);
+            std::snprintf(b2, sizeof b2, "%s  %u    %s  %u    %s  %u    %s  %u    %s  %u",
+                          tr("力量", "Str"), st.strength,
+                          tr("以太", "Eth"), st.ether,
+                          tr("灵巧", "Dex"), st.dex,
+                          tr("敏捷", "Agi"), st.agility,
+                          tr("运气", "Lck"), st.luck);
+            std::snprintf(b3, sizeof b3, "%s  %+d%%      %s  %+d%%",
+                          tr("物理防御", "Phys Def"), int(st.rstPhys),
+                          tr("以太防御", "Ether Def"), int(st.rstEther));
+            std::snprintf(b4, sizeof b4, "%s  EXP %u%% · G %u%% · WP %u%% · SP %u%%",
+                          tr("报酬倍率", "Rewards"), st.expRev, st.goldRev, st.wpRev, st.spRev);
+            std::snprintf(b5, sizeof b5, "%s #%u   Book #%u   %s",
+                          tr("配置", "Config"), e.config, e.book,
+                          e.isUnique ? tr("冠名怪 (Unique)", "Unique Monster") : tr("普通怪 (Normal)", "Normal Monster"));
+
+            line(26,  14, white, b1);
+            line(50,  14, white, b2);
+            line(74,  14, cyan,  b3);
+            line(98,  13, amber, std::string(tr("反应免疫: ", "Immune: ")) + format_combo_bits(st.ivdCombo, en) +
+                                     tr("   |   反应耐性: ", "   |   Resist: ") + format_combo_bits(st.rstCombo, en));
+            line(122, 13, dim,   b4);
+            line(144, 12, dim,   b5);
+            return;
+        }
+
+        if (detail_tab == 2) {
+            const int nd = static_cast<int>(e.drops.size());
+            if (!nd) {
+                line(18, 15, dim, tr("该怪物没有配置常规掉落表（BTL_EnDropItem / Quest）。",
+                                     "No standard drop table configured for this monster."));
+                return;
+            }
+            const int dvis = 5;
+            const int dbase = std::clamp(monster_drop_sel - dvis / 2, 0, std::max(0, nd - dvis));
+            for (int j = 0; j < dvis && dbase + j < nd; ++j) {
+                const int di = dbase + j;
+                const auto &d = e.drops[di];
+                auto a = w.monster_drop_row(l, j, s);
+                box(c, a, di == monster_drop_sel, alpha);
+                label(c, a.x + 8 * s, a.y + 4 * s, 13, cyan, item_kind_label(d.kind, en), 74 * s);
+                label(c, a.x + 86 * s, a.y + 4 * s, 13, di == monster_drop_sel ? gold : white,
+                      d.name.get(en), a.w - 220 * s);
+                std::string tags = format_prob(d.prob);
+                if (d.firstNamed) tags += tr(" · 首杀", " · 1st");
+                if (d.isQuest) tags += tr(" · 任务", " · Quest");
+                else if (d.isBonus) tags += tr(" · 追加", " · Bonus");
+                label(c, a.x + a.w - 130 * s, a.y + 4 * s, 12, d.firstNamed ? gold : amber, tags, 124 * s);
+            }
+            line(142, 12, cyan, tr("点击任意道具或按 [A/Enter] 跳转到「掉落反查」，对比全图鉴来源并导航。",
+                                   "Click any item or press [A/Enter] to open Drop Lookup and compare sources."));
+            return;
+        }
+
+        // Sub-tab 0: Location & Navigation (Unique: Spawn/Patrol + Grave; Normal: multi-site cycle + Patrol)
+        const bool grave = e.isUnique && target == Target::Grave;
+        const bool moving = target == Target::Patrol;
         const auto pick = route_pick();
         const auto pos = current();
-        const auto reference = world::destination(e, target, e.map, e.torna, pick);
-        const auto evidence = grave ? e.graveEvidence : e.fieldEvidence;
-        if (evidence < world::Evidence::Static) {
-            line(
-                50, 16, dim,
-                evidence == world::Evidence::Ambiguous
-                    ? tr("存在多个匹配地点，无法确定目标。", "Multiple locations match this target.")
-                    : tr("缺少有效位置，请选择另一目的地。", "Location missing. Try the other destination."));
+        const world::Site *asite = active_site();
+        const auto reference = e.isUnique
+                                   ? world::destination(e, target, e.map, e.torna, pick)
+                                   : world::site_destination(e, active_site_raw_index(), e.map, e.torna, pick);
+        const auto evidence = e.isUnique
+                                  ? (grave ? e.graveEvidence : e.fieldEvidence)
+                                  : (asite ? asite->evidence : world::Evidence::Missing);
+
+        if (e.isUnique) {
+            button(w.target[0], e.patrol ? tr("巡逻路线", "Patrol route") : tr("自然刷新", "Natural spawn"),
+                   target != Target::Grave, 13.f);
+            button(w.target[1], tr("再战墓碑", "Rematch grave"), target == Target::Grave, 13.f);
         } else {
-            if (auto lm = nearby(e, reference))
-                line(46, 17, white, tr("附近地标    ", "Landmark    ") + lm->name.get(en));
+            const int nsites = static_cast<int>(ordered_sites.size());
+            if (nsites > 1) {
+                button(w.site_prev, tr("‹ 上一刷新点", "‹ Prev site"), false, 12.f);
+                button(w.site_next, tr("下一刷新点 ›", "Next site ›"), false, 12.f);
+            }
+            char sbuf[128]{};
+            std::snprintf(sbuf, sizeof sbuf, "%s %d / %d  ·  %s",
+                          tr("刷新点", "Spawn site"),
+                          nsites ? (site_idx + 1) : 0, nsites,
+                          moving ? tr("巡逻路线 (RENM)", "Patrol (RENM)") : tr("定点刷新 (ENEM)", "Static (ENEM)"));
+            const float cx = nsites > 1 ? (w.site_prev.x + w.site_prev.w + 10 * s) : x;
+            const float cw = nsites > 1 ? (w.site_next.x - cx - 10 * s) : dw;
+            label(c, cx, info_y + 6 * s, 13, gold, sbuf, cw);
+        }
+
+        if (evidence < world::Evidence::Static) {
+            line(38, 14, dim,
+                 evidence == world::Evidence::Ambiguous
+                     ? tr("存在多个匹配地点，无法确定目标。", "Multiple locations match this target.")
+                     : tr("缺少有效位置，请选择另一目的地。", "Location missing. Try another destination."));
+        } else {
+            const auto *rt_ptr = e.isUnique ? &e.route : (asite ? &asite->route : nullptr);
+            if (auto lm = nearby(e, reference, moving ? rt_ptr : nullptr))
+                line(36, 15, white, tr("附近地标   ", "Landmark   ") + lm->name.get(en));
+
+            const bool cond_flag = e.isUnique ? e.conditional : (asite && asite->conditional);
+            const uint32_t c_time = e.isUnique ? e.time : (asite ? asite->time : 256u);
+            const uint32_t c_wea  = e.isUnique ? e.weather : (asite ? asite->weather : 255u);
+            const uint32_t c_smin = e.isUnique ? e.scenarioMin : (asite ? asite->scenarioMin : 0u);
+            const uint32_t c_smax = e.isUnique ? e.scenarioMax : (asite ? asite->scenarioMax : 0u);
+            const uint32_t c_qst  = e.isUnique ? e.quest : (asite ? asite->quest : 0u);
+            const uint32_t c_cnd  = e.isUnique ? e.condition : (asite ? asite->condition : 0u);
+
             std::string note;
             if (grave)
-                note =
-                    tr("击败后可在此调查墓碑，发起再战。", "After defeat, inspect the grave for a rematch.");
-            else if (e.conditional) {
+                note = tr("击败后可在此调查墓碑，发起再战。", "After defeat, inspect the grave for a rematch.");
+            else if (cond_flag) {
                 auto add = [&](const char *value) {
-                    if (!note.empty())
-                        note += " / ";
+                    if (!note.empty()) note += " / ";
                     note += value;
                 };
-                if (e.time != 256)
-                    add(tr("时段", "Time"));
-                if (e.weather != 255)
-                    add(tr("天气", "Weather"));
-                if (e.scenarioMin || e.scenarioMax)
-                    add(tr("剧情", "Story"));
-                if (e.quest)
-                    add(tr("任务", "Quest"));
-                if (e.condition)
-                    add(tr("其他条件", "Other"));
-                note = tr("出现条件    ", "Conditions    ") + note;
-            } else
-                note = moving
-                           ? tr("沿路线寻找，怪物会移动。", "Search along the route for the roaming monster.")
-                           : tr("到达后请在刷新点周围寻找。", "Search around the spawn area on arrival.");
-            line(76, 15, dim, note);
-            if (moving) {
+                if (c_time != 256) add(tr("时段", "Time"));
+                if (c_wea != 255)  add(tr("天气", "Weather"));
+                if (c_smin || c_smax) add(tr("剧情", "Story"));
+                if (c_qst) add(tr("任务", "Quest"));
+                if (c_cnd) add(tr("其他条件", "Other"));
+                note = tr("出现条件   ", "Conditions   ") + note;
+            } else {
+                note = moving ? tr("沿路线寻找，怪物会移动。", "Search along the route for the roaming monster.")
+                              : tr("到达后请在刷新点周围寻找。", "Search around the spawn area on arrival.");
+            }
+            line(60, 14, dim, note);
+
+            if (moving && rt_ptr && rt_ptr->size() >= 2) {
                 std::string route =
-                    segment          ? tr("手动", "Manual")
-                    : !local(e)      ? tr("巡逻范围", "Patrol area")
-                    : patrol.pending ? tr("正在比对可达路段…", "Checking access…")
-                    : !located ? tr("等待定位，可手选路段", "Locating player. Manual selection available.")
+                    segment            ? tr("手动", "Manual")
+                    : !local(e)        ? tr("巡逻范围", "Patrol area")
+                    : patrol.pending   ? tr("正在比对可达路段…", "Checking access…")
+                    : !located         ? tr("等待定位，可手选路段", "Locating player. Manual selection available.")
                     : patrol.connected ? tr("自动 · 优先连通路段", "Auto · Connected terrain")
                                        : tr("自动 · 按距离和高差", "Auto · Distance and height");
                 if (pick)
-                    route += "    " + std::to_string(pick->segment + 1) + " / " +
-                             std::to_string(e.route.size() - 1);
-                line(104, 15, cyan, route);
-                button(l.prev, tr("‹ 上段", "‹ Prev"));
-                button(l.next, tr("下段 ›", "Next ›"));
-                label(c, l.next.x + 86 * s, l.next.y + 6 * s, 14, dim, tr("← → 切换", "← → Cycle"),
-                      dw - 365 * s);
+                    route += "  " + std::to_string(pick->segment + 1) + "/" + std::to_string(rt_ptr->size() - 1);
+                line(84, 14, cyan, route);
+                button(l.prev, tr("‹ 上段", "‹ Prev"), false, 13.f);
+                button(l.next, tr("下段 ›", "Next ›"), false, 13.f);
             }
             if (!local(e)) {
-                line(134, 15, cyan,
+                line(108, 14, cyan,
                      map && field.torna() != e.torna
                          ? (e.torna ? tr("请进入伊拉篇后导航。", "Switch to Torna to navigate.")
                                     : tr("请进入本篇后导航。", "Switch to the main story to navigate."))
@@ -1274,24 +2060,22 @@ struct WorldPanel {
                     std::snprintf(buf, sizeof buf,
                                   tr("直线距离 %.1f m    高差 %+.1f m", "Distance %.1f m    Height %+.1f m"),
                                   distance(player, *pos), pos->y - player.y);
-                line(134, 16, cyan, located ? buf : tr("等待玩家定位", "Locating player"));
+                line(108, 14, cyan, located ? buf : tr("等待玩家定位", "Locating player"));
                 button(l.action,
                        tracking.empty() ? tr("钉选并导航  ›", "Pin and navigate  ›")
                                         : tr("替换当前导航  ›", "Replace pin  ›"),
-                       true);
+                       true, 13.f);
             }
         }
-        if (!scope)
-            line(164, 14, dim, tr("本区 · 已隐藏可能涉及剧情的条目", "Local list · Story-sensitive entries hidden"));
         if (!tracking.empty())
-            line(188, 14, gold, tr("追踪中   ", "Tracking   ") + tracking);
+            line(132, 12, gold, tr("追踪中  ", "Tracking  ") + tracking);
     }
 };
 
 template <class P> void bind_panel(ui::HubModuleDesc d, std::shared_ptr<P> p) {
     d.on_open = [p] { p->opened(true); };
     d.on_close = [p] { p->opened(false); };
-    d.on_tick = [p](float, bool) { p->tick(); };
+    d.on_tick = [p](float dt, bool) { p->tick(dt); };
     d.on_input = [p](const Event &e, Rect r, float s) { return p->input(e, r, s); };
     d.on_draw = [p](const Canvas &c, Rect r, float a) {
         std::lock_guard guard(p->mu);
@@ -1315,12 +2099,12 @@ void init() {
 
     d.id = "world_codex";
     d.title = "世界图鉴";
-    d.subtitle = "冠名怪、采集物与异刃展柜";
-    d.footer_hint = "[-/L] 分类   [Y/Del] 范围   [↑↓] 选择   [←→] 目标   [拖动/右摇杆] 旋转   [滚轮/ZL·ZR] 缩放   [R] 复位";
+    d.subtitle = "怪物图鉴、掉落反查、采集物与异刃展柜";
+    d.footer_hint = "[-/L] 分类   [Y/Del] 范围   [↑↓] 选择   [←→] 切换   [拖动/右摇杆] 旋转   [滚轮/ZL·ZR] 缩放   [R] 复位";
     d.title_en = "World Codex";
-    d.subtitle_en = "Unique Monsters, Collectibles & Blade Studio";
+    d.subtitle_en = "Monsters, Drop Lookup, Collectibles & Blade Studio";
     d.footer_en =
-        "[-/L] Category   [Y/Del] Scope   [↑↓] Select   [←→] Target   [Drag/R-Stick] Orbit   [Wheel/ZL·ZR] Zoom   [R] Reset";
+        "[-/L] Mode   [Y/Del] Scope   [↑↓] Select   [←→] Cycle   [Drag/R-Stick] Orbit   [Wheel/ZL·ZR] Zoom   [R] Reset";
     d.order = 30;
     bind_panel(d, std::make_shared<WorldPanel>());
 }

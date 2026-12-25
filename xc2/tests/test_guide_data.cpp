@@ -106,6 +106,67 @@ static void test_world() {
     assert(!destination(e, Target::Patrol, 6, true, picks.front()));
     assert(choices(e.route, start).empty());
     assert(destination(e, Target::Grave, 6, true));
+
+    // Phase 2: stats scaling, signed resistances, multi-site normal monster navigation & reverse drop index
+    assert(signed_i8(0) == 0);
+    assert(signed_i8(15) == 15);
+    assert(signed_i8(246) == -10);
+    assert(signed_i8(206) == -50);
+    assert(scale_stat(241400, 2520, 5000) == 3041640u);
+    assert(scale_stat(2500, 200, 1000) == 500u);
+    assert(scale_stat(10250, 2320, 2500) == 59450u);
+
+    world::Entry norm{};
+    norm.isUnique = false;
+    norm.map = 6;
+    norm.torna = false;
+    norm.resource = "ma05a";
+    norm.config = 674;
+    norm.level = 4;
+    world::Site s0{};
+    s0.pop = 5035;
+    s0.spawn = Point{10, 20, 30};
+    record_site_link(norm, s0);
+    world::Site s1{};
+    s1.pop = 5212;
+    s1.patrol = true;
+    s1.spawn = Point{100, 0, 0};
+    s1.route = {Point{100, 0, 0}, Point{120, 0, 0}};
+    record_site_link(norm, s1);
+    norm.sites = {s0, s1};
+    assert(site_destination(norm, 0, 6, false).has_value());
+    assert(!site_destination(norm, 0, 6, true).has_value());
+    assert(!site_destination(norm, 0, 7, false).has_value());
+    assert(!site_destination(norm, 2, 6, false).has_value());
+    auto p_pat = site_destination(norm, 1, 6, false, RoutePick{0, 0.5f});
+    assert(p_pat && std::abs(p_pat->x - 110.f) < 0.01f);
+    norm.sites[0].spawn->x += 1.f;
+    assert(!site_destination(norm, 0, 6, false).has_value());
+
+    world::Index idx{};
+    world::Entry m0 = norm;
+    m0.isUnique = false;
+    m0.level = 10;
+    m0.drops = {
+        {10005, ItemKind::Chip, {"晶片A", "Chip A"}, 80, false, false, false},
+        {10005, ItemKind::Chip, {"晶片A", "Chip A"}, 150, false, false, true},
+    };
+    world::Entry m1 = norm;
+    m1.isUnique = true;
+    m1.config = 705;
+    m1.level = 12;
+    m1.drops = {
+        {10005, ItemKind::Chip, {"晶片A", "Chip A"}, 300, true, false, false},
+        {15010, ItemKind::AuxCore, {"核心B", "Aux B"}, 200, false, false, false},
+    };
+    idx.entries = {m0, m1};
+    build_drop_index(idx);
+    assert(idx.drops.size() == 2);
+    assert(idx.drops[0].itemId == 10005 && idx.drops[0].sources.size() == 2);
+    // Highest prob source (m1 @ 300) first, merged m0 keeps max prob (150)
+    assert(idx.drops[0].sources[0].entryIndex == 1 && idx.drops[0].sources[0].prob == 300 && idx.drops[0].sources[0].firstNamed);
+    assert(idx.drops[0].sources[1].entryIndex == 0 && idx.drops[0].sources[1].prob == 150 && idx.drops[0].sources[1].isBonus);
+    assert(idx.drops[1].itemId == 15010 && idx.drops[1].sources.size() == 1);
 }
 
 int main() {

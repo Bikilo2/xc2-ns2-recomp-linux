@@ -173,6 +173,7 @@ struct DecodedPart {
     OntosAssetInfo info{};
     std::vector<float> skin_mats;
     std::vector<float> model_mats;
+    int32_t initial_clip = -1;
     ~DecodedPart() {
         if (asset) ontos_free(asset);
     }
@@ -187,6 +188,7 @@ struct DecodedBundle {
     std::unique_ptr<DecodedPart> main_part;
     std::unique_ptr<DecodedPart> attach_part;
     Mat4 attach_xform = mat4_identity();
+    int32_t attach_bone_idx = -1;
     Vec3 bounds_min{};
     Vec3 bounds_max{};
     Vec3 head_pos{};
@@ -195,9 +197,16 @@ struct DecodedBundle {
 };
 
 struct GpuPart {
+    OntosAsset* asset = nullptr;
     nxrt::gfx::Buffer vbo;
     nxrt::gfx::Buffer ibo;
     nxrt::gfx::Buffer bone_ssbo;
+    uint32_t bone_count = 0;
+    VkDeviceSize bone_stride = 256;
+    std::vector<float> cur_skin_mats;
+    std::vector<float> cur_model_mats;
+    std::array<bool, kUboSlots> slot_bones_dirty = {false, false, false};
+    int32_t initial_clip = -1;
     std::vector<nxrt::gfx::Image> textures;
     std::vector<VkDescriptorSet> mat_sets;
     struct MatMeta {
@@ -215,6 +224,12 @@ struct GpuPart {
     uint32_t clip_count = 0;
 };
 
+struct ClipMeta {
+    int32_t index = -1;
+    std::string short_name;
+    float duration = 0.f;
+};
+
 struct GpuBundle {
     std::string key;
     uint64_t last_use = 0;
@@ -222,12 +237,127 @@ struct GpuBundle {
     bool has_attach = false;
     GpuPart attach_part;
     Mat4 attach_xform = mat4_identity();
+    int32_t attach_bone_idx = -1;
+    float attach_duration = 0.f;
     Vec3 bounds_min{};
     Vec3 bounds_max{};
     Vec3 head_pos{};
     bool has_head = false;
     bool portrait_captured = false;
+    std::vector<ClipMeta> clips;
+    std::array<std::vector<int32_t>, 5> cat_clips;
+    uint8_t avail_cats = 0;
+    int32_t active_clip = -1;
+    float clip_time = 0.f;
+    float clip_duration = 0.f;
+    bool anim_playing = false;
 };
+
+inline std::string to_lower_ascii(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+inline std::string strip_clip_name(const char* raw) {
+    if (!raw || !raw[0]) return {};
+    std::string s(raw);
+    const auto dot = s.find('.');
+    if (dot != std::string::npos) s.resize(dot);
+    const auto us = s.find('_');
+    if (us != std::string::npos && us + 1 < s.size()) {
+        // Strip model stem prefix (e.g. "en010201_arts_00" -> "arts_00")
+        return s.substr(us + 1);
+    }
+    return s;
+}
+
+void classify_bundle_clips(GpuBundle& gb) {
+    gb.clips.clear();
+    for (auto& v : gb.cat_clips) v.clear();
+    gb.avail_cats = 0;
+    if (!gb.main_part.asset || !gb.main_part.clip_count) return;
+
+    struct Scored { int prio; int32_t idx; };
+    std::array<std::vector<Scored>, 5> buckets;
+
+    for (uint32_t i = 0; i < gb.main_part.clip_count; ++i) {
+        const char* cname = ontos_clip_name(gb.main_part.asset, i);
+        const float dur = ontos_clip_duration(gb.main_part.asset, i);
+        std::string sh = strip_clip_name(cname);
+        if (sh.empty()) sh = "clip_" + std::to_string(i);
+        gb.clips.push_back({static_cast<int32_t>(i), sh, dur});
+
+        if (dur <= 0.001f) continue;
+        const std::string lo = to_lower_ascii(sh);
+        // Count underscores to prefer primary clips (e.g. "arts_00") over sub-fragments ("arts_00_01").
+        int underscores = 0;
+        for (char c : lo) if (c == '_') ++underscores;
+        const int frag_pen = (underscores >= 2) ? 20 : 0;
+
+        if (lo == "idle" || lo == "fld_idle" || lo == "wait") {
+            buckets[0].push_back({0, static_cast<int32_t>(i)});
+        } else if (lo.find("idle") != std::string::npos && lo.find("bt") == std::string::npos) {
+            buckets[0].push_back({5 + frag_pen, static_cast<int32_t>(i)});
+        } else if (lo == "walk" || lo == "run" || lo.find("movef") != std::string::npos) {
+            buckets[0].push_back({15 + frag_pen, static_cast<int32_t>(i)});
+        }
+
+        if (lo == "btidle" || lo == "bt_idle" || lo == "btwait") {
+            buckets[1].push_back({0, static_cast<int32_t>(i)});
+        } else if (lo.find("btidle") != std::string::npos || lo == "weaponchange_02" || lo.find("btmove") != std::string::npos) {
+            buckets[1].push_back({8 + frag_pen, static_cast<int32_t>(i)});
+        }
+
+        if (lo.find("arts") != std::string::npos || lo.find("atk") != std::string::npos || lo.find("attack") != std::string::npos) {
+            buckets[2].push_back({frag_pen, static_cast<int32_t>(i)});
+        }
+
+        if (lo.find("deathblow") != std::string::npos || lo.find("special") != std::string::npos ||
+            lo.find("shout") != std::string::npos || lo.find("roar") != std::string::npos ||
+            lo.find("anger") != std::string::npos || lo.find("rage") != std::string::npos ||
+            lo.find("talent") != std::string::npos) {
+            buckets[3].push_back({frag_pen, static_cast<int32_t>(i)});
+        }
+
+        if (lo == "damage" || lo == "dmg" || lo == "down" || lo == "bounce") {
+            buckets[4].push_back({0, static_cast<int32_t>(i)});
+        } else if (lo.find("damage") != std::string::npos || lo.find("dmg") != std::string::npos ||
+                   lo.find("down") != std::string::npos || lo.find("blow") != std::string::npos ||
+                   lo.find("dead") != std::string::npos || lo.find("guard") != std::string::npos) {
+            buckets[4].push_back({10 + frag_pen, static_cast<int32_t>(i)});
+        }
+    }
+
+    // Fallback for monsters without explicit deathblow/roar clips: use later primary arts clips for Special.
+    if (buckets[3].empty() && buckets[2].size() >= 2) {
+        for (size_t k = buckets[2].size() / 2; k < buckets[2].size(); ++k) {
+            buckets[3].push_back(buckets[2][k]);
+        }
+    }
+
+    for (size_t c = 0; c < 5; ++c) {
+        std::stable_sort(buckets[c].begin(), buckets[c].end(),
+                         [](const Scored& a, const Scored& b) { return a.prio < b.prio; });
+        for (const auto& s : buckets[c]) gb.cat_clips[c].push_back(s.idx);
+        if (!gb.cat_clips[c].empty()) gb.avail_cats |= static_cast<uint8_t>(1u << c);
+    }
+
+    gb.active_clip = gb.main_part.initial_clip;
+    if (gb.active_clip < 0 && !gb.clips.empty()) {
+        gb.active_clip = !gb.cat_clips[0].empty() ? gb.cat_clips[0].front() : 0;
+    }
+    if (gb.active_clip >= 0 && static_cast<size_t>(gb.active_clip) < gb.clips.size()) {
+        gb.clip_duration = gb.clips[gb.active_clip].duration;
+    }
+    gb.clip_time = 0.f;
+    gb.anim_playing = false;
+
+    if (gb.has_attach && gb.attach_part.asset && gb.attach_part.initial_clip >= 0) {
+        gb.attach_duration = ontos_clip_duration(gb.attach_part.asset, static_cast<uint32_t>(gb.attach_part.initial_clip));
+    }
+}
 
 struct PortraitEntry {
     uint64_t tex_handle = 0;
@@ -338,8 +468,10 @@ std::unique_ptr<DecodedPart> decode_single_part(const std::string& model_path,
         if (!clip_suffix.empty() && part->info.clip_count > 0) {
             clip = ontos_find_clip(asset, clip_suffix.c_str());
         }
+        part->initial_clip = clip;
         if (ontos_eval_pose(asset, clip, 0.0f, part->skin_mats.data(), part->model_mats.data(),
                             part->info.bone_count) != ONTOS_OK) {
+            part->initial_clip = -1;
             ontos_eval_pose(asset, -1, 0.0f, part->skin_mats.data(), part->model_mats.data(),
                             part->info.bone_count);
         }
@@ -427,15 +559,124 @@ public:
 
     void set_active(bool active) {
         const bool prev = active_.exchange(active, std::memory_order_acq_rel);
-        if (active && !prev) {
+        if (!active && prev) {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = gpu_cache_.find(active_gpu_key_);
+            if (it != gpu_cache_.end()) it->second->anim_playing = false;
+        } else if (active && !prev) {
             dirty_.store(true, std::memory_order_release);
             cv_.notify_one();
         }
     }
 
+    void tick(float dt_sec) {
+        if (!active_.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = gpu_cache_.find(active_gpu_key_);
+        if (it == gpu_cache_.end()) return;
+        GpuBundle& b = *it->second;
+        if (!b.anim_playing || b.active_clip < 0 || b.clip_duration <= 0.001f || !b.main_part.asset) return;
+
+        const float dt = std::clamp(dt_sec, 0.f, 0.1f);
+        b.clip_time += dt;
+        if (b.clip_time >= b.clip_duration) {
+            b.clip_time = std::fmod(b.clip_time, b.clip_duration);
+        }
+        eval_bundle_pose_locked(b);
+    }
+
+    void toggle_anim_playing() {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = gpu_cache_.find(active_gpu_key_);
+        if (it == gpu_cache_.end()) return;
+        GpuBundle& b = *it->second;
+        if (b.clips.empty()) return;
+        if (b.active_clip < 0 || b.clip_duration <= 0.001f) {
+            // Find first playable clip
+            for (const auto& c : b.clips) {
+                if (c.duration > 0.001f) {
+                    b.active_clip = c.index;
+                    b.clip_duration = c.duration;
+                    b.clip_time = 0.f;
+                    break;
+                }
+            }
+        }
+        if (b.clip_duration > 0.001f) {
+            b.anim_playing = !b.anim_playing;
+            eval_bundle_pose_locked(b);
+        }
+    }
+
+    void set_anim_playing(bool playing) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = gpu_cache_.find(active_gpu_key_);
+        if (it == gpu_cache_.end()) return;
+        GpuBundle& b = *it->second;
+        b.anim_playing = playing && b.clip_duration > 0.001f;
+        if (b.anim_playing) eval_bundle_pose_locked(b);
+    }
+
+    void step_anim(int frames) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = gpu_cache_.find(active_gpu_key_);
+        if (it == gpu_cache_.end()) return;
+        GpuBundle& b = *it->second;
+        if (b.active_clip < 0 || b.clip_duration <= 0.001f || !b.main_part.asset) return;
+        b.anim_playing = false;
+        b.clip_time = std::fmod(b.clip_time + static_cast<float>(frames) / 30.0f, b.clip_duration);
+        if (b.clip_time < 0.f) b.clip_time += b.clip_duration;
+        eval_bundle_pose_locked(b);
+    }
+
+    void cycle_clip(int delta) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = gpu_cache_.find(active_gpu_key_);
+        if (it == gpu_cache_.end()) return;
+        GpuBundle& b = *it->second;
+        if (b.clips.empty() || !b.main_part.asset) return;
+        const int n = static_cast<int>(b.clips.size());
+        int cur = std::clamp(b.active_clip, 0, n - 1);
+        for (int tries = 0; tries < n; ++tries) {
+            cur = (cur + delta + n) % n;
+            if (b.clips[cur].duration > 0.001f || tries + 1 == n) break;
+        }
+        b.active_clip = b.clips[cur].index;
+        b.clip_duration = b.clips[cur].duration;
+        b.clip_time = 0.f;
+        b.anim_playing = b.clip_duration > 0.001f;
+        eval_bundle_pose_locked(b);
+    }
+
+    void select_anim_category(AnimCategory cat) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = gpu_cache_.find(active_gpu_key_);
+        if (it == gpu_cache_.end()) return;
+        GpuBundle& b = *it->second;
+        const size_t ci = static_cast<size_t>(cat);
+        if (ci >= b.cat_clips.size() || b.cat_clips[ci].empty() || !b.main_part.asset) return;
+        const auto& list = b.cat_clips[ci];
+        auto pos = std::find(list.begin(), list.end(), b.active_clip);
+        int32_t next_clip = list.front();
+        if (pos != list.end() && list.size() > 1) {
+            const size_t idx = static_cast<size_t>(pos - list.begin());
+            next_clip = list[(idx + 1) % list.size()];
+        }
+        b.active_clip = next_clip;
+        b.clip_duration = (next_clip >= 0 && static_cast<size_t>(next_clip) < b.clips.size())
+                              ? b.clips[next_clip].duration
+                              : 0.f;
+        b.clip_time = 0.f;
+        b.anim_playing = b.clip_duration > 0.001f;
+        eval_bundle_pose_locked(b);
+    }
+
     void request_model(const ModelRequest& req) {
         std::lock_guard<std::mutex> lk(mu_);
         if (req.key == current_req_key_) return;
+        if (auto prev = gpu_cache_.find(active_gpu_key_); prev != gpu_cache_.end()) {
+            prev->second->anim_playing = false;
+        }
         current_req_key_ = req.key;
         failed_ = false;
 
@@ -444,6 +685,7 @@ public:
         if (it != gpu_cache_.end()) {
             active_gpu_key_ = req.key;
             it->second->last_use = ++lru_clock_;
+            it->second->anim_playing = false;
             loading_ = false;
             apply_default_camera_locked(*it->second, CameraPreset::Full);
             dirty_.store(true, std::memory_order_release);
@@ -496,11 +738,20 @@ public:
         s.active_key = current_req_key_;
         auto it = gpu_cache_.find(active_gpu_key_);
         if (it != gpu_cache_.end()) {
+            const auto& b = *it->second;
             s.has_model = true;
-            s.vert_count = it->second->main_part.vert_count;
-            s.submesh_count = static_cast<uint32_t>(it->second->main_part.submeshes.size());
-            s.tex_count = static_cast<uint32_t>(it->second->main_part.textures.size());
-            s.clip_count = it->second->main_part.clip_count;
+            s.vert_count = b.main_part.vert_count;
+            s.submesh_count = static_cast<uint32_t>(b.main_part.submeshes.size());
+            s.tex_count = static_cast<uint32_t>(b.main_part.textures.size());
+            s.clip_count = b.main_part.clip_count;
+            s.clip_index = b.active_clip;
+            s.clip_time = b.clip_time;
+            s.clip_duration = b.clip_duration;
+            s.anim_playing = b.anim_playing;
+            s.avail_cats = b.avail_cats;
+            if (b.active_clip >= 0 && static_cast<size_t>(b.active_clip) < b.clips.size()) {
+                s.clip_name = b.clips[b.active_clip].short_name;
+            }
         }
         return s;
     }
@@ -602,6 +853,7 @@ private:
                     req.attach_model_path, req.attach_motion_path, req.attach_clip_suffix);
                 if (bundle->attach_part && !req.attach_bone.empty()) {
                     const int32_t bi = ontos_find_bone(bundle->main_part->asset, req.attach_bone.c_str());
+                    bundle->attach_bone_idx = bi;
                     if (bi >= 0 && static_cast<size_t>(bi + 1) * 16u <= bundle->main_part->model_mats.size()) {
                         std::memcpy(bundle->attach_xform.data(),
                                     bundle->main_part->model_mats.data() + static_cast<size_t>(bi) * 16u, 64);
@@ -671,6 +923,38 @@ private:
         }
     }
 
+    void eval_bundle_pose_locked(GpuBundle& b) {
+        if (!b.main_part.asset || !b.main_part.bone_count) return;
+        const uint32_t nb = b.main_part.bone_count;
+        if (b.main_part.cur_skin_mats.size() < static_cast<size_t>(nb) * 16u)
+            b.main_part.cur_skin_mats.resize(static_cast<size_t>(nb) * 16u);
+        if (b.main_part.cur_model_mats.size() < static_cast<size_t>(nb) * 16u)
+            b.main_part.cur_model_mats.resize(static_cast<size_t>(nb) * 16u);
+
+        if (ontos_eval_pose(b.main_part.asset, b.active_clip, b.clip_time,
+                            b.main_part.cur_skin_mats.data(), b.main_part.cur_model_mats.data(),
+                            nb) == ONTOS_OK) {
+            b.main_part.slot_bones_dirty = {true, true, true};
+            if (b.has_attach && b.attach_bone_idx >= 0 &&
+                static_cast<size_t>(b.attach_bone_idx + 1) * 16u <= b.main_part.cur_model_mats.size()) {
+                std::memcpy(b.attach_xform.data(),
+                            b.main_part.cur_model_mats.data() + static_cast<size_t>(b.attach_bone_idx) * 16u, 64);
+            }
+        }
+        if (b.has_attach && b.attach_part.asset && b.attach_part.bone_count > 0 &&
+            b.attach_part.initial_clip >= 0 && b.attach_duration > 0.001f) {
+            const uint32_t anb = b.attach_part.bone_count;
+            if (b.attach_part.cur_skin_mats.size() < static_cast<size_t>(anb) * 16u)
+                b.attach_part.cur_skin_mats.resize(static_cast<size_t>(anb) * 16u);
+            const float at = std::fmod(b.clip_time, b.attach_duration);
+            if (ontos_eval_pose(b.attach_part.asset, b.attach_part.initial_clip, at,
+                                b.attach_part.cur_skin_mats.data(), nullptr, anb) == ONTOS_OK) {
+                b.attach_part.slot_bones_dirty = {true, true, true};
+            }
+        }
+        dirty_.store(true, std::memory_order_release);
+    }
+
     void apply_default_camera_locked(const GpuBundle& b, CameraPreset preset) {
         preset_ = preset;
         const Vec3 size = b.bounds_max - b.bounds_min;
@@ -719,10 +1003,10 @@ private:
         }
         sampler_ = samplers_[1 * 3 + 1]; // default Repeat/Repeat
 
-        // Descriptor set layout (0=Dynamic UBO, 1=Bone SSBO, 2=Albedo, 3=Normal)
+        // Descriptor set layout (0=Dynamic UBO, 1=Dynamic Bone SSBO, 2=Albedo, 3=Normal)
         VkDescriptorSetLayoutBinding binds[4] = {};
         binds[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-        binds[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+        binds[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
         binds[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         binds[3] = {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo dsl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -740,7 +1024,7 @@ private:
 
         VkDescriptorPoolSize pool_sizes[3] = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 512},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 512},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1024},
         };
         VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -972,6 +1256,10 @@ private:
     }
 
     void destroy_gpu_part(nxrt::gfx::Device& dev, GpuPart& p) {
+        if (p.asset) {
+            ontos_free(p.asset);
+            p.asset = nullptr;
+        }
         if (!p.mat_sets.empty() && desc_pool_) {
             vkFreeDescriptorSets(dev.device(), desc_pool_, static_cast<uint32_t>(p.mat_sets.size()), p.mat_sets.data());
             p.mat_sets.clear();
@@ -1024,15 +1312,22 @@ private:
         gpu_ready_ = false;
     }
 
-    bool upload_gpu_part(nxrt::gfx::Device& dev, const DecodedPart& src, GpuPart& dst) {
+    bool upload_gpu_part(nxrt::gfx::Device& dev, DecodedPart& src, GpuPart& dst, bool keep_asset) {
         const auto& info = src.info;
         if (!info.vertex_count || !info.index_count) return false;
         dst.vert_count = info.vertex_count;
         dst.clip_count = info.clip_count;
+        dst.bone_count = info.bone_count;
+        dst.initial_clip = src.initial_clip;
+        dst.cur_skin_mats = src.skin_mats;
+        dst.cur_model_mats = src.model_mats;
+        dst.slot_bones_dirty = {false, false, false};
 
         const VkDeviceSize vb_sz = static_cast<VkDeviceSize>(info.vertex_count) * sizeof(OntosVertex);
         const VkDeviceSize ib_sz = static_cast<VkDeviceSize>(info.index_count) * sizeof(uint32_t);
-        const VkDeviceSize bone_sz = std::max<VkDeviceSize>(64, src.skin_mats.size() * sizeof(float));
+        const VkDeviceSize raw_bone_sz = std::max<VkDeviceSize>(64, src.skin_mats.size() * sizeof(float));
+        dst.bone_stride = (raw_bone_sz + 255u) & ~static_cast<VkDeviceSize>(255u);
+        const VkDeviceSize bone_ring_sz = dst.bone_stride * kUboSlots;
 
         if (dev.create_buffer(vb_sz, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, nxrt::gfx::MemoryUse::Upload, &dst.vbo, "studio_vb") != VK_SUCCESS)
             return false;
@@ -1044,9 +1339,12 @@ private:
         std::memcpy(dst.ibo.mapped, info.indices, ib_sz);
         dev.flush_buffer(dst.ibo);
 
-        if (dev.create_buffer(bone_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, nxrt::gfx::MemoryUse::Upload, &dst.bone_ssbo, "studio_bones") != VK_SUCCESS)
+        if (dev.create_buffer(bone_ring_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, nxrt::gfx::MemoryUse::Upload, &dst.bone_ssbo, "studio_bones") != VK_SUCCESS)
             return false;
-        std::memcpy(dst.bone_ssbo.mapped, src.skin_mats.data(), src.skin_mats.size() * sizeof(float));
+        for (uint32_t sl = 0; sl < kUboSlots; ++sl) {
+            std::memcpy(static_cast<uint8_t*>(dst.bone_ssbo.mapped) + sl * dst.bone_stride,
+                        src.skin_mats.data(), src.skin_mats.size() * sizeof(float));
+        }
         dev.flush_buffer(dst.bone_ssbo);
 
         // Upload native BCn / RGBA8 textures in a single batched submit_once!
@@ -1143,27 +1441,32 @@ private:
             }
 
             VkDescriptorBufferInfo ubo_bi = {ubo_buf_.buffer, 0, sizeof(StudioUbo)};
-            VkDescriptorBufferInfo ssbo_bi = {dst.bone_ssbo.buffer, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo ssbo_bi = {dst.bone_ssbo.buffer, 0, dst.bone_stride};
             VkDescriptorImageInfo alb_ii = {mat_sampler, alb_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo nrm_ii = {mat_sampler, nrm_v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkWriteDescriptorSet writes[4] = {};
             writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &ubo_bi, nullptr};
-            writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ssbo_bi, nullptr};
+            writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, nullptr, &ssbo_bi, nullptr};
             writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &alb_ii, nullptr, nullptr};
             writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst.mat_sets[i], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &nrm_ii, nullptr, nullptr};
             vkUpdateDescriptorSets(dev.device(), 4, writes, 0, nullptr);
         }
 
         dst.submeshes.assign(info.submeshes, info.submeshes + info.submesh_count);
+        if (keep_asset) {
+            dst.asset = src.asset;
+            src.asset = nullptr;
+        }
         return true;
     }
 
     void draw_gpu_part(VkCommandBuffer cb, const GpuPart& p, const Mat4& xform,
-                       uint32_t ubo_dyn_offset, bool portrait_mode, uint8_t pass_mode) {
+                       uint32_t ubo_dyn_offset, uint32_t bone_slot, bool portrait_mode, uint8_t pass_mode) {
         if (!p.vbo || !p.ibo || p.mat_sets.empty()) return;
         VkDeviceSize off = 0;
         vkCmdBindVertexBuffers(cb, 0, 1, &p.vbo.buffer, &off);
         vkCmdBindIndexBuffer(cb, p.ibo.buffer, 0, VK_INDEX_TYPE_UINT32);
+        const uint32_t dyn_offsets[2] = {ubo_dyn_offset, static_cast<uint32_t>(bone_slot * p.bone_stride)};
 
         VkPipeline cur_pipe = VK_NULL_HANDLE;
         for (const auto& sm : p.submeshes) {
@@ -1190,7 +1493,7 @@ private:
             }
 
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout_, 0, 1,
-                                    &p.mat_sets[mi], 1, &ubo_dyn_offset);
+                                    &p.mat_sets[mi], 2, dyn_offsets);
 
             StudioPush pc{};
             std::memcpy(pc.model_xform, xform.data(), 64);
@@ -1302,7 +1605,7 @@ private:
             VkRect2D sc = {{0, 0}, {kPortraitDim, kPortraitDim}};
             vkCmdSetViewport(cb, 0, 1, &vp);
             vkCmdSetScissor(cb, 0, 1, &sc);
-            draw_gpu_part(cb, b.main_part, mat4_identity(), kUboSlots * kUboStride, true, 0);
+            draw_gpu_part(cb, b.main_part, mat4_identity(), kUboSlots * kUboStride, 0, true, 0);
             vkCmdEndRendering(cb);
 
             img_barrier(cb, port_color_.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -1377,7 +1680,7 @@ private:
                 tmp.bounds_max = ready_portrait->bounds_max;
                 tmp.head_pos = ready_portrait->head_pos;
                 tmp.has_head = ready_portrait->has_head;
-                if (upload_gpu_part(dev, *ready_portrait->main_part, tmp.main_part)) {
+                if (upload_gpu_part(dev, *ready_portrait->main_part, tmp.main_part, false)) {
                     capture_portrait_once(dev, tmp);
                 } else {
                     std::lock_guard<std::mutex> plk(portrait_mu_);
@@ -1416,11 +1719,13 @@ private:
                 gb->head_pos = ready->head_pos;
                 gb->has_head = ready->has_head;
                 gb->attach_xform = ready->attach_xform;
-                bool ok = upload_gpu_part(dev, *ready->main_part, gb->main_part);
+                gb->attach_bone_idx = ready->attach_bone_idx;
+                bool ok = upload_gpu_part(dev, *ready->main_part, gb->main_part, true);
                 if (ok && ready->attach_part) {
-                    gb->has_attach = upload_gpu_part(dev, *ready->attach_part, gb->attach_part);
+                    gb->has_attach = upload_gpu_part(dev, *ready->attach_part, gb->attach_part, true);
                 }
                 if (ok) {
+                    classify_bundle_clips(*gb);
                     capture_portrait_once(dev, *gb);
                     std::lock_guard<std::mutex> lk(mu_);
                     const std::string key = gb->key;
@@ -1465,7 +1770,22 @@ private:
 
         const uint32_t ubo_slot = slot % kUboSlots;
         const uint32_t ubo_off = ubo_slot * kUboStride;
+        Mat4 attach_xform = mat4_identity();
         if (active) {
+            std::lock_guard<std::mutex> lk(mu_);
+            attach_xform = active->attach_xform;
+            auto sync_bones = [&](GpuPart& gp) {
+                if (gp.slot_bones_dirty[ubo_slot] && gp.bone_ssbo && !gp.cur_skin_mats.empty()) {
+                    const size_t bytes = std::min<size_t>(gp.cur_skin_mats.size() * sizeof(float),
+                                                          static_cast<size_t>(gp.bone_stride));
+                    std::memcpy(static_cast<uint8_t*>(gp.bone_ssbo.mapped) + ubo_slot * gp.bone_stride,
+                                gp.cur_skin_mats.data(), bytes);
+                    dev.flush_buffer(gp.bone_ssbo);
+                    gp.slot_bones_dirty[ubo_slot] = false;
+                }
+            };
+            sync_bones(active->main_part);
+            if (active->has_attach) sync_bones(active->attach_part);
             write_camera_ubo(dev, ubo_slot, target, yaw, pitch, dist,
                              static_cast<float>(kViewportW) / static_cast<float>(kViewportH));
         }
@@ -1510,19 +1830,19 @@ private:
 
         if (active) {
             // Pass 1: Opaque + Alpha-Test geometry
-            draw_gpu_part(cb, active->main_part, mat4_identity(), ubo_off, false, 0);
+            draw_gpu_part(cb, active->main_part, mat4_identity(), ubo_off, ubo_slot, false, 0);
             if (active->has_attach) {
-                draw_gpu_part(cb, active->attach_part, active->attach_xform, ubo_off, false, 0);
+                draw_gpu_part(cb, active->attach_part, attach_xform, ubo_off, ubo_slot, false, 0);
             }
             // Pass 2: Standard translucent geometry
-            draw_gpu_part(cb, active->main_part, mat4_identity(), ubo_off, false, 1);
+            draw_gpu_part(cb, active->main_part, mat4_identity(), ubo_off, ubo_slot, false, 1);
             if (active->has_attach) {
-                draw_gpu_part(cb, active->attach_part, active->attach_xform, ubo_off, false, 1);
+                draw_gpu_part(cb, active->attach_part, attach_xform, ubo_off, ubo_slot, false, 1);
             }
             // Pass 3: Additive VFX / aura geometry (e.g. Aegis Sword flames)
-            draw_gpu_part(cb, active->main_part, mat4_identity(), ubo_off, false, 2);
+            draw_gpu_part(cb, active->main_part, mat4_identity(), ubo_off, ubo_slot, false, 2);
             if (active->has_attach) {
-                draw_gpu_part(cb, active->attach_part, active->attach_xform, ubo_off, false, 2);
+                draw_gpu_part(cb, active->attach_part, attach_xform, ubo_off, ubo_slot, false, 2);
             }
         }
         vkCmdEndRendering(cb);
@@ -1608,11 +1928,17 @@ StudioState& studio() {
 void init() { studio().init(); }
 void shutdown() { studio().shutdown(); }
 void set_active(bool active) { studio().set_active(active); }
+void tick(float dt_sec) { studio().tick(dt_sec); }
 void request_model(const ModelRequest& req) { studio().request_model(req); }
 void set_camera_preset(CameraPreset preset) { studio().set_camera_preset(preset); }
 void reset_camera() { studio().reset_camera(); }
 void orbit(float dyaw_rad, float dpitch_rad) { studio().orbit(dyaw_rad, dpitch_rad); }
 void zoom(float wheel_steps) { studio().zoom(wheel_steps); }
+void toggle_anim_playing() { studio().toggle_anim_playing(); }
+void set_anim_playing(bool playing) { studio().set_anim_playing(playing); }
+void step_anim(int frames) { studio().step_anim(frames); }
+void cycle_clip(int delta) { studio().cycle_clip(delta); }
+void select_anim_category(AnimCategory cat) { studio().select_anim_category(cat); }
 ViewportStatus status() { return studio().status(); }
 uint64_t portrait_texture(const std::string& key) { return studio().portrait_texture(key); }
 void preload_portrait(const std::string& key) { studio().preload_portrait(key); }
