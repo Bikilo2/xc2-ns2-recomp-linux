@@ -30,6 +30,7 @@
 #include "saves/xc2_save_slots_logic.h"
 #include "ui/xc2_atlas_cache.h"
 #include "ui/xc2_quick_hub.h"
+#include "ui/xc2_sdf_widgets.h"
 #include "xc2_game_state.h"
 #include "xc2_party_logic.h"
 
@@ -2816,28 +2817,16 @@ void on_draw_module(const nxrt::gfx::CanvasBuildCtx& ctx, const nxrt::gfx::RectF
             const bool sb_active = hov_sb || drag_sb;
             const float rail_w = sb_active ? 7.f * sc : 5.5f * sc;
             const float rail_x = L.list_area.x + L.list_area.w - rail_w - 1.f * sc;
-            nxrt::gfx::SdfDrawParams rail{};
-            rail.x = rail_x;
-            rail.y = L.list_area.y;
-            rail.w = rail_w;
-            rail.h = L.list_area.h;
-            rail.radius_px = rail_w * 0.5f;
-            rail.border_px = 0.f;
-            rail.mode = nxrt::gfx::SdfMode::RoundBox;
-            rail.alpha = alpha;
-            rail.fill_rgba0 = sb_active ? 0x1D334ABBu : 0x16263899u;
-            rail.fill_rgba1 = sb_active ? 0x1D334ABBu : 0x16263899u;
-            ctx.emit_sdf(rail);
-
-            const float frac = static_cast<float>(kVisibleCards) / static_cast<float>(total);
-            const float thumb_h = (std::min)(L.list_area.h * 0.9f, (std::max)(26.f * sc, L.list_area.h * frac));
-            const float t_pos = static_cast<float>(scroll_top) / static_cast<float>(total - kVisibleCards);
-            nxrt::gfx::SdfDrawParams bar = rail;
-            bar.y = L.list_area.y + t_pos * (L.list_area.h - thumb_h);
-            bar.h = thumb_h;
-            bar.fill_rgba0 = drag_sb ? 0xA8F6FFFFu : (hov_sb ? 0x8AEFFFFFu : 0x62E2F5DDu);
-            bar.fill_rgba1 = drag_sb ? 0x5CE1E6FFu : (hov_sb ? 0x4CD4F5FFu : 0x38BDF8DDu);
-            ctx.emit_sdf(bar);
+            xc2::ui::sdf::ScrollbarStyle sb_style{};
+            sb_style.mode = nxrt::gfx::SdfMode::RoundBox;
+            sb_style.corner_px = rail_w * 0.5f;
+            sb_style.min_thumb_h = 26.f * sc;
+            sb_style.max_thumb_ratio = 0.9f;
+            sb_style.track_rgba = sb_active ? 0x1D334ABBu : 0x16263899u;
+            sb_style.thumb_rgba0 = drag_sb ? 0xA8F6FFFFu : (hov_sb ? 0x8AEFFFFFu : 0x62E2F5DDu);
+            sb_style.thumb_rgba1 = drag_sb ? 0x5CE1E6FFu : (hov_sb ? 0x4CD4F5FFu : 0x38BDF8DDu);
+            xc2::ui::sdf::scrollbar(ctx, {rail_x, L.list_area.y, rail_w, L.list_area.h},
+                                    kVisibleCards, total, scroll_top, alpha, sb_style);
         }
     }
 
