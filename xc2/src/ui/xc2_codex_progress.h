@@ -91,6 +91,10 @@ enum class ProgressSource { Unknown, Live, TitleSave };
 
 // Retail 3.0.1: 0x29a360 indexes 0x90-byte sets and 0x1c-byte nodes.
 // 0x363a40 sets bit 0 independently of the two 30-bit counters (0x37424c).
+inline constexpr bool torna_chart(uint32_t blade) {
+    return blade >= 1127 && blade <= 1132;
+}
+
 struct AffinityProgress {
     uint32_t goal{}, current{}, target{};
     uint16_t set_id{}, quest{}, type{};
@@ -140,7 +144,8 @@ struct LiveProgressSnapshot {
     std::unordered_map<uint32_t, AffinityChart> charts;
 
     const AffinityProgress *affinity(const guide::world::AffinityNode &node) const {
-        if (!valid || is_torna || !node.goal || node.role >= 7 || !node.level || node.level > 5) return nullptr;
+        if (!valid || torna_chart(node.blade) != is_torna || !node.goal ||
+            node.role >= 7 || !node.level || node.level > 5) return nullptr;
         const auto it = charts.find(node.blade);
         if (it == charts.end()) return nullptr;
         const auto &p = it->second[node.role * 5 + node.level - 1];
@@ -299,7 +304,9 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
         std::memcpy(&bid, base + off + 6u, 2);
         if (acq != 0u && bid != 0u) {
             out.owned_blades.insert(bid);
-            if (!torna && off + kBladeSlotStride <= base_sz) {
+            // Torna uses the same base slots. Unacquired DLC members have
+            // prefilled charts too, so keep the acquisition check above.
+            if (torna_chart(bid) == torna && off + kBladeSlotStride <= base_sz) {
                 const auto chart = read_affinity_chart(base + off, bid);
                 if (std::any_of(chart.begin(), chart.end(), [](const auto &p) { return p.goal != 0; })) {
                     auto [it, unique] = out.charts.try_emplace(bid, chart);

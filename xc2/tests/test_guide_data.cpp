@@ -107,6 +107,22 @@ static void test_affinity_progress() {
     assert(!snap.affinity(a));
     assert(parse_base_progress(base.data(), base.size(), snap, ProgressSource::Live, true));
     assert(!snap.affinity(key));
+    // Torna stores initialized charts even before recruitment. Only publish
+    // acquired rows from the current story, including after a hot load.
+    put(6, 1127);
+    put(0x5d8 + 22, 1127);
+    put(p + 22, 1127);
+    put(p + 12, 0);
+    key.blade = a.blade = 1127;
+    put(0, 0);
+    assert(parse_base_progress(base.data(), base.size(), snap, ProgressSource::Live, true));
+    assert(snap.charts.empty());
+    put(0, 1);
+    assert(parse_base_progress(base.data(), base.size(), snap, ProgressSource::Live, true));
+    assert(snap.affinity(key) && snap.affinity(key)->unlocked);
+    assert(snap.affinity(a) && !snap.affinity(a)->unlocked && snap.affinity(a)->current == 3);
+    assert(parse_base_progress(base.data(), base.size(), snap, ProgressSource::Live, false));
+    assert(snap.charts.empty() && !snap.affinity(a));
     assert(!parse_base_progress(base.data(), 100, snap, ProgressSource::Live) && snap.charts.empty());
 }
 

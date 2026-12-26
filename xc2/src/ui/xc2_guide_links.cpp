@@ -341,7 +341,10 @@ void WorldPanel::draw_links(const Canvas &c, Rect r, float alpha) const {
     std::string footer = std::to_string(affinity_cursor + 1) + " / " + std::to_string(n) +
         tr("    ↑↓ 选择    ←→ 翻页", "    Up/Down Select    Left/Right Page");
     if (mode != 3) {
-        if (live_prog.valid && !live_prog.is_torna && !live_prog.charts.empty())
+        const bool has_progress = std::any_of(links.begin(), links.end(), [&](const auto &link) {
+            return !link.partner && live_prog.affinity(index.affinity.rows[link.row]);
+        });
+        if (has_progress)
             footer += live_prog.in_game ? tr("    当前游戏 · 当前值 / 目标", "    Live · Current / Target")
                                         : tr("    存档 · 当前值 / 目标", "    Save · Current / Target");
         else footer += tr("    暂无节点进度", "    Node progress unavailable");
