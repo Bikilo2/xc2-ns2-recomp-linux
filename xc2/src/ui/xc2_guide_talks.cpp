@@ -246,10 +246,14 @@ std::vector<WorldPanel::TalkLine> WorldPanel::talk_lines() const {
         return result;
     };
     if (step && map && !field.torna() && live_prog.in_game) {
-        const auto *lm = nearest(index, *step, live_prog, true);
-        add(std::string(map == step->map ? tr("导航  ›  ", "Pin  ›  ") : tr("跳跃旅行  ›  ", "Skip Travel  ›  ")) +
-                (map != step->map && lm ? world::format_landmark_path(step->area, *lm, en) : destination(*step)),
-            A::Route, t.id, kCyan);
+        const bool travel = map != step->map;
+        const auto *lm = travel ? nearest(index, *step, live_prog, true) : nullptr;
+        std::string target = step == &t.first ? tr("前置接待人", "Host")
+                             : !step->inn.cn.empty() ? tr("留宿", "Inn")
+                                                    : tr("对话触发点", "Talk site");
+        target += travel ? tr("  ·  跳跃旅行  ›  ", "  ·  Skip Travel  ›  ") : "  ›  ";
+        target += lm ? world::format_landmark_path(step->area, *lm, en) : destination(*step);
+        add(std::move(target), A::Route, t.id, kCyan);
     } else if (state < 0 && live_prog.valid && !live_prog.is_torna)
         add(tr("原生未计入完成，当前阶段待确认", "Not counted as complete. Stage unknown."), A::Info, 0, kDim);
     else
@@ -310,8 +314,8 @@ std::vector<WorldPanel::TalkLine> WorldPanel::talk_lines() const {
                 destination(t.first),
             A::Info, 0, kGold);
         if (state == 0)
-            add(tr("与旅店或住处的接待人交谈，完成前置后再查看下一步",
-                   "Speak to the host. Check back after the first conversation."),
+            add(tr("与旅店或住处的接待人交谈后，回到本页即可导航至对话触发点",
+                   "Speak to the host, then return here to navigate to the talk site."),
                 A::Info, 0, kCyan);
         gates(t.before, tr("前置", "First"));
     }
@@ -465,6 +469,15 @@ void WorldPanel::draw_talks(const Canvas &c, Rect r, float alpha) const {
         const auto &line = lines[first + j];
         const auto box = l.row(j);
         const bool focus = first + j == cursor;
+        if (line.action == TalkAction::Route) {
+            const float width = std::min(box.w, (ui::hub_english() ? 252.f : 172.f) * s);
+            const std::string label = tr("导航至当前步骤", "Navigate to current step");
+            ui::sdf::button(c, {box.x, box.y, width, box.h}, focus ? "A   " + label : label, focus, alpha, 15);
+            if (box.w > width + 24 * s)
+                ui::sdf::label(c, box.x + width + 12 * s, box.y + 8 * s, 15, kCyan, line.text,
+                               box.w - width - 18 * s);
+            continue;
+        }
         ui::sdf::box(c, box, focus, alpha);
         const bool linked = line.action != TalkAction::Info;
         ui::sdf::label(c, box.x + 14 * s, box.y + 8 * s, 15, focus ? kGold : line.color, line.text, box.w - 66 * s);
@@ -473,7 +486,10 @@ void WorldPanel::draw_talks(const Canvas &c, Rect r, float alpha) const {
     }
     const std::string footer =
         std::to_string(cursor + 1) + " / " + std::to_string(n) +
-        tr("    ↑↓ 选择    ←→ 翻页    A 打开", "    Up/Down Select    Left/Right Page    A Open");
+        tr("    ↑↓ 选择    ←→ 翻页", "    Up/Down Select    Left/Right Page") +
+        (n && lines[cursor].action == TalkAction::Route
+             ? tr("    A 导航至当前步骤", "    A Navigate to current step")
+             : tr("    A 打开", "    A Open"));
     ui::sdf::label(c, r.x, r.y + r.h - 26 * s, 14, kDim, footer, r.w);
 }
 
