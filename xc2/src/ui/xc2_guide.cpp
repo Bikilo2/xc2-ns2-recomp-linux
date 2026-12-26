@@ -343,7 +343,7 @@ bool WorldPanel::input(const Event &e, Rect r, float s) {
     }
 
     if (!vp.pure_view() && vp.active_drawer() == ui::studio_logic::OverlayDrawer::None &&
-        (mode == 0 || mode == 4) && studio_visible &&
+        (mode == 0 || mode == 3 || mode == 4) && studio_visible &&
         (clicked(w.affinity) || (e.zoom_out && e.confirm) || e.toggle_hud_hide)) {
         if (saves::codex_field().token != field.token) return false;
         vp.reset_pointer_drag();
@@ -402,7 +402,7 @@ void WorldPanel::draw(const Canvas &c, Rect r, float alpha) const {
     ui::sdf::button(c, w.gathering, tr("采集",   "Gather"),   mode == 2, alpha, 13.f);
     ui::sdf::button(c, w.lessons,   tr("教学",   "Lessons"),  mode == 6, alpha, 13.f);
 
-    if ((mode == 4 || mode == 0) && !fit_open && vp.active_drawer() == ui::studio_logic::OverlayDrawer::None && selected_entry_unlocked())
+    if ((mode == 3 || mode == 4 || mode == 0) && !fit_open && vp.active_drawer() == ui::studio_logic::OverlayDrawer::None && selected_entry_unlocked())
         ui::sdf::button(c, w.affinity, tr("牵绊", "Links"), false, alpha, 12.f);
 
     if (mode == 6) {

@@ -143,6 +143,7 @@ struct DriverEntry {
     std::string battle_motion; // <mot>_<wt:02d> for main-game drivers, base_motion for Torna
     std::string head_bone;
     std::string center_bone;
+    std::set<uint32_t> linked_blades; // Table presets, not live ownership
     uint32_t def_blade_id = 0; // CHR_Dr.DefBlade1 (e.g. 1124=Lora, 1125=Addam, 1126=Hugo in Torna)
     uint8_t wpn_type = 0;
     uint8_t role = 0; // 1=TNK, 2=ATK, 3=HLR
@@ -252,15 +253,37 @@ inline bool weapon_matches_owner(const WeaponEntry &we, const WeaponOwnerRef &ow
 
 // Keys are CHR_Bl and CHR_EnArrange ids, never enemy book numbers.
 // Only explicit, single-configuration battle objectives are actionable here.
-struct AffinityBattle {
+enum class Requirement { Unknown, Battle, Collect, Use, Reach, Talk, BladeQuest, Quest, Trust, FieldSkill, Stat };
+struct AffinityGate {
+    uint32_t type, ref, minimum{}, maximum{};
+    Requirement kind = Requirement::Unknown;
+    bool story() const { return type == 1 && minimum && maximum >= minimum; }
+};
+struct AffinityNode {
     uint32_t blade, role, level, purpose, slot, battle, config, required, count_flag, condition;
     Text description;
+    uint32_t goal{}, task_type{}, task_id{}, branch{}, stat{};
+    Requirement kind = Requirement::Unknown;
+    std::vector<AffinityGate> gates;
+    Text ability;
+
+    // A scenario comparison is evidence for this range alone, never a node unlock.
+    bool can_route(bool free, uint32_t scenario) const {
+        if (free) return true;
+        for (const auto &g : gates)
+            if (!g.story() || scenario < g.minimum || scenario > g.maximum) return false;
+        return true;
+    }
 };
 
-struct AffinityLink { size_t row, destination; };
+struct AffinityLink {
+    static constexpr size_t none = size_t(-1);
+    size_t row, destination;
+    bool partner = false, active = false;
+};
 
 struct AffinityIndex {
-    std::vector<AffinityBattle> rows;
+    std::vector<AffinityNode> rows;
     std::map<uint32_t, std::vector<size_t>> by_blade, by_config;
     size_t closed = 0;
     std::map<uint32_t, std::vector<size_t>> monsters, blades;
@@ -277,7 +300,8 @@ struct AffinityIndex {
     }
 
     template<class Visible>
-    std::vector<AffinityLink> resolve(bool from_blade, uint32_t id, Visible visible) const {
+    std::vector<AffinityLink> resolve(bool from_blade, uint32_t id, Visible visible,
+                                      bool free = false, uint32_t scenario = 0) const {
         std::vector<AffinityLink> result;
         const auto &sources = from_blade ? by_blade : by_config;
         const auto &targets = from_blade ? monsters : blades;
@@ -285,16 +309,19 @@ struct AffinityIndex {
         if (source == sources.end()) return result;
         for (auto i : source->second) {
             const auto dest = targets.find(from_blade ? rows[i].config : rows[i].blade);
-            if (dest == targets.end()) continue;
-            for (auto j : dest->second)
-                if (visible(j)) result.push_back({i, j});
+            const auto before = result.size();
+            if (dest != targets.end() && rows[i].can_route(free, scenario)) {
+                for (auto j : dest->second)
+                    if (visible(j)) result.push_back({i, j});
+            }
+            if (from_blade && result.size() == before) result.push_back({i, AffinityLink::none});
         }
         return result;
     }
 
-    void add(AffinityBattle row) {
+    void add(AffinityNode row) {
         by_blade[row.blade].push_back(rows.size());
-        by_config[row.config].push_back(rows.size());
+        if (row.config) by_config[row.config].push_back(rows.size());
         rows.push_back(std::move(row));
     }
 };
@@ -652,7 +679,19 @@ inline Objects objects(const Bytes &b, bool graves, std::map<std::string, Eviden
     return out;
 }
 
-inline AffinityIndex load_affinity(const Table &blades, const Bytes &common,
+// Task slots and nested ConditionList slots are separate domains. Keep gaps
+// and the original branch number without inferring AND/OR from slot order.
+template<class Field, class Emit>
+inline void visit_affinity_slots(Field field, Emit emit) {
+    for (uint32_t slot = 1; slot <= 4; ++slot) {
+        const auto get = [&](const char *key) { return field((key + std::to_string(slot)).c_str()); };
+        const auto type = get("TaskType"), id = get("TaskID");
+        if (type || id || get("TaskCondition") || get("TaskLog"))
+            emit(slot, type, id, get("Branch"), get("TaskCondition"), get("TaskLog"));
+    }
+}
+
+inline AffinityIndex load_affinity(const Table &blades, const Bytes &common, const Bytes &gmk,
                                    const Bytes &ms_cn, const Bytes &ms_en) {
     Table sets, goals, quests, tasks, battles, cn, en;
     if (!sets.load(common, "FLD_AchievementSet") || !goals.load(common, "FLD_AchievementList") ||
@@ -668,33 +707,126 @@ inline AffinityIndex load_affinity(const Table &blades, const Bytes &common,
     };
     constexpr const char *roles[] = {"KeyAchievement", "ArtsAchievement1", "ArtsAchievement2",
         "ArtsAchievement3", "SkillAchievement1", "SkillAchievement2", "SkillAchievement3"};
+    Table arts, skills, arts_cn, arts_en, skills_cn, skills_en;
+    arts.load(common, "BTL_Arts_Bl");
+    skills.load(common, "BTL_Skill_Bl");
+    arts_cn.load(ms_cn, "btl_arts_bl_ms");
+    arts_en.load(ms_en, "btl_arts_bl_ms");
+    skills_cn.load(ms_cn, "btl_skill_bl_name");
+    skills_en.load(ms_en, "btl_skill_bl_name");
+    Table conditions, objectives, scenarios, quest_flags, blade_quests, flags, talks, ideas, stats, collect, use;
+    conditions.load(common, "FLD_ConditionList");
+    objectives.load(common, "FLD_QuestCondition");
+    scenarios.load(common, "FLD_ConditionScenario");
+    quest_flags.load(common, "FLD_ConditionQuest");
+    blade_quests.load(common, "FLD_QuestListBlade");
+    flags.load(common, "FLD_ConditionFlag");
+    talks.load(gmk, "FLD_KizunaTalk");
+    ideas.load(common, "FLD_ConditionIdea");
+    stats.load(common, "FLD_Achievement");
+    collect.load(common, "FLD_QuestCollect");
+    use.load(common, "FLD_QuestUse");
+    const auto expand = [&](AffinityNode &node, uint32_t list, bool objective) {
+        if (!list) return;
+        const auto start = node.gates.size();
+        for (int j = 1; j <= 8; ++j) {
+            const auto suffix = std::to_string(j);
+            const auto type = num(conditions, list, ("ConditionType" + suffix).c_str());
+            const auto ref = num(conditions, list, ("Condition" + suffix).c_str());
+            if (!type && !ref) continue;
+            AffinityGate g{type, ref};
+            if (type == 1 && !num(scenarios, ref, "NotScenarioMin") && !num(scenarios, ref, "NotScenarioMax")) {
+                g.minimum = num(scenarios, ref, "ScenarioMin");
+                g.maximum = num(scenarios, ref, "ScenarioMax");
+            } else if (type == 2) {
+                const auto q = num(quest_flags, ref, "QuestFlag1");
+                if (q) g.kind = q >= blade_quests.first && q - blade_quests.first < blade_quests.count
+                    ? Requirement::BladeQuest : Requirement::Quest;
+            } else if (type == 4 && num(flags, ref, "FlagType") == 2 &&
+                       num(flags, ref, "FlagMin") == 2 && num(flags, ref, "FlagMax") == 2 &&
+                       num(talks, num(flags, ref, "FlagID"), "EventID")) {
+                g.kind = Requirement::Talk;
+            } else if (type == 7 && num(ideas, ref, "TrustPoint")) {
+                g.kind = Requirement::Trust;
+                g.minimum = num(ideas, ref, "TrustPoint");
+            }
+            node.gates.push_back(g);
+        }
+        if (start == node.gates.size() || num(conditions, list, "Premise"))
+            node.gates.push_back({0, list});
+        if (objective && node.gates.size() == start + 1) {
+            const auto &g = node.gates.back();
+            node.kind = g.kind;
+            if (g.kind == Requirement::Trust) node.required = g.minimum;
+        }
+    };
     AffinityIndex out;
     for (uint32_t i = 0; i < blades.count; ++i) {
         for (uint32_t role = 0; role < std::size(roles); ++role) {
             const auto set = blades.number(i, roles[role]);
             if (!set) continue;
+            Text ability;
+            if (role) {
+                const bool special = role <= 3;
+                const auto column = (special ? "BArts" : "BSkill") + std::to_string(special ? role : role - 3);
+                const auto name = num(special ? arts : skills, blades.number(i, column.c_str()), "Name");
+                ability = {message(special ? arts_cn : skills_cn, name), message(special ? arts_en : skills_en, name)};
+            }
             for (uint32_t level = 1; level <= 5; ++level) {
                 const auto goal = num(sets, set, ("AchievementID" + std::to_string(level)).c_str());
                 const auto quest = num(goals, goal, "Task");
                 const auto next = num(quests, quest, "NextQuestA");
-                if (!quest || num(quests, next, "PRTQuestID") != quest) continue;
+                if (!goal) continue;
+                AffinityNode base{};
+                base.blade = blades.first + i;
+                base.role = role;
+                base.level = level;
+                base.goal = goal;
+                base.ability = ability;
                 const auto purpose = num(quests, next, "PurposeID");
-                if (!purpose || purpose < tasks.first || purpose - tasks.first >= tasks.count) continue;
-                ++out.closed;
-                for (uint32_t slot = 1; slot <= 4; ++slot) {
-                    const auto field = [&](const char *key) {
-                        return num(tasks, purpose, (key + std::to_string(slot)).c_str());
-                    };
-                    if (field("TaskType") != 1) continue;
-                    const auto battle = field("TaskID");
-                    const auto config = num(battles, battle, "EnemyID");
-                    if (!config || num(battles, battle, "EnemyGroupID") ||
-                        num(battles, battle, "EnemySpeciesID") || num(battles, battle, "EnemyRaceID")) continue;
-                    const auto log = field("TaskLog");
-                    out.add({blades.first + i, role, level, purpose, slot, battle, config,
-                             num(battles, battle, "Count"), num(battles, battle, "CountFlag"),
-                             field("TaskCondition"), {message(cn, log), message(en, log)}});
+                if (!quest || num(quests, next, "PRTQuestID") != quest ||
+                    !purpose || purpose < tasks.first || purpose - tasks.first >= tasks.count) {
+                    out.add(base);
+                    continue;
                 }
+                ++out.closed;
+                base.purpose = purpose;
+                expand(base, num(tasks, purpose, "PreCondition"), false);
+                const auto before = out.rows.size();
+                visit_affinity_slots([&](const char *key) { return num(tasks, purpose, key); },
+                    [&](uint32_t slot, uint32_t type, uint32_t id, uint32_t branch, uint32_t condition, uint32_t log) {
+                    auto row = base;
+                    row.slot = slot;
+                    row.task_type = type;
+                    row.task_id = id;
+                    row.branch = branch;
+                    row.condition = condition;
+                    expand(row, row.condition, false);
+                    row.description = {message(cn, log), message(en, log)};
+                    switch (type) {
+                    case 1:
+                        row.kind = Requirement::Battle;
+                        row.battle = id;
+                        row.required = num(battles, id, "Count");
+                        row.count_flag = num(battles, id, "CountFlag");
+                        if (!num(battles, id, "EnemyGroupID") && !num(battles, id, "EnemySpeciesID") &&
+                            !num(battles, id, "EnemyRaceID"))
+                            row.config = num(battles, id, "EnemyID");
+                        break;
+                    case 3: row.kind = Requirement::Collect; row.required = num(collect, id, "Count"); break;
+                    case 4: row.kind = Requirement::Use; row.required = num(use, id, "ItemNumber"); break;
+                    case 5: row.kind = Requirement::Reach; break;
+                    case 10: expand(row, num(objectives, id, "ConditionID"), true); break;
+                    case 11: row.kind = Requirement::FieldSkill; break;
+                    case 12:
+                        row.kind = Requirement::Stat;
+                        row.stat = num(stats, id, "StatsID");
+                        row.required = num(stats, id, "Count");
+                        break;
+                    }
+                    out.add(std::move(row));
+                });
+                if (out.rows.size() == before) out.add(std::move(base));
             }
         }
     }
@@ -1231,7 +1363,9 @@ inline Index load_index() {
                               rsc_wpn.load(common, "RSC_PcWpn") && itm_wpn.load(common, "ITM_PcWpn") &&
                               itm_wt.load(common, "ITM_PcWpnType");
         if (has_core) {
-            index.affinity = load_affinity(chr_bl, common, ms_cn, ms_gb);
+            index.affinity = load_affinity(chr_bl, common, gmk, ms_cn, ms_gb);
+            Table party;
+            party.load(common, "IRA_Party");
             chr_ir.load(common, "CHR_Ir");
             rsc_mnt.load(common, "RSC_PcWpnMount");
             itm_chip.load(common, "ITM_PcWpnChip");
@@ -1436,6 +1570,22 @@ inline Index load_index() {
                 d.mount_l_in  = mount_bone(mrow, bwt, true, false);
                 if (d.mount_r_out.empty()) d.mount_r_out = "EX_wp_R";
                 if (d.mount_l_out.empty()) d.mount_l_out = "EX_wp_L";
+                if (d.torna) {
+                    for (uint32_t p = 0; p < party.count; ++p) {
+                        for (const std::string team : {"1", "2", "3"}) {
+                            if (party.number(p, ("driver" + team + "1").c_str()) != did) continue;
+                            for (const char *slot : {"1", "2"}) {
+                                const auto member = party.number(p, ("blade" + team + slot).c_str());
+                                if (member >= chr_dr.first && member - chr_dr.first < chr_dr.count)
+                                    d.linked_blades.insert(chr_dr.number(member - chr_dr.first, "DefBlade1"));
+                            }
+                        }
+                    }
+                } else {
+                    for (const char *col : {"DefBlade1", "DefBlade2", "DefBlade3"})
+                        d.linked_blades.insert(chr_dr.number(r, col));
+                }
+                d.linked_blades.erase(0);
                 sc.drivers.push_back(std::move(d));
             }
 

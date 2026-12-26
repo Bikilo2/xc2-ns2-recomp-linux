@@ -100,6 +100,13 @@ struct LiveProgressSnapshot {
     std::unordered_set<uint16_t> owned_blades;
     std::vector<uint16_t> active_party_drivers;  // ordered active party drivers (Base 1..16, Torna 17..19)
     std::vector<uint16_t> active_party_blades;   // ordered engaged blades (Base CHR_Bl, Torna 1127..1132)
+    // Keep exact slot assignments separate from gallery aliases (e.g. the Aegis).
+    std::array<std::array<uint16_t, 3>, 20> party_slots{};
+    bool paired(uint32_t driver, uint32_t blade) const {
+        if (!valid || !in_game || !driver || driver >= party_slots.size() || !blade) return false;
+        for (auto id : party_slots[driver]) if (id == blade) return true;
+        return false;
+    }
     std::unordered_map<uint32_t, uint32_t> native_book_kills;
     std::unordered_set<uint32_t> native_book_seen;
     // Native travel menu checks flag type 1, index 0xc7d9 + LandmarkPop row.
@@ -171,6 +178,7 @@ struct LiveProgressSnapshot {
                joined_drivers == o.joined_drivers &&
                owned_blades == o.owned_blades &&
                active_party_drivers == o.active_party_drivers &&
+               party_slots == o.party_slots &&
                active_party_blades == o.active_party_blades &&
                native_book_kills == o.native_book_kills &&
                native_book_seen == o.native_book_seen &&
@@ -235,6 +243,7 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
                     uint16_t bid = 0;
                     std::memcpy(&bid, base + boff + b * 2u, 2);
                     if (bid < 1001u || bid > 1200u) continue;
+                    out.party_slots[did][b] = bid;
                     push_unique_u16(out.active_party_blades, static_cast<uint16_t>(weapon_transmog::canonical_blade_id(bid)));
                     if (did == 1u && bid == 1001u &&
                         (out.chapter >= 3u || out.ng_plus || out.owned_blades.contains(1002u))) {

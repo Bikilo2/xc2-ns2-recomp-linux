@@ -367,6 +367,9 @@ struct WorldPanel {
         Target target;
         int kind, item, source;
         uint32_t manual_landmark;
+        int driver_scope, driver_outfit;
+        size_t driver;
+        studio::WeaponStance driver_stance;
     };
     std::vector<Page> history;
     int affinity_cursor = -1;

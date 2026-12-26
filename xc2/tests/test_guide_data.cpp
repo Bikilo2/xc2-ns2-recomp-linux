@@ -57,6 +57,14 @@ static void test_travel_sequence() {
 }
 
 static void test_affinity_links() {
+    std::map<std::string, uint32_t> fields{{"TaskType1", 1}, {"TaskID1", 10}, {"TaskType3", 12},
+        {"TaskID3", 40}, {"Branch3", 2}, {"TaskCondition4", 5}};
+    std::vector<std::array<uint32_t, 6>> slots;
+    world::visit_affinity_slots([&](const char *key) { return fields[key]; },
+        [&](auto... values) { slots.push_back({values...}); });
+    assert(slots.size() == 3 && slots[0][0] == 1 && slots[0][2] == 10);
+    assert(slots[1][0] == 3 && slots[1][1] == 12 && slots[1][2] == 40 && slots[1][3] == 2);
+    assert(slots[2][0] == 4 && slots[2][4] == 5);
     world::AffinityIndex a;
     a.add({3, 1, 5, 10, 1, 80, 7, 4, 9, 0, {}});
     a.add({4, 1, 5, 10, 1, 80, 7, 4, 9, 0, {}}); // variant outside gallery
@@ -78,7 +86,21 @@ static void test_affinity_links() {
     assert(a.resolve(false, 7, [](size_t) { return false; }).empty());
     assert(a.resolve(false, 8, all).empty());
     a.bind({}, {});
-    assert(a.resolve(true, 3, all).empty());
+    links = a.resolve(true, 3, all);
+    assert(links.size() == 1 && links.front().destination == world::AffinityLink::none);
+    a.rows[0].gates = {{1, 3, 2001, 4002}, {1, 4, 3002, 5000}};
+    a.bind(monsters, blades);
+    assert(a.resolve(false, 7, all, false, 3001).empty());
+    assert(a.resolve(false, 7, all, false, 3002).size() == 1);
+    assert(a.resolve(false, 7, all, false, 4003).empty());
+    assert(a.resolve(true, 3, all, false, 3001)[0].destination == world::AffinityLink::none);
+    assert(a.resolve(true, 3, all, true).size() == 2);
+    a.rows[0].gates.push_back({4, 999});
+    assert(a.resolve(false, 7, all, false, 3002).empty());
+    a.add({3, 1, 5, 10, 3, 0, 0, 0, 0, 0, {}});
+    links = a.resolve(true, 3, all);
+    assert(links.size() == 2 && a.rows[links[1].row].slot == 3);
+    assert(!a.by_config.contains(0));
 }
 
 static void test_travel_evidence() {
@@ -712,6 +734,8 @@ static void test_p3_team_draft_and_active_party() {
     LiveProgressSnapshot field;
     assert(parse_base_progress(base, sav.size() - kSaveFileHeaderBias, field, ProgressSource::Live));
     assert(field.source() == ProgressSource::Live);
+    assert(field.paired(1, 1001) && field.paired(2, 1004));
+    assert(!field.paired(1, 1002) && !field.paired(1, 1004) && !snap.paired(1, 1001));
     field.in_game = false;
     assert(field == snap);
     assert(parse_base_progress(base, sav.size() - kSaveFileHeaderBias, field, ProgressSource::Live, true));

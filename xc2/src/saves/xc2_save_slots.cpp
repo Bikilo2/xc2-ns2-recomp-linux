@@ -345,6 +345,12 @@ bool capture_codex_progress_guest(uint64_t mb, bool cur_ira, xc2::codex::LivePro
                 push_torna_hero(v);
                 push_torna_hero(r1);
                 push_torna_hero(r2);
+                for (uint16_t driver : {v, r1, r2}) {
+                    if (driver < 17 || driver > 19) continue;
+                    out.party_slots[driver] = {xc2::codex::torna_hero_to_blade_id(v),
+                                              xc2::codex::torna_hero_to_blade_id(r1),
+                                              xc2::codex::torna_hero_to_blade_id(r2)};
+                }
             }
         }
     }
