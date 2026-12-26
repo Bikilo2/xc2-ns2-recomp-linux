@@ -539,10 +539,20 @@ bool WorldPanel::input_monsters_and_drops(const Event &e, const WorldLayout &w, 
     }
 
     // Sub-tab 0: Location & Navigation
+    if (hint.candidates.size() > 1) {
+        if (clicked(w.lm_prev) || ((e.zoom_out || e.zoom_in) && e.left)) {
+            step_travel_candidate(-1);
+            return false;
+        }
+        if (clicked(w.lm_next) || clicked(w.lm_box) || ((e.zoom_out || e.zoom_in) && e.right)) {
+            step_travel_candidate(1);
+            return false;
+        }
+    }
     if (row.isUnique) {
         const int segments = row.patrol && !row.route.empty() ? int(row.route.size()) - 1 : 0;
         const auto natural = row.patrol ? Target::Patrol : Target::Spawn;
-        const int delta = int(e.right) - int(e.left) + (detail ? wheel : 0);
+        const int delta = (e.zoom_out || e.zoom_in) ? 0 : (int(e.right) - int(e.left) + (detail ? wheel : 0));
         if (delta) {
             const int n = segments + 2;
             const int at = target == Target::Grave ? 1 : segment ? segment + 1 : 0;
@@ -558,8 +568,9 @@ bool WorldPanel::input_monsters_and_drops(const Event &e, const WorldLayout &w, 
             segment = (segment + (clicked(l.next) ? 1 : -1) + segments + 1) % (segments + 1);
     } else {
         const int nsites = static_cast<int>(ordered_sites.size());
-        if (nsites > 1 && (clicked(w.site_prev) || clicked(w.site_next) || e.left || e.right || (detail && wheel))) {
-            const int sdir = (clicked(w.site_next) || e.right || (detail && wheel > 0)) ? 1 : -1;
+        const bool pad_lr = !(e.zoom_out || e.zoom_in) && (e.left || e.right);
+        if (nsites > 1 && (clicked(w.site_prev) || clicked(w.site_next) || pad_lr || (detail && wheel))) {
+            const int sdir = (clicked(w.site_next) || (!e.zoom_out && !e.zoom_in && e.right) || (detail && wheel > 0)) ? 1 : -1;
             site_idx = (site_idx + sdir + nsites) % nsites;
             patrol = {};
             segment = 0;
@@ -977,10 +988,62 @@ void WorldPanel::draw_monsters(const Canvas &c, const WorldLayout &w, const Layo
                  : tr("缺少有效位置，请选择另一目的地。", "Location missing. Try another destination."));
     } else {
         const auto *rt_ptr = e.isUnique ? &e.route : (asite ? &asite->route : nullptr);
-        if (auto lm = recommended())
-            line(36, 15, kMint, tr("建议地标（步行路线）   ", "Suggested landmark   ") + lm->name.get(en));
-        else if (auto lm = nearby(e, reference, moving ? rt_ptr : nullptr))
-            line(36, 15, kWhite, tr("附近地标（未核通路）   ", "Nearby (route unknown)   ") + lm->name.get(en));
+        const auto *cand = active_travel_candidate();
+        const auto *lm = selected_landmark();
+        const bool multi_lm = hint.candidates.size() > 1;
+        if (lm && cand) {
+            const std::string path_str = world::format_landmark_path(e.area, *lm, en);
+            const uint32_t lm_col = !cand->discovered
+                ? kAmber
+                : (cand->route == nav::RouteKind::Complete ? kMint
+                   : (cand->route == nav::RouteKind::Viewpoint || cand->route == nav::RouteKind::Partial ? kCyan : kWhite));
+            std::string hdr = path_str;
+            if (multi_lm) {
+                char cb[32]{};
+                std::snprintf(cb, sizeof cb, "  (%d/%zu)", hint.picked + 1, hint.candidates.size());
+                hdr += cb;
+            }
+            const float max_w = multi_lm ? (w.lm_prev.x - x - 6 * s) : dw;
+            ui::sdf::label(c, x, info_y + 32 * s, 14, lm_col, hdr, max_w);
+            if (multi_lm) {
+                ui::sdf::button(c, w.lm_prev, "‹", false, alpha, 12.f);
+                ui::sdf::button(c, w.lm_next, "›", false, alpha, 12.f);
+            }
+
+            // Line 2: Walking distance from actual FRPC landing point & explicit route classification.
+            std::string dist_line;
+            char db[96]{};
+            if (hint.ticket) {
+                dist_line = tr("正在核算地标落点步行距离…", "Checking walking route from landmark…");
+            } else if (!cand->has_landing) {
+                dist_line = tr("缺少传送落点，通路未知", "Landing point missing · route unknown");
+            } else if (cand->route == nav::RouteKind::Complete) {
+                std::snprintf(db, sizeof db, tr("预计步行约 %.0f m（完整步行路径）", "Est. walk ~%.0f m (full path)"),
+                              cand->walk_len);
+                dist_line = db;
+            } else if (cand->route == nav::RouteKind::Viewpoint) {
+                std::snprintf(db, sizeof db, tr("附近观察点 · 预计步行约 %.0f m", "Nearby viewpoint · est. walk ~%.0f m"),
+                              cand->walk_len);
+                dist_line = db;
+            } else if (cand->route == nav::RouteKind::Partial) {
+                std::snprintf(db, sizeof db, tr("需分段通行（攀爬/跳跃等）· 首段约 %.0f m", "Segmented route · first leg ~%.0f m"),
+                              cand->walk_len);
+                dist_line = db;
+            } else {
+                dist_line = tr("通路未知（未找到连通步行路径）", "Route unknown (no verified walk)");
+            }
+            if (!cand->discovered) {
+                dist_line += tr("  ·  [未发现 · 不可直接传送]", "  ·  [Undiscovered · cannot direct-travel]");
+            } else if (multi_lm) {
+                dist_line += tr("  ·  [ZL+←/→ 换地标]", "  ·  [ZL+←/→ Switch]");
+            }
+            line(53, 12.5f, !cand->discovered ? kAmber : (cand->route == nav::RouteKind::Complete ? kMint : kCyan), dist_line);
+        } else {
+            line(34, 14, kDim,
+                 e.area.get(en) + tr("  ·  暂无已发现可传送地标", "  ·  No discovered Skip Travel landmarks"));
+            line(53, 12.5f, kDim,
+                 tr("发现该区域地标后可自动推荐步行路径并确认传送。", "Discover a landmark in this area to enable direct travel."));
+        }
 
         const bool cond_flag = e.isUnique ? e.conditional : (asite && asite->conditional);
         const uint32_t c_time = e.isUnique ? e.time : (asite ? asite->time : 256u);
@@ -1008,7 +1071,7 @@ void WorldPanel::draw_monsters(const Canvas &c, const WorldLayout &w, const Layo
             note = moving ? tr("沿路线寻找，怪物会移动。", "Search along the route for the roaming monster.")
                           : tr("到达后请在刷新点周围寻找。", "Search around the spawn area on arrival.");
         }
-        line(60, 14, kDim, note);
+        line(74, 13.5f, kDim, note);
 
         if (moving && rt_ptr && rt_ptr->size() >= 2) {
             std::string route =
@@ -1021,7 +1084,7 @@ void WorldPanel::draw_monsters(const Canvas &c, const WorldLayout &w, const Layo
                                    : tr("自动 · 按距离和高差", "Auto · Distance and height");
             if (pick)
                 route += "  " + std::to_string(pick->segment + 1) + "/" + std::to_string(rt_ptr->size() - 1);
-            line(84, 14, kCyan, route);
+            line(95, 13.5f, kCyan, route);
             ui::sdf::button(c, l.prev, tr("‹ 上段", "‹ Prev"), false, alpha, 13.f);
             ui::sdf::button(c, l.next, tr("下段 ›", "Next ›"), false, alpha, 13.f);
         }
@@ -1031,26 +1094,30 @@ void WorldPanel::draw_monsters(const Canvas &c, const WorldLayout &w, const Layo
                             local(e) ? tr("跳跃旅行 ZR+A", "Travel ZR+A") : tr("跳跃旅行并续接 A", "Travel & track A"),
                             !local(e), alpha, 12.f);
         if (!local(e)) {
-            line(108, 14, kCyan,
+            line(116, 13.5f, kCyan,
                  map && field.torna() != e.torna
                      ? (e.torna ? tr("请进入伊拉篇后导航。", "Switch to Torna to navigate.")
                                 : tr("请进入本篇后导航。", "Switch to the main story to navigate."))
-                     : tr("在原生地图确认地标，抵达后自动导航。", "Confirm a landmark in the game map. Tracking resumes on arrival."));
+                     : (cand && cand->discovered
+                            ? tr("按旅行键直达该地标原生确认窗，确认后自动续接导航。",
+                                 "Press Travel for native landmark confirmation; tracking resumes on arrival.")
+                            : tr("在原生地图确认地标，抵达后自动导航。",
+                                 "Confirm a landmark in the game map. Tracking resumes on arrival.")));
         } else if (pos) {
             char buf[128]{};
             if (located)
                 std::snprintf(buf, sizeof buf,
                               tr("直线距离 %.1f m    高差 %+.1f m", "Distance %.1f m    Height %+.1f m"),
                               distance(player, *pos), pos->y - player.y);
-            line(108, 14, kCyan, located ? buf : tr("等待玩家定位", "Locating player"));
+            line(116, 13.5f, kCyan, located ? buf : tr("等待玩家定位", "Locating player"));
             ui::sdf::button(c, l.action,
                             tracking.empty() ? tr("钉选并导航  ›", "Pin and navigate  ›")
                                              : tr("替换当前导航  ›", "Replace pin  ›"),
                             true, alpha, 13.f);
         }
     }
-    if (!tracking.empty() && info_y + 150*s <= l.action.y)
-        line(132, 12, kGold, tr("追踪中  ", "Tracking  ") + tracking);
+    if (!tracking.empty() && info_y + 154*s <= l.action.y)
+        line(136, 12, kGold, tr("追踪中  ", "Tracking  ") + tracking);
 }
 
 }  // namespace xc2::guide::detail

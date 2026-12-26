@@ -14,57 +14,160 @@ std::optional<world::RoutePick> fixed_pick(Target t, int segment) {
     if (t != Target::Patrol) return {};
     return world::RoutePick{segment ? size_t(segment - 1) : 0, .5f};
 }
+
+int route_rank(nav::RouteKind kind) {
+    switch (kind) {
+        case nav::RouteKind::Complete:  return 0;
+        case nav::RouteKind::Viewpoint: return 1;
+        case nav::RouteKind::Partial:   return 2;
+        case nav::RouteKind::Unknown:   return 3;
+    }
+    return 3;
+}
+
+void sort_candidates(std::vector<WorldPanel::TravelCandidate> &cands) {
+    auto tier = [](const WorldPanel::TravelCandidate &c) -> int {
+        const bool known_route = c.route != nav::RouteKind::Unknown;
+        if (c.discovered && known_route) return 0;
+        if (!c.discovered && known_route) return 1; // Free View only; still tagged undiscovered & auto_confirm=false
+        if (c.discovered) return 2;
+        return 3;
+    };
+    std::stable_sort(cands.begin(), cands.end(), [&](const auto &a, const auto &b) {
+        const int ta = tier(a), tb = tier(b);
+        if (ta != tb) return ta < tb;
+        const int ra = route_rank(a.route), rb = route_rank(b.route);
+        if (ra != rb) return ra < rb;
+        if (a.route != nav::RouteKind::Unknown && a.walk_len != b.walk_len) return a.walk_len < b.walk_len;
+        if (a.has_landing != b.has_landing) return a.has_landing > b.has_landing;
+        if (a.direct_dist != b.direct_dist) return a.direct_dist < b.direct_dist;
+        return a.landmark_idx < b.landmark_idx;
+    });
+}
 } // namespace
 
-const world::Landmark *WorldPanel::recommended() const {
-    if (!count() || hint.best < 0 ||
-        !hint.matches(visible[selected], active_site_raw_index(), target, segment)) return nullptr;
+const WorldPanel::TravelCandidate *WorldPanel::active_travel_candidate() const {
+    if (!count() || hint.candidates.empty() ||
+        !hint.matches(visible[selected], active_site_raw_index(), target, segment, free_view, seen_state_rev)) {
+        return nullptr;
+    }
+    const int idx = std::clamp(hint.picked, 0, int(hint.candidates.size()) - 1);
+    return &hint.candidates[idx];
+}
+
+const world::Landmark *WorldPanel::selected_landmark() const {
+    const auto *cand = active_travel_candidate();
+    if (!cand) return nullptr;
     const auto it = index.landmarks.find(entry(selected).map);
-    if (it == index.landmarks.end() || size_t(hint.best) >= it->second.size()) return nullptr;
-    return &it->second[hint.best];
+    if (it == index.landmarks.end() || cand->landmark_idx >= it->second.size()) return nullptr;
+    return &it->second[cand->landmark_idx];
+}
+
+const world::Landmark *WorldPanel::recommended() const {
+    return selected_landmark();
+}
+
+void WorldPanel::step_travel_candidate(int dir) {
+    if (!dir || hint.candidates.size() <= 1) return;
+    const int n = int(hint.candidates.size());
+    hint.picked = (hint.picked + (dir > 0 ? 1 : -1) + n) % n;
+    hint.manual_pick = true;
 }
 
 void WorldPanel::update_hint(float dt) {
     const auto &e = entry(selected);
     const auto site = active_site_raw_index();
-    if (!hint.matches(visible[selected], site, target, segment)) {
+    const auto p = endpoint(e, site, target, fixed_pick(target, segment));
+
+    if (!hint.matches(visible[selected], site, target, segment, free_view, seen_state_rev)) {
         hint = {};
         hint.entry = visible[selected];
         hint.site = site;
         hint.target = target;
         hint.segment = segment;
+        hint.free_view = free_view;
+        hint.prog_rev = seen_state_rev;
+
+        // Build immediate candidate list so 3-level hierarchy & candidate switching are
+        // available before the async navmesh worker completes.
+        const auto it = index.landmarks.find(e.map);
+        if (it != index.landmarks.end() && p) {
+            const bool automatic = target == Target::Patrol && !segment;
+            const auto &rt = active_route();
+            for (size_t i = 0; i < it->second.size(); ++i) {
+                const auto &lm = it->second[i];
+                const bool disc = live_prog.discovered(lm.row);
+                // Normal mode: only discovered landmarks with valid jump IDs are selectable.
+                if (!free_view && (!disc || !lm.jump)) continue;
+                const Point origin = lm.landing ? *lm.landing : lm.pos;
+                float best_d = distance(origin, *p) + std::abs(origin.y - p->y);
+                if (automatic && rt.size() >= 2) {
+                    for (const auto &rp : rt) {
+                        best_d = std::min(best_d, distance(origin, rp) + std::abs(origin.y - rp.y));
+                    }
+                }
+                hint.candidates.push_back({i, disc, lm.landing.has_value(), nav::RouteKind::Unknown, 0.f, best_d});
+            }
+            sort_candidates(hint.candidates);
+        }
     }
+
     if (hint.ticket) {
-        int k = -1;
-        if (nav::poll_patrol(hint.ticket, k)) {
+        std::vector<nav::LandmarkEstimate> estimates;
+        if (nav::poll_landmarks(hint.ticket, estimates)) {
             hint.ticket = 0;
-            if (k >= 0 && size_t(k) < hint.candidates.size()) hint.best = int(hint.candidates[k]);
+            hint.evaluated = true;
+            const size_t keep_lm = (!hint.candidates.empty() && hint.manual_pick)
+                ? hint.candidates[std::clamp(hint.picked, 0, int(hint.candidates.size()) - 1)].landmark_idx
+                : size_t(-1);
+            for (const auto &est : estimates) {
+                if (est.index < 0 || size_t(est.index) >= hint.submitted.size()) continue;
+                const size_t ci = hint.submitted[est.index];
+                if (ci >= hint.candidates.size()) continue;
+                hint.candidates[ci].route = est.kind;
+                hint.candidates[ci].walk_len = est.walk_len;
+            }
+            sort_candidates(hint.candidates);
+            if (keep_lm != size_t(-1)) {
+                auto mit = std::find_if(hint.candidates.begin(), hint.candidates.end(),
+                                        [&](const auto &c) { return c.landmark_idx == keep_lm; });
+                hint.picked = (mit != hint.candidates.end()) ? int(mit - hint.candidates.begin()) : 0;
+            } else {
+                hint.picked = 0;
+            }
         }
         return;
     }
+
     // Debounce scrolling. Local patrol selection owns the worker first.
     if (hint.delay < 0 || (patrol.pending && !segment && target == Target::Patrol) || journey.reservation) return;
     hint.delay += dt;
     if (hint.delay < .25f) return;
     hint.delay = -1;
     const auto it = index.landmarks.find(e.map);
-    const auto p = endpoint(e, site, target, fixed_pick(target, segment));
-    if (!p || it == index.landmarks.end()) return;
+    if (!p || it == index.landmarks.end() || hint.candidates.empty()) return;
+
     std::vector<Point> starts, goals;
-    for (size_t i = 0; i < it->second.size(); ++i) {
-        const auto &lm = it->second[i];
-        if (!lm.landing || (!free_view && !live_prog.discovered(lm.row))) continue;
-        starts.push_back(*lm.landing);
-        hint.candidates.push_back(i);
+    hint.submitted.clear();
+    for (size_t ci = 0; ci < hint.candidates.size(); ++ci) {
+        const auto &c = hint.candidates[ci];
+        if (!c.has_landing) continue;
+        starts.push_back(*it->second[c.landmark_idx].landing);
+        hint.submitted.push_back(ci);
     }
-    if (starts.empty()) return;
+    if (starts.empty()) {
+        hint.evaluated = true;
+        return;
+    }
     const bool automatic = target == Target::Patrol && !segment;
     if (automatic) {
         const auto &rt = active_route();
         for (auto pick : world::choices(rt, *p))
-            goals.push_back(world::along(rt[pick.segment], rt[pick.segment+1], pick.fraction));
-    } else goals.push_back(*p);
-    hint.ticket = nav::request_landmark(e.resource, std::move(starts), std::move(goals), automatic);
+            goals.push_back(world::along(rt[pick.segment], rt[pick.segment + 1], pick.fraction));
+    } else {
+        goals.push_back(*p);
+    }
+    hint.ticket = nav::request_landmark(e.resource, std::move(starts), std::move(goals), automatic, e.map);
 }
 
 void WorldPanel::start_travel() {
@@ -77,7 +180,10 @@ void WorldPanel::start_travel() {
         ui::push_toast(tr("无法安排跳跃旅行", "Travel unavailable"), e.area.get(ui::hub_english()));
         return;
     }
+    // Cancel any previous pending reservation cleanly before starting a new request.
+    if (journey.reservation) nav::cancel_world_reservation(journey.reservation);
     journey = {};
+    journey.serial = ++travel_serial_seq;
     journey.session = session;
     journey.visit = field.token;
     journey.map = e.map;
@@ -88,12 +194,33 @@ void WorldPanel::start_travel() {
     journey.segment = segment;
     if (located) journey.last = player;
     journey.reservation = nav::reserve_world_pin("待抵达 · " + e.name.cn, "Pending · " + e.name.en);
-    const auto *lm = recommended();
+
+    const auto *cand = active_travel_candidate();
+    const auto *lm = selected_landmark();
     const bool en = ui::hub_english();
-    ui::push_toast(tr("请在原生地图确认旅行", "Confirm travel on the game map"),
-                   e.area.get(en) + (lm ? " · " + lm->name.get(en) : ""), 0x62E2F5FFu, 6.f);
+
+    saves::TravelRequest req{};
+    req.visit = field.token;
+    req.serial = journey.serial;
+    req.target_map = e.map;
+    if (lm && lm->row && lm->jump && cand && (cand->discovered || free_view)) {
+        req.landmark_row = lm->row;
+        req.menu_group = lm->menuGroup;
+        req.jump_id = lm->jump;
+        req.msg_id = lm->msgId;
+        // Only discovered landmarks may pop the direct native confirm dialog.
+        // Native 0x537040 also re-checks discovery & story restrictions on the game thread.
+        req.auto_confirm = cand->discovered;
+    } else {
+        req.auto_confirm = false;
+    }
+
+    const std::string sub = lm ? world::format_landmark_path(e.area, *lm, en) : e.area.get(en);
+    ui::push_toast(req.auto_confirm ? tr("请在原生窗口确认跳跃旅行", "Confirm Skip Travel in game dialog")
+                                    : tr("请在原生地图确认旅行", "Confirm travel on the game map"),
+                   sub, 0x62E2F5FFu, 5.f);
     ui::close_quick_hub();
-    saves::request_travel_menu(field.token);
+    saves::request_travel_target(req);
 }
 
 // This runs on the Hub tick even while the panel is closed. Retain identities,
@@ -106,6 +233,7 @@ void WorldPanel::resume_travel(saves::CodexField live, float dt) {
     };
     j.age += dt;
     if (!nav::world_pin_pending(j.reservation) || !j.session || j.session != saves::travel_session() ||
+        (j.serial && saves::travel_cancelled_serial() == j.serial) ||
         j.age > 300 || (live.map() && live.torna() != j.torna)) {
         cancel();
         return;

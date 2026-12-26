@@ -61,10 +61,19 @@ void mesh_update_and_get(const std::string& map_res, NavVec3 player, NavVec3 goa
 
 // Separate, latest-only request on the mesh worker. Does not replace the HUD path.
 // Prefer the shortest confirmed walk. A negative result means no connected sample.
+enum class RouteKind : uint8_t { Unknown = 0, Complete = 1, Partial = 2, Viewpoint = 3 };
+
+struct LandmarkEstimate {
+    int index = -1;
+    RouteKind kind = RouteKind::Unknown;
+    float walk_len = 0.f;  // valid when kind != Unknown; full walk only when Complete
+};
+
 uint64_t request_patrol(const std::string& map, NavVec3 player, std::vector<NavVec3> goals);
 bool poll_patrol(uint64_t ticket, int& choice, std::optional<NavVec3>* observation = nullptr);
 uint64_t request_landmark(const std::string& map, std::vector<NavVec3> starts,
-                          std::vector<NavVec3> goals, bool patrol);
+                          std::vector<NavVec3> goals, bool patrol, uint32_t map_id = 0);
+bool poll_landmarks(uint64_t ticket, std::vector<LandmarkEstimate>& out);
 
 // Cached lightweight lookup of /gmk/<map_res>_landmark.lvb from bf2.arh/bf2.ard.
 bool mesh_get_map_landmarks(const std::string& map_res, std::vector<LvbLandmark>& out);

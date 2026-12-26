@@ -30,9 +30,29 @@ enum class ItemKind : uint8_t {
 struct Landmark {
     Point pos;
     Text name;
-    uint32_t row{}, jump{};
+    Text subarea; // Level-2 Skip-Travel group/floor from MNU_MapGroup/MNU_MapInfo; empty if absent or duplicate
+    uint32_t row{}, jump{}, msgId{}, menuGroup{}, menuMapImage{};
     std::optional<Point> landing;
 };
+
+// Format native 3-level Skip-Travel hierarchy: "Titan/Area › Sub-area/Floor › Landmark".
+// Omits missing or duplicate levels cleanly without guessing.
+inline std::string format_landmark_path(const Text &area, const Landmark &lm, bool english) {
+    const std::string &l1 = area.get(english);
+    const std::string &l2 = lm.subarea.get(english);
+    const std::string &l3 = lm.name.get(english);
+    std::string out;
+    if (!l1.empty()) out = l1;
+    if (!l2.empty() && l2 != l1 && l2 != l3) {
+        if (!out.empty()) out += " › ";
+        out += l2;
+    }
+    if (!l3.empty() && l3 != l1) {
+        if (!out.empty()) out += " › ";
+        out += l3;
+    }
+    return out;
+}
 struct Stats {
     uint8_t category{}; // 0..8 -> menu_enemy_category (1..9)
     uint16_t genus{};   // RSC_En.TypeGenus -> RSC_EnGenus -> btl_engenus_ms
@@ -970,7 +990,28 @@ inline Index load_index() {
             zones[mid];
     }
 
-    Table jumps, sets;
+    Table jumps, sets, mnu_grp, mnu_info, lvl_cn, lvl_en;
+    mnu_grp.load(common, "MNU_MapGroup");
+    mnu_info.load(common, "MNU_MapInfo");
+    lvl_cn.load(ms_cn, "mnu_map_level_name_ms");
+    lvl_en.load(ms_gb, "mnu_map_level_name_ms");
+    auto resolve_level_msg = [](const Table &mt, uint32_t id) -> std::string {
+        if (!id || !mt.count || id < mt.first || id - mt.first >= mt.count) return {};
+        return clean_msg_line(mt.text(id - mt.first, "name"));
+    };
+    auto resolve_subarea_one = [&](uint32_t grp, uint32_t img, const Table &mt,
+                                   const std::string &l1, const std::string &l3) -> std::string {
+        std::string sub;
+        if (grp && mnu_grp.count && grp >= mnu_grp.first && grp - mnu_grp.first < mnu_grp.count) {
+            sub = resolve_level_msg(mt, mnu_grp.number(grp - mnu_grp.first, "disp_name"));
+        }
+        if ((sub.empty() || sub == l1) &&
+            img && mnu_info.count && img >= mnu_info.first && img - mnu_info.first < mnu_info.count) {
+            sub = resolve_level_msg(mt, mnu_info.number(img - mnu_info.first, "disp_name"));
+        }
+        if (sub == l1 || sub == l3) sub.clear();
+        return sub;
+    };
     std::map<uint32_t, std::string> formations;
     if (jumps.load(common, "SYS_MapJumpList") && sets.load(gmk, "RSC_GmkSetList")) {
         for (uint32_t i = 0; i < sets.count; ++i) {
@@ -982,6 +1023,7 @@ inline Index load_index() {
     }
     for (auto &[id, entries] : zones) {
         const auto &res = index.resources.at(id);
+        const Text area_label = map_areas.count(id) ? map_areas.at(id) : Text{};
         Table lm;
         if (lm.load(gmk, res + "_FLD_LandmarkPop") &&
             nav::read_archive_file("/gmk/" + res + "_landmark.lvb", blob)) {
@@ -998,7 +1040,11 @@ inline Index load_index() {
                            plain(lm_en.text(msg - lm_en.first, "name"))};
                 if (label.cn.empty() || label.en.empty()) continue;
                 const auto jump = lm.number(i, "MAPJUMPID");
-                Landmark item{it->second, std::move(label), lm.first + i, jump, {}};
+                const auto mgrp = lm.number(i, "menuGroup");
+                const auto mimg = lm.number(i, "menuMapImage");
+                Text sub{resolve_subarea_one(mgrp, mimg, lvl_cn, area_label.cn, label.cn),
+                         resolve_subarea_one(mgrp, mimg, lvl_en, area_label.en, label.en)};
+                Landmark item{it->second, std::move(label), std::move(sub), lm.first + i, jump, msg, mgrp, mimg, {}};
                 if (jump && jump >= jumps.first && jumps.number(jump - jumps.first,"MapList") == id) {
                     const auto fid = jumps.number(jump - jumps.first,"FormationId");
                     if (landings.count(fid)) item.landing = landings.at(fid);

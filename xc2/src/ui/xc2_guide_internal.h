@@ -115,6 +115,7 @@ struct WorldLayout {
     std::array<Rect, 3> subtab;     // Nav / Stats / Drops
     std::array<Rect, 2> target;     // Unique: Natural / Grave
     Rect site_prev, site_next;
+    Rect lm_box, lm_prev, lm_next;  // 4A.2: 3-level landmark candidate selector
     Rect view;
     std::array<Rect, 3> stance_btns;  // Drawn / Sheathed / Unarmed
     Rect outfit_prev, outfit_box, outfit_next;
@@ -199,6 +200,11 @@ struct WorldLayout {
             target[i] = {l.detail.x + 6 * s + i * (tw + 8 * s), info_y, tw, 26 * s};
         site_prev = {l.detail.x + 6 * s, info_y, 92 * s, 26 * s};
         site_next = {l.detail.x + l.detail.w - 98 * s, info_y, 92 * s, 26 * s};
+
+        const float lm_y = info_y + 30 * s;
+        lm_next = {l.detail.x + l.detail.w - 30 * s, lm_y, 24 * s, 22 * s};
+        lm_prev = {lm_next.x - 28 * s, lm_y, 24 * s, 22 * s};
+        lm_box  = {l.detail.x + 6 * s, lm_y, std::max(80 * s, lm_prev.x - (l.detail.x + 12 * s)), 22 * s};
 
         source_pitch = 48 * s;
         source_visible = std::max(1, static_cast<int>((l.detail.h - 118 * s) / source_pitch));
@@ -302,20 +308,33 @@ struct WorldPanel {
         std::optional<Point> observation;
     } patrol;
 
+    struct TravelCandidate {
+        size_t landmark_idx = 0;
+        bool discovered = false;
+        bool has_landing = false;
+        nav::RouteKind route = nav::RouteKind::Unknown;
+        float walk_len = 0.f;
+        float direct_dist = 0.f;
+    };
     struct TravelHint {
         size_t entry = size_t(-1), site{};
         Target target{};
         int segment{};
+        bool free_view{};
+        uint64_t prog_rev{};
         float delay{};
         uint64_t ticket{};
-        std::vector<size_t> candidates;
-        int best = -1;
-        bool matches(size_t i, size_t s, Target t, int seg) const {
-            return entry == i && site == s && target == t && segment == seg;
+        bool evaluated{};
+        bool manual_pick{};
+        std::vector<size_t> submitted;
+        std::vector<TravelCandidate> candidates;
+        int picked = 0;
+        bool matches(size_t i, size_t s, Target t, int seg, bool fv, uint64_t rev) const {
+            return entry == i && site == s && target == t && segment == seg && free_view == fv && prog_rev == rev;
         }
     } hint;
     struct Journey {
-        uint64_t reservation{}, session{}, visit{}, arrival{}, ticket{};
+        uint64_t reservation{}, session{}, visit{}, arrival{}, ticket{}, serial{};
         uint32_t map{}, config{}, pop{};
         bool torna{};
         Target target{};
@@ -324,8 +343,12 @@ struct WorldPanel {
         std::optional<Point> last;
         std::vector<world::RoutePick> choices;
     } journey;
+    uint64_t travel_serial_seq = 0;
     void update_hint(float dt);
+    const TravelCandidate *active_travel_candidate() const;
+    const world::Landmark *selected_landmark() const;
     const world::Landmark *recommended() const;
+    void step_travel_candidate(int dir);
     void start_travel();
     void resume_travel(saves::CodexField live, float dt);
 

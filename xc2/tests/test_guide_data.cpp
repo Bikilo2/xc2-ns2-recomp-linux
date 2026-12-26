@@ -81,6 +81,21 @@ static void test_travel_evidence() {
     assert(!snapshot.discovered(6) && !snapshot.discovered(0) && !snapshot.discovered(4097));
     snapshot.in_game = false;
     assert(!snapshot.discovered(7));
+
+    // 4A.2: 3-level Skip-Travel path formatting (CN/EN, omit missing or duplicate levels without guessing).
+    world::Text wt{"世界树", "World Tree"};
+    world::Landmark lm_full{{}, {"第七外围中央楼层", "7th Perimeter Center Floor"}, {"中层", "Mid Level"}, 2007, 193, 1, 44, 169, {}};
+    assert(world::format_landmark_path(wt, lm_full, false) == "世界树 › 中层 › 第七外围中央楼层");
+    assert(world::format_landmark_path(wt, lm_full, true)  == "World Tree › Mid Level › 7th Perimeter Center Floor");
+    world::Landmark lm_no_sub{{}, {"云海之门", "Cloud Sea Gate"}, {"", ""}, 100, 10, 1, 0, 0, {}};
+    assert(world::format_landmark_path(wt, lm_no_sub, false) == "世界树 › 云海之门");
+    assert(world::format_landmark_path(wt, lm_no_sub, true)  == "World Tree › Cloud Sea Gate");
+    world::Landmark lm_dup_sub{{}, {"阿伐利缇亚商会", "Argentum Trade Guild"}, {"世界树", "World Tree"}, 101, 11, 1, 1, 1, {}};
+    assert(world::format_landmark_path(wt, lm_dup_sub, false) == "世界树 › 阿伐利缇亚商会");
+    assert(world::format_landmark_path(wt, lm_dup_sub, true)  == "World Tree › Argentum Trade Guild");
+    world::Landmark lm_dup_l3{{}, {"中层", "Mid Level"}, {"中层", "Mid Level"}, 102, 12, 1, 2, 2, {}};
+    assert(world::format_landmark_path(wt, lm_dup_l3, false) == "世界树 › 中层");
+    assert(world::format_landmark_path(wt, lm_dup_l3, true)  == "World Tree › Mid Level");
 }
 
 static void test_world() {

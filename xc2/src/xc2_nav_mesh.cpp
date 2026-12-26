@@ -1488,8 +1488,10 @@ struct WorkerState {
     uint64_t patrol_ticket = 0, patrol_done = 0;
     int patrol_choice = -1;
     std::string patrol_map;
+    uint32_t patrol_map_id = 0;
     NavVec3 patrol_start{};
     std::vector<NavVec3> patrol_goals, travel_starts;
+    std::vector<LandmarkEstimate> landmark_estimates;
     bool allow_vicinity = false;
     int observation_choice = -1;
     NavVec3 observation{};
@@ -1545,6 +1547,7 @@ void worker_loop() {
                 starts.swap(ws().travel_starts);
                 allow_vicinity = ws().allow_vicinity;
                 map_res = ws().patrol_map;
+                map_id = ws().patrol_map_id;
                 start_p = ws().patrol_start;
             } else {
                 done_gen = ws().req_gen;
@@ -1579,30 +1582,78 @@ void worker_loop() {
         if (patrol) {
             int choice = -1, nearby = -1;
             NavVec3 observation{};
+            std::vector<LandmarkEstimate> estimates;
             if (mesh.map_res == map_res && starts.empty()) {
                 choice = planner.patrol(start_p, goals);
                 if (choice < 0 && allow_vicinity)
                     nearby = planner.observation(start_p, goals, observation);
             } else if (mesh.map_res == map_res) {
-                // Compare actual landing candidates, not landmark icon centers.
-                // Prefer a complete walk to the target over a nearby viewpoint.
-                for (int pass = 0; pass <= int(allow_vicinity) && choice < 0; ++pass) {
-                    float best = 1e30f;
-                    for (int i = 0; i < int(starts.size()); ++i) {
-                        NavVec3 p{};
-                        int k = pass ? planner.observation(starts[i], goals, p) : planner.patrol(starts[i], goals);
-                        if (k < 0) continue;
+                // Evaluate every actual landing candidate, not landmark icon centers.
+                // Only a complete walkable path reports full distance; viewpoint, staged
+                // (partial), and unknown routes are classified explicitly.
+                if (map_id) planner.bind(mesh, map_id);
+                estimates.reserve(starts.size());
+                for (int i = 0; i < int(starts.size()); ++i) {
+                    LandmarkEstimate est{i, RouteKind::Unknown, 0.f};
+                    int k = planner.patrol(starts[i], goals);
+                    if (k >= 0) {
                         PathResult path;
-                        if (planner.route(starts[i], pass ? p : goals[k], path) && !path.partial && path.path_len < best) {
-                            best = path.path_len;
-                            choice = i;
+                        if (planner.route(starts[i], goals[k], path) && !path.partial) {
+                            est.kind = RouteKind::Complete;
+                            est.walk_len = path.path_len;
                         }
                     }
+                    if (est.kind == RouteKind::Unknown && allow_vicinity) {
+                        NavVec3 obs{};
+                        int ok = planner.observation(starts[i], goals, obs);
+                        if (ok >= 0) {
+                            PathResult path;
+                            if (planner.route(starts[i], obs, path) && !path.partial) {
+                                est.kind = RouteKind::Viewpoint;
+                                est.walk_len = path.path_len;
+                            }
+                        }
+                    }
+                    if (est.kind == RouteKind::Unknown && map_id) {
+                        // Check if a staged (Climb/Jump/Warp/Shortcut) approach reaches any goal.
+                        const size_t probe_n = std::min<size_t>(goals.size(), 8u);
+                        float best_partial = 1e30f;
+                        for (size_t gi = 0; gi < probe_n; ++gi) {
+                            PathResult path;
+                            if (planner.route(starts[i], goals[gi], path) && path.partial &&
+                                path.path_len < best_partial) {
+                                best_partial = path.path_len;
+                                est.kind = RouteKind::Partial;
+                                est.walk_len = path.path_len;
+                            }
+                        }
+                    }
+                    estimates.push_back(est);
+                }
+                auto rank = [](RouteKind rk) -> int {
+                    switch (rk) {
+                        case RouteKind::Complete:  return 0;
+                        case RouteKind::Viewpoint: return 1;
+                        case RouteKind::Partial:   return 2;
+                        case RouteKind::Unknown:   return 3;
+                    }
+                    return 3;
+                };
+                std::stable_sort(estimates.begin(), estimates.end(), [&](const LandmarkEstimate& a, const LandmarkEstimate& b) {
+                    const int ra = rank(a.kind), rb = rank(b.kind);
+                    if (ra != rb) return ra < rb;
+                    if (a.kind != RouteKind::Unknown && a.walk_len != b.walk_len) return a.walk_len < b.walk_len;
+                    return a.index < b.index;
+                });
+                if (!estimates.empty() &&
+                    (estimates.front().kind == RouteKind::Complete || estimates.front().kind == RouteKind::Viewpoint)) {
+                    choice = estimates.front().index;
                 }
             }
             std::lock_guard<std::mutex> lk(ws().mu);
             ws().observation_choice = nearby;
             ws().observation = observation;
+            ws().landmark_estimates = std::move(estimates);
             ws().patrol_done = patrol;
             ws().patrol_choice = choice;
             continue;
@@ -1736,7 +1787,9 @@ uint64_t request_patrol(const std::string& map, NavVec3 player, std::vector<NavV
     std::lock_guard<std::mutex> lk(ws().mu);
     if (!ws().running || map.empty() || goals.empty()) return 0;
     ws().patrol_map = map;
+    ws().patrol_map_id = 0;
     ws().travel_starts.clear();
+    ws().landmark_estimates.clear();
     ws().allow_vicinity = true;
     ws().patrol_start = player;
     ws().patrol_goals = std::move(goals);
@@ -1745,12 +1798,14 @@ uint64_t request_patrol(const std::string& map, NavVec3 player, std::vector<NavV
 }
 
 uint64_t request_landmark(const std::string& map, std::vector<NavVec3> starts,
-                          std::vector<NavVec3> goals, bool patrol) {
+                          std::vector<NavVec3> goals, bool patrol, uint32_t map_id) {
     std::lock_guard lock(ws().mu);
     if (!ws().running || starts.empty() || goals.empty() || map.empty()) return 0;
     ws().patrol_map = map;
+    ws().patrol_map_id = map_id;
     ws().patrol_goals = std::move(goals);
     ws().travel_starts = std::move(starts);
+    ws().landmark_estimates.clear();
     ws().allow_vicinity = patrol;
     ws().cv.notify_one();
     return ++ws().patrol_ticket;
@@ -1765,6 +1820,16 @@ bool poll_patrol(uint64_t ticket, int& choice, std::optional<NavVec3>* observati
     if (current && observation && choice < 0 && ws().observation_choice >= 0) {
         choice = ws().observation_choice;
         *observation = ws().observation;
+    }
+    return true;
+}
+
+bool poll_landmarks(uint64_t ticket, std::vector<LandmarkEstimate>& out) {
+    out.clear();
+    std::lock_guard<std::mutex> lk(ws().mu);
+    if (ticket && ws().running && ticket == ws().patrol_ticket && ticket != ws().patrol_done) return false;
+    if (ticket && ticket == ws().patrol_done && ticket == ws().patrol_ticket) {
+        out = ws().landmark_estimates;
     }
     return true;
 }
