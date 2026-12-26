@@ -366,16 +366,17 @@ struct Planner : Surface {
         int from, to;
         Hit entry;
         Stage kind;
+        std::string key;
     };
     std::vector<Action> actions;
     uint32_t boundMap = 0;
     int component(Hit h) { return h.t < 0 || h.ambiguous ? -1 : root(h.t); }
-    void add(P a, P b, Stage kind) {
+    void add(P a, P b, Stage kind, const std::string &key = {}) {
         auto x = snap(a), y = snap(b);
         int u = component(x), v = component(y);
         if (u < 0 || v < 0 || u == v)
             return;
-        actions.push_back({u, v, x, kind});
+        actions.push_back({u, v, x, kind, key});
     }
     // JUMP/WARP are one-way. Validate INFO -> XFRM and both copies of the entry
     // before using the payload's destination as a component hint.
@@ -411,8 +412,10 @@ struct Planner : Surface {
             P a{}, z{};
             memcpy(&a, b.data() + off, 12);
             memcpy(&z, b.data() + off + 16, 12);
-            if (std::count_if(entries.begin(), entries.end(), [&](auto &e) { return len(e.second, a) == 0; }) == 1)
-                add(a, z, kind);
+            auto matches = [&](const auto &e) { return len(e.second, a) == 0; };
+            auto it = std::find_if(entries.begin(), entries.end(), matches);
+            if (it != entries.end() && std::none_of(std::next(it), entries.end(), matches))
+                add(a, z, kind, it->first);
         }
     }
     void bind(const MapNavMesh &m, uint32_t map) {
@@ -534,6 +537,7 @@ struct Planner : Surface {
     // a simulated landing to the HUD. Only a new player position advances a leg.
     bool route(P player, P goal, PathResult &r) {
         reuse = false;
+        r.action_key.clear();
         Hit a = snap(player), b = snap(goal);
         int from = component(a), to = component(b);
         r.start_component = from;
@@ -571,6 +575,7 @@ struct Planner : Surface {
                 if (line.complete && (!best.complete || line.metres < best.metres)) {
                     best = std::move(line);
                     stage = e.kind;
+                    r.action_key = e.key;
                     r.entry = e.entry.p;
                 }
             }

@@ -496,6 +496,25 @@ struct AffinityIndex {
     }
 };
 
+// Estimates arrive in walk / staged approach order. Row zero is the player.
+// A usable local path wins even if another start has a shorter first leg.
+template<class Discovered>
+inline const nav::LandmarkEstimate *talk_approach(const std::vector<nav::LandmarkEstimate> &routes,
+                                                const std::vector<uint32_t> &rows, Discovered discovered) {
+    const nav::LandmarkEstimate *best = nullptr;
+    for (const auto &route : routes) {
+        if (route.index < 0 || size_t(route.index) >= rows.size() ||
+            (route.kind != nav::RouteKind::Complete && route.kind != nav::RouteKind::Partial))
+            continue;
+        const auto row = rows[route.index];
+        if (!row)
+            return &route;
+        if (!best || (!discovered(rows[best->index]) && discovered(row)))
+            best = &route;
+    }
+    return best;
+}
+
 struct TalkSite {
     uint32_t map{};
     Point point{};
@@ -521,6 +540,7 @@ struct Talk {
 };
 struct Index {
     std::vector<Talk> talks;
+    std::map<std::string, Text> talk_actions;
     EnvironmentIndex environment;
     AffinityIndex affinity;
     std::vector<Entry> entries;

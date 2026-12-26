@@ -83,6 +83,16 @@ static void test_talk_progress() {
     t.first.map = 0;
     assert(!t.step(0));
     assert(world::inn_branches(Bytes(64)).empty());
+    using xc2::nav::RouteKind;
+    const std::vector<uint32_t> rows{0, 11, 12, 13};
+    auto known = [](uint32_t row) { return row == 11 || row == 12; };
+    std::vector<xc2::nav::LandmarkEstimate> routes{{3, RouteKind::Complete}, {2, RouteKind::Partial},
+                                                  {1, RouteKind::Unknown}, {0, RouteKind::Unknown}};
+    assert(world::talk_approach(routes, rows, known)->index == 2);
+    routes.back().kind = RouteKind::Partial;
+    assert(world::talk_approach(routes, rows, known)->index == 0);
+    routes = {{-1, RouteKind::Complete}, {4, RouteKind::Partial}, {0, RouteKind::Unknown}};
+    assert(!world::talk_approach(routes, rows, known));
 }
 
 static void test_affinity_progress() {

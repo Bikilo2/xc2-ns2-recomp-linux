@@ -245,7 +245,11 @@ void WorldPanel::tick(float dt_sec) {
         visible.clear();
         if (loaded) filter(0);
     }
-    if (affinity_cursor >= 0 || mode == 7) return;
+    if (mode == 7) {
+        update_talk_route();
+        return;
+    }
+    if (affinity_cursor >= 0) return;
     if (mode == 2) {
         gathering.tick(dt_sec);
         return;

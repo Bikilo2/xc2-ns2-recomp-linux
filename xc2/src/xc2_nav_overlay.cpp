@@ -2268,7 +2268,7 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     case Stage::Shortcut: action = ui::tr("前往捷径，过桥后自动续线", "Check the shortcut. Cross to resume."); break;
     case Stage::Climb: action = ui::tr("前往攀爬点，攀爬后自动续线", "Check the climb. Climb to resume."); break;
     case Stage::Jump: action = ui::tr("前往跳跃点，落地后自动续线", "Check the jump. Land to resume."); break;
-    case Stage::Warp: action = ui::tr("前往传送机关，传送后自动续线", "Check the warp. Travel to resume."); break;
+    case Stage::Warp: action = ui::tr("前往潜水点，出水后自动续线", "Follow the route to the dive point. Surface to resume."); break;
     default: break;
     }
     if (action && !markers.empty()) {

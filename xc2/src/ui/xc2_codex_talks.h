@@ -99,6 +99,35 @@ inline void load_talks(Index &index, const Bytes &common, const Bytes &gmk, cons
         return Text{clean_msg_line(text(t[0], id, "name")), clean_msg_line(text(t[1], id, "name"))};
     };
     auto area = [&](uint32_t map) { return areas.contains(map) ? areas.at(map) : Text{}; };
+    // Match the first directed field action selected by the route worker.
+    Table settings, skills, skill_names[2], places[2];
+    settings.load(common, "FLD_FieldSkillSetting");
+    skills.load(common, "FLD_FieldSkillList");
+    skill_names[0].load(cn, "fld_fieldskilltxt");
+    skill_names[1].load(en, "fld_fieldskilltxt");
+    places[0].load(cn, "fld_fieldskillplace");
+    places[1].load(en, "fld_fieldskillplace");
+    for (auto db : {"FLD_WarpGimmick", "FLD_JumpGimmick"}) {
+        Table actions;
+        if (!actions.load(gmk, db) && !actions.load(common, db))
+            continue;
+        for (unsigned i = 0; i < actions.count; ++i) {
+            const auto id = actions.number(i, "FSID");
+            auto desc = label(places, num(settings, id, "Name"));
+            for (std::string slot : {"1", "2"}) {
+                auto skill = num(settings, id, "FieldSkillID" + slot);
+                auto level = num(settings, id, "FieldSkillLevel" + slot);
+                auto name = label(skill_names, num(skills, skill, "Name"));
+                if (!level || name.cn.empty() || name.en.empty())
+                    continue;
+                auto suffix = " Lv." + std::to_string(level);
+                desc.cn += "  ·  " + name.cn + suffix;
+                desc.en += "  ·  " + name.en + suffix;
+            }
+            if (!desc.cn.empty() && !desc.en.empty())
+                index.talk_actions.emplace(actions.text(i, "name"), std::move(desc));
+        }
+    }
     Table normal, blade, normal_names[2], blade_names[2];
     normal.load(common, "FLD_QuestListNormal");
     blade.load(common, "FLD_QuestListBlade");

@@ -1646,6 +1646,8 @@ void worker_loop() {
                                 path.path_len < best_partial) {
                                 best_partial = path.path_len;
                                 est.kind = RouteKind::Partial;
+                                est.stage = path.stage;
+                                est.action_key = path.action_key;
                                 est.walk_len = path.path_len;
                             }
                         }

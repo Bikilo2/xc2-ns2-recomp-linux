@@ -172,6 +172,73 @@ void WorldPanel::open_talk(uint32_t id, uint32_t person) {
     sync_studio_selection();
 }
 
+void WorldPanel::update_talk_route() {
+    auto &plan = talk_route;
+    const auto *t = loaded && talk_page.id ? find_talk(index, talk_page.id) : nullptr;
+    const int state = live_prog.talk_state(talk_page.id);
+    const auto *site = t ? t->step(state) : nullptr;
+    if (!site || !map || field.torna() || !live_prog.in_game || !talk_visible(*t) ||
+        !index.resources.contains(site->map)) {
+        plan = {};
+        return;
+    }
+    Point pos{};
+    const bool local = map == site->map;
+    const bool located_now = local && nav::field_position(map, pos.x, pos.y, pos.z) && world::valid(pos);
+    if (!plan.matches(field.token, t->id, state, seen_state_rev) ||
+        (located_now && (!plan.origin || distance(pos, *plan.origin) > 4.f))) {
+        plan = {};
+        plan.id = t->id;
+        plan.state = state;
+        plan.visit = field.token;
+        plan.revision = seen_state_rev;
+        std::vector<Point> starts;
+        // Row zero represents walking from here, never a travel destination.
+        if (located_now) {
+            plan.origin = pos;
+            starts.push_back(pos);
+            plan.rows.push_back(0);
+        }
+        if (auto it = index.landmarks.find(site->map); it != index.landmarks.end()) {
+            for (const auto &lm : it->second) {
+                if (!lm.row || !lm.jump || !lm.landing)
+                    continue;
+                starts.push_back(*lm.landing);
+                plan.rows.push_back(lm.row);
+            }
+        }
+        plan.ticket = nav::request_landmark(index.resources.at(site->map), std::move(starts),
+                                            {site->point}, false, site->map);
+    }
+    std::vector<nav::LandmarkEstimate> routes;
+    if (!plan.ticket || !nav::poll_landmarks(plan.ticket, routes))
+        return;
+    plan.ticket = 0;
+    auto discovered = [&](uint32_t row) { return live_prog.discovered(row); };
+    if (auto route = world::talk_approach(routes, plan.rows, discovered)) {
+        plan.landing = plan.rows[route->index];
+        plan.stage = route->stage;
+        plan.action = route->action_key;
+        plan.walk = !plan.landing;
+        if (plan.walk)
+            for (const auto &r : routes)
+                if (r.index >= 0 && size_t(r.index) < plan.rows.size() && r.stage == plan.stage &&
+                    r.action_key == plan.action && (r.kind == nav::RouteKind::Complete || r.kind == nav::RouteKind::Partial))
+                    plan.approaches.push_back(plan.rows[r.index]);
+    }
+}
+
+const world::Landmark *WorldPanel::talk_landing(const world::TalkSite &site) const {
+    if (talk_route.landing && talk_route.matches(field.token, talk_page.id, live_prog.talk_state(talk_page.id),
+                                                  seen_state_rev)) {
+        if (auto it = index.landmarks.find(site.map); it != index.landmarks.end())
+            for (const auto &lm : it->second)
+                if (lm.row == talk_route.landing)
+                    return &lm;
+    }
+    return map == site.map ? nullptr : nearest(index, site, live_prog, true);
+}
+
 std::vector<WorldPanel::TalkLine> WorldPanel::talk_lines() const {
     std::vector<TalkLine> lines;
     const bool en = ui::hub_english();
@@ -235,25 +302,54 @@ std::vector<WorldPanel::TalkLine> WorldPanel::talk_lines() const {
     const auto &t = *p;
     const int state = live_prog.talk_state(t.id);
     const auto *step = t.step(state);
+    const bool current = talk_route.matches(field.token, t.id, state, seen_state_rev);
+    const auto *landing = step ? talk_landing(*step) : nullptr;
+    const bool hidden = landing && !free_view && !live_prog.discovered(landing->row);
     auto destination = [&](const world::TalkSite &site) {
         auto result = site.area.get(en);
         if (!site.map)
             return std::string(tr("地点待确认", "Location unknown"));
         if (!site.inn.cn.empty())
             result += "  ›  " + site.inn.get(en);
+        else if (&site == step && current && talk_route.walk) {
+            const auto *lm = nearest(index, site, live_prog, !free_view);
+            const auto &rows = talk_route.approaches;
+            if (lm && std::find(rows.begin(), rows.end(), lm->row) != rows.end())
+                result = world::format_landmark_path(site.area, *lm, en) + tr(" 附近", " vicinity");
+            else
+                result += tr("  ›  从当前位置出发", "  ›  From here");
+        }
+        else if (&site == step && landing && !hidden && current && talk_route.landing)
+            result = world::format_landmark_path(site.area, *landing, en) + tr(" 出发", " approach");
+        else if (&site == step && hidden)
+            result += tr("  ›  地标未发现", "  ›  Undiscovered landmark");
         else if (auto lm = nearest(index, site, live_prog, !free_view))
             result = world::format_landmark_path(site.area, *lm, en) + tr(" 附近", " vicinity");
         return result;
     };
     if (step && map && !field.torna() && live_prog.in_game) {
-        const bool travel = map != step->map;
-        const auto *lm = travel ? nearest(index, *step, live_prog, true) : nullptr;
+        const auto *lm = landing;
+        const bool travel = map != step->map || lm;
         std::string target = step == &t.first ? tr("前置接待人", "Host")
                              : !step->inn.cn.empty() ? tr("留宿", "Inn")
                                                     : tr("对话触发点", "Talk site");
         target += travel ? tr("  ·  跳跃旅行  ›  ", "  ·  Skip Travel  ›  ") : "  ›  ";
         target += lm ? world::format_landmark_path(step->area, *lm, en) : destination(*step);
-        add(std::move(target), A::Route, t.id, kCyan);
+        if (current && talk_route.ticket)
+            add(tr("正在检查步行路线和旅行落点…", "Checking routes and travel points…"), A::Info, 0, kDim);
+        else if (hidden)
+            add(tr("通路所在的地标尚未发现", "The approach landmark is undiscovered"), A::Info, 0, kAmber);
+        else if (lm && !live_prog.discovered(lm->row))
+            add(std::string(tr("请先发现地标  ›  ", "Discover first  ›  ")) + lm->name.get(en), A::Info, 0, kAmber);
+        else
+            add(std::move(target), A::Route, t.id, kCyan);
+        if (current && !hidden && talk_route.stage != nav::Stage::None) {
+            auto it = index.talk_actions.find(talk_route.action);
+            if (it != index.talk_actions.end())
+                add(std::string(tr("途经  ·  ", "Via  ·  ")) + it->second.get(en), A::Info, 0, kGold);
+            add(tr("先跟随路线到机关，使用后自动续线", "Follow the route to the field action. Use it to resume."),
+                A::Info, 0, kCyan);
+        }
     } else if (state < 0 && live_prog.valid && !live_prog.is_torna)
         add(tr("原生未计入完成，当前阶段待确认", "Not counted as complete. Stage unknown."), A::Info, 0, kDim);
     else
@@ -504,8 +600,14 @@ void WorldPanel::route_talk(const world::Talk &t) {
         ui::push_toast(tr("请重新核对对话状态", "Refresh talk progress"), "");
         return;
     }
+    const auto *lm = talk_landing(*site);
+    if (!talk_route.matches(field.token, t.id, state, seen_state_rev) || talk_route.ticket ||
+        (lm && !latest.discovered(lm->row))) {
+        ui::push_toast(tr("请稍候，正在核对路线", "Checking route. Try again shortly."), "");
+        return;
+    }
     talk_session = session;
-    if (map == site->map) {
+    if (map == site->map && !lm) {
         const auto p = site->point;
         if (nav::pin_world(field.token, index.resources.at(map), p.x, p.y, p.z, t.name.cn, t.name.en)) {
             if (journey.reservation) {
@@ -532,7 +634,7 @@ void WorldPanel::route_talk(const world::Talk &t) {
     req.visit = field.token;
     req.serial = journey.serial;
     req.target_map = site->map;
-    if (auto lm = nearest(index, *site, live_prog, true)) {
+    if (lm) {
         req.landmark_row = lm->row;
         req.menu_group = lm->menuGroup;
         req.jump_id = lm->jump;

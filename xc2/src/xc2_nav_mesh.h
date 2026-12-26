@@ -24,6 +24,7 @@ struct PathResult {
     int start_component = -1, goal_component = -1;
     NavVec3 start_snap{}, goal_snap{};
     Stage stage = Stage::None;
+    std::string action_key;
     NavVec3 entry{};
     bool truncated = false;
     std::string map_res;
@@ -67,6 +68,8 @@ struct LandmarkEstimate {
     int index = -1;
     RouteKind kind = RouteKind::Unknown;
     float walk_len = 0.f;  // valid when kind != Unknown; full walk only when Complete
+    Stage stage = Stage::None;
+    std::string action_key;
 };
 
 uint64_t request_patrol(const std::string& map, NavVec3 player, std::vector<NavVec3> goals);

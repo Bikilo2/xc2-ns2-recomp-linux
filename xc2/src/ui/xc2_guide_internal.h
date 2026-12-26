@@ -365,6 +365,22 @@ struct WorldPanel {
         int cursor{};
     } talk_page;
     uint64_t talk_session{};
+    struct TalkRoute {
+        uint64_t visit{}, ticket{}, revision{};
+        uint32_t id{}, landing{};
+        bool walk{};
+        std::vector<uint32_t> approaches;
+        int state{};
+        std::optional<Point> origin;
+        std::vector<uint32_t> rows;
+        nav::Stage stage{};
+        std::string action;
+        bool matches(uint64_t token, uint32_t talk, int phase, uint64_t rev) const {
+            return id == talk && state == phase && visit == token && revision == rev;
+        }
+    } talk_route;
+    void update_talk_route();
+    const world::Landmark *talk_landing(const world::TalkSite &site) const;
     enum class TalkAction { Info, Open, Route, Blade, Driver, Node };
     struct TalkLine {
         std::string text;
