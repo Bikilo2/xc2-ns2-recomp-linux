@@ -213,6 +213,68 @@ static void test_affinity_links() {
     assert(!a.by_config.contains(0));
 }
 
+static void test_spawn_conditions() {
+    using namespace world;
+    EnvironmentIndex env;
+    env.times[7] = {"night", "night"};
+    auto &c = env.climates[6];
+    c.weather[0] = {"rain", "rain"};
+    c.weather[4] = {"clear", "clear"};
+    c.ids = {3, 0, 0, 0, 21};
+    c.tidal = true;
+    env.conditions[9].tide = 1;
+    env.conditions[8].party = env.conditions[8].exclusion = true;
+    xc2::env_debug::FieldEnvironment live{6, 136, 1, 3, 1};
+    auto show = [&](unsigned time, unsigned weather, unsigned condition = 0) {
+        return spawn_note(env, 6, time, weather, condition, false, false, true, live);
+    };
+    auto note = show(128, 25, 9);
+    assert(note.match == Match::Yes && note.text.find("night") != std::string::npos);
+    assert(note.text.find("rain/clear") != std::string::npos && note.text.find("High tide") != std::string::npos);
+    assert(show(256, 16).match == Match::No);
+    assert(show(256, 255).match == Match::Unknown);
+    assert(show(256, 255, 8).text.find("Party") != std::string::npos);
+    assert(show(256, 255, 8).text.find("Exclusions") != std::string::npos);
+    live.tide = 2;
+    assert(show(128, 1, 9).match == Match::No);
+    assert(show(128, 1).match == Match::Yes);
+    live.weather_id = 4;
+    assert(show(128, 1).match == Match::Unknown);
+    live.weather_mask = 16;
+    live.weather_id = 0;
+    assert(show(256, 16).match == Match::Yes);
+    live.weather_mask = 0;
+    assert(show(256, 16).match == Match::Unknown);
+    c.ids[1] = 12;
+    c.weather[1] = c.weather[0];
+    assert(show(256, 3).text.find("rain/rain") == std::string::npos);
+    live.map = 7;
+    assert(show(128, 1, 9).match == Match::Unknown);
+    assert(show(256, 255).text.find("low tide") == std::string::npos);
+    assert(show(0, 0).match == Match::Unknown);
+
+    AffinityIndex a;
+    AffinityNode n{};
+    n.blade = 5;
+    n.alternatives = {7, 8, 9};
+    n.gates = {{1, 1, 1001, 4000}};
+    n.gates[0].exclude_min = 2000;
+    n.gates[0].exclude_max = 2100;
+    a.add(n);
+    std::vector<Entry> entries(2);
+    entries[0].config = 7;
+    entries[1].config = 8;
+    std::vector<BladeEntry> blades(1);
+    blades[0].id = 5;
+    a.bind(entries, blades);
+    auto all = [](size_t) { return true; };
+    assert(a.resolve(true, 5, all, false, 1999).size() == 2);
+    assert(a.resolve(true, 5, all, false, 2000).front().destination == AffinityLink::none);
+    assert(a.resolve(false, 8, all, false, 2100).empty());
+    assert(a.resolve(false, 8, all, false, 2101).size() == 1);
+    assert(a.resolve(true, 5, [](size_t i) { return i == 1; }, true).size() == 1);
+}
+
 static void test_travel_evidence() {
     // Two formations share an INFO table with another object. Verify the
     // one-based formation id, INFO base, transform indirection and duplicate hash.
@@ -981,6 +1043,7 @@ int main() {
     test_affinity_progress();
     test_affinity_prerequisites();
     test_affinity_links();
+    test_spawn_conditions();
     test_travel_evidence();
     test_world();
     test_codex_progress();

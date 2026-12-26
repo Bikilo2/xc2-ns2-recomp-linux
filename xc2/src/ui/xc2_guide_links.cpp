@@ -111,6 +111,8 @@ Conditions explain(const world::AffinityIndex &index, const world::AffinityNode 
                 if (g.minimum < 11000 && scenario / 1000 < g.minimum / 1000)
                     next += tr("至第 ", " to Chapter ") + std::to_string(g.minimum / 1000) + tr(" 章", "");
                 append(out.pending, next);
+            } else if (g.excluded(scenario)) {
+                append(out.pending, tr("当前主线阶段除外", "Excluded at this story stage"));
             } else if (scenario > g.maximum) {
                 append(out.pending, tr("已超出主线条件范围", "Past the story window"));
             } else append(out.met, tr("主线进度", "Story progress"));
@@ -371,6 +373,16 @@ void WorldPanel::draw_links(const Canvas &c, Rect r, float alpha) const {
             task += "    " + std::to_string(state->current) + " / " + std::to_string(state->target);
         else if (node.required) task += tr("    要求 ", "    Need ") + std::to_string(node.required);
         line(task, kWhite);
+        if (node.enemy_group) {
+            std::string group = tr("组内目标共用讨伐进度", "Group targets share one counter");
+            if (node.group_normal) group += tr(" · 不含珍稀种", " · Excludes Unique Monsters");
+            if (node.group_unique) group += tr(" · 仅珍稀种", " · Unique Monsters only");
+            line(group, kDim, 14);
+        }
+        if (forward && selected_link.destination != world::AffinityLink::none) {
+            const auto &target = index.entries[selected_link.destination];
+            line(target.name.get(en) + (free_view ? "   ·   " + target.area.get(en) : ""), kWhite);
+        }
         if (!info.other.empty()) line(tr("相关条件  ", "Conditions  ") + info.other, kWhite);
         if (free_view) line(node.description.get(en), kWhite);
         else if (!node.description.get(en).empty())
@@ -399,6 +411,7 @@ void WorldPanel::draw_links(const Canvas &c, Rect r, float alpha) const {
         if (free_view && !a.ability.get(en).empty()) title += "  " + a.ability.get(en);
         if (a.slot > 1) title += tr("  条件 ", "  Slot ") + std::to_string(a.slot);
         title += "    " + (a.stat ? stat_label(a.stat) : requirement_label(a.kind));
+        if (a.enemy_group) title += tr(" · 敌人组", " · Group");
         const auto info = explain(index.affinity, a, live_prog);
 
         const auto *progress = live_prog.affinity(a);

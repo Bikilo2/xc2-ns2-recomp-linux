@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "xc2_guide_data.h"
+#include "../env/xc2_world_env_debug.h"
 #include "../xc2_wardrobe_logic.h"
 #include "../xc2_weapon_transmog_logic.h"
 #include <array>
@@ -74,6 +75,123 @@ struct Drop {
     bool isQuest{};
     bool isBonus{};
 };
+struct SpawnConditions {
+    bool party{}, story{}, quest{}, exclusion{}, other{};
+    uint32_t tide{};
+};
+struct MapClimate {
+    std::array<Text, 5> weather;
+    std::array<uint32_t, 5> ids{};
+    bool tidal{};
+};
+struct EnvironmentIndex {
+    std::array<Text, 8> times;
+    std::map<uint32_t, MapClimate> climates;
+    std::map<uint32_t, SpawnConditions> conditions;
+};
+enum class Match { Unknown, Yes, No };
+struct SpawnNote {
+    std::string text;
+    Match match = Match::Unknown;
+};
+
+// Direct masks belong to the selected pop, never to the book or the first site.
+inline SpawnNote spawn_note(const EnvironmentIndex &env, uint32_t map, uint32_t time, uint32_t weather,
+                            uint32_t condition, bool story, bool quest, bool en,
+                            const env_debug::FieldEnvironment &now) {
+    SpawnNote out;
+    auto add = [&](const std::string &part) {
+        if (!out.text.empty()) out.text += " · ";
+        out.text += part;
+    };
+    const auto climate = env.climates.find(map);
+    const auto *area = climate == env.climates.end() ? nullptr : &climate->second;
+    const auto it = env.conditions.find(condition);
+    SpawnConditions gates{};
+    if (condition && it == env.conditions.end()) gates.other = true;
+    else if (condition) gates = it->second;
+    bool unknown = false, mismatch = false, compared = false;
+    std::string current;
+    auto compare = [&](uint32_t mask, uint32_t current) {
+        if (!current || !mask) unknown = true;
+        else {
+            compared = true;
+            mismatch |= !(mask & current);
+        }
+    };
+    auto names = [&](const auto &labels, uint32_t mask, bool slots) {
+        std::string result;
+        for (size_t i = 0; i < labels.size(); ++i) {
+            if (!(mask & (1u << i))) continue;
+            if (slots && area && !area->ids[i]) continue;
+            const auto &name = labels[i].get(en);
+            if (name.empty()) return std::string{};
+            bool duplicate = false;
+            for (size_t j = 0; j < i; ++j)
+                if ((mask & (1u << j)) && labels[j].get(en) == name) duplicate = true;
+            if (duplicate) continue;
+            if (!result.empty()) result += "/";
+            result += name;
+        }
+        return result;
+    };
+    const bool live = map && now.map == map;
+    if (time != 256) {
+        const auto label = time <= 255 ? names(env.times, time, false) : std::string{};
+        add(label.empty() ? (en ? "Time ?" : "时段待核") : label);
+        compare(time, live && !label.empty() ? now.time_mask : 0);
+        if (live && now.time_mask) {
+            char clock[16]{};
+            std::snprintf(clock, sizeof clock, "%02d:%02d", now.hour, now.minute);
+            current = clock;
+        }
+    }
+    if (weather != 255) {
+        const auto label = area && weather <= 31 ? names(area->weather, weather, true) : std::string{};
+        add(label.empty() ? (en ? "Weather ?" : "天气待核") : label);
+        uint32_t valid = 0;
+        if (live && area && !label.empty())
+            for (unsigned i = 0; i < 5; ++i)
+                if (now.weather_mask == (1u << i) && area->ids[i] &&
+                    (area->ids[i] == now.weather_id || (i == 4 && !now.weather_id))) {
+                    // Native setWeatherSlot stores ID 0 for slot five (0x2d6d90).
+                    valid = now.weather_mask;
+                    if (!current.empty()) current += " ";
+                    current += area->weather[i].get(en);
+                }
+        compare(weather, valid);
+    }
+    if (gates.tide) {
+        add(gates.tide == 1 ? (en ? "High tide" : "涨潮") : (en ? "Low tide" : "退潮"));
+        compare(gates.tide, live ? now.tide : 0);
+        if (live && now.tide) {
+            if (!current.empty()) current += " ";
+            current += now.tide == 1 ? (en ? "High tide" : "涨潮") : (en ? "Low tide" : "退潮");
+        }
+    }
+    if (story || gates.story) add(en ? "Story" : "主线");
+    if (quest || gates.quest) add(en ? "Quest" : "任务");
+    if (gates.party) add(en ? "Party" : "队伍");
+    if (gates.exclusion) add(en ? "Exclusions" : "排除条件");
+    if (gates.other) add(en ? "Other" : "其他条件");
+    if (!out.text.empty()) out.text = (en ? "Spawn  " : "出现  ") + out.text;
+    if (live && compared) {
+        out.match = mismatch ? Match::No : unknown ? Match::Unknown : Match::Yes;
+        std::string status = (en ? "Now " : "当前 ") + current;
+        if (mismatch) status += en ? " (mismatch)" : "（不符）";
+        else if (!unknown) status += en ? " (fits, check spawn)" : "（环境相符，刷新待查）";
+        else status += en ? " (partial)" : "（部分未知）";
+        add(status);
+    }
+    if (area && area->tidal && !gates.tide) {
+        if (live && now.tide)
+            add(now.tide == 1 ? (en ? "Access: high tide" : "通行参考：当前涨潮")
+                              : (en ? "Access: low tide" : "通行参考：当前退潮"));
+        else add(en ? "Tides may affect access" : "潮位可能影响通行");
+    }
+    return out;
+}
+
 struct Site {
     uint32_t pop{};
     bool patrol{}, conditional{}, story{};
@@ -252,7 +370,7 @@ inline bool weapon_matches_owner(const WeaponEntry &we, const WeaponOwnerRef &ow
 }
 
 // Keys are CHR_Bl and CHR_EnArrange ids, never enemy book numbers.
-// Only explicit, single-configuration battle objectives are actionable here.
+// Group alternatives share a single node and counter.
 enum class Requirement { Unknown, NoTask, Battle, Collect, Use, Reach, Talk, BladeQuest, Quest, Trust, FieldSkill, Stat,
                          Chart, Party, Craft, MercRank, MercMission, Development, Unique, Delivery, Dig, Deeds, Visit };
 struct AffinityGate {
@@ -260,6 +378,10 @@ struct AffinityGate {
     Requirement kind = Requirement::Unknown;
     uint32_t set_id{};
     bool objective{};
+    uint32_t exclude_min{}, exclude_max{};
+    bool excluded(uint32_t scenario) const {
+        return exclude_min && scenario >= exclude_min && scenario <= exclude_max;
+    }
     bool story() const { return type == 1 && minimum && maximum >= minimum; }
 };
 struct AffinityNode {
@@ -271,12 +393,16 @@ struct AffinityNode {
     Text ability;
     uint32_t set_id{}, quest{};
 
+    std::vector<uint32_t> alternatives;
+    uint32_t enemy_group{};
+    bool group_normal{}, group_unique{};
+
     // A scenario comparison is evidence for this range alone, never a node unlock.
     bool can_route(bool free, uint32_t scenario, const auto &met) const {
         if (free) return true;
         for (const auto &g : gates) {
             if (g.kind == Requirement::Chart && met(*this, g)) continue;
-            if (!g.story() || scenario < g.minimum || scenario > g.maximum) return false;
+            if (!g.story() || scenario < g.minimum || scenario > g.maximum || g.excluded(scenario)) return false;
         }
         return true;
     }
@@ -346,11 +472,16 @@ struct AffinityIndex {
         const auto source = sources.find(id);
         if (source == sources.end()) return result;
         for (auto i : source->second) {
-            const auto dest = targets.find(from_blade ? rows[i].config : rows[i].blade);
             const auto before = result.size();
-            if (dest != targets.end() && rows[i].can_route(free, scenario, met)) {
-                for (auto j : dest->second)
-                    if (visible(j)) result.push_back({i, j});
+            auto append = [&](uint32_t key) {
+                if (auto dest = targets.find(key); dest != targets.end())
+                    for (auto j : dest->second)
+                        if (visible(j)) result.push_back({i, j});
+            };
+            if (rows[i].can_route(free, scenario, met)) {
+                append(from_blade ? rows[i].config : rows[i].blade);
+                if (from_blade)
+                    for (auto config : rows[i].alternatives) append(config);
             }
             if (from_blade && result.size() == before) result.push_back({i, AffinityLink::none});
         }
@@ -360,11 +491,13 @@ struct AffinityIndex {
     void add(AffinityNode row) {
         by_blade[row.blade].push_back(rows.size());
         if (row.config) by_config[row.config].push_back(rows.size());
+        for (auto config : row.alternatives) by_config[config].push_back(rows.size());
         rows.push_back(std::move(row));
     }
 };
 
 struct Index {
+    EnvironmentIndex environment;
     AffinityIndex affinity;
     std::vector<Entry> entries;
     std::vector<DropEntry> drops;
@@ -729,12 +862,14 @@ inline void visit_affinity_slots(Field field, Emit emit) {
     }
 }
 
-inline AffinityIndex load_affinity(const Table &blades, const Bytes &common, const Bytes &gmk,
+inline AffinityIndex load_affinity(const Table &blades, const Table &configs, const Bytes &common, const Bytes &gmk,
                                    const Bytes &ms_cn, const Bytes &ms_en) {
     Table sets, goals, quests, tasks, battles, cn, en;
     if (!sets.load(common, "FLD_AchievementSet") || !goals.load(common, "FLD_AchievementList") ||
         !quests.load(common, "FLD_QuestListAchievement") || !tasks.load(common, "FLD_QuestTaskAchievement") ||
         !battles.load(common, "FLD_QuestBattle")) return {};
+    Table groups;
+    groups.load(common, "FLD_EnemyGroup");
     cn.load(ms_cn, "fld_quest_achievement");
     en.load(ms_en, "fld_quest_achievement");
     const auto num = [](const Table &t, uint32_t id, const char *col) {
@@ -777,7 +912,13 @@ inline AffinityIndex load_affinity(const Table &blades, const Bytes &common, con
             if (!type && !ref) continue;
             AffinityGate g{type, ref};
             g.objective = objective;
-            if (type == 1 && !num(scenarios, ref, "NotScenarioMin") && !num(scenarios, ref, "NotScenarioMax")) {
+            if (type == 1) {
+                g.exclude_min = num(scenarios, ref, "NotScenarioMin");
+                g.exclude_max = num(scenarios, ref, "NotScenarioMax");
+                if ((g.exclude_min || g.exclude_max) && (!g.exclude_min || g.exclude_max < g.exclude_min)) {
+                    node.gates.push_back(g);
+                    continue;
+                }
                 g.minimum = num(scenarios, ref, "ScenarioMin");
                 g.maximum = num(scenarios, ref, "ScenarioMax");
             } else if (type == 2) {
@@ -893,9 +1034,28 @@ inline AffinityIndex load_affinity(const Table &blades, const Bytes &common, con
                         row.battle = id;
                         row.required = num(battles, id, "Count");
                         row.count_flag = num(battles, id, "CountFlag");
-                        if (!num(battles, id, "EnemyGroupID") && !num(battles, id, "EnemySpeciesID") &&
-                            !num(battles, id, "EnemyRaceID"))
+                        if (num(battles, id, "TargetOff") || num(battles, id, "EnemySpeciesID") ||
+                            num(battles, id, "EnemyRaceID")) break;
+                        row.enemy_group = num(battles, id, "EnemyGroupID");
+                        if (!row.enemy_group && num(battles, id, "Refer") == 1)
                             row.config = num(battles, id, "EnemyID");
+                        else if (row.enemy_group && num(battles, id, "Refer") == 2 && !num(battles, id, "EnemyID")) {
+                            bool normal = true, unique = true;
+                            for (int k = 1; k <= 12; ++k) {
+                                const auto config = num(groups, row.enemy_group, ("EnemyID" + std::to_string(k)).c_str());
+                                if (!config) continue;
+                                if (config < configs.first || config - configs.first >= configs.count) {
+                                    normal = unique = false;
+                                    continue;
+                                }
+                                if (num(configs, config, "Flag") & 1u) normal = false;
+                                else unique = false;
+                                auto &v = row.alternatives;
+                                if (std::find(v.begin(), v.end(), config) == v.end()) v.push_back(config);
+                            }
+                            row.group_normal = normal && !row.alternatives.empty();
+                            row.group_unique = unique && !row.alternatives.empty();
+                        }
                         break;
                     case 3: row.kind = Requirement::Collect; row.required = num(collect, id, "Count"); break;
                     case 4: row.kind = Requirement::Use; row.required = num(use, id, "ItemNumber"); break;
@@ -1166,12 +1326,72 @@ inline Index load_index() {
         }
     };
 
+    Table chr_bl;
+    if (chr_bl.load(common, "CHR_Bl"))
+        index.affinity = load_affinity(chr_bl, configs, common, gmk, ms_cn, ms_gb);
+    auto &env = index.environment;
+    Table times, weather, conditions, scenarios, quests, party, environment;
+    times.load(common, "FLD_TimeInfo");
+    weather.load(common, "FLD_WeatherInfo");
+    conditions.load(common, "FLD_ConditionList");
+    scenarios.load(common, "FLD_ConditionScenario");
+    quests.load(common, "FLD_ConditionQuest");
+    party.load(common, "FLD_ConditionPT");
+    environment.load(common, "FLD_ConditionEnv");
+    auto value = [](const Table &table, uint32_t id, const char *key) {
+        return id >= table.first && id - table.first < table.count ? table.number(id - table.first, key) : 0u;
+    };
+    auto label = [&](uint32_t msg) {
+        auto get = [&](const Table &t) {
+            return msg && msg >= t.first && msg - t.first < t.count ?
+                plain(t.text(msg - t.first, "name")) : std::string{};
+        };
+        return Text{get(areas_cn), get(areas_en)};
+    };
+    for (uint32_t i = 0; i < env.times.size(); ++i) env.times[i] = label(value(times, i, "msg"));
+    auto read_condition = [&](uint32_t list) {
+        if (!list || env.conditions.contains(list)) return;
+        auto &g = env.conditions[list];
+        unsigned used = 0;
+        for (int k = 1; k <= 8; ++k) {
+            const auto slot = std::to_string(k);
+            const auto type = value(conditions, list, ("ConditionType" + slot).c_str());
+            const auto ref = value(conditions, list, ("Condition" + slot).c_str());
+            if (!type && !ref) continue;
+            ++used;
+            if (type == 1 && value(scenarios, ref, "ScenarioMin")) {
+                g.story = true;
+                g.exclusion |= value(scenarios, ref, "NotScenarioMin") || value(scenarios, ref, "NotScenarioMax");
+            } else if (type == 2 && ref) {
+                g.quest = true;
+                g.exclusion |= value(quests, ref, "NotQuestFlag1") || value(quests, ref, "NotQuestFlag2");
+            } else if (type == 6 && value(party, ref, "PCID1")) g.party = true;
+            else if (type == 3 && ref && !value(environment, ref, "TimeRange") && !value(environment, ref, "Weather")) {
+                g.tide = value(environment, ref, "CloudHeight");
+                if (!g.tide || g.tide > 2) { g.tide = 0; g.other = true; }
+            } else g.other = true;
+        }
+        // Do not flatten compound conditions into unconditional environment checks.
+        if (!used || value(conditions, list, "Premise") || (used > 1 && g.tide)) {
+            g.tide = 0;
+            g.other = true;
+        }
+    };
     std::map<uint32_t, Text> map_areas;
     for (uint32_t i = 0; i < maps.count; ++i) {
         auto res = maps.text(i, "resource");
         if (!res.empty() && res == maps.text(i, "select")) {
             const uint32_t mid = maps.first + i;
             index.resources.emplace(mid, res);
+            auto &climate = env.climates[mid];
+            climate.tidal = maps.number(i, "ebb_pop_rate") != 0;
+            constexpr const char *slots[] = {"wa_type", "wb_type", "wc_type", "wd_type"};
+            for (unsigned slot = 0; slot < 4; ++slot) {
+                const auto id = climate.ids[slot] = maps.number(i, slots[slot]);
+                if (id) climate.weather[slot] = label(value(weather, id, "msg"));
+            }
+            climate.ids[4] = 21; // 3.0.1 getMapWeatherId default slot
+            climate.weather[4] = {"晴天", "Clear"};
             const auto area_id = maps.number(i, "nameID");
             if (area_id) {
                 Text a{
@@ -1328,6 +1548,7 @@ inline Index load_index() {
                 e.scenarioMin = pop.number(i, "ScenarioFlagMin");
                 e.scenarioMax = pop.number(i, "ScenarioFlagMax");
                 e.condition = pop.number(i, "Condition");
+                read_condition(e.condition);
                 e.quest = pop.number(i, "QuestFlag");
                 e.time = pop.number(i, "POP_TIME");
                 e.weather = pop.number(i, "popWeather");
@@ -1366,7 +1587,7 @@ inline Index load_index() {
             index.entries.push_back(std::move(e));
         }
 
-        // 2. Normal Monsters (2A.2D: BookID > 0, ZoneID == map, bilingual name, >= 1 verified static LVLB site).
+        // 2. Normal Monsters (BookID or explicit affinity target, ZoneID == map, bilingual name, >= 1 verified static LVLB site).
         const auto area_it = map_areas.find(id);
         if (loaded && area_it != map_areas.end()) {
             const bool is_torna = torna_maps.contains(id);
@@ -1374,7 +1595,8 @@ inline Index load_index() {
                 const auto row = cfg_id - configs.first;
                 if ((configs.number(row, "Flag") & 1u) || configs.number(row, "BladeID"))
                     continue;
-                if (!configs.number(row, "BookID") || configs.number(row, "ZoneID") != id)
+                if ((!configs.number(row, "BookID") && !index.affinity.by_config.contains(cfg_id)) ||
+                    configs.number(row, "ZoneID") != id)
                     continue;
                 const auto msg = configs.number(row, "Name");
                 if (!msg || msg < cn.first || msg - cn.first >= cn.count || msg < en.first ||
@@ -1404,6 +1626,7 @@ inline Index load_index() {
                     s.scenarioMin = pop.number(pi, "ScenarioFlagMin");
                     s.scenarioMax = pop.number(pi, "ScenarioFlagMax");
                     s.condition = pop.number(pi, "Condition");
+                    read_condition(s.condition);
                     s.quest = pop.number(pi, "QuestFlag");
                     s.time = pop.number(pi, "POP_TIME");
                     s.weather = pop.number(pi, "popWeather");
@@ -1460,16 +1683,15 @@ inline Index load_index() {
     // Phase 3: Populate Drivers, Full Blades, and Full Weapons showcase catalog from the already-read BDATs.
     {
         auto &sc = index.showcase;
-        Table chr_dr, chr_bl, chr_ir, rsc_wpn, rsc_mnt, itm_wpn, itm_wt, itm_chip;
+        Table chr_dr, chr_ir, rsc_wpn, rsc_mnt, itm_wpn, itm_wt, itm_chip;
         Table itm_pceq, itm_orb, itm_hana;
         Table dr_cn, dr_en, bl_cn, bl_en, wpn_cn, wpn_en, wt_cn, wt_en, chip_cn, chip_en;
         Table cast_cn, cast_en, ilust_cn, ilust_en;
 
-        const bool has_core = chr_dr.load(common, "CHR_Dr") && chr_bl.load(common, "CHR_Bl") &&
+        const bool has_core = chr_dr.load(common, "CHR_Dr") && chr_bl.count &&
                               rsc_wpn.load(common, "RSC_PcWpn") && itm_wpn.load(common, "ITM_PcWpn") &&
                               itm_wt.load(common, "ITM_PcWpnType");
         if (has_core) {
-            index.affinity = load_affinity(chr_bl, common, gmk, ms_cn, ms_gb);
             Table party;
             party.load(common, "IRA_Party");
             chr_ir.load(common, "CHR_Ir");

@@ -1045,35 +1045,33 @@ void WorldPanel::draw_monsters(const Canvas &c, const WorldLayout &w, const Layo
                  tr("发现该区域地标后可自动推荐步行路径并确认传送。", "Discover a landmark in this area to enable direct travel."));
         }
 
-        const bool cond_flag = e.isUnique ? e.conditional : (asite && asite->conditional);
-        const uint32_t c_time = e.isUnique ? e.time : (asite ? asite->time : 256u);
-        const uint32_t c_wea  = e.isUnique ? e.weather : (asite ? asite->weather : 255u);
-        const uint32_t c_smin = e.isUnique ? e.scenarioMin : (asite ? asite->scenarioMin : 0u);
-        const uint32_t c_smax = e.isUnique ? e.scenarioMax : (asite ? asite->scenarioMax : 0u);
-        const uint32_t c_qst  = e.isUnique ? e.quest : (asite ? asite->quest : 0u);
-        const uint32_t c_cnd  = e.isUnique ? e.condition : (asite ? asite->condition : 0u);
-
-        std::string note;
-        if (grave)
-            note = tr("击败后可在此调查墓碑，发起再战。", "After defeat, inspect the grave for a rematch.");
-        else if (cond_flag) {
-            auto add = [&](const char *value) {
-                if (!note.empty()) note += " / ";
-                note += value;
-            };
-            if (c_time != 256) add(tr("时段", "Time"));
-            if (c_wea != 255)  add(tr("天气", "Weather"));
-            if (c_smin || c_smax) add(tr("剧情", "Story"));
-            if (c_qst) add(tr("任务", "Quest"));
-            if (c_cnd) add(tr("其他条件", "Other"));
-            note = tr("出现条件   ", "Conditions   ") + note;
+        world::SpawnNote note;
+        if (grave) {
+            note.text = tr("击败后可在此调查墓碑，发起再战。", "After defeat, inspect the grave for a rematch.");
         } else {
-            note = moving ? tr("沿路线寻找，怪物会移动。", "Search along the route for the roaming monster.")
-                          : tr("到达后请在刷新点周围寻找。", "Search around the spawn area on arrival.");
+            const auto now = local(e) ? env_debug::field_environment() : env_debug::FieldEnvironment{};
+            auto describe = [&](const auto &site) {
+                return world::spawn_note(index.environment, e.map, site.time, site.weather, site.condition,
+                                         site.scenarioMin || site.scenarioMax, site.quest, en, now);
+            };
+            if (e.isUnique) note = describe(e);
+            else if (asite) note = describe(*asite);
+            if (note.text.empty())
+                note.text = moving ? tr("沿路线寻找，怪物会移动。", "Search along the route for the roaming monster.")
+                                   : tr("到达后请在刷新点周围寻找。", "Search around the spawn area on arrival.");
         }
-        line(74, 13.5f, kDim, note);
+        const auto color = note.match == world::Match::No ? kAmber :
+                           note.match == world::Match::Yes ? kMint : kDim;
+        const bool has_route = moving && rt_ptr && rt_ptr->size() >= 2;
+        const float font = has_route && ui::sdf::text_width(c, 13.f * s, note.text) > dw ? 11.5f : 13.f;
+        if (has_route) line(74, font, color, note.text);
+        else {
+            const auto rows = ui::sdf::wrap_two_lines(c, font, note.text, dw, en);
+            line(74, font, color, rows.first);
+            if (!rows.second.empty()) line(94, font, color, rows.second);
+        }
 
-        if (moving && rt_ptr && rt_ptr->size() >= 2) {
+        if (has_route) {
             std::string route =
                 segment            ? tr("手动", "Manual")
                 : !local(e)        ? tr("巡逻范围", "Patrol area")
