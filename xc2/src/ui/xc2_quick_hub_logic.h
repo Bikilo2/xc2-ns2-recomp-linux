@@ -224,8 +224,11 @@ inline Rect2D compute_tab_rect(const Rect2D& tab_bar, int idx, int count, float 
     if (count <= 0 || idx < 0 || idx >= count) return {};
     const float gap = 8.f * sc;
     const float max_tab_w = 210.f * sc;
-    const float avail = tab_bar.w - gap * static_cast<float>(count - 1);
-    const float tab_w = (std::min)(max_tab_w, (std::max)(80.f * sc, avail / static_cast<float>(count)));
+    // Reserve right-hand language switcher ("中文" + "EN" + "[G / R3]" hint) so tabs never overlap it.
+    const float lang_reserve = 212.f * sc;
+    const float usable_w = (std::max)(80.f * sc, tab_bar.w - lang_reserve);
+    const float avail = usable_w - gap * static_cast<float>(count - 1);
+    const float tab_w = (std::min)(max_tab_w, (std::max)(72.f * sc, avail / static_cast<float>(count)));
     return {tab_bar.x + static_cast<float>(idx) * (tab_w + gap), tab_bar.y, tab_w, tab_bar.h};
 }
 

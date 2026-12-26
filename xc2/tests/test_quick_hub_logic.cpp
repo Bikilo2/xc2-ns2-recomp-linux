@@ -128,8 +128,12 @@ int main() {
         const Rect2D bar{100, 70, 932*sc, 34*sc};
         const auto zh = language_button(bar, false, sc);
         const auto en = language_button(bar, true, sc);
-        const auto tab = compute_tab_rect(bar, 2, 3, sc);
-        EXPECT_TRUE(zh.x > tab.x + tab.w && en.x > zh.x + zh.w);
+        // 3, 4, and 5 top-level Hub tabs must all stay strictly left of "[G / R3]" + "中文 / EN"
+        for (int ntabs : {3, 4, 5}) {
+            const auto tab = compute_tab_rect(bar, ntabs - 1, ntabs, sc);
+            EXPECT_TRUE(tab.x + tab.w <= zh.x - 68.f * sc);
+        }
+        EXPECT_TRUE(en.x > zh.x + zh.w);
         EXPECT_TRUE(point_in_rect(en.x + 20*sc, en.y + 15*sc, en));
         EXPECT_TRUE(!point_in_rect(en.x + 20*sc, en.y + 15*sc, zh));
     }

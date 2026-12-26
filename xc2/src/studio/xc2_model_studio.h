@@ -187,4 +187,14 @@ void pump_portraits();
 // Computes a deterministic model cache key for a monster or blade entry.
 std::string make_key(const std::string& model_path, const std::string& attach_model_path = {});
 
+struct ScreenshotResult {
+    bool ok = false;
+    std::string path;
+};
+
+// Captures the HUD-free resolved 4x MSAA StudioViewport framebuffer to a PNG file asynchronously.
+// Returns false if no model is loaded or a capture is already in flight.
+bool request_screenshot(const std::string& output_path);
+bool take_screenshot_result(ScreenshotResult& out);
+
 }  // namespace xc2::studio

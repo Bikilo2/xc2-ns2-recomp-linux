@@ -27,6 +27,7 @@
 #include "nxrt/play.h"
 #include "ontos.h"
 #include "studio/studio_shaders.inc"
+#include "ui/xc2_studio_viewport_logic.h"
 #include "xc2_nav_mesh.h"
 
 // intel_tex_2 (transitive dev-encoder via xc3_model -> image_dds) ships a prebuilt /MD C++ object
@@ -1328,6 +1329,7 @@ public:
         }
         cv_.notify_all();
         if (worker_.joinable()) worker_.join();
+        if (shot_writer_.joinable()) shot_writer_.join();
         if (hook_token_) {
             nxrt::gfx::unregister_pre_canvas_render_hook(hook_token_);
             hook_token_ = 0;
@@ -2045,6 +2047,26 @@ public:
             entry.rgba = std::move(rgba);
             entry.pending_upload = true;
         }
+    }
+
+    bool request_screenshot(const std::string& output_path) {
+        if (output_path.empty() || !active_.load(std::memory_order_acquire)) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!gpu_ready_ || gpu_cache_.find(active_gpu_key_) == gpu_cache_.end()) return false;
+        if (shot_busy_) return false;
+        shot_req_path_ = output_path;
+        shot_req_pending_ = true;
+        shot_busy_ = true;
+        return true;
+    }
+
+    bool take_screenshot_result(ScreenshotResult& out) {
+        std::lock_guard<std::mutex> lk(shot_result_mu_);
+        if (!shot_result_ready_) return false;
+        out = std::move(shot_result_);
+        shot_result_ = {};
+        shot_result_ready_ = false;
+        return true;
     }
 
     void queue_portrait_bake(const ModelRequest& req) {
@@ -3664,7 +3686,8 @@ private:
         cid.format = VK_FORMAT_R16G16B16A16_SFLOAT;
         cid.width = kViewportW; cid.height = kViewportH;
         cid.samples = VK_SAMPLE_COUNT_1_BIT;
-        cid.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        cid.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         cid.name = "studio_rt_color";
         if (dev.create_image(cid, &rt_color_) != VK_SUCCESS) return false;
 
@@ -3842,6 +3865,7 @@ private:
             }
         }
         gpu_cache_.clear();
+        if (shot_readback_) dev.destroy_buffer(shot_readback_);
         if (port_readback_) dev.destroy_buffer(port_readback_);
         if (port_color_) dev.destroy_image(port_color_);
         if (port_depth_) dev.destroy_image(port_depth_);
@@ -4583,7 +4607,103 @@ private:
                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     }
 
+    void finish_screenshot_readback_if_ready(nxrt::gfx::Device& dev) {
+        if (!shot_copy_in_flight_) return;
+        if (++shot_wait_frames_ < kUboSlots + 1u) return;
+        shot_copy_in_flight_ = false;
+        std::string out_path;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            out_path = shot_active_path_;
+            shot_active_path_.clear();
+        }
+        if (!shot_readback_ || !shot_readback_.mapped || out_path.empty()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            shot_busy_ = false;
+            return;
+        }
+        dev.invalidate_buffer(shot_readback_);
+        const auto* src = static_cast<const uint16_t*>(shot_readback_.mapped);
+        const size_t pixels = static_cast<size_t>(kViewportW) * kViewportH;
+        std::vector<uint8_t> rgba(pixels * 4u);
+        for (size_t i = 0; i < pixels; ++i) {
+            rgba[i * 4u + 0u] = xc2::ui::studio_logic::fp16_srgb_to_u8(src[i * 4u + 0u]);
+            rgba[i * 4u + 1u] = xc2::ui::studio_logic::fp16_srgb_to_u8(src[i * 4u + 1u]);
+            rgba[i * 4u + 2u] = xc2::ui::studio_logic::fp16_srgb_to_u8(src[i * 4u + 2u]);
+            rgba[i * 4u + 3u] = 255u;
+        }
+        if (shot_writer_.joinable()) shot_writer_.join();
+        shot_writer_ = std::thread([this, path = std::move(out_path), pixels_rgba = std::move(rgba)]() mutable {
+            std::error_code ec;
+            const auto p = std::filesystem::path(std::u8string(
+                reinterpret_cast<const char8_t*>(path.data()), path.size()));
+            if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
+            const bool ok = nxrt::gfx::save_png_rgba(path, pixels_rgba.data(), kViewportW, kViewportH);
+            if (ok) {
+                NXLOG_I(kTag, "saved HUD-free Studio PNG (%ux%u) -> %s", kViewportW, kViewportH, path.c_str());
+            } else {
+                NXLOG_W(kTag, "failed to save Studio PNG -> %s", path.c_str());
+            }
+            {
+                std::lock_guard<std::mutex> rlk(shot_result_mu_);
+                shot_result_ = {ok, path};
+                shot_result_ready_ = true;
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                shot_busy_ = false;
+            }
+        });
+    }
+
+    void record_screenshot_copy_if_pending(nxrt::gfx::Device& dev, VkCommandBuffer cb) {
+        if (shot_copy_in_flight_ || !rt_color_ || !rt_in_read_layout_) return;
+        std::string req_path;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!shot_req_pending_) return;
+            shot_req_pending_ = false;
+            req_path = std::move(shot_req_path_);
+            shot_active_path_ = req_path;
+        }
+        if (!shot_readback_) {
+            const VkDeviceSize bytes = static_cast<VkDeviceSize>(kViewportW) * kViewportH * 8u;
+            if (dev.create_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  nxrt::gfx::MemoryUse::Readback, &shot_readback_,
+                                  "studio_shot_rb") != VK_SUCCESS) {
+                NXLOG_W(kTag, "could not allocate studio screenshot readback buffer");
+                {
+                    std::lock_guard<std::mutex> rlk(shot_result_mu_);
+                    shot_result_ = {false, req_path};
+                    shot_result_ready_ = true;
+                }
+                std::lock_guard<std::mutex> lk(mu_);
+                shot_active_path_.clear();
+                shot_busy_ = false;
+                return;
+            }
+        }
+        img_barrier(cb, rt_color_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        VkBufferImageCopy reg = {};
+        reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg.imageExtent = {kViewportW, kViewportH, 1};
+        vkCmdCopyImageToBuffer(cb, rt_color_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               shot_readback_.buffer, 1, &reg);
+        img_barrier(cb, rt_color_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        shot_copy_in_flight_ = true;
+        shot_wait_frames_ = 0;
+    }
+
     void on_pre_canvas_render(nxrt::gfx::Device& dev, VkCommandBuffer cb, uint32_t slot) {
+        if (shot_copy_in_flight_) {
+            finish_screenshot_readback_if_ready(dev);
+        }
         // Guardrail #1: zero GPU / CPU work when Quick Hub / Codex is not active!
         if (!active_.load(std::memory_order_acquire)) return;
 
@@ -4754,7 +4874,10 @@ private:
         record_portrait_uploads(dev, cb, slot % kUboSlots, cur_frame);
 
         // Guardrail #2: dirty-flag skip — 0.00 ms GPU cost when static!
-        if (!dirty_.exchange(false, std::memory_order_acq_rel)) return;
+        if (!dirty_.exchange(false, std::memory_order_acq_rel)) {
+            record_screenshot_copy_if_pending(dev, cb);
+            return;
+        }
 
         Vec3 target{};
         Vec3 fixed_eye{};
@@ -5004,6 +5127,7 @@ private:
                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         rt_in_read_layout_ = true;
+        record_screenshot_copy_if_pending(dev, cb);
     }
 
     std::mutex mu_;
@@ -5127,6 +5251,17 @@ private:
     nxrt::gfx::Image port_color_;
     nxrt::gfx::Image port_depth_;
     nxrt::gfx::Buffer port_readback_;
+    nxrt::gfx::Buffer shot_readback_;
+    bool shot_req_pending_ = false;
+    bool shot_busy_ = false;
+    bool shot_copy_in_flight_ = false;
+    uint32_t shot_wait_frames_ = 0;
+    std::string shot_req_path_;
+    std::string shot_active_path_;
+    std::thread shot_writer_;
+    std::mutex shot_result_mu_;
+    ScreenshotResult shot_result_{};
+    bool shot_result_ready_ = false;
     nxrt::gfx::Image portrait_atlas_;
     nxrt::gfx::Buffer portrait_upload_buf_;
     std::atomic<uint64_t> portrait_atlas_handle_{0};
@@ -5184,5 +5319,8 @@ void pump_portraits() { studio().pump_portraits(); }
 std::string make_key(const std::string& model_path, const std::string& attach_model_path) {
     return attach_model_path.empty() ? model_path : (model_path + "+" + attach_model_path);
 }
+
+bool request_screenshot(const std::string& output_path) { return studio().request_screenshot(output_path); }
+bool take_screenshot_result(ScreenshotResult& out) { return studio().take_screenshot_result(out); }
 
 }  // namespace xc2::studio
