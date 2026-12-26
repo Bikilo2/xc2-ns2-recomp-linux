@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "nxrt/gfx.h"
+#include "nxrt/services.h"
 #include "nxrt/log.h"
 #include "nxrt/overlay_canvas.h"
 #include "nxrt/play.h"
@@ -1194,12 +1195,16 @@ std::unique_ptr<DecodedPart> decode_single_part(const std::string& model_path,
     if (model_path.empty()) return nullptr;
     std::vector<uint8_t> wimdo, wismt, arc, mot;
     const std::string prefix = "/model/" + model_path;
-    if (!xc2::nav::read_archive_file((prefix + ".wimdo").c_str(), wimdo)) {
+    auto read_part = [&](const char* suffix, std::vector<uint8_t>& dest) {
+        const auto path = prefix + suffix;
+        return nxrt::services::mounted_romfs_file(path, &dest) || xc2::nav::read_archive_file(path, dest);
+    };
+    if (!read_part(".wimdo", wimdo)) {
         NXLOG_W(kTag, "missing %s.wimdo", prefix.c_str());
         return nullptr;
     }
-    xc2::nav::read_archive_file((prefix + ".wismt").c_str(), wismt);
-    xc2::nav::read_archive_file((prefix + ".arc").c_str(), arc);
+    read_part(".wismt", wismt);
+    read_part(".arc", arc);
     if (!motion_path.empty()) {
         xc2::nav::read_archive_file(("/model/" + motion_path + ".mot").c_str(), mot);
     }

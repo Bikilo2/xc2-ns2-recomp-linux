@@ -225,11 +225,15 @@ struct MonsterRecord {
     }
 };
 
+using TeamLook = std::map<std::string, std::string>;
+using LookBook = std::array<TeamLook, 8>;
+
 struct SidecarProgress {
     uint32_t schema_version = 1;
     std::map<uint32_t, MonsterRecord> monsters;  // keyed by CHR_EnArrange config (enemy_id)
     std::vector<std::string> achievements;       // reserved for future achievement system
-    std::vector<std::string> wardrobe_unlocks;   // reserved for future F2 wardrobe integration
+    std::vector<std::string> wardrobe_unlocks;   // naturally available F1 key=value pairs
+    LookBook wardrobe_presets{};
 
     uint32_t kills_for(uint32_t config_id) const {
         auto it = monsters.find(config_id);
@@ -352,7 +356,21 @@ inline std::string serialize_sidecar_json(const SidecarProgress& p) {
         if (i) os << ", ";
         os << "\"" << json_escape(p.wardrobe_unlocks[i]) << "\"";
     }
-    os << "]\n";
+    os << "],\n  \"wardrobe_presets\": [";
+    bool first = true;
+    for (const auto& slot : p.wardrobe_presets) {
+        if (!first) os << ",";
+        first = false;
+        os << "\n    {";
+        bool sep = false;
+        for (const auto& [key, value] : slot) {
+            if (sep) os << ", ";
+            sep = true;
+            os << "\"" << json_escape(key) << "\": \"" << json_escape(value) << "\"";
+        }
+        os << "}";
+    }
+    os << "\n  ]\n";
     os << "}\n";
     return os.str();
 }
@@ -512,6 +530,22 @@ inline bool parse_sidecar_json(const std::string& text, SidecarProgress& out) {
             if (!cur.parse_string_array(out.achievements)) return false;
         } else if (key == "wardrobe_unlocks") {
             if (!cur.parse_string_array(out.wardrobe_unlocks)) return false;
+        } else if (key == "wardrobe_presets") {
+            if (!cur.consume('[')) return false;
+            size_t i = 0;
+            if (!cur.consume(']')) for (;;) {
+                if (i >= out.wardrobe_presets.size() || !cur.consume('{')) return false;
+                auto& slot = out.wardrobe_presets[i++];
+                if (!cur.consume('}')) for (;;) {
+                    std::string k, v;
+                    if (!cur.parse_string(k) || !cur.consume(':') || !cur.parse_string(v) ||
+                        !slot.emplace(k, v).second) return false;
+                    if (cur.consume('}')) break;
+                    if (!cur.consume(',')) return false;
+                }
+                if (cur.consume(']')) break;
+                if (!cur.consume(',')) return false;
+            }
         } else {
             if (!cur.skip_value()) return false;
         }

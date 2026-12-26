@@ -124,6 +124,9 @@ uint64_t language_code_u64(Language l);  // the same string as the little-endian
 // The host folder game data is served from ([fs] romfs, default "game/romfs" relative to the working directory, resolved at first
 // use) and the folder save data lives in ([fs] save_dir, default %APPDATA%\<game save folder>\save, nxrt/game.h).
 std::string romfs_dir();
+// Read a loose file from the already mounted image, including virtual mod slots.
+// A null output probes the extent. Never builds the image or opens a host path.
+bool mounted_romfs_file(const std::string& path, std::vector<uint8_t>* out);
 std::string save_dir();
 
 }  // namespace nxrt::services

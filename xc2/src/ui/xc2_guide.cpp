@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui/xc2_hub_language.h"
 #include "xc2_guide.h"
+#include "xc2_fitting.h"
+#include "../xc2_wardrobe.h"
+#include "../xc2_weapon_transmog.h"
 #include "xc2_codex_progress.h"
 #include "xc2_codex_tracker.h"
 #include "xc2_world_codex.h"
@@ -721,6 +724,13 @@ struct WorldLayout {
     std::array<Rect, 3> btn_cam_mode; // Studio / Confront / Resonance
     Rect btn_root_lock, btn_theme, btn_expr, btn_voice;
     // Voice Studio drawer & floating subtitle bar (Drivers / Blades)
+    Rect fitting_btn, fitting_box;
+    Rect fit_cell(int row, int col = 0, int cols = 1) const {
+        const float pitch = fitting_box.h / 10.f;
+        const float width = (fitting_box.w - 12 * s_cached) / cols;
+        return {fitting_box.x + 6 * s_cached + col * width, fitting_box.y + row * pitch + 2 * s_cached,
+                width - 3 * s_cached, pitch - 4 * s_cached};
+    }
     Rect voice_drawer, voice_lang_jp, voice_lang_en, voice_pose_sync;
     Rect voice_vol_down, voice_vol_up, voice_stop, voice_close;
     std::array<Rect, 4> voice_tab;
@@ -834,6 +844,10 @@ struct WorldLayout {
         btn_expr        = {btn_cam_mode[0].x - ew - 4 * s, by2, ew, bh2};
         btn_voice       = {btn_expr.x - 66 * s - 4 * s, by2, 66 * s, bh2};
         layout_anim_bar(vr, s);
+        fitting_btn = {btn_full.x - 86 * s, by, 82 * s, bh};
+        const float fw = std::min(318 * s, vr.w * 0.48f);
+        const float fy = by2 + bh2 + 5 * s;
+        fitting_box = {vr.x + vr.w - fw - 8 * s, fy, fw, std::min(314 * s, anim_bar.y - fy - 4 * s)};
     }
 
     void layout_voice_overlay(Rect vr, float s, bool has_facial, bool voice_playing, bool no_sub_banner = false) {
@@ -1115,6 +1129,13 @@ struct WorldPanel {
     bool free_view_loaded = false;
     // Voice Studio state (Drivers / Blades)
     bool voice_drawer_open = false;
+    bool fit_open = false, mods_added = false, editing_name = false;
+    int fit_slot = 0, fit_weapon = -1, fit_focus = 0, pending = -1, letter = 0;
+    std::string edit_name, fit_key, fit_notice;
+    std::vector<wardrobe::ModLook> mod_looks;
+    bool fit_game = true, outfit_changed = false, weapon_changed = false;
+    int old_outfit = 0;
+    studio::WeaponStance old_stance{};
     bool voice_pose_sync = true; // Optional Combat/Special action pose sync toggle
     voice::VoiceFilter voice_filter = voice::VoiceFilter::Featured;
     int voice_scroll = 0;
@@ -1204,6 +1225,7 @@ struct WorldPanel {
         const uint64_t srev = codex_tracker::revision();
         bool changed = force;
         if (force || lrev != live_prog_rev) {
+            if (fit_open) close_fit();
             live_prog = saves::codex_progress_snapshot();
             live_prog_rev = saves::codex_progress_rev();
             changed = true;
@@ -1663,6 +1685,322 @@ struct WorldPanel {
         }
     }
 
+    const auto& fit_blade() const { return index.showcase.blades[visible_blades[blade_selected]]; }
+    const auto& fit_driver() const { return index.showcase.drivers[visible_drivers[driver_selected]]; }
+    const auto& fit_looks() const { return mode == 3 ? fit_driver().outfits : fit_blade().outfits; }
+    int fit_index() const { return mode == 3 ? driver_outfit : blade_outfit; }
+    bool weapon_capable() const {
+        return mode == 4 && fit_blade().wpn_type &&
+               fitting::slot_for(fit_blade().id) < fitting::wt::kBladeSlotCount;
+    }
+    std::string row_key(wardrobe::Kind kind, uint32_t id) const {
+        const int i = wardrobe::find_character(kind, id);
+        if (i >= 0) return wardrobe::kCharacters[i].key;
+        for (const auto& m : mod_looks) if (m.kind == kind && m.id == id) return m.key;
+        return {};
+    }
+    void add_mod_looks() {
+        if (mods_added || !loaded || !wardrobe::published_looks(mod_looks)) return;
+        mods_added = true;
+        for (const auto& m : mod_looks) {
+            const auto path = "/model/" + m.model + ".wimdo";
+            if (!nxrt::services::mounted_romfs_file(path, nullptr) && !nav::archive_file_exists(path)) continue;
+            auto append = [&](auto& rows) {
+                for (auto& row : rows) if (row.id == m.id)
+                    row.outfits.push_back({m.model, {}, {m.zh, m.en}, false, false, m.value});
+            };
+            if (m.kind == wardrobe::Kind::Driver) append(index.showcase.drivers);
+            else append(index.showcase.blades);
+        }
+    }
+
+    fitting::Options fit_options(bool natural = false) const {
+        fitting::Options options;
+        for (auto& ch : wardrobe::kCharacters) options[ch.key].insert("game");
+        for (auto& m : mod_looks) options[m.key].insert("game");
+        auto add = [&](wardrobe::Kind kind, const auto& row, bool unlocked) {
+            const auto key = row_key(kind, row.id);
+            if (key.empty() || !unlocked) return;
+            for (const auto& o : row.outfits) {
+                auto v = fitting::value(o);
+                if (v.empty() || (o.is_default && wardrobe::find_character(kind, row.id) < 0)) continue;
+                bool ok = kind == wardrobe::Kind::Driver
+                    ? codex::evaluate_driver_outfit_unlock(row.id, o.model, live_prog, !natural && free_view).unlocked
+                    : codex::evaluate_blade_outfit_unlock(row.id, o.model, live_prog, !natural && free_view).unlocked;
+                if (ok) options[key].insert(v);
+            }
+        };
+        for (auto& d : index.showcase.drivers)
+            add(wardrobe::Kind::Driver, d, codex::evaluate_driver_unlock(d.id, d.torna, live_prog, !natural && free_view).unlocked);
+        for (auto& b : index.showcase.blades)
+            add(wardrobe::Kind::Blade, b, codex::evaluate_blade_unlock(b.id, b.group, live_prog, !natural && free_view).unlocked);
+        return options;
+    }
+    int find_weapon(fitting::wt::TransmogSlot slot) const {
+        for (size_t i = 0; i < index.showcase.weapons.size(); ++i) {
+            const auto& we = index.showcase.weapons[i];
+            if (we.rsc_r == slot.r && we.rsc_l == slot.l && weapon_unlock(we).unlocked) return int(i);
+        }
+        return -1;
+    }
+    bool valid_team(const codex::TeamLook& look) const {
+        return fitting::validate(look, fit_options(), [&](uint32_t id, auto slot) {
+            const auto& sc = index.showcase;
+            if (!sc.weapon_users.contains(id)) return false;
+            // A default assigned by F1's "lock unique" is safe even for an unseen Blade.
+            auto def = sc.default_weapons.find(id);
+            if (def != sc.default_weapons.end() && def->second == fitting::wt::pack_slot(slot)) return true;
+            if (find_weapon(slot) < 0) return false;
+            for (const auto& b : sc.blades)
+                if (fitting::wt::canonical_blade_id(b.id) == id) return blade_unlock(b).unlocked;
+            return free_view || live_prog.owns_blade(id);
+        });
+    }
+    codex::TeamLook capture_team() const {
+        codex::TeamLook look;
+        look["name"] = "";
+        for (auto key : {fitting::clothes_on, fitting::weapon_on})
+            look[key] = nxrt::config_get_bool("xc2", key, false) ? "true" : "false";
+        look[fitting::weapons] = fitting::encode(fitting::decode(nxrt::config_get_str("xc2", fitting::weapons, "")));
+        for (const auto& [key, _] : fit_options())
+            look[key] = nxrt::config_get_str("xc2", key.c_str(), "game");
+        return look;
+    }
+    bool save_book(const codex::LookBook& book) {
+        auto unlocks = sidecar_prog.wardrobe_unlocks;
+        for (const auto& [key, values] : fit_options(true)) for (const auto& v : values) {
+            const auto id = key + "=" + v;
+            if (v != "game" && std::find(unlocks.begin(), unlocks.end(), id) == unlocks.end())
+                unlocks.push_back(id);
+        }
+        if (!codex_tracker::save_wardrobe(book, unlocks)) {
+            fit_notice = tr("进度文件写入失败", "Progress save failed");
+            return false;
+        }
+        sidecar_prog.wardrobe_presets = book;
+        sidecar_prog.wardrobe_unlocks = std::move(unlocks);
+        return true;
+    }
+    void preview_team(const codex::TeamLook& look, bool from_slot = false) {
+        const auto v = !fit_key.empty() && look.at(fitting::clothes_on) == "true" ? look.at(fit_key) : "game";
+        int i = fitting::find_pick(fit_looks(), v);
+        bool available = i >= 0 && (mode == 3 ? driver_outfit_unlock(fit_driver(), i) : blade_outfit_unlock(fit_blade(), i)).unlocked;
+        fit_game = !available || v == "game";
+        (mode == 3 ? driver_outfit : blade_outfit) = available ? i : 0;
+        fit_weapon = -1;
+        outfit_changed = from_slot && available && !fit_key.empty();
+        weapon_changed = from_slot && weapon_capable();
+        if (weapon_capable() && look.at(fitting::weapon_on) == "true") {
+            const auto slot = fitting::decode(look.at(fitting::weapons))[fitting::slot_for(fit_blade().id)];
+            if (slot.r || slot.l) {
+                fit_weapon = find_weapon(slot);
+                if (fit_weapon < 0) { available = false; weapon_changed = false; }
+                else blade_stance = studio::WeaponStance::Drawn;
+            }
+        }
+        if (!available) fit_notice = tr("部分外观不可预览，显示基础造型", "Unavailable look · base preview");
+        sync_studio_selection();
+    }
+
+    void close_fit() {
+        dragging = fit_open = editing_name = false;
+        pending = -1;
+        (mode == 3 ? driver_outfit : blade_outfit) = old_outfit;
+        (mode == 3 ? driver_stance : blade_stance) = old_stance;
+        sync_studio_selection();
+    }
+    void open_fit() {
+        add_mod_looks();
+        voice_drawer_open = dragging = panning = false;
+        stop_voice_playback();
+        fit_open = true;
+        fit_focus = 0;
+        pending = -1;
+        fit_notice.clear();
+        old_outfit = fit_index();
+        old_stance = mode == 3 ? driver_stance : blade_stance;
+        fit_key = mode == 3 ? row_key(wardrobe::Kind::Driver, fit_driver().id)
+                            : row_key(wardrobe::Kind::Blade, fit_blade().id);
+        preview_team(capture_team());
+        save_book(sidecar_prog.wardrobe_presets);
+    }
+    void step_fit(int dir) {
+        const auto& looks = fit_looks();
+        const int n = int(looks.size()) + 1;
+        int pos = fit_game ? 0 : fit_index() + 1;
+        const auto options = fit_options();
+        for (int k = 0; k < n; ++k) {
+            pos = (pos + dir + n) % n;
+            if (pos && (fit_key.empty() || !options.at(fit_key).contains(fitting::value(looks[pos - 1])))) continue;
+            outfit_changed = !fit_key.empty();
+            fit_game = pos == 0;
+            (mode == 3 ? driver_outfit : blade_outfit) = std::max(0, pos - 1);
+            break;
+        }
+    }
+    void step_weapon(int dir) {
+        if (!weapon_capable()) return;
+        int n = int(index.showcase.weapons.size()) + 1;
+        for (int k = 0; k < n; ++k) {
+            fit_weapon = (fit_weapon + 1 + dir + n) % n - 1;
+            if (fit_weapon < 0) break;
+            const auto& we = index.showcase.weapons[fit_weapon];
+            if (we.wpn_type == fit_blade().wpn_type && weapon_unlock(we).unlocked) break;
+        }
+        blade_stance = studio::WeaponStance::Drawn;
+        weapon_changed = true;
+    }
+    void write_fit(bool team) {
+        const auto& saved = sidecar_prog.wardrobe_presets[fit_slot];
+        std::vector<std::pair<std::string, std::string>> changes;
+        if (team) {
+            if (!valid_team(saved)) {
+                fit_notice = tr("方案有锁定或缺失项，未应用", "Locked or missing items · unchanged");
+                return;
+            }
+            for (auto& kv : saved) if (kv.first != "name") changes.emplace_back(kv);
+        } else {
+            if (outfit_changed && !fit_key.empty()) {
+                const std::string v = fit_game ? "game" : fitting::value(fit_looks()[fit_index()]);
+                if (!fit_options().at(fit_key).contains(v)) return;
+                changes.emplace_back(fit_key, v);
+                if (!fit_game) changes.emplace_back(fitting::clothes_on, "true");
+            }
+            if (weapon_changed && weapon_capable()) {
+                auto slots = fitting::decode(nxrt::config_get_str("xc2", fitting::weapons, ""));
+                auto& slot = slots[fitting::slot_for(fit_blade().id)];
+                slot = {};
+                if (fit_weapon >= 0) {
+                    const auto& we = index.showcase.weapons[fit_weapon];
+                    if (!weapon_unlock(we).unlocked) return;
+                    slot = {we.rsc_r, we.rsc_l};
+                    changes.emplace_back(fitting::weapon_on, "true");
+                }
+                changes.emplace_back(fitting::weapons, fitting::encode(slots));
+            }
+        }
+        if (changes.empty()) { fit_notice = tr("没有可应用的外观", "No applicable changes"); return; }
+        std::string err;
+        if (!nxrt::config_write_keys("xc2", changes, &err)) {
+            fit_notice = tr("配置写入失败", "Could not write settings");
+            return;
+        }
+        weapon_transmog::sync_config(true);
+        fit_notice = tr("已写入 F1 · 场景允许时刷新", "Saved to F1 · reload when safe");
+        preview_team(capture_team());
+    }
+
+    static constexpr const char* letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    Rect fit_button(const WorldLayout& w, int id) const {
+        if (id <= 1) return w.fit_cell(id + 1);
+        if (id <= 3) return w.fit_cell(3, id - 2, 2);
+        if (id == 4) return w.fit_cell(4);
+        if (id <= 6) return w.fit_cell(6, id - 5, 2);
+        return w.fit_cell(7, id - 7, 3);
+    }
+    void fit_action(int id, int dir) {
+        fit_notice.clear();
+        if (pending != id) pending = -1;
+        auto book = sidecar_prog.wardrobe_presets;
+        auto& slot = book[fit_slot];
+        if (id >= 5 && id != 7 && slot.empty()) {
+            fit_notice = tr("空槽位 · 请先保存", "Empty slot · save first");
+            return;
+        }
+        if ((id == 2 || id == 6 || id == 9 || (id == 7 && !slot.empty())) && pending != id) {
+            pending = id;
+            fit_notice = id == 2 ? tr("再次确认 · 自动开启所需总开关", "Confirm · enables needed F1 switches")
+                                  : tr("再次点击确认 · 返回取消", "Press again to confirm · Back cancels");
+            return;
+        }
+        pending = -1;
+        if (id == 0 || id == 1) {
+            if (id == 0) step_fit(dir); else step_weapon(dir);
+            sync_studio_selection();
+        } else if (id == 2 || id == 6) write_fit(id == 6);
+        else if (id == 3) preview_team(capture_team());
+        else if (id == 4) fit_slot = (fit_slot + dir + int(book.size())) % int(book.size());
+        else if (id == 5) {
+            if (valid_team(slot)) {
+                fit_notice = tr("仅预览此角色 · 未应用", "Character preview only");
+                preview_team(slot, true);
+            } else fit_notice = tr("方案有锁定或缺失项", "Locked or missing items");
+        } else if (id == 8) {
+            edit_name.clear();
+            editing_name = true;
+            letter = 0;
+        } else {
+            if (id == 7) {
+                auto now = capture_team();
+                if (!mods_added || !valid_team(now)) {
+                    fit_notice = tr("F1 有锁定或不可用项，未保存", "Locked or missing F1 items · not saved");
+                    return;
+                }
+                if (slot.contains("name")) now["name"] = slot.at("name");
+                slot = std::move(now);
+            } else slot.clear();
+            if (save_book(book)) fit_notice = id == 7 ? tr("已保存全队 F1 配置", "F1 team saved") : tr("方案已删除", "Deleted");
+        }
+    }
+    bool fit_input(const Event& e, const WorldLayout& w) {
+        auto hit = [&](Rect a) {
+            return e.mouse_click && e.mouse_in_safe && e.mouse_x >= a.x && e.mouse_x < a.x + a.w &&
+                   e.mouse_y >= a.y && e.mouse_y < a.y + a.h;
+        };
+        if (e.cancel || e.action_y || hit(w.fitting_btn) || hit(w.fit_cell(0))) {
+            if (editing_name) editing_name = false;
+            else if (pending >= 0) { pending = -1; fit_notice.clear(); }
+            else close_fit();
+            return true;
+        }
+        if (editing_name) {
+            letter = (letter + 42 + e.right - e.left + 6 * (e.down - e.up)) % 42;
+            for (int i = 0; i < 42; ++i) {
+                if (!(e.confirm && i == letter) && !hit(w.fit_cell(2 + i / 6, i % 6, 6))) continue;
+                letter = i;
+                if (i < 36) { if (edit_name.size() < 16) edit_name += letters[i]; }
+                else if (i == 36) { if (!edit_name.empty()) edit_name.pop_back(); }
+                else if (i == 37) edit_name.clear();
+                else if (i < 41) { if (edit_name.size() < 16) edit_name += " -_"[i - 38]; }
+                else {
+                    auto book = sidecar_prog.wardrobe_presets;
+                    book[fit_slot]["name"] = edit_name;
+                    if (save_book(book)) fit_notice = tr("已更名", "Renamed");
+                    editing_name = false;
+                }
+                break;
+            }
+            return false;
+        }
+        if (e.up || e.down) {
+            fit_focus = (fit_focus + 10 + e.down - e.up) % 10;
+            pending = -1;
+            fit_notice.clear();
+        }
+        for (int i = 0; i < 10; ++i) {
+            Rect a = fit_button(w, i);
+            const bool step = i == 0 || i == 1 || i == 4;
+            const bool click = hit(a);
+            if (!click && !(fit_focus == i && (e.confirm || (step && (e.left || e.right))))) continue;
+            if (fit_focus != i) pending = -1;
+            fit_focus = i;
+            fit_action(i, (click ? e.mouse_x < a.x + a.w * .5f : e.left) ? -1 : 1);
+            return false;
+        }
+        // Keep orbit/zoom available outside the drawer without changing the selected character.
+        const bool outside = e.mouse_in_safe && e.mouse_x < w.fitting_box.x;
+        if (outside && e.mouse_click) { dragging = true; drag_x = e.mouse_x; drag_y = e.mouse_y; }
+        if (!e.mouse_down) dragging = false;
+        if (e.stick_rx || e.stick_ry) studio::orbit(-e.stick_rx * e.dt_sec * 2.f, e.stick_ry * e.dt_sec * 2.f);
+        if (e.zoom_in != e.zoom_out) studio::zoom((e.zoom_in ? 1.f : -1.f) * e.dt_sec * 5.f);
+        if (outside && e.mouse_wheel_y) studio::zoom(e.mouse_wheel_y > 0 ? 1.f : -1.f);
+        if (dragging) {
+            studio::orbit((e.mouse_x - drag_x) * -.0085f, (e.mouse_y - drag_y) * .01f);
+            drag_x = e.mouse_x; drag_y = e.mouse_y;
+        }
+        return false;
+    }
+
     void sync_studio_selection() {
         sync_voice_for_current();
         if (!active || mode == 1 || mode == 2) {
@@ -1703,6 +2041,13 @@ struct WorldPanel {
             }
             clamp_blade_outfit_unlocked();
             auto req = build_blade_request(b, blade_outfit, blade_stance);
+            if (fit_open && fit_weapon >= 0 && weapon_unlock(index.showcase.weapons[fit_weapon]).unlocked) {
+                auto dressed = b;
+                const auto& we = index.showcase.weapons[fit_weapon];
+                if (we.rsc_r) { dressed.wpn_r_model = we.model_r; dressed.wpn_r_motion = we.motion_r; }
+                if (we.rsc_l) { dressed.wpn_l_model = we.model_l; dressed.wpn_l_motion = we.motion_l; }
+                req = build_blade_request(dressed, blade_outfit, blade_stance);
+            }
             if (req.model_path.empty()) { studio::set_active(false); return; }
             studio::set_active(true);
             studio::request_model(req);
@@ -1996,6 +2341,7 @@ struct WorldPanel {
 
     void opened(bool value) {
         std::lock_guard guard(mu);
+        if (fit_open) close_fit();
         active = value;
         dragging = false;
         panning = false;
@@ -2227,6 +2573,10 @@ struct WorldPanel {
             selected_entry_unlocked();
         if (!studio_visible) pure_view = false;
 
+        if (fit_open) {
+            w.layout_view_controls(w.showcase_view(l, s), s);
+            return fit_input(e, w);
+        }
         if (pure_view && e.cancel) {
             pure_view = false;
             return true;
@@ -2269,6 +2619,10 @@ struct WorldPanel {
         if (studio_visible) {
             if (active_view.h > 10.f) {
                 studio::set_viewport_aspect(active_view.w / active_view.h);
+            }
+            if (!pure_view && (mode == 3 || mode == 4) && (e.action_y || clicked(w.fitting_btn))) {
+                open_fit();
+                return false;
             }
             if (e.toggle_pure_view || clicked(w.btn_pure)) {
                 pure_view = !pure_view;
@@ -2934,7 +3288,8 @@ struct WorldPanel {
 
         // Top-left floating title over clean backdrop (no heavy nested border)
         const float row2_left_x = voice_avail ? w.btn_voice.x : (st.has_facial ? w.btn_expr.x : w.btn_cam_mode[0].x);
-        const float right_ctrl_x = std::min(w.btn_full.x, row2_left_x);
+        const bool can_fit = !pure_view && (mode == 3 || mode == 4);
+        const float right_ctrl_x = std::min(can_fit ? w.fitting_btn.x : w.btn_full.x, row2_left_x);
         const float title_maxw = std::max(120 * s, right_ctrl_x - vr.x - 24 * s);
         c.text_outlined(vr.x + 14 * s, vr.y + 8 * s, 12.5f * s, cyan, 0x040B14E0u, header_top.c_str());
         label(c, vr.x + 14 * s, vr.y + 24 * s, pure_view ? 22 : 19, gold, header_title, title_maxw);
@@ -2945,6 +3300,7 @@ struct WorldPanel {
             label(c, a.x + pad, a.y + (a.h - 13.5f * s) / 2, 11.5f,
                   !enabled ? dim : (focus ? gold : cyan), str, a.w - 2 * pad + 1);
         };
+        if (can_fit) mini_pill(w.fitting_btn, tr("试衣 Del/Y", "Fit Del/Y"), fit_open);
         mini_pill(w.btn_full,  tr("全身", "Full"),  st.camera_mode == studio::CameraMode::Studio && st.preset == studio::CameraPreset::Full);
         mini_pill(w.btn_head,  tr("特写", "Head"),  st.camera_mode == studio::CameraMode::Studio && st.preset == studio::CameraPreset::Head);
         mini_pill(w.btn_reset, tr("复位", "Reset"), false);
@@ -2991,6 +3347,60 @@ struct WorldPanel {
             const float hy = (voice_st.playing ? w.voice_sub_bar.y : w.anim_bar.y) - 22 * s;
             pill(c, {vr.x + 10 * s, hy, vr.w - 20 * s, 19 * s}, false, alpha * 0.72f);
             label(c, vr.x + 18 * s, hy + 3 * s, 11, dim, hint, vr.w - 36 * s);
+        }
+
+        if (fit_open && can_fit) {
+            const bool en = ui::hub_english();
+            const auto& box = w.fitting_box;
+            nxrt::gfx::SdfDrawParams bg{};
+            bg.mode = nxrt::gfx::SdfMode::ChamferBox;
+            bg.x = box.x; bg.y = box.y; bg.w = box.w; bg.h = box.h;
+            bg.bevel_px = 8 * s; bg.border_px = s; bg.alpha = alpha;
+            bg.fill_rgba0 = 0x102535F8u; bg.fill_rgba1 = 0x07121BF8u; bg.border_rgba = 0x63CDE899u;
+            c.emit_sdf(bg);
+            auto line = [&](int n, const std::string& text, uint32_t col) {
+                auto a = w.fit_cell(n);
+                label(c, a.x + 4*s, a.y + (a.h - 14*s)/2, 12, col, text, a.w - 8*s);
+            };
+            line(0, std::string(tr("试衣间   /   已记录 ", "FITTING ROOM   /   Logged ")) +
+                    std::to_string(sidecar_prog.wardrobe_unlocks.size()) + tr(" 套", " looks"), gold);
+            label(c, box.x + box.w - 22*s, box.y + box.h/20 - 8*s, 14, cyan, "×", 20*s);
+            if (editing_name) {
+                line(1, edit_name + "_", white);
+                const char* symbols[] = {"‹", "CLR", "␣", "-", "_", "OK"};
+                for (int i = 0; i < 42; ++i)
+                    mini_pill(w.fit_cell(2+i/6, i%6, 6), i < 36 ? std::string(1, letters[i]) : symbols[i-36], i == letter);
+                line(9, tr("最多 16 字符 · 返回取消", "16 characters · Back cancels"), dim);
+            } else {
+                const auto& slot = sidecar_prog.wardrobe_presets[fit_slot];
+                const auto& o = fit_looks()[fit_index()];
+                std::string outfit = fit_key.empty() ? tr("仅供鉴赏", "Gallery only") :
+                    fit_game ? tr("跟随游戏 · 基础模型", "Game · base preview") : o.name.get(en);
+                std::string weapon = !weapon_capable() ? tr("无武器选项", "No weapon options") :
+                    fit_weapon < 0 ? tr("原武器", "Original weapon") : index.showcase.weapons[fit_weapon].name.get(en);
+                std::string title = std::to_string(fit_slot + 1) + "/8   ";
+                if (slot.empty()) title += tr("空槽位", "Empty");
+                else if (slot.contains("name") && !slot.at("name").empty()) title += slot.at("name");
+                else title += tr("全队方案", "Team preset");
+                std::string buttons[] = {"‹  " + outfit + "  ›", "‹  " + weapon + "  ›",
+                    tr("应用到 F1", "Apply to F1"), tr("重读 F1", "Reload F1"), "‹  " + title + "  ›",
+                    tr("试穿方案", "Preview"), tr("全队应用", "Apply team"),
+                    slot.empty() ? tr("保存 F1", "Save F1") : tr("覆盖快照", "Overwrite"),
+                    tr("更名", "Rename"), tr("删除", "Delete")};
+                for (int i = 0; i < 10; ++i) {
+                    bool enabled = !(i == 0 && fit_key.empty()) && !(i == 1 && !weapon_capable()) &&
+                                   !(slot.empty() && i >= 5 && i != 7);
+                    mini_pill(fit_button(w, i), pending == i ? tr("确认？", "Confirm?") : buttons[i], fit_focus == i, enabled);
+                }
+                if (slot.empty()) line(5, tr("保存 F1 当前全队配置与开关", "Save current F1 team and switches"), dim);
+                else {
+                    auto on = [&](const char* key) { return slot.contains(key) && slot.at(key) == "true"; };
+                    line(5, std::string(on(fitting::clothes_on) ? tr("衣柜开", "Outfits on") : tr("衣柜关", "Outfits off")) +
+                        "    ·    " + (on(fitting::weapon_on) ? tr("武器幻化开", "Weapons on") : tr("武器幻化关", "Weapons off")), cyan);
+                }
+                line(8, fit_notice.empty() ? tr("试穿不写入 · 先应用再保存", "Preview only · apply before saving") : fit_notice, gold);
+                line(9, tr("↑↓ 选择   ←→ 切换   A 确认   B 返回", "↑↓ Select   ←→ Cycle   A OK   B Back"), dim);
+            }
         }
 
         // Collapsible translucent Voice Studio Drawer (right side of 3D viewport)

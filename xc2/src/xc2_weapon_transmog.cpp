@@ -891,7 +891,7 @@ void arm_301(uint64_t main_base) {
     }
 }
 
-void sync_config() {
+void sync_config(bool force) {
     const bool en = nxrt::config_get_bool("xc2", "weapon_transmog", false);
     const bool was_en = g_enabled.exchange(en, std::memory_order_relaxed);
     const bool init = g_initialized.load(std::memory_order_acquire);
@@ -901,10 +901,10 @@ void sync_config() {
     }
 
     // Fast-path: zero allocations or mutex locks per frame while disabled after initial sync.
-    if (!en && init) return;
+    if (!force && !en && init) return;
 
     // When enabled, throttle polling of the slot string while unchanged.
-    if (init && was_en == en) {
+    if (!force && init && was_en == en) {
         const uint32_t rem = g_poll_countdown.load(std::memory_order_relaxed);
         if (rem > 0) {
             g_poll_countdown.store(rem - 1u, std::memory_order_relaxed);

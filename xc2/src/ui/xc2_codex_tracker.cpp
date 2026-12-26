@@ -36,6 +36,8 @@ struct TrackerState {
     nxrt::HleFn orig_enemy_kill = nullptr;
 
     std::mutex mu;
+    std::mutex disk_mu;
+    bool unreadable = false;
     std::condition_variable cv;
     xc2::codex::SidecarProgress data{};
     bool loaded_from_disk = false;
@@ -78,6 +80,10 @@ void ensure_loaded_locked(TrackerState& s) {
         s.rev.fetch_add(1, std::memory_order_release);
         NXLOG_I(kTag, "loaded codex sidecar progress (%zu monsters) from %s",
                 s.data.monsters.size(), xc2::codex::path_to_u8(p).c_str());
+    } else {
+        std::error_code ec;
+        s.unreadable = std::filesystem::exists(p, ec) || bool(ec);
+        if (s.unreadable) NXLOG_W(kTag, "Unreadable sidecar, preserving original file");
     }
 }
 
@@ -104,6 +110,8 @@ void writer_loop() {
         ensure_loaded_locked(s);
         const xc2::codex::SidecarProgress snap = s.data;
         s.dirty = false;
+        if (s.unreadable) continue;
+        std::unique_lock disk(s.disk_mu);
         lk.unlock();
 
         const auto p = resolve_sidecar_path();
@@ -111,6 +119,7 @@ void writer_loop() {
             NXLOG_W(kTag, "failed to write codex sidecar progress to %s", xc2::codex::path_to_u8(p).c_str());
         }
 
+        disk.unlock();
         lk.lock();
         if (s.stop_writer && !s.dirty) break;
     }
@@ -223,6 +232,23 @@ xc2::codex::SidecarProgress snapshot() {
     std::lock_guard<std::mutex> lk(s.mu);
     ensure_loaded_locked(s);
     return s.data;
+}
+
+bool save_wardrobe(const codex::LookBook& presets, const std::vector<std::string>& unlocks) {
+    auto& s = state();
+    std::lock_guard guard(s.mu);
+    ensure_loaded_locked(s);
+    if (s.unreadable || s.stop_writer) return false;
+    if (presets == s.data.wardrobe_presets && unlocks == s.data.wardrobe_unlocks) return true;
+    auto next = s.data;
+    next.wardrobe_presets = presets;
+    next.wardrobe_unlocks = unlocks;
+    std::lock_guard disk(s.disk_mu);
+    if (!codex::save_sidecar_atomic(resolve_sidecar_path(), next)) return false;
+    s.data = std::move(next);
+    s.dirty = false;
+    s.rev.fetch_add(1, std::memory_order_release);
+    return true;
 }
 
 uint64_t revision() {

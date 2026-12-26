@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Synthetic host tests, no game archive required.
 #include "../src/ui/xc2_codex_progress.h"
+#include "../src/ui/xc2_fitting.h"
 #include "../src/ui/xc2_world_codex.h"
 #include "../src/voice/xc2_voice_curation.h"
 #include <cassert>
@@ -310,6 +311,37 @@ static void test_codex_progress() {
     sc.achievements.push_back("first_unique");
     sc.wardrobe_unlocks.push_back("rex_master");
 
+    SidecarProgress legacy;
+    assert(parse_sidecar_json(R"({"wardrobe_unlocks":["legacy"]})", legacy));
+    assert(legacy.wardrobe_presets[0].empty() && legacy.wardrobe_unlocks.at(0) == "legacy");
+    assert(!parse_sidecar_json(R"({"wardrobe_presets":[{"name":"A","name":"B"}]})", legacy));
+    fitting::Options options{{"wardrobe_rex", {"game", "classic", "master_driver"}}};
+    auto& look = sc.wardrobe_presets[7];
+    look = {{"name", "A\"B\\C"}, {"wardrobe", "true"}, {"weapon_transmog", "false"},
+            {"weapon_transmog_slots", "1001:2,3;1002:4,0"}, {"wardrobe_rex", "master_driver"}};
+    auto weapons_ok = [](uint32_t id, auto slot) {
+        return (id == 1001 && slot.r == 2 && slot.l == 3) || (id == 1002 && slot.r == 4 && !slot.l);
+    };
+    assert(fitting::validate(look, options, weapons_ok));
+    assert(fitting::slot_for(1075) == fitting::slot_for(1001));
+    auto bad = look;
+    bad["unrelated_ini_key"] = "1";
+    assert(!fitting::validate(bad, options, weapons_ok));
+    bad = look;
+    bad["weapon_transmog_slots"] += ";1009:65536,1";
+    assert(!fitting::validate(bad, options, weapons_ok));
+    bad["weapon_transmog_slots"] = "1002:2,3";
+    assert(!fitting::validate(bad, options, weapons_ok));
+    options.at("wardrobe_rex").erase("master_driver");
+    assert(!fitting::validate(look, options, weapons_ok));
+    sc.wardrobe_presets[0] = look;
+    sc.wardrobe_presets[0]["name"] = "First";
+    std::vector<world::OutfitVariant> outfits{{"a", {}, {}, true}, {"b", {}, {}},
+                                              {"c", {}, {}, false, false, "master_driver"}};
+    assert(fitting::find_pick(outfits, "master_driver") == 2);
+    assert(fitting::find_pick(outfits, "classic") == 0);
+    assert(fitting::find_pick(outfits, "") == -1);
+    assert(fitting::find_pick(outfits, "missing") == -1);
     const std::string json = serialize_sidecar_json(sc);
     SidecarProgress parsed{};
     assert(parse_sidecar_json(json, parsed));
@@ -328,6 +360,7 @@ static void test_codex_progress() {
     assert(save_sidecar_atomic(codex_p, sc));
     SidecarProgress reloaded{};
     assert(load_sidecar_file(codex_p, reloaded));
+    assert(reloaded.wardrobe_presets == sc.wardrobe_presets);
     assert(reloaded.monsters.at(705) == sc.monsters.at(705));
     std::error_code ec;
     std::filesystem::remove_all(codex_p.parent_path(), ec);

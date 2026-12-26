@@ -21,4 +21,7 @@ xc2::codex::SidecarProgress snapshot();
 // Monotonically increasing revision bumped on every load/encounter/kill event.
 uint64_t revision();
 
+// Explicit user edits must report disk errors and never replace pending kill records.
+bool save_wardrobe(const codex::LookBook& presets, const std::vector<std::string>& unlocks);
+
 }  // namespace xc2::codex_tracker

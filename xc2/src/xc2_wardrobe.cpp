@@ -799,6 +799,19 @@ void bind_f1_choices(nxrt::play::GameChoice* dst, unsigned count) {
     sync_bound_f1_choices();
 }
 
+bool published_looks(std::vector<ModLook>& out) {
+    if (!g_mods_ready.load(std::memory_order_acquire)) return false;
+    out.clear();
+    auto append = [&](const auto& ch, const auto& mods) {
+        for (const auto& m : mods)
+            out.push_back({ch.kind, ch.id, ch.key, m.identity, m.model_path, m.name_en, m.name_zh});
+    };
+    for (size_t i = 0; i < kCharacterCount; ++i) append(kCharacters[i], g_mods[i]);
+    for (size_t i = 0; i < g_dynamic_count.load(std::memory_order_acquire); ++i)
+        append(g_dynamic_chars[i], g_dynamic_chars[i].mods);
+    return true;
+}
+
 void arm_301(uint64_t main_base) {
     g_main_base = main_base;
     game::set_main_base(main_base);

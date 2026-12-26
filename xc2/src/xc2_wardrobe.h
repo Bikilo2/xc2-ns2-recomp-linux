@@ -3,12 +3,23 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
+#include <vector>
+#include "xc2_wardrobe_logic.h"
 
 namespace nxrt::play {
 struct GameChoice;
 }
 
 namespace xc2::wardrobe {
+
+struct ModLook {
+    Kind kind;
+    uint32_t id;
+    std::string key, value, model, en, zh;
+};
+// Copy only after game-thread publication. No Guest access on the UI thread.
+bool published_looks(std::vector<ModLook>& out);
 
 // Hooks the game's outfit pickers (Driver f_71003420d0, Blade f_7100341b50) and the GameApplet tick that reloads
 // party models after a change. Call after xc2::party::arm_301 (both wrap GameApplet::update).

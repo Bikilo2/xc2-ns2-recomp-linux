@@ -107,6 +107,7 @@ struct OutfitVariant {
     Text name;
     bool is_default = false;
     bool is_ns2 = false;
+    std::string f1_value{}; // empty for gallery-only variants
 };
 
 struct DriverEntry {
@@ -199,6 +200,8 @@ struct ShowcaseIndex {
     std::vector<WeaponEntry> weapons;
     std::vector<WeaponTypeInfo> weapon_types;
     std::vector<WeaponOwnerRef> weapon_owners;
+    std::set<uint32_t> weapon_users;
+    std::map<uint32_t, uint32_t> default_weapons;
 };
 
 inline bool weapon_is_owner_signature(const WeaponEntry &we, const WeaponOwnerRef &owner) {
@@ -1104,6 +1107,18 @@ inline Index load_index() {
                     out_rl = static_cast<uint16_t>(wl);
                 }
             };
+            // F1 covers additional common and Torna rows outside the curated gallery.
+            for (uint32_t row = 0; row < chr_bl.count; ++row) {
+                const auto id = chr_bl.first + row;
+                uint32_t wt = 0;
+                uint16_t r = 0, l = 0;
+                resolve_blade_wpns(id, wt, r, l);
+                if (!wt) continue;
+                sc.weapon_users.insert(id);
+                std::string m, mot;
+                if ((r || l) && (!r || rsc_resolve(r, m, mot)) && (!l || rsc_resolve(l, m, mot)))
+                    sc.default_weapons[id] = uint32_t(r) | (uint32_t(l) << 16);
+            }
             auto append_wardrobe_outfits = [&](wardrobe::Kind kind, uint32_t cid, std::vector<OutfitVariant> &dst) {
                 const int widx = wardrobe::find_character(kind, cid);
                 if (widx < 0) return;
@@ -1139,7 +1154,7 @@ inline Index load_index() {
                         oname.cn += " (NS2)";
                         oname.en += " (NS2)";
                     }
-                    dst.push_back({std::move(m), {}, std::move(oname), false, is_ns2});
+                    dst.push_back({std::move(m), {}, std::move(oname), false, is_ns2, o.value});
                 }
             };
 
