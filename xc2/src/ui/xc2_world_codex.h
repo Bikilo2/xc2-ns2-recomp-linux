@@ -253,7 +253,7 @@ inline bool weapon_matches_owner(const WeaponEntry &we, const WeaponOwnerRef &ow
 
 // Keys are CHR_Bl and CHR_EnArrange ids, never enemy book numbers.
 // Only explicit, single-configuration battle objectives are actionable here.
-enum class Requirement { Unknown, Battle, Collect, Use, Reach, Talk, BladeQuest, Quest, Trust, FieldSkill, Stat };
+enum class Requirement { Unknown, NoTask, Battle, Collect, Use, Reach, Talk, BladeQuest, Quest, Trust, FieldSkill, Stat };
 struct AffinityGate {
     uint32_t type, ref, minimum{}, maximum{};
     Requirement kind = Requirement::Unknown;
@@ -266,6 +266,7 @@ struct AffinityNode {
     Requirement kind = Requirement::Unknown;
     std::vector<AffinityGate> gates;
     Text ability;
+    uint32_t set_id{}, quest{};
 
     // A scenario comparison is evidence for this range alone, never a node unlock.
     bool can_route(bool free, uint32_t scenario) const {
@@ -287,6 +288,15 @@ struct AffinityIndex {
     std::map<uint32_t, std::vector<size_t>> by_blade, by_config;
     size_t closed = 0;
     std::map<uint32_t, std::vector<size_t>> monsters, blades;
+    // Gallery and playable rows may share a character but use different charts.
+    std::map<uint32_t, uint32_t> alternate_chart;
+
+    uint32_t chart_for(uint32_t gallery_id, const auto &has_chart) const {
+        const auto it = alternate_chart.find(gallery_id);
+        if (it != alternate_chart.end() && !has_chart(gallery_id) &&
+            (!by_blade.contains(gallery_id) || has_chart(it->second))) return it->second;
+        return gallery_id;
+    }
 
     // Bind after sorting. Keep all map variants, but never invent a gallery
     // entry for an outfit or NPC that only exists in the source tables.
@@ -295,8 +305,12 @@ struct AffinityIndex {
         blades.clear();
         for (size_t i = 0; i < entries.size(); ++i)
             if (by_config.count(entries[i].config)) monsters[entries[i].config].push_back(i);
-        for (size_t i = 0; i < gallery.size(); ++i)
-            if (by_blade.count(gallery[i].id)) blades[gallery[i].id].push_back(i);
+        for (size_t i = 0; i < gallery.size(); ++i) {
+            const auto id = gallery[i].id;
+            if (by_blade.count(id)) blades[id].push_back(i);
+            if (auto it = alternate_chart.find(id); it != alternate_chart.end())
+                blades[it->second].push_back(i);
+        }
     }
 
     template<class Visible>
@@ -761,11 +775,19 @@ inline AffinityIndex load_affinity(const Table &blades, const Bytes &common, con
         }
     };
     AffinityIndex out;
+    for (const auto [gallery, playable] : {std::pair{1042u, 1049u}, std::pair{1022u, 1050u}}) {
+        const auto name = num(blades, gallery, "Name");
+        if (name && name == num(blades, playable, "Name") &&
+            blades.text(gallery - blades.first, "Model") == blades.text(playable - blades.first, "Model") &&
+            num(blades, playable, "KeyAchievement"))
+            out.alternate_chart.emplace(gallery, playable);
+    }
     for (uint32_t i = 0; i < blades.count; ++i) {
         for (uint32_t role = 0; role < std::size(roles); ++role) {
             const auto set = blades.number(i, roles[role]);
             if (!set) continue;
             Text ability;
+    uint32_t set_id{}, quest{};
             if (role) {
                 const bool special = role <= 3;
                 const auto column = (special ? "BArts" : "BSkill") + std::to_string(special ? role : role - 3);
@@ -782,6 +804,10 @@ inline AffinityIndex load_affinity(const Table &blades, const Bytes &common, con
                 base.role = role;
                 base.level = level;
                 base.goal = goal;
+                base.set_id = set;
+                base.quest = quest;
+                if (!quest && goal >= goals.first && goal - goals.first < goals.count)
+                    base.kind = Requirement::NoTask;
                 base.ability = ability;
                 const auto purpose = num(quests, next, "PurposeID");
                 if (!quest || num(quests, next, "PRTQuestID") != quest ||

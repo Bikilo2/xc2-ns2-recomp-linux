@@ -89,6 +89,45 @@ inline uint32_t chapter_from_scenario(uint16_t scenario_flag) {
 
 enum class ProgressSource { Unknown, Live, TitleSave };
 
+// Retail 3.0.1: 0x29a360 indexes 0x90-byte sets and 0x1c-byte nodes.
+// 0x363a40 sets bit 0 independently of the two 30-bit counters (0x37424c).
+struct AffinityProgress {
+    uint32_t goal{}, current{}, target{};
+    uint16_t set_id{}, quest{}, type{};
+    bool unlocked{};
+    bool operator==(const AffinityProgress &) const = default;
+};
+using AffinityChart = std::array<AffinityProgress, 35>;
+
+inline AffinityChart read_affinity_chart(const uint8_t *blade, uint16_t id) {
+    constexpr size_t first = 0xc4, stride = 0x90, node_size = 0x1c;
+    static_assert(first + 10 * stride <= kBladeSlotStride);
+    const auto word = [](const uint8_t *p) {
+        uint16_t v;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    };
+    const auto dword = [](const uint8_t *p) {
+        uint32_t v;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    };
+    AffinityChart chart{};
+    for (unsigned role = 0; role < 7; ++role) {
+        const unsigned group = role ? role - 1 : 9;
+        const auto *set = blade + first + group * stride;
+        const auto set_id = word(set);
+        if (!set_id) continue;
+        for (unsigned k = 0; k < 5; ++k) {
+            const auto *p = set + 4 + k * node_size;
+            if (word(p + 18) != group || word(p + 20) != k + 1 || word(p + 22) != id) continue;
+            chart[role * 5 + k] = {dword(p + 24), dword(p + 4) & 0x3fffffffu,
+                dword(p + 8) & 0x3fffffffu, set_id, word(p), word(p + 16), (word(p + 12) & 1) != 0};
+        }
+    }
+    return chart;
+}
+
 struct LiveProgressSnapshot {
     bool valid = false;
     bool in_game = false;
@@ -98,6 +137,38 @@ struct LiveProgressSnapshot {
     bool ng_plus = false;
     std::unordered_set<uint16_t> joined_drivers;
     std::unordered_set<uint16_t> owned_blades;
+    std::unordered_map<uint32_t, AffinityChart> charts;
+
+    const AffinityProgress *affinity(const guide::world::AffinityNode &node) const {
+        if (!valid || is_torna || !node.goal || node.role >= 7 || !node.level || node.level > 5) return nullptr;
+        const auto it = charts.find(node.blade);
+        if (it == charts.end()) return nullptr;
+        const auto &p = it->second[node.role * 5 + node.level - 1];
+        return p.goal == node.goal && p.set_id == node.set_id && p.quest == node.quest ? &p : nullptr;
+    }
+
+    struct ChartTotals {
+        unsigned known{}, unlocked{}, counted{};
+    };
+    ChartTotals chart_totals(const guide::world::AffinityIndex &index,
+                             const std::vector<guide::world::AffinityLink> &links) const {
+        ChartTotals total;
+        std::array<bool, 35> seen{};
+        for (const auto &link : links) {
+            if (link.partner || link.row >= index.rows.size()) continue;
+            const auto &node = index.rows[link.row];
+            const auto *p = affinity(node);
+            if (!p) continue;
+            auto &used = seen[node.role * 5 + node.level - 1];
+            if (used) continue; // Multiple maps or task slots still represent one node.
+            used = true;
+            ++total.known;
+            total.unlocked += p->unlocked;
+            total.counted += p->target != 0;
+        }
+        return total;
+    }
+
     std::vector<uint16_t> active_party_drivers;  // ordered active party drivers (Base 1..16, Torna 17..19)
     std::vector<uint16_t> active_party_blades;   // ordered engaged blades (Base CHR_Bl, Torna 1127..1132)
     // Keep exact slot assignments separate from gallery aliases (e.g. the Aegis).
@@ -176,7 +247,7 @@ struct LiveProgressSnapshot {
                chapter == o.chapter &&
                ng_plus == o.ng_plus &&
                joined_drivers == o.joined_drivers &&
-               owned_blades == o.owned_blades &&
+               owned_blades == o.owned_blades && charts == o.charts &&
                active_party_drivers == o.active_party_drivers &&
                party_slots == o.party_slots &&
                active_party_blades == o.active_party_blades &&
@@ -228,6 +299,13 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
         std::memcpy(&bid, base + off + 6u, 2);
         if (acq != 0u && bid != 0u) {
             out.owned_blades.insert(bid);
+            if (!torna && off + kBladeSlotStride <= base_sz) {
+                const auto chart = read_affinity_chart(base + off, bid);
+                if (std::any_of(chart.begin(), chart.end(), [](const auto &p) { return p.goal != 0; })) {
+                    auto [it, unique] = out.charts.try_emplace(bid, chart);
+                    if (!unique) it->second = {}; // Duplicate identities are ambiguous.
+                }
+            }
         }
     }
 

@@ -4,6 +4,7 @@
 #include "ui/xc2_guide.h"
 #include "ui/xc2_guide_internal.h"
 #include "xc2_nav_overlay.h"
+#include "nxrt/log.h"
 
 #include <algorithm>
 #include <memory>
@@ -350,6 +351,11 @@ bool WorldPanel::input(const Event &e, Rect r, float s) {
         save_page();
         affinity_cursor = 0;
         build_links();
+        if (mode == 4 && affinity_cursor >= 0) {
+            const auto totals = live_prog.chart_totals(index.affinity, links);
+            NXLOG_I("guide", "affinity: live=%d matched=%u unlocked=%u counted=%u",
+                    int(live_prog.valid && live_prog.in_game), totals.known, totals.unlocked, totals.counted);
+        }
         sync_studio_selection();
         return false;
     }

@@ -56,6 +56,60 @@ static void test_travel_sequence() {
     assert(!jump_retired(read, mgr, jump));
 }
 
+static void test_affinity_progress() {
+    using namespace xc2::codex;
+    Bytes base(kBaseOffNgPlus + 1);
+    const size_t blade = kBaseOffBladeTable;
+    auto put = [&](size_t offset, uint16_t value) {
+        std::memcpy(base.data() + blade + offset, &value, 2);
+    };
+    put(0, 1);
+    put(6, 1001);
+    put(0xc4, 60);
+    const size_t p = 0xc8 + 4 * 28;
+    put(p, 7100);
+    set(base, blade + p + 4, 0x80000003u);
+    set(base, blade + p + 8, 0xc0000007u);
+    put(p + 12, 8);
+    put(p + 16, 1);
+    put(p + 20, 5);
+    put(p + 22, 1001);
+    put(p + 24, 78);
+    put(0x5d4, 70);
+    put(0x5d8 + 12, 13);
+    put(0x5d8 + 18, 9);
+    put(0x5d8 + 20, 1);
+    put(0x5d8 + 22, 1001);
+    put(0x5d8 + 24, 79);
+    world::AffinityNode a{};
+    a.blade = 1001; a.role = 1; a.level = 5; a.set_id = 60; a.quest = 7100; a.goal = 78;
+    world::AffinityNode key{};
+    key.blade = 1001; key.level = 1; key.set_id = 70; key.goal = 79;
+    LiveProgressSnapshot snap;
+    assert(parse_base_progress(base.data(), base.size(), snap, ProgressSource::Live));
+    const auto *v = snap.affinity(a);
+    assert(v && !v->unlocked && v->current == 3 && v->target == 7 && v->type == 1);
+    assert(snap.affinity(key) && snap.affinity(key)->unlocked && !snap.affinity(key)->target);
+    world::AffinityIndex index;
+    index.add(a);
+    index.add(key);
+    const auto totals = snap.chart_totals(index, {{0, 1}, {0, 2}, {1, 3}, {size_t(-1), 1, true}});
+    assert(totals.known == 2 && totals.counted == 1 && totals.unlocked == 1);
+    auto old = snap;
+    put(p + 12, 9);
+    assert(parse_base_progress(base.data(), base.size(), snap, ProgressSource::Live));
+    assert(old != snap && snap.affinity(a)->unlocked && snap.affinity(a)->current == 3);
+    ++a.quest; assert(!snap.affinity(a)); --a.quest;
+    ++a.set_id; assert(!snap.affinity(a)); --a.set_id;
+    ++a.goal; assert(!snap.affinity(a)); --a.goal;
+    put(p + 22, 1002);
+    assert(parse_base_progress(base.data(), base.size(), snap, ProgressSource::Live));
+    assert(!snap.affinity(a));
+    assert(parse_base_progress(base.data(), base.size(), snap, ProgressSource::Live, true));
+    assert(!snap.affinity(key));
+    assert(!parse_base_progress(base.data(), 100, snap, ProgressSource::Live) && snap.charts.empty());
+}
+
 static void test_affinity_links() {
     std::map<std::string, uint32_t> fields{{"TaskType1", 1}, {"TaskID1", 10}, {"TaskType3", 12},
         {"TaskID3", 40}, {"Branch3", 2}, {"TaskCondition4", 5}};
@@ -868,6 +922,7 @@ static void test_p3_team_draft_and_active_party() {
 
 int main() {
     test_travel_sequence();
+    test_affinity_progress();
     test_affinity_links();
     test_travel_evidence();
     test_world();
