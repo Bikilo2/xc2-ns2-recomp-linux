@@ -11,6 +11,7 @@
 namespace xc2::guide::detail {
 
 void WorldPanel::set_free_view(bool enabled, bool notify) {
+    reset_pages();
     store.set_free_view(enabled, notify);
     seen_state_rev = store.state_rev;
     if (!free_view) {
@@ -36,6 +37,7 @@ void WorldPanel::refresh_from_store(bool force_progress) {
     seen_data_rev = store.data_rev;
     seen_state_rev = store.state_rev;
 
+    if (data_changed) reset_pages();
     if (data_changed && loaded) {
         filter_drivers();
         filter_blades();
@@ -53,6 +55,7 @@ void WorldPanel::refresh_from_store(bool force_progress) {
             sync_studio_selection();
         }
     }
+    if (affinity_cursor >= 0) build_links();
 }
 
 bool WorldPanel::selected_entry_unlocked() const {
@@ -82,7 +85,7 @@ bool WorldPanel::selected_entry_unlocked() const {
 void WorldPanel::sync_studio_selection() {
     auto &vp = ui::shared_studio_viewport();
     vp.sync_voice(current_voice_meta(), active);
-    if (!active || mode == 1 || mode == 2 || mode == 6) {
+    if (!active || affinity_cursor >= 0 || mode == 1 || mode == 2 || mode == 6) {
         vp.set_pure_view(false);
         studio::set_active(false);
         return;
@@ -178,6 +181,8 @@ void WorldPanel::opened(bool value) {
     if (fit_open) close_fit();
     active = value;
     if (!value) {
+        // Pinning closes the hub. Keep the trail for the same field session.
+        if (!history.empty()) save_page();
         if (mode == 2) gathering.opened(false);
         if (mode == 6) lessons.opened(false);
         vp.release(ui::studio_logic::ViewportOwner::WorldCodex);
@@ -186,8 +191,13 @@ void WorldPanel::opened(bool value) {
     // Claim exclusive StudioViewport ownership with .mot bar expanded by default in World Codex.
     vp.acquire(ui::studio_logic::ViewportOwner::WorldCodex, /*default_anim_bar_expanded=*/true);
     detail_tab = 0;
-    field = {};
-    map = 0;
+    const auto live = saves::codex_field();
+    if (live.token != field.token) {
+        reset_pages();
+        scope = 0;
+    }
+    field = live;
+    map = live.map();
     located = false;
     tracking.clear();
     store.ensure_loading();
@@ -201,7 +211,8 @@ void WorldPanel::opened(bool value) {
     if (mode == 2) gathering.opened(true);
     if (mode == 6) lessons.opened(true);
     if (mode == 1 && loaded) filter_drops();
-    sync_studio_selection();
+    if (loaded && !history.empty()) restore_page();
+    else sync_studio_selection();
 }
 
 void WorldPanel::tick(float dt_sec) {
@@ -214,12 +225,14 @@ void WorldPanel::tick(float dt_sec) {
     refresh_from_store(false);
 
     if (field.token != live.token) {
+        reset_pages();
         field = live;
         map = live.map();
         located = false;
         visible.clear();
         if (loaded) filter(0);
     }
+    if (affinity_cursor >= 0) return;
     if (mode == 2) {
         gathering.tick(dt_sec);
         return;
@@ -245,8 +258,14 @@ bool WorldPanel::input(const Event &e, Rect r, float s) {
         return e.mouse_click && e.mouse_in_safe && ui::sdf::rect_contains(e.mouse_x, e.mouse_y, a);
     };
 
+    if (affinity_cursor >= 0) {
+        if (saves::codex_field().token != field.token) return e.cancel;
+        return input_links(e, r, s);
+    }
+
     auto switch_mode = [&](int next_mode) {
         if (next_mode == mode) return;
+        reset_pages();
         if (fit_open) close_fit();
         vp.reset_pointer_drag();
         vp.close_drawers();
@@ -313,9 +332,25 @@ bool WorldPanel::input(const Event &e, Rect r, float s) {
         return lessons.input(e, w.body, s);
     }
 
+    if (!vp.pure_view() && vp.active_drawer() == ui::studio_logic::OverlayDrawer::None &&
+        (mode == 0 || mode == 4) && studio_visible &&
+        (clicked(w.affinity) || (e.zoom_out && e.confirm) || e.toggle_hud_hide)) {
+        if (saves::codex_field().token != field.token) return false;
+        vp.reset_pointer_drag();
+        save_page();
+        affinity_cursor = 0;
+        build_links();
+        sync_studio_selection();
+        return false;
+    }
+
     bool handled_cancel = false;
     if (input_studio_viewport(e, r, w, l, s, studio_visible, handled_cancel)) {
         return handled_cancel;
+    }
+    if (e.cancel && !history.empty()) {
+        if (saves::codex_field().token == field.token) restore_page();
+        return true;
     }
 
     if (mode >= 3) {
@@ -333,6 +368,10 @@ void WorldPanel::draw(const Canvas &c, Rect r, float alpha) const {
     WorldLayout w(r, s);
     Layout l(w.body, s);
 
+    if (affinity_cursor >= 0) {
+        draw_links(c, r, alpha);
+        return;
+    }
     const bool pure_ok = vp.pure_view() && selected_entry_unlocked() &&
                          ((mode == 3 && loaded && !visible_drivers.empty()) ||
                           (mode == 4 && loaded && !visible_blades.empty()) ||
@@ -352,6 +391,9 @@ void WorldPanel::draw(const Canvas &c, Rect r, float alpha) const {
     ui::sdf::button(c, w.drops,     tr("掉落",   "Drops"),    mode == 1, alpha, 13.f);
     ui::sdf::button(c, w.gathering, tr("采集",   "Gather"),   mode == 2, alpha, 13.f);
     ui::sdf::button(c, w.lessons,   tr("教学",   "Lessons"),  mode == 6, alpha, 13.f);
+
+    if ((mode == 4 || mode == 0) && !fit_open && vp.active_drawer() == ui::studio_logic::OverlayDrawer::None && selected_entry_unlocked())
+        ui::sdf::button(c, w.affinity, tr("牵绊", "Links"), false, alpha, 12.f);
 
     if (mode == 6) {
         lessons.draw(c, w.body, alpha);
@@ -430,11 +472,11 @@ void init() {
         d.id = "world_codex";
         d.title = "世界图鉴";
         d.subtitle = "异刃 / 御刃者 / 武器 3D 展柜 · 怪物、掉落、采集与战斗教学";
-        d.footer_hint = "[-/L] 分类  [左键/右摇杆] 旋转  [右中键/L3+左摇杆] 平移  [滚轮/ZL·ZR] 缩放  [R/RS] 复位  [V] 语音  [H] 纯享  [P] 无UI截图";
+        d.footer_hint = "[-/L] 分类  [ZL+A/U] 牵绊  [B] 返回  [左键/右摇杆] 旋转  [右中键/L3+左摇杆] 平移  [滚轮/ZL·ZR] 缩放  [R/RS] 复位  [V] 语音  [H] 纯享  [P] 无UI截图";
         d.title_en = "World Codex";
         d.subtitle_en = "Blades / Drivers / Weapons 3D Studio · Monsters, Drops, Gather & Lessons";
         d.footer_en =
-            "[-/L] Mode  [LMB/R-Stick] Orbit  [RMB/L3+L-Stick] Pan  [Wheel/ZL·ZR] Zoom  [R/RS] Reset  [V] Voice  [H] Pure  [P] Clean PNG";
+            "[-/L] Mode  [ZL+A/U] Links  [B] Back  [LMB/R-Stick] Orbit  [RMB/L3+L-Stick] Pan  [Wheel/ZL·ZR] Zoom  [R/RS] Reset  [V] Voice  [H] Pure  [P] Clean PNG";
         d.order = 20;
         detail::bind_panel(d, std::make_shared<detail::WorldPanel>());
     }

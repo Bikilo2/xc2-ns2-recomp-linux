@@ -56,6 +56,7 @@ const std::vector<Point> &WorldPanel::active_route() const {
 }
 
 void WorldPanel::choose(int i) {
+    restore_site = false;
     selected = count() ? std::clamp(i, 0, count() - 1) : 0;
     patrol = {};
     segment = 0;
@@ -220,6 +221,7 @@ void WorldPanel::filter(int next, uint32_t prefer_config) {
 }
 
 void WorldPanel::jump_to_drop_item(uint32_t item_id) {
+    save_page();
     mode = 1;
     drop_kind_filter = -1;
     filter_drops(item_id);
@@ -228,6 +230,7 @@ void WorldPanel::jump_to_drop_item(uint32_t item_id) {
 
 void WorldPanel::jump_to_monster_entry(size_t entry_idx) {
     if (entry_idx >= index.entries.size()) return;
+    save_page();
     const auto &e = index.entries[entry_idx];
     mode = 0;
     roster_filter = 0;
@@ -237,6 +240,9 @@ void WorldPanel::jump_to_monster_entry(size_t entry_idx) {
         scope = e.torna ? 2 : 1;
     }
     filter(scope, e.config);
+    // Configurations can have entries on several maps.
+    const auto it = std::find(visible.begin(), visible.end(), entry_idx);
+    if (it != visible.end() && *it != visible[selected]) choose(int(it - visible.begin()));
 }
 
 void WorldPanel::pin_direct_entry(const world::Entry &e) {
@@ -367,7 +373,16 @@ void WorldPanel::tick_monsters_and_drops() {
     const bool was_located = located;
     located = map && nav::field_position(map, player.x, player.y, player.z) && world::valid(player);
     if (located && !was_located && count() && !entry(selected).isUnique) {
+        const auto raw = active_site_raw_index();
         rebuild_ordered_sites();
+        if (restore_site) {
+            const auto match = std::find(ordered_sites.begin(), ordered_sites.end(), raw);
+            if (match != ordered_sites.end()) site_idx = int(match - ordered_sites.begin());
+            restore_site = false;
+        } else {
+            segment = 0;
+            target = active_site() && active_site()->patrol ? Target::Patrol : Target::Spawn;
+        }
     }
     if (!located)
         patrol = {};

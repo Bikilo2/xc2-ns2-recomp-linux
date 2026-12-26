@@ -101,6 +101,7 @@ add_library(xc2_rt SHARED
     "${XC2_ROOT}/xc2/src/ui/xc2_codex_tracker.cpp"
     "${XC2_ROOT}/xc2/src/ui/xc2_fitting_room.cpp"
     "${XC2_ROOT}/xc2/src/ui/xc2_guide.cpp"
+    "${XC2_ROOT}/xc2/src/ui/xc2_guide_links.cpp"
     "${XC2_ROOT}/xc2/src/ui/xc2_guide_field.cpp"
     "${XC2_ROOT}/xc2/src/ui/xc2_guide_monsters.cpp"
     "${XC2_ROOT}/xc2/src/ui/xc2_guide_showcase.cpp"

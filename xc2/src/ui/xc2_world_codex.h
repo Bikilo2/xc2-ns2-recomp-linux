@@ -228,7 +228,57 @@ inline bool weapon_matches_owner(const WeaponEntry &we, const WeaponOwnerRef &ow
     return !we.is_exclusive && we.wpn_type == owner.wpn_type;
 }
 
+// Keys are CHR_Bl and CHR_EnArrange ids, never enemy book numbers.
+// Only explicit, single-configuration battle objectives are actionable here.
+struct AffinityBattle {
+    uint32_t blade, role, level, purpose, slot, battle, config, required, count_flag, condition;
+    Text description;
+};
+
+struct AffinityLink { size_t row, destination; };
+
+struct AffinityIndex {
+    std::vector<AffinityBattle> rows;
+    std::map<uint32_t, std::vector<size_t>> by_blade, by_config;
+    size_t closed = 0;
+    std::map<uint32_t, std::vector<size_t>> monsters, blades;
+
+    // Bind after sorting. Keep all map variants, but never invent a gallery
+    // entry for an outfit or NPC that only exists in the source tables.
+    void bind(const std::vector<Entry> &entries, const std::vector<BladeEntry> &gallery) {
+        monsters.clear();
+        blades.clear();
+        for (size_t i = 0; i < entries.size(); ++i)
+            if (by_config.count(entries[i].config)) monsters[entries[i].config].push_back(i);
+        for (size_t i = 0; i < gallery.size(); ++i)
+            if (by_blade.count(gallery[i].id)) blades[gallery[i].id].push_back(i);
+    }
+
+    template<class Visible>
+    std::vector<AffinityLink> resolve(bool from_blade, uint32_t id, Visible visible) const {
+        std::vector<AffinityLink> result;
+        const auto &sources = from_blade ? by_blade : by_config;
+        const auto &targets = from_blade ? monsters : blades;
+        const auto source = sources.find(id);
+        if (source == sources.end()) return result;
+        for (auto i : source->second) {
+            const auto dest = targets.find(from_blade ? rows[i].config : rows[i].blade);
+            if (dest == targets.end()) continue;
+            for (auto j : dest->second)
+                if (visible(j)) result.push_back({i, j});
+        }
+        return result;
+    }
+
+    void add(AffinityBattle row) {
+        by_blade[row.blade].push_back(rows.size());
+        by_config[row.config].push_back(rows.size());
+        rows.push_back(std::move(row));
+    }
+};
+
 struct Index {
+    AffinityIndex affinity;
     std::vector<Entry> entries;
     std::vector<DropEntry> drops;
     std::array<Text, 9> categories;
@@ -577,6 +627,55 @@ inline Objects objects(const Bytes &b, bool graves, std::map<std::string, Eviden
     }
     if (std::find(used.begin(), used.end(), false) != used.end())
         return {};
+    return out;
+}
+
+inline AffinityIndex load_affinity(const Table &blades, const Bytes &common,
+                                   const Bytes &ms_cn, const Bytes &ms_en) {
+    Table sets, goals, quests, tasks, battles, cn, en;
+    if (!sets.load(common, "FLD_AchievementSet") || !goals.load(common, "FLD_AchievementList") ||
+        !quests.load(common, "FLD_QuestListAchievement") || !tasks.load(common, "FLD_QuestTaskAchievement") ||
+        !battles.load(common, "FLD_QuestBattle")) return {};
+    cn.load(ms_cn, "fld_quest_achievement");
+    en.load(ms_en, "fld_quest_achievement");
+    const auto num = [](const Table &t, uint32_t id, const char *col) {
+        return id && id >= t.first ? t.number(id - t.first, col) : 0u;
+    };
+    const auto message = [](const Table &t, uint32_t id) {
+        return id && id >= t.first ? clean_msg_line(t.text(id - t.first, "name")) : std::string{};
+    };
+    constexpr const char *roles[] = {"KeyAchievement", "ArtsAchievement1", "ArtsAchievement2",
+        "ArtsAchievement3", "SkillAchievement1", "SkillAchievement2", "SkillAchievement3"};
+    AffinityIndex out;
+    for (uint32_t i = 0; i < blades.count; ++i) {
+        for (uint32_t role = 0; role < std::size(roles); ++role) {
+            const auto set = blades.number(i, roles[role]);
+            if (!set) continue;
+            for (uint32_t level = 1; level <= 5; ++level) {
+                const auto goal = num(sets, set, ("AchievementID" + std::to_string(level)).c_str());
+                const auto quest = num(goals, goal, "Task");
+                const auto next = num(quests, quest, "NextQuestA");
+                if (!quest || num(quests, next, "PRTQuestID") != quest) continue;
+                const auto purpose = num(quests, next, "PurposeID");
+                if (!purpose || purpose < tasks.first || purpose - tasks.first >= tasks.count) continue;
+                ++out.closed;
+                for (uint32_t slot = 1; slot <= 4; ++slot) {
+                    const auto field = [&](const char *key) {
+                        return num(tasks, purpose, (key + std::to_string(slot)).c_str());
+                    };
+                    if (field("TaskType") != 1) continue;
+                    const auto battle = field("TaskID");
+                    const auto config = num(battles, battle, "EnemyID");
+                    if (!config || num(battles, battle, "EnemyGroupID") ||
+                        num(battles, battle, "EnemySpeciesID") || num(battles, battle, "EnemyRaceID")) continue;
+                    const auto log = field("TaskLog");
+                    out.add({blades.first + i, role, level, purpose, slot, battle, config,
+                             num(battles, battle, "Count"), num(battles, battle, "CountFlag"),
+                             field("TaskCondition"), {message(cn, log), message(en, log)}});
+                }
+            }
+        }
+    }
     return out;
 }
 
@@ -1035,6 +1134,7 @@ inline Index load_index() {
                               rsc_wpn.load(common, "RSC_PcWpn") && itm_wpn.load(common, "ITM_PcWpn") &&
                               itm_wt.load(common, "ITM_PcWpnType");
         if (has_core) {
+            index.affinity = load_affinity(chr_bl, common, ms_cn, ms_gb);
             chr_ir.load(common, "CHR_Ir");
             rsc_mnt.load(common, "RSC_PcWpnMount");
             itm_chip.load(common, "ITM_PcWpnChip");
@@ -1724,6 +1824,7 @@ inline Index load_index() {
             }
         }
     }
+    index.affinity.bind(index.entries, index.showcase.blades);
     return index;
 }
 } // namespace xc2::guide::world

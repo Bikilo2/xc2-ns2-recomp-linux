@@ -104,7 +104,7 @@ struct FieldGuidePanel {
 struct WorldLayout {
     // 3 + 4 grouped Codex tabs: [Blades, Drivers, Weapons] | [Monsters, Drops, Gather, Lessons]
     Rect blades, drivers, weapons, tab_divider, monsters, drops, gathering, lessons;
-    Rect body, clear, free_view_btn;
+    Rect body, clear, free_view_btn, affinity;
     std::array<Rect, 3> scope;
     std::array<Rect, 3> roster;     // All / Unique / Normal (or All / Main / Torna)
     std::array<Rect, 4> role_btns;  // Blades: All / ATK / TNK / HLR; Weapons: Type / Blade / Sign / Chip
@@ -139,7 +139,8 @@ struct WorldLayout {
         gathering   = tab(348, 60);
         lessons     = tab(412, 60);
 
-        scope = {tab(480, 66), tab(550, 66), tab(620, 66)};
+        scope = {tab(476, 48), tab(528, 48), tab(580, 48)};
+        affinity = tab(632, 56);
         free_view_btn = {r.x + r.w - 148 * s, r.y, 148 * s, 34 * s};
         clear = {free_view_btn.x - 92 * s, r.y, 88 * s, 34 * s};
 
@@ -249,6 +250,7 @@ struct WorldPanel {
     int cat_filter = -1;   // -1 = All 9 categories, 0..8 = menu_enemy_category
     int detail_tab = 0;    // 0 = Nav, 1 = Stats, 2 = Drops
     int monster_drop_sel = 0;
+    bool restore_site = false;
     int site_idx = 0;      // active spawn site index for Normal monsters (into ordered_sites)
     std::vector<size_t> ordered_sites;
 
@@ -300,6 +302,27 @@ struct WorldPanel {
 
     std::vector<size_t> visible;
     std::string tracking;
+
+    // Lists are centered on selection. Store stable index identities, not pointers
+    // into filtered lists or a copy of the model / async patrol session.
+    struct Page {
+        int mode, affinity_cursor;
+        int role, group, outfit;
+        studio::WeaponStance stance;
+        size_t blade, monster, site;
+        int scope, roster, category, tab, drop_row, segment;
+        Target target;
+        int kind, item, source;
+    };
+    std::vector<Page> history;
+    int affinity_cursor = -1;
+    std::vector<world::AffinityLink> links;
+    void save_page();
+    void restore_page();
+    void reset_pages();
+    void build_links();
+    bool input_links(const Event &e, Rect r, float s);
+    void draw_links(const Canvas &c, Rect r, float alpha) const;
 
     // Inline accessors
     int count() const { return static_cast<int>(visible.size()); }

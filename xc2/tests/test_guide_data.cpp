@@ -15,6 +15,31 @@ static void set(Bytes &b, size_t at, uint32_t value) {
     std::memcpy(b.data() + at, &value, 4);
 }
 
+static void test_affinity_links() {
+    world::AffinityIndex a;
+    a.add({3, 1, 5, 10, 1, 80, 7, 4, 9, 0, {}});
+    a.add({4, 1, 5, 10, 1, 80, 7, 4, 9, 0, {}}); // variant outside gallery
+    std::vector<world::Entry> monsters(3);
+    monsters[0].book = 7;
+    monsters[0].config = 8;
+    monsters[1].config = monsters[2].config = 7;
+    std::vector<world::BladeEntry> blades(1);
+    blades[0].id = 3;
+    a.bind(monsters, blades);
+    auto all = [](size_t) { return true; };
+    auto links = a.resolve(true, 3, all);
+    assert(links.size() == 2 && links[0].destination == 1 && links[1].destination == 2);
+    links = a.resolve(true, 3, [](size_t i) { return i == 2; });
+    assert(links.size() == 1 && links.front().destination == 2);
+    assert(a.rows[links.front().row].required == 4);
+    links = a.resolve(false, 7, all);
+    assert(links.size() == 1 && links.front().destination == 0);
+    assert(a.resolve(false, 7, [](size_t) { return false; }).empty());
+    assert(a.resolve(false, 8, all).empty());
+    a.bind({}, {});
+    assert(a.resolve(true, 3, all).empty());
+}
+
 static void test_world() {
     Bytes b(32);
     std::memcpy(b.data(), "LVLB", 4);
@@ -719,6 +744,7 @@ static void test_p3_team_draft_and_active_party() {
 }
 
 int main() {
+    test_affinity_links();
     test_world();
     test_codex_progress();
     test_voice_curation();
