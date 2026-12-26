@@ -12,6 +12,11 @@ namespace xc2::guide::detail {
 
 void WorldPanel::set_free_view(bool enabled, bool notify) {
     reset_pages();
+    hint = {};
+    if (journey.reservation) {
+        nav::cancel_world_reservation(journey.reservation);
+        journey = {};
+    }
     store.set_free_view(enabled, notify);
     seen_state_rev = store.state_rev;
     if (!free_view) {
@@ -37,6 +42,7 @@ void WorldPanel::refresh_from_store(bool force_progress) {
     seen_data_rev = store.data_rev;
     seen_state_rev = store.state_rev;
 
+    hint = {};
     if (data_changed) reset_pages();
     if (data_changed && loaded) {
         filter_drivers();
@@ -219,6 +225,7 @@ void WorldPanel::tick(float dt_sec) {
     std::lock_guard guard(mu);
     const auto live = saves::codex_field();
     nav::expire_world_pin(live.token);
+    if (journey.reservation) resume_travel(live, dt_sec);
     if (!active) return;
 
     ui::shared_studio_viewport().tick(ui::studio_logic::ViewportOwner::WorldCodex, dt_sec, current_voice_meta());
@@ -226,6 +233,7 @@ void WorldPanel::tick(float dt_sec) {
 
     if (field.token != live.token) {
         reset_pages();
+        hint = {};
         field = live;
         map = live.map();
         located = false;
@@ -246,6 +254,8 @@ void WorldPanel::tick(float dt_sec) {
         return;
     }
     tick_monsters_and_drops();
+    if (mode == 0 && count() && detail_tab == 0 && selected_entry_unlocked()) update_hint(dt_sec);
+    else hint = {};
 }
 
 bool WorldPanel::input(const Event &e, Rect r, float s) {

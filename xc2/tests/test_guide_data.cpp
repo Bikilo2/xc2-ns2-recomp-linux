@@ -40,6 +40,49 @@ static void test_affinity_links() {
     assert(a.resolve(true, 3, all).empty());
 }
 
+static void test_travel_evidence() {
+    // Two formations share an INFO table with another object. Verify the
+    // one-based formation id, INFO base, transform indirection and duplicate hash.
+    Bytes b(32);
+    std::memcpy(b.data(), "LVLB", 4);
+    auto chunk = [&](const char *tag, uint32_t n, uint32_t stride, uint32_t first) {
+        const size_t i = b.size();
+        b.resize(i + 32 + n * stride);
+        std::memcpy(b.data() + i, tag, 4);
+        set(b, i + 4, 32 + n * stride);
+        set(b, i + 12, n);
+        set(b, i + 16, stride);
+        set(b, i + 20, first);
+        return i + 32;
+    };
+    const auto xf = chunk("XFRM", 3, 64, 0);
+    const auto info = chunk("INFO", 3, 16, 0);
+    const auto frm = chunk("FRPC", 2, 32, 1);
+    set(b, info + 16 + 8, 2);
+    set(b, info + 32 + 8, 99);
+    const Point p{12, 23, 34};
+    std::memcpy(b.data() + xf + 128, &p, sizeof p);
+    std::memcpy(b.data() + frm, &p, sizeof p);
+    set(b, xf + 128 + 48, 55);
+    assert(world::formation_points(b).empty());
+    set(b, frm + 24, 55);
+    const auto v = world::formation_points(b);
+    assert(v.size() == 1 && v.at(1).y == 23);
+    set(b, frm, 123);
+    assert(world::formation_points(b).empty());
+    b.pop_back();
+    assert(world::formation_points(b).empty());
+
+    xc2::codex::LiveProgressSnapshot snapshot;
+    snapshot.valid = snapshot.in_game = true;
+    auto old = snapshot;
+    snapshot.landmark_flags[1] = 1;
+    assert(snapshot != old && snapshot.discovered(7));
+    assert(!snapshot.discovered(6) && !snapshot.discovered(0) && !snapshot.discovered(4097));
+    snapshot.in_game = false;
+    assert(!snapshot.discovered(7));
+}
+
 static void test_world() {
     Bytes b(32);
     std::memcpy(b.data(), "LVLB", 4);
@@ -745,6 +788,7 @@ static void test_p3_team_draft_and_active_party() {
 
 int main() {
     test_affinity_links();
+    test_travel_evidence();
     test_world();
     test_codex_progress();
     test_voice_curation();

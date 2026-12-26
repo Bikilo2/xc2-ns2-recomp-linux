@@ -30,6 +30,8 @@ enum class ItemKind : uint8_t {
 struct Landmark {
     Point pos;
     Text name;
+    uint32_t row{}, jump{};
+    std::optional<Point> landing;
 };
 struct Stats {
     uint8_t category{}; // 0..8 -> menu_enemy_category (1..9)
@@ -679,6 +681,36 @@ inline AffinityIndex load_affinity(const Table &blades, const Bytes &common,
     return out;
 }
 
+// FormationId is one-based in the map's bound FRPC collection. Its duplicated
+// position and object hash must agree with the INFO -> XFRM record.
+inline std::map<uint32_t, Point> formation_points(const Bytes &b) {
+    if (b.size() < 32 || std::memcmp(b.data(), "LVLB", 4)) return {};
+    struct Block { size_t data{}, count{}, stride{}, first{}; };
+    std::map<std::string, Block> blocks;
+    for (size_t i = 32; i < b.size();) {
+        if (b.size() - i < 32) return {};
+        const size_t len = word(b, i + 4), n = word(b, i + 12), stride = word(b, i + 16);
+        if (len < 32 || len > b.size() - i || (stride && n > (len - 32) / stride)) return {};
+        if (!blocks.emplace(std::string(reinterpret_cast<const char*>(b.data()+i),4),
+                            Block{i+32,n,stride,word(b,i+20)}).second) return {};
+        i += len;
+    }
+    auto f = blocks["FRPC"], info = blocks["INFO"], xf = blocks["XFRM"];
+    if (f.stride < 28 || info.stride != 16 || xf.stride != 64 ||
+        f.first > info.count || f.count > info.count - f.first) return {};
+    std::map<uint32_t, Point> out;
+    for (size_t i = 0; i < f.count; ++i) {
+        const auto xi = word(b, info.data + (f.first+i)*16 + 8);
+        if (xi >= xf.count) continue;
+        const auto at = f.data + i*f.stride, ref = xf.data + xi*64;
+        if (word(b,at+24) != word(b,ref+48) || std::memcmp(b.data()+at,b.data()+ref,sizeof(Point))) continue;
+        Point p{};
+        std::memcpy(&p,b.data()+at,sizeof p);
+        if (valid(p)) out.emplace(uint32_t(i+1),p);
+    }
+    return out;
+}
+
 inline Index load_index() {
     Index index;
     Bytes common, gmk, ms_cn, ms_gb, blob;
@@ -938,12 +970,25 @@ inline Index load_index() {
             zones[mid];
     }
 
+    Table jumps, sets;
+    std::map<uint32_t, std::string> formations;
+    if (jumps.load(common, "SYS_MapJumpList") && sets.load(gmk, "RSC_GmkSetList")) {
+        for (uint32_t i = 0; i < sets.count; ++i) {
+            const auto id = sets.number(i, "mapId");
+            if (index.resources.count(id) && sets.text(i,"landmark") == index.resources.at(id) + "_landmark" &&
+                sets.text(i,"formPc") == index.resources.at(id) + "_frm")
+                formations[id] = sets.text(i,"formPc");
+        }
+    }
     for (auto &[id, entries] : zones) {
         const auto &res = index.resources.at(id);
         Table lm;
         if (lm.load(gmk, res + "_FLD_LandmarkPop") &&
             nav::read_archive_file("/gmk/" + res + "_landmark.lvb", blob)) {
             const auto points = anchors(blob);
+            std::map<uint32_t, Point> landings;
+            if (formations.count(id) && nav::read_archive_file("/gmk/" + formations.at(id) + ".lvb", blob))
+                landings = formation_points(blob);
             for (uint32_t i = 0; i < lm.count; ++i) {
                 const auto msg = lm.number(i, "MSGID");
                 auto it = points.find(lm.text(i, "name"));
@@ -951,8 +996,14 @@ inline Index load_index() {
                     continue;
                 Text label{plain(lm_cn.text(msg - lm_cn.first, "name")),
                            plain(lm_en.text(msg - lm_en.first, "name"))};
-                if (!label.cn.empty() && !label.en.empty())
-                    index.landmarks[id].push_back({it->second, std::move(label)});
+                if (label.cn.empty() || label.en.empty()) continue;
+                const auto jump = lm.number(i, "MAPJUMPID");
+                Landmark item{it->second, std::move(label), lm.first + i, jump, {}};
+                if (jump && jump >= jumps.first && jumps.number(jump - jumps.first,"MapList") == id) {
+                    const auto fid = jumps.number(jump - jumps.first,"FormationId");
+                    if (landings.count(fid)) item.landing = landings.at(fid);
+                }
+                index.landmarks[id].push_back(std::move(item));
             }
         }
         Table pop;

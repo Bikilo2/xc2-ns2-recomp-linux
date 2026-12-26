@@ -98,7 +98,7 @@ void WorldPanel::update_patrol() {
         patrol.pending = true;
     }
     int choice = -1;
-    if (patrol.pending && nav::poll_patrol(patrol.ticket, choice)) {
+    if (patrol.pending && nav::poll_patrol(patrol.ticket, choice, &patrol.observation)) {
         patrol.pending = false;
         patrol.connected = choice >= 0 && size_t(choice) < patrol.choices.size();
         patrol.pick = patrol.choices[patrol.connected ? choice : 0];
@@ -113,9 +113,10 @@ std::optional<world::RoutePick> WorldPanel::route_pick() const {
 
 std::optional<Point> WorldPanel::current() const {
     const auto &e = entry(selected);
-    if (!e.isUnique)
-        return world::site_destination(e, active_site_raw_index(), map, field.torna(), route_pick());
-    return world::destination(e, target, map, field.torna(), route_pick());
+    const auto pos = e.isUnique ? world::destination(e, target, map, field.torna(), route_pick())
+                                : world::site_destination(e, active_site_raw_index(), map, field.torna(), route_pick());
+    if (pos && !segment && target == Target::Patrol && patrol.observation) return patrol.observation;
+    return pos;
 }
 
 const world::Landmark *WorldPanel::nearby(const world::Entry &e, std::optional<Point> pos,
@@ -126,6 +127,7 @@ const world::Landmark *WorldPanel::nearby(const world::Entry &e, std::optional<P
     const world::Landmark *best = nullptr;
     float score = 1e9f;
     for (const auto &lm : it->second) {
+        if (!free_view && !live_prog.discovered(lm.row)) continue;
         auto consider = [&](Point p) {
             const auto cost = distance(p, lm.pos) + std::abs(p.y - lm.pos.y);
             if (cost < score) {
@@ -321,8 +323,9 @@ void WorldPanel::pin() {
     }
     const bool grave = e.isUnique && target == Target::Grave;
     const bool moving = target == Target::Patrol;
-    const auto cn = e.name.cn + (grave ? " · 再战墓碑" : moving ? " · 巡逻路段" : " · 刷新区域");
-    const auto en = e.name.en + (grave ? " · Grave" : moving ? " · Patrol" : " · Spawn");
+    const bool nearby = moving && !segment && patrol.observation;
+    const auto cn = e.name.cn + (grave ? " · 再战墓碑" : nearby ? " · 附近观察点" : moving ? " · 巡逻路段" : " · 刷新区域");
+    const auto en = e.name.en + (grave ? " · Grave" : nearby ? " · Viewpoint" : moving ? " · Patrol" : " · Spawn");
     if (saves::codex_field().token != field.token ||
         !nav::pin_world(field.token, e.resource, pos->x, pos->y, pos->z, cn, en)) {
         ui::push_toast(tr("暂时无法导航", "Cannot pin here"),
@@ -569,7 +572,10 @@ bool WorldPanel::input_monsters_and_drops(const Event &e, const WorldLayout &w, 
             segment = (segment + (clicked(l.next) ? 1 : -1) + segments + 1) % (segments + 1);
     }
     update_patrol();
-    if (e.confirm || clicked(l.action))
+    if ((local(row) && (clicked(l.travel) || (e.confirm && e.zoom_in))) ||
+        (!local(row) && (e.confirm || clicked(l.action))))
+        start_travel();
+    else if (e.confirm || clicked(l.action))
         pin();
     return false;
 }
@@ -971,8 +977,10 @@ void WorldPanel::draw_monsters(const Canvas &c, const WorldLayout &w, const Layo
                  : tr("缺少有效位置，请选择另一目的地。", "Location missing. Try another destination."));
     } else {
         const auto *rt_ptr = e.isUnique ? &e.route : (asite ? &asite->route : nullptr);
-        if (auto lm = nearby(e, reference, moving ? rt_ptr : nullptr))
-            line(36, 15, kWhite, tr("附近地标   ", "Landmark   ") + lm->name.get(en));
+        if (auto lm = recommended())
+            line(36, 15, kMint, tr("建议地标（步行路线）   ", "Suggested landmark   ") + lm->name.get(en));
+        else if (auto lm = nearby(e, reference, moving ? rt_ptr : nullptr))
+            line(36, 15, kWhite, tr("附近地标（未核通路）   ", "Nearby (route unknown)   ") + lm->name.get(en));
 
         const bool cond_flag = e.isUnique ? e.conditional : (asite && asite->conditional);
         const uint32_t c_time = e.isUnique ? e.time : (asite ? asite->time : 256u);
@@ -1008,6 +1016,7 @@ void WorldPanel::draw_monsters(const Canvas &c, const WorldLayout &w, const Layo
                 : !local(e)        ? tr("巡逻范围", "Patrol area")
                 : patrol.pending   ? tr("正在比对可达路段…", "Checking access…")
                 : !located         ? tr("等待定位，可手选路段", "Locating player. Manual selection available.")
+                : patrol.observation ? tr("自动 · 附近观察点，抵达后请抬头寻找", "Auto · Nearby viewpoint, look around on arrival")
                 : patrol.connected ? tr("自动 · 优先连通路段", "Auto · Connected terrain")
                                    : tr("自动 · 按距离和高差", "Auto · Distance and height");
             if (pick)
@@ -1016,12 +1025,17 @@ void WorldPanel::draw_monsters(const Canvas &c, const WorldLayout &w, const Layo
             ui::sdf::button(c, l.prev, tr("‹ 上段", "‹ Prev"), false, alpha, 13.f);
             ui::sdf::button(c, l.next, tr("下段 ›", "Next ›"), false, alpha, 13.f);
         }
+        const bool can_travel = map && field.torna() == e.torna;
+        if (can_travel)
+            ui::sdf::button(c, local(e) ? l.travel : l.action,
+                            local(e) ? tr("跳跃旅行 ZR+A", "Travel ZR+A") : tr("跳跃旅行并续接 A", "Travel & track A"),
+                            !local(e), alpha, 12.f);
         if (!local(e)) {
             line(108, 14, kCyan,
                  map && field.torna() != e.torna
                      ? (e.torna ? tr("请进入伊拉篇后导航。", "Switch to Torna to navigate.")
                                 : tr("请进入本篇后导航。", "Switch to the main story to navigate."))
-                     : tr("抵达上方区域后即可钉选。", "Travel to this area to pin the location."));
+                     : tr("在原生地图确认地标，抵达后自动导航。", "Confirm a landmark in the game map. Tracking resumes on arrival."));
         } else if (pos) {
             char buf[128]{};
             if (located)
@@ -1035,7 +1049,7 @@ void WorldPanel::draw_monsters(const Canvas &c, const WorldLayout &w, const Layo
                             true, alpha, 13.f);
         }
     }
-    if (!tracking.empty())
+    if (!tracking.empty() && info_y + 150*s <= l.action.y)
         line(132, 12, kGold, tr("追踪中  ", "Tracking  ") + tracking);
 }
 

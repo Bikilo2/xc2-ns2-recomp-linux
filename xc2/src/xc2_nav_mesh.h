@@ -4,6 +4,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <optional>
 #include <vector>
 
 namespace xc2::nav {
@@ -16,7 +17,12 @@ struct NavVec3 {
 
 enum class Stage { None, Shortcut, Climb, Jump, Warp };
 
+enum class RouteIssue { None, StartOff, StartAmbiguous, GoalOff, GoalAmbiguous, Disconnected, Corridor };
+
 struct PathResult {
+    RouteIssue issue = RouteIssue::None;
+    int start_component = -1, goal_component = -1;
+    NavVec3 start_snap{}, goal_snap{};
     Stage stage = Stage::None;
     NavVec3 entry{};
     bool truncated = false;
@@ -56,7 +62,9 @@ void mesh_update_and_get(const std::string& map_res, NavVec3 player, NavVec3 goa
 // Separate, latest-only request on the mesh worker. Does not replace the HUD path.
 // Prefer the shortest confirmed walk. A negative result means no connected sample.
 uint64_t request_patrol(const std::string& map, NavVec3 player, std::vector<NavVec3> goals);
-bool poll_patrol(uint64_t ticket, int& choice);
+bool poll_patrol(uint64_t ticket, int& choice, std::optional<NavVec3>* observation = nullptr);
+uint64_t request_landmark(const std::string& map, std::vector<NavVec3> starts,
+                          std::vector<NavVec3> goals, bool patrol);
 
 // Cached lightweight lookup of /gmk/<map_res>_landmark.lvb from bf2.arh/bf2.ard.
 bool mesh_get_map_landmarks(const std::string& map_res, std::vector<LvbLandmark>& out);

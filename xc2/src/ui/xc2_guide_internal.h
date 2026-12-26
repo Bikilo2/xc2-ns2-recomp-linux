@@ -47,7 +47,7 @@ inline float distance(Point a, Point b) {
 std::string language();
 
 struct Layout {
-    Rect list, detail, prev, next, action, clear;
+    Rect list, detail, prev, next, action, clear, travel;
     float pitch;
     int visible;
 
@@ -61,6 +61,7 @@ struct Layout {
         prev = {x + 18 * s, y, 74 * s, 32 * s};
         next = {x + 100 * s, y, 74 * s, 32 * s};
         action = {x + dw - 188 * s, y, 170 * s, 32 * s};
+        travel = {action.x - 160*s, y, 152*s, 32*s};
         clear = {x + dw - 155 * s, r.y + 14 * s, 137 * s, 31 * s};
     }
 
@@ -298,7 +299,35 @@ struct WorldPanel {
         std::vector<world::RoutePick> choices;
         bool pending{}, connected{};
         std::optional<world::RoutePick> pick;
+        std::optional<Point> observation;
     } patrol;
+
+    struct TravelHint {
+        size_t entry = size_t(-1), site{};
+        Target target{};
+        int segment{};
+        float delay{};
+        uint64_t ticket{};
+        std::vector<size_t> candidates;
+        int best = -1;
+        bool matches(size_t i, size_t s, Target t, int seg) const {
+            return entry == i && site == s && target == t && segment == seg;
+        }
+    } hint;
+    struct Journey {
+        uint64_t reservation{}, session{}, visit{}, arrival{}, ticket{};
+        uint32_t map{}, config{}, pop{};
+        bool torna{};
+        Target target{};
+        int segment{};
+        float age{}, stable{};
+        std::optional<Point> last;
+        std::vector<world::RoutePick> choices;
+    } journey;
+    void update_hint(float dt);
+    const world::Landmark *recommended() const;
+    void start_travel();
+    void resume_travel(saves::CodexField live, float dt);
 
     std::vector<size_t> visible;
     std::string tracking;

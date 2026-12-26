@@ -132,12 +132,16 @@ struct GuestBridge {
     std::atomic<xc2::game::FieldFrame> field{};
     std::atomic<bool> save_task_busy{false};
     std::atomic<uint64_t> codex_visit{0};
+    std::atomic<uint64_t> session{1}, travel_request{0};
+    unsigned travel_wait = 0; // game thread only
+    uint64_t travel_from = 0;
     bool last_title = false; // game thread only
     void publish_field(uint32_t id, bool torna, bool title) {
         const auto previous = codex_visit.load();
         const uint64_t key = id | (uint64_t(id && torna) << 32);
         if ((previous & 0x1ffffffffull) == key && last_title == title) return;
         std::lock_guard lock(codex_prog_mu);
+        if (title && !last_title) ++session;
         last_title = title;
         codex_visit.store((((previous >> 33) + 1) << 33) | key);
         codex_prog = {};
@@ -236,6 +240,10 @@ bool capture_codex_progress_guest(uint64_t mb, bool cur_ira, xc2::codex::LivePro
     // The complete base range was checked above. No Guest pointer escapes this tick.
     if (!xc2::codex::parse_base_progress(reinterpret_cast<const uint8_t*>(base_sd), 0x10B000u,
                                          out, xc2::codex::ProgressSource::Live, cur_ira)) return false;
+    constexpr size_t discovery = 0xfbbc4u + 4u * (0xc7d9u / 32u);
+    static_assert(discovery + sizeof(out.landmark_flags) <= 0x10B000u);
+    std::memcpy(out.landmark_flags.data(), reinterpret_cast<const void*>(base_sd + discovery),
+                sizeof(out.landmark_flags));
     if (cur_ira) {
         const uint64_t ira_sd = gf + kGfDataOffIraSave;
         if (nxrt::mem::is_mapped(ira_sd, 0x10D80u)) {
@@ -353,6 +361,33 @@ void wrap_game_applet_update(::Ctx* c) {
         g.field.store(fs, std::memory_order_relaxed);
         g.publish_field(raw_on_title || load_ph != static_cast<int>(HotLoadPhase::Idle) ? 0 : map_id, cur_ira, raw_on_title);
         g.save_task_busy.store(busy, std::memory_order_relaxed);
+
+        // Retail call_skiptravel callback, registered at +314a84. It consumes
+        // no arguments and runs the native permission checks and menu flow.
+        // Never submit a destination or write a landmark discovery flag.
+        if (auto visit = g.travel_request.exchange(0)) {
+            g.travel_from = visit;
+            g.travel_wait = 45;
+        }
+        if (g.travel_wait) {
+            --g.travel_wait;
+            if (raw_on_title || load_ph != int(HotLoadPhase::Idle) || in_event || in_battle ||
+                g.travel_from != g.codex_visit.load() || merc || ui::quick_hub_open()) {
+                g.travel_wait = 0;
+            } else if (g.travel_wait < 42 && !busy && save_ph == int(NativeSavePhase::Idle) &&
+                       fs.block == game::FieldBlock::None && nxrt::fn_lookup(mb + 0x314f50ull)) {
+                g.travel_wait = 0;
+                const ::Ctx saved = *c;
+                nxrt::dispatch_call(c, mb + 0x314f50ull);
+                *c = saved;
+                NXLOG_I(kTag, "requested native skip travel menu from map=%u", map_id);
+            } else if (!g.travel_wait) {
+                NXLOG_I(kTag, "skip travel menu unavailable, kept manual travel option (block=%d busy=%d)",
+                        int(fs.block), int(busy));
+                ui::push_toast(ui::tr("请从原菜单跳跃旅行", "Use Skip Travel in the game menu"),
+                               ui::tr("已保留图鉴目标", "Codex target retained"));
+            }
+        }
 
         // Snapshot live Torna party & stats when Hub is open or saving in Torna (read-only).
         if (cur_ira && !on_title &&
@@ -2984,6 +3019,28 @@ void init(SaveInitDeps deps) {
 uint32_t guide_field_map() {
     const auto field = codex_field();
     return field.torna() ? 0 : field.map();
+}
+
+uint64_t travel_session() {
+    auto &g = bridge();
+    if (g.in_title_screen.load() || g.hotload_phase.load() != int(HotLoadPhase::Idle)) return 0;
+    return g.session.load();
+}
+
+void request_travel_menu(uint64_t visit) {
+    if (visit && codex_field().token == visit) bridge().travel_request.store(visit);
+}
+
+bool travel_position(uint64_t visit, float &x, float &y, float &z) {
+    auto &g = bridge();
+    const auto frame = g.field.load();
+    game::Position p{};
+    if (!visit || frame.map_id != CodexField{visit}.map() || !frame.map_id ||
+        frame.block != game::FieldBlock::None || frame.in_battle || frame.in_event ||
+        !game::control_position(g.main_base.load(), p) || !game::valid_position(p) ||
+        codex_field().token != visit) return false;
+    x = p.x; y = p.y; z = p.z;
+    return true;
 }
 
 CodexField codex_field() {

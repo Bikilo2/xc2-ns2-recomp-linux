@@ -203,7 +203,7 @@ bool load_arh_index(const std::filesystem::path& romfs_dir, ArhIndex& out, bool 
         const bool is_menu_wilay = (full.rfind("/menu/image/", 0) == 0 && full.size() > 6 &&
                                     full.compare(full.size() - 6, 6, ".wilay") == 0);
         const bool guide = full.ends_with("_map_gimmick.lvb") || full.ends_with("_jump.lvb") ||
-                           full.ends_with("_warp.lvb") ||
+                           full.ends_with("_warp.lvb") || full.ends_with("_frm.lvb") ||
                            full.ends_with("_enemy.lvb") || full.ends_with("_grave.lvb") ||
                            full.ends_with("_collection.lvb") || full == "/bdat/common.bdat" ||
                            (full.starts_with("/bdat/") && full.ends_with("/common_ms.bdat")) ||
@@ -1489,7 +1489,10 @@ struct WorkerState {
     int patrol_choice = -1;
     std::string patrol_map;
     NavVec3 patrol_start{};
-    std::vector<NavVec3> patrol_goals;
+    std::vector<NavVec3> patrol_goals, travel_starts;
+    bool allow_vicinity = false;
+    int observation_choice = -1;
+    NavVec3 observation{};
 
     // Last submitted coords for throttling
     std::string last_sub_map;
@@ -1528,7 +1531,8 @@ void worker_loop() {
         uint64_t patrol = 0;
         uint32_t map_id = 0;
         bool codex = false;
-        std::vector<NavVec3> goals;
+        std::vector<NavVec3> goals, starts;
+        bool allow_vicinity = false;
         {
             std::unique_lock<std::mutex> lk(ws().mu);
             ws().cv.wait(lk, [&] {
@@ -1538,6 +1542,8 @@ void worker_loop() {
             if (!ws().patrol_goals.empty()) {
                 patrol = ws().patrol_ticket;
                 goals.swap(ws().patrol_goals);
+                starts.swap(ws().travel_starts);
+                allow_vicinity = ws().allow_vicinity;
                 map_res = ws().patrol_map;
                 start_p = ws().patrol_start;
             } else {
@@ -1571,8 +1577,32 @@ void worker_loop() {
         }
 
         if (patrol) {
-            const int choice = mesh.map_res == map_res ? planner.patrol(start_p, goals) : -1;
+            int choice = -1, nearby = -1;
+            NavVec3 observation{};
+            if (mesh.map_res == map_res && starts.empty()) {
+                choice = planner.patrol(start_p, goals);
+                if (choice < 0 && allow_vicinity)
+                    nearby = planner.observation(start_p, goals, observation);
+            } else if (mesh.map_res == map_res) {
+                // Compare actual landing candidates, not landmark icon centers.
+                // Prefer a complete walk to the target over a nearby viewpoint.
+                for (int pass = 0; pass <= int(allow_vicinity) && choice < 0; ++pass) {
+                    float best = 1e30f;
+                    for (int i = 0; i < int(starts.size()); ++i) {
+                        NavVec3 p{};
+                        int k = pass ? planner.observation(starts[i], goals, p) : planner.patrol(starts[i], goals);
+                        if (k < 0) continue;
+                        PathResult path;
+                        if (planner.route(starts[i], pass ? p : goals[k], path) && !path.partial && path.path_len < best) {
+                            best = path.path_len;
+                            choice = i;
+                        }
+                    }
+                }
+            }
             std::lock_guard<std::mutex> lk(ws().mu);
+            ws().observation_choice = nearby;
+            ws().observation = observation;
             ws().patrol_done = patrol;
             ws().patrol_choice = choice;
             continue;
@@ -1622,7 +1652,7 @@ void worker_loop() {
         static NavVec3 last_logged_goal{};
         static std::string s_last_logged_map;
         static int s_last_logged_state = -1;
-        const int cur_state = pr.reachable ? static_cast<int>(pr.stage) : -1;
+        const int cur_state = pr.reachable ? static_cast<int>(pr.stage) : -1 - int(pr.issue);
         if (s_last_logged_map != map_res || s_last_logged_state != cur_state ||
             surface::len(last_logged_goal, goal_p) > 5.) {
             last_logged_goal = goal_p;
@@ -1635,6 +1665,15 @@ void worker_loop() {
             case Stage::Jump: label = "jump"; break;
             case Stage::Warp: label = "warp"; break;
             default: break;
+            }
+            if (codex) {
+                constexpr const char* issues[] = {"none","start-off","start-ambiguous","goal-off",
+                                                  "goal-ambiguous","disconnected","corridor"};
+                NXLOG_I(kTag, "codex route issue=%s start=(%.2f %.2f %.2f) snap=(%.2f %.2f %.2f) c=%d "
+                        "goal=(%.2f %.2f %.2f) snap=(%.2f %.2f %.2f) c=%d",
+                        pr.reachable ? "none" : issues[int(pr.issue)], start_p.x,start_p.y,start_p.z,
+                        pr.start_snap.x,pr.start_snap.y,pr.start_snap.z,pr.start_component,
+                        goal_p.x,goal_p.y,goal_p.z,pr.goal_snap.x,pr.goal_snap.y,pr.goal_snap.z,pr.goal_component);
             }
             NXLOG_I(kTag, "path %s: %s (len=%.1fm, pts=%zu, clipped=%d)",
                     map_res.c_str(), label, pr.path_len, pr.points.size(), int(pr.truncated));
@@ -1697,16 +1736,36 @@ uint64_t request_patrol(const std::string& map, NavVec3 player, std::vector<NavV
     std::lock_guard<std::mutex> lk(ws().mu);
     if (!ws().running || map.empty() || goals.empty()) return 0;
     ws().patrol_map = map;
+    ws().travel_starts.clear();
+    ws().allow_vicinity = true;
     ws().patrol_start = player;
     ws().patrol_goals = std::move(goals);
     ws().cv.notify_one();
     return ++ws().patrol_ticket;
 }
 
-bool poll_patrol(uint64_t ticket, int& choice) {
+uint64_t request_landmark(const std::string& map, std::vector<NavVec3> starts,
+                          std::vector<NavVec3> goals, bool patrol) {
+    std::lock_guard lock(ws().mu);
+    if (!ws().running || starts.empty() || goals.empty() || map.empty()) return 0;
+    ws().patrol_map = map;
+    ws().patrol_goals = std::move(goals);
+    ws().travel_starts = std::move(starts);
+    ws().allow_vicinity = patrol;
+    ws().cv.notify_one();
+    return ++ws().patrol_ticket;
+}
+
+bool poll_patrol(uint64_t ticket, int& choice, std::optional<NavVec3>* observation) {
+    if (observation) observation->reset();
     std::lock_guard<std::mutex> lk(ws().mu);
     if (ticket && ws().running && ticket == ws().patrol_ticket && ticket != ws().patrol_done) return false;
-    choice = ticket && ticket == ws().patrol_done && ticket == ws().patrol_ticket ? ws().patrol_choice : -1;
+    const bool current = ticket && ticket == ws().patrol_done && ticket == ws().patrol_ticket;
+    choice = current ? ws().patrol_choice : -1;
+    if (current && observation && choice < 0 && ws().observation_choice >= 0) {
+        choice = ws().observation_choice;
+        *observation = ws().observation;
+    }
     return true;
 }
 
@@ -1737,7 +1796,10 @@ void mesh_update_and_get(const std::string& map_res, NavVec3 player, NavVec3 goa
                            (ws().result.truncated && dp > 60.f && dt_ms >= 300 &&
                             surface::len(player, ws().result.points.back()) < 90.);
             }
-            const bool retry_unreach = (!has_valid_path && ws().result.map_res == map_res && dp > 1.0f && dt_ms >= 400);
+            const bool positioning = codex && (ws().result.issue == RouteIssue::StartOff ||
+                                               ws().result.issue == RouteIssue::StartAmbiguous);
+            const bool retry_unreach = !has_valid_path && ws().result.map_res == map_res &&
+                ((dp > (positioning ? .20f : 1.f) && dt_ms >= 400) || (positioning && dt_ms >= 1500));
             // A staged route must be reconsidered once the player crosses,
             // even when the old line still ends within the corridor tolerance.
             const bool retry_stage = has_valid_path && ws().result.partial && dp > 1.f && dt_ms >= 300;

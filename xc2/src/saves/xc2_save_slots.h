@@ -37,6 +37,10 @@ struct CodexField {
     bool torna() const { return (token >> 32) & 1; }
 };
 CodexField codex_field();
+// Stable across field loads, invalidated by title/load transitions.
+uint64_t travel_session();
+bool travel_position(uint64_t visit, float &x, float &y, float &z);
+void request_travel_menu(uint64_t visit);
 // Read-only live GfData (in-game) or disk bf2savefile.sav (title screen) progress snapshot for World Codex.
 xc2::codex::LiveProgressSnapshot codex_progress_snapshot();
 uint64_t codex_progress_rev();

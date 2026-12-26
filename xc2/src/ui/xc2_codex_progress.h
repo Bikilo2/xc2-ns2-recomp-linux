@@ -9,6 +9,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -101,6 +102,14 @@ struct LiveProgressSnapshot {
     std::vector<uint16_t> active_party_blades;   // ordered engaged blades (Base CHR_Bl, Torna 1127..1132)
     std::unordered_map<uint32_t, uint32_t> native_book_kills;
     std::unordered_set<uint32_t> native_book_seen;
+    // Native travel menu checks flag type 1, index 0xc7d9 + LandmarkPop row.
+    // This is discovery evidence only. The menu still owns travel permission.
+    std::array<uint32_t, 129> landmark_flags{};
+    bool discovered(uint32_t row) const {
+        if (!valid || !in_game || !row || row > 4096) return false;
+        const auto bit = (0xc7d9u & 31u) + row;
+        return (landmark_flags[bit / 32] >> (bit % 32)) & 1u;
+    }
 
     ProgressSource source() const {
         return !valid ? ProgressSource::Unknown : in_game ? ProgressSource::Live : ProgressSource::TitleSave;
@@ -164,7 +173,8 @@ struct LiveProgressSnapshot {
                active_party_drivers == o.active_party_drivers &&
                active_party_blades == o.active_party_blades &&
                native_book_kills == o.native_book_kills &&
-               native_book_seen == o.native_book_seen;
+               native_book_seen == o.native_book_seen &&
+               landmark_flags == o.landmark_flags;
     }
     bool operator!=(const LiveProgressSnapshot& o) const { return !(*this == o); }
 };

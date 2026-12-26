@@ -305,6 +305,7 @@ constexpr uint8_t kWorldGroup = 4;
 struct CustomPinState {
     std::mutex mu;
     bool active = false;
+    uint64_t serial = 0, reserved = 0;
     uint32_t map_id = 0;
     Vec3 pos{};
     uint64_t visit = 0;
@@ -1961,7 +1962,8 @@ void draw_cross_map_banner(const nxrt::gfx::HudCanvas& c, float scale, float vis
     const float bw = pad_x + dia_w + tag_w + gap + body_w + (has_hint ? (gap + hint_w + 12.f * scale) : 0.f) + pad_x;
     const float bh = std::max(body_h, tag_h) + 2.f * pad_y;
     const float x0 = (static_cast<float>(c.width) - bw) * 0.5f;
-    const float y0 = 92.f * scale;  // integrated directly below XC2's native top compass strip
+    // Reserve the native lock-on plate (bottom at ~146 / 1080), even before battle.
+    const float y0 = static_cast<float>(c.height) * (158.f / 1080.f);
 
     const uint32_t bg_a   = static_cast<uint32_t>(vis_alpha * 205.f) & 0xFFu;
     const uint32_t ln_a   = static_cast<uint32_t>(vis_alpha * 232.f) & 0xFFu;
@@ -2035,7 +2037,7 @@ void toggle() {
     const int next = (cur == 2) ? 1 : (cur == 1) ? 0 : 2;
     g_mode.store(next, std::memory_order_relaxed);
     g_toast_is_color.store(false, std::memory_order_relaxed);
-    if (next == 2) g_reveal_start_ms.store(now_ms(), std::memory_order_relaxed);
+    if (next) g_reveal_start_ms.store(now_ms(), std::memory_order_relaxed);
     g_toast_until_ms.store(now_ms() + 2400, std::memory_order_relaxed);
     NXLOG_I(kTag, "3D nav overlay mode=%d (F3)", next);
 }
@@ -2248,7 +2250,9 @@ void draw(const nxrt::gfx::HudCanvas& c) {
         s_hint_start_ms = cur_ms;
     }
     const NavStrings& S = nav_strings();
-    const char* nav_key_hint = S.key_hint;
+    const auto reveal = g_reveal_start_ms.load(std::memory_order_relaxed);
+    const char* nav_key_hint = (cur_ms - s_hint_start_ms < 5000 ||
+                                (reveal && cur_ms - reveal < 5000)) ? S.key_hint : "";
     const char* lbl_custom = S.custom;
     const char* lbl_skip = S.skip;
     const char* lbl_nav = S.nav;
@@ -2275,8 +2279,19 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     }
     if (using_custom_pin && s_vis_alpha > 0.02f) {
         const char* hint = action ? action : nav_key_hint;
-        if (codex_pin && nav_path.loaded && !nav_path.reachable)
-            hint = ui::tr("路线未确认，保留目标方向", "Route unconfirmed. Showing direction.");
+        if (codex_pin && nav_path.loaded && !nav_path.reachable) {
+            switch (nav_path.issue) {
+            case RouteIssue::StartOff:
+            case RouteIssue::StartAmbiguous:
+                hint = ui::tr("正在定位，请移至平地", "Locating you. Move onto level ground."); break;
+            case RouteIssue::GoalOff:
+            case RouteIssue::GoalAmbiguous:
+                hint = ui::tr("目标附近无明确落脚点，试选其他点位", "No clear footing at target. Try another site."); break;
+            case RouteIssue::Disconnected:
+                hint = ui::tr("当前区域无已知通路，请检查楼层或地标", "No known link. Check floor or landmark."); break;
+            default: hint = ui::tr("路线未确认，保留目标方向", "Route unconfirmed. Showing direction.");
+            }
+        }
         draw_cross_map_banner(c, scale, s_vis_alpha, lbl_custom,
                               custom_pin_name.c_str(), "", "", hint, 0x56C8FA00u);
     } else if (action && s_vis_alpha > 0.02f) {
@@ -2387,6 +2402,7 @@ bool pin_collection(uint64_t visit, float x, float y, float z, const std::string
     auto& p = custom_pin();
     std::lock_guard<std::mutex> lk(p.mu);
     if (saves::codex_field().token != visit) return false;
+    p.reserved = 0;
     p.visit = visit;
     p.active = true;
     p.map_id = expected_map;
@@ -2398,8 +2414,30 @@ bool pin_collection(uint64_t visit, float x, float y, float z, const std::string
     return true;
 }
 
+uint64_t reserve_world_pin(const std::string& cn, const std::string& en) {
+    auto& p = custom_pin();
+    std::lock_guard lock(p.mu);
+    p.active = false;
+    p.name = cn;
+    p.english_name = en;
+    p.group = kWorldGroup;
+    return p.reserved = ++p.serial;
+}
+
+bool world_pin_pending(uint64_t reservation) {
+    auto& p = custom_pin();
+    std::lock_guard lock(p.mu);
+    return reservation && p.reserved == reservation;
+}
+
+void cancel_world_reservation(uint64_t reservation) {
+    auto& p = custom_pin();
+    std::lock_guard lock(p.mu);
+    if (p.reserved == reservation) p.reserved = 0;
+}
+
 bool pin_world(uint64_t visit, const std::string& resource, float x, float y, float z,
-               const std::string& cn, const std::string& en) {
+               const std::string& cn, const std::string& en, uint64_t reservation) {
     const auto mb = g_main_base.load();
     uint32_t map = 0;
     const uint32_t expected_map = saves::CodexField{visit}.map();
@@ -2412,6 +2450,8 @@ bool pin_world(uint64_t visit, const std::string& resource, float x, float y, fl
     auto& p = custom_pin();
     std::lock_guard<std::mutex> lk(p.mu);
     if (!read_current_map_id(mb, map) || map != expected_map || saves::codex_field().token != visit) return false;
+    if (reservation && p.reserved != reservation) return false;
+    p.reserved = 0;
     p.visit = visit;
     p.map_id = map;
     p.pos = {x, y, z};
@@ -2433,7 +2473,8 @@ void expire_world_pin(uint64_t visit) {
 bool clear_collection_pin() {
     auto& p = custom_pin();
     std::lock_guard<std::mutex> lk(p.mu);
-    if (!p.active || !p.from_codex()) return false;
+    if ((!p.active && !p.reserved) || !p.from_codex()) return false;
+    p.reserved = 0;
     p.active = false;
     p.name.clear();
     return true;
@@ -2442,7 +2483,7 @@ bool clear_collection_pin() {
 std::string collection_pin_name() {
     auto& p = custom_pin();
     std::lock_guard<std::mutex> lk(p.mu);
-    return p.active && p.from_codex() ? p.label() : std::string{};
+    return (p.active || p.reserved) && p.from_codex() ? p.label() : std::string{};
 }
 
 nxrt::gfx::PickerCallbacks make_picker_callbacks() {
@@ -2560,7 +2601,7 @@ nxrt::gfx::PickerCallbacks make_picker_callbacks() {
 
         std::lock_guard<std::mutex> lk(custom_pin().mu);
         custom_pin().entries = std::move(new_entries);
-        out_has_pin = custom_pin().active && custom_pin().map_id == map_id;
+        out_has_pin = custom_pin().reserved || (custom_pin().active && custom_pin().map_id == map_id);
         out_pin_name = out_has_pin ? custom_pin().label() : std::string();
     };
 
@@ -2568,6 +2609,7 @@ nxrt::gfx::PickerCallbacks make_picker_callbacks() {
         std::lock_guard<std::mutex> lk(custom_pin().mu);
         if (id >= custom_pin().entries.size()) return;
         const auto& e = custom_pin().entries[id];
+        custom_pin().reserved = 0;
         custom_pin().active = true;
         custom_pin().map_id = e.map_id;
         custom_pin().pos = e.pos;
@@ -2580,6 +2622,7 @@ nxrt::gfx::PickerCallbacks make_picker_callbacks() {
 
     cb.clear = []() {
         std::lock_guard<std::mutex> lk(custom_pin().mu);
+        custom_pin().reserved = 0;
         custom_pin().active = false;
         custom_pin().name.clear();
         NXLOG_I(kTag, "custom pin cleared (auto quest tracking restored)");

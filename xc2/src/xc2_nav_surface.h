@@ -135,13 +135,14 @@ struct Surface {
                 link(boundary[a.pid][a.index], boundary[j][k], !shared);
             }
     }
-    Hit snap(P p) {
+    Hit snap(P p, bool vicinity = false) {
         Hit result;
         if (!finitePoint(p))
             return result;
         std::vector<Hit> hits;
-        for (int x = cell(p.x) - 1; x <= cell(p.x) + 1; x++)
-            for (int z = cell(p.z) - 1; z <= cell(p.z) + 1; z++) {
+        const int radius = vicinity ? 3 : 1;
+        for (int x = cell(p.x) - radius; x <= cell(p.x) + radius; x++)
+            for (int z = cell(p.z) - radius; z <= cell(p.z) + radius; z++) {
                 auto it = bins.find({x, z});
                 if (it == bins.end())
                     continue;
@@ -169,7 +170,8 @@ struct Surface {
                         }
                     }
                     double d = len(p, q);
-                    if (d >= 4.5 || std::abs(p.y - q.y) > 3.5 || std::hypot(p.x - q.x, p.z - q.z) > 3)
+                    if (vicinity ? (d > 20 || p.y - q.y > 15 || q.y - p.y > 3.5)
+                                 : (d >= 4.5 || std::abs(p.y - q.y) > 3.5 || std::hypot(p.x - q.x, p.z - q.z) > 3))
                         continue;
                     hits.push_back({t, q, d});
                     if (d < result.err)
@@ -534,8 +536,15 @@ struct Planner : Surface {
         reuse = false;
         Hit a = snap(player), b = snap(goal);
         int from = component(a), to = component(b);
-        if (from < 0 || to < 0)
+        r.start_component = from;
+        r.goal_component = to;
+        r.start_snap = a.p;
+        r.goal_snap = b.p;
+        if (from < 0 || to < 0) {
+            r.issue = from < 0 ? (a.ambiguous ? RouteIssue::StartAmbiguous : RouteIssue::StartOff)
+                               : (b.ambiguous ? RouteIssue::GoalAmbiguous : RouteIssue::GoalOff);
             return false;
+        }
         ordered::Line best;
         Stage stage = Stage::None;
         if (from == to)
@@ -551,8 +560,10 @@ struct Planner : Surface {
                     if (e.to == v && remaining.emplace(e.from, remaining.at(v) + 1).second)
                         open.push(e.from);
             }
-            if (!remaining.contains(from))
+            if (!remaining.contains(from)) {
+                r.issue = RouteIssue::Disconnected;
                 return false;
+            }
             for (auto &e : actions) {
                 if (e.from != from || !remaining.contains(e.to) || remaining.at(e.to) + 1 != remaining.at(from))
                     continue;
@@ -564,14 +575,38 @@ struct Planner : Surface {
                 }
             }
         }
-        if (!best.complete)
+        if (!best.complete) {
+            r.issue = RouteIssue::Corridor;
             return false;
+        }
+        r.issue = RouteIssue::None;
         r.stage = stage;
         r.partial = stage != Stage::None;
         r.truncated = best.truncated;
         r.points = std::move(best.hud);
         r.path_len = float(best.metres);
         return true;
+    }
+    // Only automatic patrol targets can use a nearby observation point.
+    // Never relax the player's projection, bridge components or extend a
+    // ribbon into the air. Revalidate the new endpoint with strict snap().
+    int observation(P player, const std::vector<P> &goals, P &point) {
+        const int from = component(snap(player));
+        if (from < 0) return -1;
+        double best = 1e30;
+        int choice = -1;
+        for (int i = 0; i < int(goals.size()); ++i) {
+            const auto hit = snap(goals[i], true);
+            if (component(hit) != from || component(snap(hit.p)) != from) continue;
+            const double cost = hit.err * 4 + len(player, hit.p);
+            if (cost < best) {
+                best = cost;
+                point = hit.p;
+                choice = i;
+            }
+        }
+        if (choice < 0 || !solve(snap(player), snap(point)).complete) return -1;
+        return choice;
     }
     int patrol(P player, const std::vector<P> &goals) {
         reuse = false;

@@ -20,7 +20,10 @@ void toggle();
 bool field_position(uint32_t expected_map, float& x, float& y, float& z);
 bool pin_collection(uint64_t visit, float x, float y, float z, const std::string& name);
 bool pin_world(uint64_t visit, const std::string& resource, float x, float y, float z,
-               const std::string& cn, const std::string& en);
+               const std::string& cn, const std::string& en, uint64_t reservation = 0);
+uint64_t reserve_world_pin(const std::string& cn, const std::string& en);
+bool world_pin_pending(uint64_t reservation);
+void cancel_world_reservation(uint64_t reservation);
 void expire_world_pin(uint64_t visit);
 bool clear_collection_pin();
 std::string collection_pin_name();
