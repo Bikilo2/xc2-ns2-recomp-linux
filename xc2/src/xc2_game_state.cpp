@@ -4,11 +4,20 @@
 #include "xc2_game_state.h"
 
 #include <atomic>
+#include <cmath>
 
 #include "nxrt/dispatch.h"
 
 namespace xc2::game {
 namespace {
+constexpr uint64_t kMapIdSingleton       = 0x1070f88;  // ptr -> +0x0C uint32_t currentMapBdatId
+constexpr uint64_t kFormationSingleton   = 0x1070c48;  // ptr -> +0x1A8 uint64_t controlMoverHandle
+constexpr uint64_t kObjManagerSingleton  = 0x11b3f70;  // ptr -> +0x420228 bitmap, +0x420230 node[4096] (stride 0x420)
+template<class T>
+bool safe_read(uint64_t addr, T& out) {
+    return addr >= 0x10000ull && addr <= UINT64_MAX - sizeof(T) && read_guest(addr, out);
+}
+
 std::atomic<uint64_t> g_main_base{0};
 }  // namespace
 
@@ -18,6 +27,69 @@ void set_main_base(uint64_t base) {
 
 uint64_t main_base() {
     return g_main_base.load(std::memory_order_relaxed);
+}
+
+bool read_current_map_id(uint64_t mb, uint32_t& out_map_id) {
+    uint64_t mgr = 0;
+    if (!safe_read(mb + kMapIdSingleton, mgr) || !mgr) return false;
+    uint32_t id = 0;
+    if (!safe_read(mgr + 0x0C, id)) return false;
+    out_map_id = id;
+    return id != 0;
+}
+
+bool control_position(uint64_t mb, Position& out) {
+    // GfGamePlayerFormation::s_instance -> +0x1A8 handle -> GfObjManager -> GfObj -> GfComTransform -> pos
+    uint64_t form = 0;
+    uint64_t handle = ~0ull;
+    if (safe_read(mb + kFormationSingleton, form) && form &&
+        safe_read(form + 0x1a8, handle) && handle != ~0ull) {
+        uint64_t mgr = 0;
+        if (safe_read(mb + kObjManagerSingleton, mgr) && mgr) {
+            const uint64_t tbl = mgr + 0x420000ull;
+            uint64_t bitmap_ptr = 0, nodes_ptr = 0;
+            if (safe_read(tbl + 0x228, bitmap_ptr) && safe_read(tbl + 0x230, nodes_ptr) &&
+                bitmap_ptr && nodes_ptr) {
+                const uint32_t slot = static_cast<uint32_t>(handle & 0xFFFull);
+                const uint32_t word_idx = static_cast<uint32_t>((handle >> 5) & 0x7Full);
+                uint32_t bits = 0;
+                if (safe_read(bitmap_ptr + static_cast<uint64_t>(word_idx) * 4ull, bits) &&
+                    ((bits >> (handle & 31u)) & 1u) != 0u) {
+                    const uint64_t node = nodes_ptr + static_cast<uint64_t>(slot) * 0x420ull;
+                    uint64_t node_handle = 0;
+                    uint64_t obj = 0;
+                    if (safe_read(node + 0x08, node_handle) && node_handle == handle &&
+                        safe_read(node + 0x18, obj) && obj) {
+                        uint64_t com_tf = 0, tf_data = 0;
+                        Position p{};
+                        if (safe_read(obj + 0x38, com_tf) && com_tf &&
+                            safe_read(com_tf + 0x10, tf_data) && tf_data &&
+                            safe_read(tf_data + 0x40, p) && valid_position(p)) {
+                            out = p;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool party_leader_position(::Ctx* c, Position& out) {
+    // Same order -> handle -> node path as retail capture. The formation mover
+    // used by the navigation overlay is not always populated in the field.
+    const auto mb = main_base();
+    c->x[0] = 1;
+    nxrt::dispatch_call(c, mb + 0x316260ull);
+    if (c->x[0] == ~0ull) return false;
+    nxrt::dispatch_call(c, mb + 0x62a9b0ull);
+    const uint64_t node = c->x[0];
+    uint64_t obj = 0, component = 0, transform = 0;
+    return node && safe_read(node + 0x18, obj) && obj &&
+           safe_read(obj + 0x38, component) && component &&
+           safe_read(component + 0x10, transform) && transform &&
+           safe_read(transform + 0x40, out) && valid_position(out);
 }
 
 bool is_event_active() {

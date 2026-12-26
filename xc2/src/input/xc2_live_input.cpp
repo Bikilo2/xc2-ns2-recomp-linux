@@ -44,7 +44,6 @@
 #include "xc2_nav_overlay.h"
 #include "xc2_party_switch.h"
 #include "xc2_prompts.h"
-#include "xc2_weapon_transmog.h"
 
 namespace xc2::input {
 namespace {
@@ -358,7 +357,6 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         {
             xc2::party::sync_enabled();
             xc2::gfx_enhance::sync_config();
-            xc2::weapon_transmog::sync_config();
             static bool party_act_init = false;
             static uint64_t party_act_prev[4] = {};
             static constexpr nxrt::play::Act kPartyActs[4] = {

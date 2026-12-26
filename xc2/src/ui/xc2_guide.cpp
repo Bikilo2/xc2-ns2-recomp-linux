@@ -3,7 +3,7 @@
 #include "xc2_guide.h"
 #include "xc2_fitting.h"
 #include "../xc2_wardrobe.h"
-#include "../xc2_weapon_transmog.h"
+#include "../xc2_game_actions.h"
 #include "xc2_codex_progress.h"
 #include "xc2_codex_tracker.h"
 #include "xc2_world_codex.h"
@@ -1881,11 +1881,10 @@ struct WorldPanel {
         }
         if (changes.empty()) { fit_notice = tr("没有可应用的外观", "No applicable changes"); return; }
         std::string err;
-        if (!nxrt::config_write_keys("xc2", changes, &err)) {
+        if (!actions::apply_appearance(changes, &err)) {
             fit_notice = tr("配置写入失败", "Could not write settings");
             return;
         }
-        weapon_transmog::sync_config(true);
         fit_notice = tr("已写入 F1 · 场景允许时刷新", "Saved to F1 · reload when safe");
         preview_team(capture_team());
     }

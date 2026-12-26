@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "xc2_nav_overlay.h"
+#include "xc2_game_state.h"
 #include "xc2_nav_mesh.h"
 #include "saves/xc2_save_slots.h"
 #include "ui/xc2_hub_language.h"
@@ -33,9 +34,6 @@ constexpr uint64_t kGfInfoViewMat        = 0x11a9a60;  // float[16]
 constexpr uint64_t kGfInfoViewProj       = 0x11a9ae0;  // float[16], row-vector (v * M)
 constexpr uint64_t kGfInfoCamPos         = 0x11a9b20;  // float[3]
 constexpr uint64_t kGfInfoCamTgt         = 0x11a9b40;  // float[3]
-constexpr uint64_t kMapIdSingleton       = 0x1070f88;  // ptr -> +0x0C uint32_t currentMapBdatId
-constexpr uint64_t kFormationSingleton   = 0x1070c48;  // ptr -> +0x1A8 uint64_t controlMoverHandle
-constexpr uint64_t kObjManagerSingleton  = 0x11b3f70;  // ptr -> +0x420228 bitmap, +0x420230 node[4096] (stride 0x420)
 constexpr uint64_t kMenuLocationSingleton = 0x11ac248; // ptr -> cat 4 (+0x18..+0x2C), cat 0..3 (+0x48 + cat*0x430)
 constexpr uint64_t kGmkManagerSingleton   = 0x1070978; // ptr -> +0xF358/+0xF360 GmkSet* vector -> +0x1B8 GmkList*[] ('LDMK')
 constexpr uint64_t kBattleSingleton       = 0x10708e8; // ptr -> +0x148 u8 bit 1 = GfGameBattle::isBattle()
@@ -364,39 +362,10 @@ struct NavMarker {
 };
 
 bool read_player_pos(uint64_t mb, const Vec3& cam_tgt, Vec3& out) {
-    // 1. Try GfGamePlayerFormation::s_instance -> +0x1A8 handle -> GfObjManager -> GfObj -> GfComTransform -> pos
-    uint64_t form = 0;
-    uint64_t handle = ~0ull;
-    if (safe_read(mb + off301::kFormationSingleton, form) && form &&
-        safe_read(form + 0x1a8, handle) && handle != ~0ull) {
-        uint64_t mgr = 0;
-        if (safe_read(mb + off301::kObjManagerSingleton, mgr) && mgr) {
-            const uint64_t tbl = mgr + 0x420000ull;
-            uint64_t bitmap_ptr = 0, nodes_ptr = 0;
-            if (safe_read(tbl + 0x228, bitmap_ptr) && safe_read(tbl + 0x230, nodes_ptr) &&
-                bitmap_ptr && nodes_ptr) {
-                const uint32_t slot = static_cast<uint32_t>(handle & 0xFFFull);
-                const uint32_t word_idx = static_cast<uint32_t>((handle >> 5) & 0x7Full);
-                uint32_t bits = 0;
-                if (safe_read(bitmap_ptr + static_cast<uint64_t>(word_idx) * 4ull, bits) &&
-                    ((bits >> (handle & 31u)) & 1u) != 0u) {
-                    const uint64_t node = nodes_ptr + static_cast<uint64_t>(slot) * 0x420ull;
-                    uint64_t node_handle = 0;
-                    uint64_t obj = 0;
-                    if (safe_read(node + 0x08, node_handle) && node_handle == handle &&
-                        safe_read(node + 0x18, obj) && obj) {
-                        uint64_t com_tf = 0, tf_data = 0;
-                        Vec3 p{};
-                        if (safe_read(obj + 0x38, com_tf) && com_tf &&
-                            safe_read(com_tf + 0x10, tf_data) && tf_data &&
-                            safe_read(tf_data + 0x40, p) && is_finite3(p)) {
-                            out = p;
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
+    game::Position pos{};
+    if (game::control_position(mb, pos)) {
+        out = {pos.x, pos.y, pos.z};
+        return true;
     }
     // 2. Fallback: camera target is always anchored near the player's chest during field exploration.
     if (is_finite3(cam_tgt) && (std::fabs(cam_tgt.x) + std::fabs(cam_tgt.y) + std::fabs(cam_tgt.z) > 1e-3f)) {
@@ -406,14 +375,7 @@ bool read_player_pos(uint64_t mb, const Vec3& cam_tgt, Vec3& out) {
     return false;
 }
 
-bool read_current_map_id(uint64_t mb, uint32_t& out_map_id) {
-    uint64_t mgr = 0;
-    if (!safe_read(mb + off301::kMapIdSingleton, mgr) || !mgr) return false;
-    uint32_t id = 0;
-    if (!safe_read(mgr + 0x0C, id)) return false;
-    out_map_id = id;
-    return id != 0;
-}
+using game::read_current_map_id;
 
 void push_unique_marker(std::vector<NavMarker>& out, const Vec3& pos, MarkerKind kind, uint32_t cat, uint32_t icon_id) {
     if (!is_finite3(pos)) return;

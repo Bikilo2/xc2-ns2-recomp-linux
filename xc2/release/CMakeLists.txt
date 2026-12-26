@@ -88,6 +88,7 @@ add_library(xc2_rt SHARED
     "${XC2_ROOT}/xc2/src/xc2_nav_mesh.cpp"
     "${XC2_ROOT}/xc2/src/xc2_party_overlay.cpp"
     "${XC2_ROOT}/xc2/src/xc2_game_state.cpp"
+    "${XC2_ROOT}/xc2/src/xc2_game_actions.cpp"
     "${XC2_ROOT}/xc2/src/xc2_party_switch.cpp"
     "${XC2_ROOT}/xc2/src/xc2_wardrobe.cpp"
     "${XC2_ROOT}/xc2/src/xc2_weapon_transmog.cpp"

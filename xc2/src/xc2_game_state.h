@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "nxrt/abi.h"
+#include "xc2_field_position.h"
 #include "nxrt/memory.h"
 
 namespace xc2::game {
@@ -33,6 +34,12 @@ inline uint64_t deref_ptr(uint64_t addr) {
 inline uint64_t deref_ptr2(uint64_t slot_ptr_addr) {
     return deref_ptr(deref_ptr(slot_ptr_addr));
 }
+
+// Strict live probes. Only navigation may fall back to the camera target.
+bool control_position(uint64_t mb, Position& out);
+// Game thread only, caller saves Ctx. Resolve the party's actual control order 1.
+bool party_leader_position(::Ctx* c, Position& out);
+bool read_current_map_id(uint64_t mb, uint32_t& out_map_id);
 
 void set_main_base(uint64_t main_base);
 uint64_t main_base();

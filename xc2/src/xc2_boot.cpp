@@ -71,6 +71,7 @@ struct Xc2PgoFlushArm {
 #include "xc2_party_switch.h"
 #include "xc2_prompts.h"
 #include "xc2_wardrobe.h"
+#include "xc2_game_actions.h"
 #include "xc2_weapon_transmog.h"
 #include "voice/xc2_voice_overlay.h"
 #include "voice/xc2_voice_player.h"
@@ -538,6 +539,7 @@ int main(int argc, char **argv) {
     }
     xc2::wardrobe::arm_301(main_base);
     xc2::weapon_transmog::arm_301(main_base);
+    xc2::actions::arm_301(main_base);
     xc2::freecam::arm_301(main_base);
     xc2::env_debug::arm_301(main_base);
     xc2::gfx_enhance::arm_301(main_base);
