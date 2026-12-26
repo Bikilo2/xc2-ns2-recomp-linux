@@ -33,14 +33,14 @@ enum class OverlayDrawer : uint8_t {
     FittingTools = 5,    // Standalone Fitting Room Quick Tools popover
 };
 
-// Canonical World Codex 7-tab visual order:
+// Canonical World Codex 8-tab visual order:
 //   Group 1 (3D Showcase): Blades (4), Drivers (3), Weapons (5)
-//   Group 2 (World & Reference): Monsters (0), Drops (1), Gather (2), Lessons (6)
-inline constexpr std::array<int, 7> kCodexTabOrder = {4, 3, 5, 0, 1, 2, 6};
+//   Group 2 (World & Reference): Monsters (0), Drops (1), Gather (2), Lessons (6), Heart-to-Hearts (7)
+inline constexpr std::array<int, 8> kCodexTabOrder = {4, 3, 5, 0, 1, 2, 6, 7};
 inline constexpr int kCodexDefaultMode = 4;  // Blades first on initial open
 
 inline int codex_tab_position(int mode) {
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < int(kCodexTabOrder.size()); ++i) {
         if (kCodexTabOrder[static_cast<size_t>(i)] == mode) return i;
     }
     return 0;
@@ -48,7 +48,8 @@ inline int codex_tab_position(int mode) {
 
 inline int next_codex_mode(int current_mode, int step = 1) {
     const int pos = codex_tab_position(current_mode);
-    const int next_pos = ((pos + step) % 7 + 7) % 7;
+    constexpr int n = int(kCodexTabOrder.size());
+    const int next_pos = ((pos + step) % n + n) % n;
     return kCodexTabOrder[static_cast<size_t>(next_pos)];
 }
 
@@ -406,7 +407,7 @@ inline std::array<DockSpan, 7> compute_wardrobe_dock_p3_row2(float x0, float tot
     }
     std::array<DockSpan, 7> out{};
     float x = x0;
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < int(kCodexTabOrder.size()); ++i) {
         out[static_cast<size_t>(i)] = {x, w[static_cast<size_t>(i)]};
         x += w[static_cast<size_t>(i)] + ((i == 4) ? group_gap : gap);
     }

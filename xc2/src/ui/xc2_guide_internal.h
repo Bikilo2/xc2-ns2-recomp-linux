@@ -104,7 +104,7 @@ struct FieldGuidePanel {
 
 struct WorldLayout {
     // 3 + 4 grouped Codex tabs: [Blades, Drivers, Weapons] | [Monsters, Drops, Gather, Lessons]
-    Rect blades, drivers, weapons, tab_divider, monsters, drops, gathering, lessons;
+    Rect blades, drivers, weapons, tab_divider, monsters, drops, gathering, lessons, talks;
     Rect body, clear, free_view_btn, affinity;
     std::array<Rect, 3> scope;
     std::array<Rect, 3> roster;     // All / Unique / Normal (or All / Main / Torna)
@@ -131,15 +131,15 @@ struct WorldLayout {
     WorldLayout(Rect r, float s) {
         auto tab = [&](float x, float w) { return Rect{r.x + x * s, r.y, w * s, 34 * s}; };
         // Group 1 (3D Showcase): Blades -> Drivers -> Weapons
-        blades      = tab(0,   62);
-        drivers     = tab(66,  70);
-        weapons     = tab(140, 62);
-        tab_divider = {r.x + 208 * s, r.y + 6 * s, 1.5f * s, 22 * s};
-        // Group 2 (World & Reference): Monsters -> Drops -> Gather -> Lessons
-        monsters    = tab(216, 62);
-        drops       = tab(282, 62);
-        gathering   = tab(348, 60);
-        lessons     = tab(412, 60);
+        blades      = tab(0, 56);
+        drivers     = tab(59, 62);
+        weapons     = tab(124, 62);
+        tab_divider = {r.x + 189*s, r.y + 6*s, 1.5f*s, 22*s};
+        monsters    = tab(194, 62);
+        drops       = tab(259, 48);
+        gathering   = tab(310, 54);
+        lessons     = tab(367, 56);
+        talks       = tab(426, 46);
 
         scope = {tab(476, 48), tab(528, 48), tab(580, 48)};
         affinity = tab(632, 56);
@@ -235,6 +235,7 @@ struct WorldLayout {
     }
 };
 
+std::string node_label(const world::AffinityNode &a);
 struct WorldPanel {
     std::mutex mu;
     FieldGuidePanel gathering{true};
@@ -336,7 +337,8 @@ struct WorldPanel {
     uint32_t restore_landmark = 0;
     struct Journey {
         uint64_t reservation{}, session{}, visit{}, arrival{}, ticket{}, serial{};
-        uint32_t map{}, config{}, pop{};
+        uint32_t map{}, config{}, pop{}, talk{};
+        int talk_state{};
         bool torna{};
         Target target{};
         int segment{};
@@ -358,6 +360,26 @@ struct WorldPanel {
 
     // Lists are centered on selection. Store stable index identities, not pointers
     // into filtered lists or a copy of the model / async patrol session.
+    struct TalkPage {
+        uint32_t person{}, id{};
+        int cursor{};
+    } talk_page;
+    uint64_t talk_session{};
+    enum class TalkAction { Info, Open, Route, Blade, Driver, Node };
+    struct TalkLine {
+        std::string text;
+        TalkAction action{};
+        size_t key{};
+        uint32_t color = kWhite;
+    };
+    int talk_gate(const world::TalkGate &g) const;
+    bool talk_visible(const world::Talk &t) const;
+    uint32_t linked_talk() const;
+    void open_talk(uint32_t id, uint32_t person = 0);
+    std::vector<TalkLine> talk_lines() const;
+    bool input_talks(const Event &e, Rect r, float s);
+    void draw_talks(const Canvas &c, Rect r, float alpha) const;
+    void route_talk(const world::Talk &t);
     struct Page {
         int mode, affinity_cursor;
         int role, group, outfit;
@@ -370,6 +392,8 @@ struct WorldPanel {
         int driver_scope, driver_outfit;
         size_t driver;
         studio::WeaponStance driver_stance;
+        TalkPage talk;
+        bool detail;
     };
     std::vector<Page> history;
     int affinity_cursor = -1;

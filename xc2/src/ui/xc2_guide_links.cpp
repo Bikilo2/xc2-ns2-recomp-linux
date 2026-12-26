@@ -18,6 +18,7 @@ struct LinkLayout {
     Rect row(int j) const { return {list.x, list.y + j*pitch, list.w, pitch*.93f}; }
 };
 
+} // namespace
 std::string node_label(const world::AffinityNode &a) {
     std::string label = a.role == 0 ? tr("关键牵绊", "Key Affinity") :
                         a.role <= 3 ? tr("必杀技 ", "Special ") :
@@ -25,6 +26,7 @@ std::string node_label(const world::AffinityNode &a) {
     if (a.role) label += std::to_string((a.role - 1) % 3 + 1);
     return label + " Lv. " + std::to_string(a.level);
 }
+namespace {
 std::string requirement_label(world::Requirement k) {
     using R = world::Requirement;
     switch (k) {
@@ -137,6 +139,7 @@ Conditions explain(const world::AffinityIndex &index, const world::AffinityNode 
 void WorldPanel::reset_pages() {
     restore_landmark = 0;
     history.clear();
+    talk_page = {};
     links.clear();
     affinity_cursor = -1;
     affinity_detail = false;
@@ -151,7 +154,7 @@ void WorldPanel::save_page() {
         scope, roster_filter, cat_filter, detail_tab, monster_drop_sel, segment, target,
         drop_kind_filter, drop_selected, source_selected, lm ? lm->row : 0u,
         driver_scope, driver_outfit, visible_drivers.empty() ? size_t(-1) : visible_drivers[driver_selected],
-        driver_stance});
+        driver_stance, talk_page, affinity_detail});
     affinity_cursor = -1;
     affinity_detail = false;
     links.clear();
@@ -168,6 +171,8 @@ void WorldPanel::restore_page() {
     hint = {};
     restore_landmark = 0;
     mode = p.mode;
+    talk_page = p.talk;
+    affinity_detail = p.detail;
     affinity_cursor = p.affinity_cursor;
     driver_scope = p.driver_scope;
     filter_drivers();
@@ -268,7 +273,18 @@ bool WorldPanel::input_links(const Event &e, Rect r, float s) {
     auto clicked = [&](Rect rect) {
         return e.mouse_click && e.mouse_in_safe && ui::sdf::rect_contains(e.mouse_x, e.mouse_y, rect);
     };
+    const Rect talks{r.x + r.w - 292*s, r.y, 126*s, 34*s};
+    if (!affinity_detail && (mode == 3 || mode == 4) && (e.action_y || clicked(talks))) {
+        const auto person = mode == 3 ? index.showcase.drivers[visible_drivers[driver_selected]].id :
+                                        index.showcase.blades[visible_blades[blade_selected]].id;
+        open_talk(0, person);
+        return false;
+    }
     if (affinity_detail) {
+        if ((e.confirm || clicked(l.action)) && linked_talk()) {
+            open_talk(linked_talk());
+            return false;
+        }
         if (e.cancel || e.action_x || clicked(l.back) || clicked(l.details) || clicked(l.action) || e.confirm)
             affinity_detail = false;
         return e.cancel;
@@ -289,6 +305,7 @@ bool WorldPanel::input_links(const Event &e, Rect r, float s) {
         if (clicked(l.row(j))) { affinity_cursor = first + j; open = true; }
     }
     if (!open) return false;
+    if (const auto id = linked_talk()) { open_talk(id); return false; }
     const size_t dest = links[affinity_cursor].destination;
     if (dest == world::AffinityLink::none) {
         affinity_detail = true;
@@ -333,7 +350,9 @@ void WorldPanel::draw_links(const Canvas &c, Rect r, float alpha) const {
         else if (totals.known)
             heading += tr("    已核对 ", "    Verified ") + std::to_string(totals.known) + " / 35";
     }
-    ui::sdf::label(c, r.x + 132*s, r.y + 5*s, 19, kGold, heading, r.w - 302*s);
+    ui::sdf::label(c, r.x + 132*s, r.y + 5*s, 19, kGold, heading, r.w - 434*s);
+    if ((mode == 3 || mode == 4) && !affinity_detail)
+        ui::sdf::button(c, {r.x+r.w-292*s,r.y,126*s,34*s}, tr("关联对话  Y", "Talks  Y"), false, alpha, 14);
     if (links.empty()) {
         ui::sdf::box(c, l.list, false, alpha);
         ui::sdf::label(c, r.x + 22*s, l.list.y + 24*s, 16, kDim,
@@ -389,7 +408,7 @@ void WorldPanel::draw_links(const Canvas &c, Rect r, float alpha) const {
             line(tr("防剧透已隐藏任务原文", "Spoiler protection hides the original task text"), kDim, 14);
         if (!info.met.empty()) line(tr("已满足  ", "Met  ") + info.met, kDim, 14);
         if (info.unresolved) line(tr("另有附加条件，具体要求尚未确认", "An additional condition is not yet identified"), kDim, 14);
-        ui::sdf::button(c, l.action, tr("返回列表  A", "Back to list  A"), true, alpha, 14);
+        ui::sdf::button(c, l.action, linked_talk() ? tr("查看对话  A", "View talk  A") : tr("返回列表  A", "Back to list  A"), true, alpha, 14);
         return;
     }
     const int n = int(links.size());
@@ -463,7 +482,7 @@ void WorldPanel::draw_links(const Canvas &c, Rect r, float alpha) const {
     }
     ui::sdf::label(c, r.x, l.action.y + 8*s, 14, kDim, footer, r.w - 208*s);
     if (selected_link.destination == world::AffinityLink::none)
-        ui::sdf::button(c, l.action, tr("条件详情  A", "Details  A"), true, alpha, 14);
+        ui::sdf::button(c, l.action, linked_talk() ? tr("查看对话  A", "View talk  A") : tr("条件详情  A", "Details  A"), true, alpha, 14);
     else
         ui::sdf::button(c, l.action, !forward ? tr("查看异刃  A", "View Blade  A") :
             selected_link.partner ? tr("查看御刃者  A", "View Driver  A") :

@@ -22,8 +22,9 @@ void test_codex_tab_order() {
     assert(codex_tab_position(1) == 4);
     assert(codex_tab_position(2) == 5);
     assert(codex_tab_position(6) == 6);
+    assert(codex_tab_position(7) == 7);
 
-    // Full forward cycle: Blades -> Drivers -> Weapons -> Monsters -> Drops -> Gather -> Lessons -> Blades
+    // Full forward cycle: Blades -> Drivers -> Weapons -> Monsters -> Drops -> Gather -> Lessons -> Talks -> Blades
     int m = kCodexDefaultMode;
     m = next_codex_mode(m, 1); assert(m == 3);
     m = next_codex_mode(m, 1); assert(m == 5);
@@ -31,10 +32,11 @@ void test_codex_tab_order() {
     m = next_codex_mode(m, 1); assert(m == 1);
     m = next_codex_mode(m, 1); assert(m == 2);
     m = next_codex_mode(m, 1); assert(m == 6);
+    m = next_codex_mode(m, 1); assert(m == 7);
     m = next_codex_mode(m, 1); assert(m == 4);
 
     // Backward wrap
-    assert(next_codex_mode(4, -1) == 6);
+    assert(next_codex_mode(4, -1) == 7);
     assert(is_codex_showcase_mode(4));
     assert(is_codex_showcase_mode(3));
     assert(is_codex_showcase_mode(5));

@@ -92,7 +92,7 @@ bool WorldPanel::selected_entry_unlocked() const {
 void WorldPanel::sync_studio_selection() {
     auto &vp = ui::shared_studio_viewport();
     vp.sync_voice(current_voice_meta(), active);
-    if (!active || affinity_cursor >= 0 || mode == 1 || mode == 2 || mode == 6) {
+    if (!active || affinity_cursor >= 0 || mode == 1 || mode == 2 || mode == 6 || mode == 7) {
         vp.set_pure_view(false);
         studio::set_active(false);
         return;
@@ -200,7 +200,11 @@ void WorldPanel::opened(bool value) {
     detail_tab = 0;
     const auto live = saves::codex_field();
     if (live.token != field.token) {
+        const auto previous = talk_page.id;
         reset_pages();
+        if (mode == 7 && previous && talk_session && talk_session == saves::travel_session())
+            talk_page.id = previous;
+        else talk_session = 0;
         scope = 0;
     }
     field = live;
@@ -241,7 +245,7 @@ void WorldPanel::tick(float dt_sec) {
         visible.clear();
         if (loaded) filter(0);
     }
-    if (affinity_cursor >= 0) return;
+    if (affinity_cursor >= 0 || mode == 7) return;
     if (mode == 2) {
         gathering.tick(dt_sec);
         return;
@@ -332,12 +336,17 @@ bool WorldPanel::input(const Event &e, Rect r, float s) {
         if (clicked(w.monsters))  { switch_mode(0); return false; }
         if (clicked(w.drops))     { switch_mode(1); return false; }
         if (clicked(w.gathering)) { switch_mode(2); return false; }
+        if (clicked(w.talks))     { switch_mode(7); return false; }
         if (clicked(w.lessons))   { switch_mode(6); return false; }
     }
 
     if (mode == 2) {
         if (saves::codex_field().token != field.token) return false;
         return gathering.input(e, w.body, s);
+    }
+    if (mode == 7) {
+        if (saves::codex_field().token != field.token) return e.cancel;
+        return input_talks(e, w.body, s);
     }
     if (mode == 6) {
         return lessons.input(e, w.body, s);
@@ -399,7 +408,7 @@ void WorldPanel::draw(const Canvas &c, Rect r, float alpha) const {
         return;
     }
 
-    // 3 + 4 grouped Codex tabs: [Blades, Drivers, Weapons] | [Monsters, Drops, Gather, Lessons]
+    // 3 + 5 grouped Codex tabs: [Blades, Drivers, Weapons] | [Monsters, Drops, Gather, Lessons, Talks]
     ui::sdf::button(c, w.blades,    tr("异刃",   "Blades"),   mode == 4, alpha, 13.f);
     ui::sdf::button(c, w.drivers,   tr("御刃者", "Drivers"),  mode == 3, alpha, 13.f);
     ui::sdf::button(c, w.weapons,   tr("武器",   "Weapons"),  mode == 5, alpha, 13.f);
@@ -412,6 +421,12 @@ void WorldPanel::draw(const Canvas &c, Rect r, float alpha) const {
     if ((mode == 3 || mode == 4 || mode == 0) && !fit_open && vp.active_drawer() == ui::studio_logic::OverlayDrawer::None && selected_entry_unlocked())
         ui::sdf::button(c, w.affinity, tr("牵绊", "Links"), false, alpha, 12.f);
 
+    ui::sdf::button(c, w.talks, tr("对话", "Talks"), mode == 7, alpha, 12.f);
+    if (mode == 7) {
+        draw_free_view_toggle(c, w, s, alpha);
+        draw_talks(c, w.body, alpha);
+        return;
+    }
     if (mode == 6) {
         lessons.draw(c, w.body, alpha);
         return;

@@ -137,6 +137,15 @@ struct LiveProgressSnapshot {
     bool valid = false;
     bool in_game = false;
     bool is_torna = false;
+    // Native type-2 flag bank, indexed by FLD_KizunaTalk row (including holes).
+    std::array<uint32_t, 7> talk_flags{};
+    std::array<uint32_t, 8> quest_words{};
+    std::array<uint16_t, 60> talk_owners{}, talk_bonds{}, talk_acquired{};
+    int talk_state(uint32_t id) const {
+        if (!valid || is_torna || !id || id > 100) return -1;
+        const int value = (talk_flags[id / 16] >> (2 * (id % 16))) & 3;
+        return value == 3 ? -1 : value;
+    }
     uint16_t scenario_flag = 0;
     uint32_t chapter = 1;
     bool ng_plus = false;
@@ -260,7 +269,8 @@ struct LiveProgressSnapshot {
                active_party_blades == o.active_party_blades &&
                native_book_kills == o.native_book_kills &&
                native_book_seen == o.native_book_seen &&
-               landmark_flags == o.landmark_flags;
+               landmark_flags == o.landmark_flags && talk_flags == o.talk_flags &&
+               quest_words == o.quest_words && talk_owners == o.talk_owners && talk_bonds == o.talk_bonds && talk_acquired == o.talk_acquired;
     }
     bool operator!=(const LiveProgressSnapshot& o) const { return !(*this == o); }
 };
@@ -285,6 +295,16 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
     out.chapter = chapter_from_scenario(sc);
     out.ng_plus = (base[kBaseOffNgPlus] != 0u);
     out.is_torna = torna;
+    if (!torna) {
+        std::memcpy(out.talk_flags.data(), base + 0xfdbc4u, sizeof(out.talk_flags));
+        std::memcpy(out.quest_words.data(), base + 0xfdbc4u + 35840/4, sizeof(out.quest_words));
+        for (size_t i=0; i<out.talk_owners.size(); ++i) {
+            const auto p=base+kBaseOffBladeTable+i*kBladeSlotStride;
+            std::memcpy(&out.talk_acquired[i],p,2);
+            std::memcpy(&out.talk_bonds[i],p+2,2);
+            std::memcpy(&out.talk_owners[i],p+4,2);
+        }
+    }
     out.in_game = source == ProgressSource::Live;
 
     for (size_t d = 0; d < kDriverCount; ++d) {

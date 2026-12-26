@@ -378,7 +378,7 @@ struct AffinityGate {
     Requirement kind = Requirement::Unknown;
     uint32_t set_id{};
     bool objective{};
-    uint32_t exclude_min{}, exclude_max{};
+    uint32_t exclude_min{}, exclude_max{}, talk{};
     bool excluded(uint32_t scenario) const {
         return exclude_min && scenario >= exclude_min && scenario <= exclude_max;
     }
@@ -496,7 +496,31 @@ struct AffinityIndex {
     }
 };
 
+struct TalkSite {
+    uint32_t map{};
+    Point point{};
+    Text area, inn;
+};
+struct TalkGate {
+    uint32_t type{}, id{}, low{}, high{}, except_low{}, except_high{}, quest_flag{};
+    Text name;
+};
+struct Talk {
+    uint32_t id{}, event{};
+    Text name;
+    bool staged{}, checked{};
+    TalkSite first, final;
+    std::vector<TalkGate> before, appearance, interaction;
+    std::vector<size_t> nodes;
+    std::set<uint32_t> people;
+    const TalkSite *step(int state) const {
+        if (!checked || state < 0 || state > 1) return nullptr;
+        const auto &site = staged && !state ? first : final;
+        return site.map ? &site : nullptr;
+    }
+};
 struct Index {
+    std::vector<Talk> talks;
     EnvironmentIndex environment;
     AffinityIndex affinity;
     std::vector<Entry> entries;
@@ -761,7 +785,8 @@ using Objects = std::map<std::string, Object>;
 
 // LVLB chunk +20 is the first INFO row, not an offset into STRG.
 // Non-enemy objects can share the file and string order is unrelated.
-inline Objects objects(const Bytes &b, bool graves, std::map<std::string, Evidence> *issues = nullptr) {
+inline Objects objects(const Bytes &b, bool graves, std::map<std::string, Evidence> *issues = nullptr,
+                       std::string_view only = {}) {
     if (b.size() < 32 || std::memcmp(b.data(), "LVLB", 4))
         return {};
     struct Block {
@@ -814,7 +839,7 @@ inline Objects objects(const Bytes &b, bool graves, std::map<std::string, Eviden
             }
             if (issues)
                 (*issues)[name] = Evidence::Invalid;
-            if (graves ? tag != "GRAV" : (tag != "ENEM" && tag != "RENM"))
+            if (!only.empty() ? tag != only : graves ? tag != "GRAV" : (tag != "ENEM" && tag != "RENM"))
                 continue;
             const size_t transform = word(b, info.data + 16 * row + 8);
             if (transform >= xf.count)
@@ -935,8 +960,10 @@ inline AffinityIndex load_affinity(const Table &blades, const Table &configs, co
                 const auto bits = num(flags, ref, "FlagType"), id = num(flags, ref, "FlagID");
                 const auto lo = num(flags, ref, "FlagMin"), hi = num(flags, ref, "FlagMax");
                 // Verified 3.0.1 flag families. A flag threshold is not necessarily a player count.
-                if (bits == 2 && lo == 2 && hi == 2 && num(talks, id, "EventID"))
+                if (bits == 2 && lo == 2 && hi == 2 && num(talks, id, "EventID")) {
                     g.kind = Requirement::Talk;
+                    g.talk = id;
+                }
                 else if (bits == 4 && id == 2 && lo && hi == 5) {
                     g.kind = Requirement::MercRank;
                     g.minimum = lo;
@@ -1129,6 +1156,9 @@ inline std::map<uint32_t, Point> formation_points(const Bytes &b) {
     return out;
 }
 
+} // namespace xc2::guide::world
+#include "xc2_codex_talks.h"
+namespace xc2::guide::world {
 inline Index load_index() {
     Index index;
     Bytes common, gmk, ms_cn, ms_gb, blob;
@@ -2400,6 +2430,7 @@ inline Index load_index() {
         }
     }
     index.affinity.bind(index.entries, index.showcase.blades);
+    load_talks(index, common, gmk, ms_cn, ms_gb, map_areas);
     return index;
 }
 } // namespace xc2::guide::world

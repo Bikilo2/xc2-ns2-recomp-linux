@@ -272,6 +272,20 @@ void WorldPanel::resume_travel(saves::CodexField live, float dt) {
         return;
     }
     if ((j.stable += dt) < .2f) return;
+    if (j.talk) {
+        const auto current = saves::codex_progress_snapshot();
+        if (!current.valid || !current.in_game) return;
+        const auto it = std::find_if(index.talks.begin(), index.talks.end(), [&](const auto &t) { return t.id == j.talk; });
+        if (it == index.talks.end() || current.talk_state(j.talk) != j.talk_state) { cancel(); return; }
+        const auto *site = it->step(j.talk_state);
+        if (!site || site->map != live.map() || !index.resources.contains(j.map)) { cancel(); return; }
+        const auto p = site->point;
+        if (!nav::pin_world(live.token, index.resources.at(j.map), p.x, p.y, p.z,
+                            it->name.cn, it->name.en, j.reservation)) { cancel(); return; }
+        ui::push_toast(tr("已续接对话导航", "Talk navigation resumed"), it->name.get(ui::hub_english()));
+        journey = {};
+        return;
+    }
     const auto it = std::find_if(index.entries.begin(), index.entries.end(), [&](const auto &e) {
         return e.map == j.map && e.torna == j.torna && e.config == j.config &&
                (!e.isUnique || e.pop == j.pop);

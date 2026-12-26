@@ -56,6 +56,35 @@ static void test_travel_sequence() {
     assert(!jump_retired(read, mgr, jump));
 }
 
+static void test_talk_progress() {
+    using namespace xc2::codex;
+    Bytes base(kBaseOffNgPlus + 1);
+    LiveProgressSnapshot p;
+    assert(p.talk_state(2) == -1);
+    base[0xfdbc4 + 3] = 1u << 6; // row 15
+    base[0xfdbc4 + 4] = 2u | (3u << 2); // rows 16 and 17
+    base[0xfdbc4 + 20] = 2u << 6;
+    assert(parse_base_progress(base.data(), base.size(), p, ProgressSource::Live));
+    assert(p.talk_state(0) == -1 && p.talk_state(2) == 0 && p.talk_state(15) == 1);
+    assert(p.talk_state(16) == 2 && p.talk_state(17) == -1 && p.talk_state(83) == 2);
+    assert(p.talk_state(101) == -1);
+    const auto before = p;
+    base[0xfdbc4 + 4] = 1;
+    assert(parse_base_progress(base.data(), base.size(), p, ProgressSource::Live) && !(before == p));
+    assert(parse_base_progress(base.data(), base.size(), p, ProgressSource::Live, true));
+    assert(p.talk_state(16) == -1);
+    world::Talk t{};
+    t.checked = true;
+    t.first.map = 1;
+    t.final.map = 2;
+    assert(t.step(0) == &t.final && t.step(1) == &t.final);
+    t.staged = true;
+    assert(t.step(0) == &t.first && t.step(1) == &t.final && !t.step(2) && !t.step(-1));
+    t.first.map = 0;
+    assert(!t.step(0));
+    assert(world::inn_branches(Bytes(64)).empty());
+}
+
 static void test_affinity_progress() {
     using namespace xc2::codex;
     Bytes base(kBaseOffNgPlus + 1);
@@ -366,6 +395,9 @@ static void test_world() {
     assert(enemies.size() == 1 && enemies.at("r").route.size() == 2);
     assert(enemies.at("r").route[1].z == 9);
     assert(world::objects(b, true).empty());
+    std::memcpy(b.data() + other - 32, "KZNT", 4);
+    const auto talks = world::objects(b, false, nullptr, "KZNT");
+    assert(talks.size() == 1 && talks.contains("g") && !talks.contains("r"));
     std::memcpy(b.data() + other - 32, "GRAV", 4);
     assert(world::objects(b, true).contains("g"));
     set(b, route + 4, 3);
@@ -1040,6 +1072,7 @@ static void test_p3_team_draft_and_active_party() {
 
 int main() {
     test_travel_sequence();
+    test_talk_progress();
     test_affinity_progress();
     test_affinity_prerequisites();
     test_affinity_links();
