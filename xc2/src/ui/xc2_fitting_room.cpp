@@ -473,26 +473,13 @@ bool FittingSession::discard_draft(const CodexStore &store) {
     return true;
 }
 
-void FittingSession::apply(CodexStore &store, bool apply_slot) {
-    std::vector<std::pair<std::string, std::string>> changes;
-    if (apply_slot) {
-        const auto &saved = store.sidecar_prog.wardrobe_presets[static_cast<size_t>(slot)];
-        if (!valid_team(store, saved)) {
-            notice = tr("该方案包含未解锁或缺失项，未能换装", "Preset has locked or missing items");
-            notice_warn = true;
-            return;
-        }
-        for (const auto &kv : saved) {
-            if (kv.first != "name") changes.emplace_back(kv);
-        }
-    } else {
-        if (!valid_team(store, team_draft.desired)) {
-            notice = tr("试穿内容包含未解锁或缺失项，未能换装", "Selection has locked or missing items");
-            notice_warn = true;
-            return;
-        }
-        changes = team_draft.build_apply_changes();
+void FittingSession::apply(CodexStore &store) {
+    if (!valid_team(store, fitting::active_look(team_draft.desired))) {
+        notice = tr("试穿内容包含未解锁或缺失项，未能换装", "Selection has locked or missing items");
+        notice_warn = true;
+        return;
     }
+    const auto changes = team_draft.build_apply_changes();
     if (changes.empty()) {
         notice = tr("当前外观已生效，无需重复刷新", "Already active in-game");
         notice_warn = false;
@@ -519,7 +506,7 @@ bool FittingSession::perform_action(CodexStore &store, int id, int dir) {
     auto book = store.sidecar_prog.wardrobe_presets;
     auto &cur_slot = book[static_cast<size_t>(slot)];
 
-    if ((id == 5 || id == 6 || id == 8 || id == 9) && cur_slot.empty()) {
+    if ((id == 5 || id == 8 || id == 9) && cur_slot.empty()) {
         notice = tr("空方案槽位 · 请先保存当前已生效外观", "Empty slot · save your active look first");
         return false;
     }
@@ -530,7 +517,7 @@ bool FittingSession::perform_action(CodexStore &store, int id, int dir) {
         notice_warn = true;
         return false;
     }
-    const bool needs_confirm = (id == 2 || id == 6 || id == 9 || (id == 7 && !cur_slot.empty()));
+    const bool needs_confirm = (id == 2 || id == 9 || (id == 7 && !cur_slot.empty()));
     if (needs_confirm && pending != id) {
         if (id == 2 && !team_draft.dirty()) {
             notice = tr("当前没有待生效的试穿改动", "No pending try-on changes");
@@ -560,7 +547,7 @@ bool FittingSession::perform_action(CodexStore &store, int id, int dir) {
         step_weapon(store, dir);
         return true;
     case 2:
-        apply(store, false);
+        apply(store);
         return true;
     case 3:
         return discard_draft(store);
@@ -568,7 +555,7 @@ bool FittingSession::perform_action(CodexStore &store, int id, int dir) {
         slot = (slot + dir + static_cast<int>(book.size())) % static_cast<int>(book.size());
         return false;
     case 5:
-        if (valid_team(store, cur_slot)) {
+        if (valid_team(store, fitting::active_look(cur_slot))) {
             preview_team(store, cur_slot, true, slot);
             notice = std::string(tr("正在试穿套装方案 #", "Previewing Preset #")) + std::to_string(slot + 1) +
                      tr(" · 可切换角色检查，满意后点「确认换装」生效",
@@ -578,11 +565,8 @@ bool FittingSession::perform_action(CodexStore &store, int id, int dir) {
         notice = tr("该方案包含未解锁或缺失项，无法试穿", "Preset has locked or missing items");
         notice_warn = true;
         return false;
-    case 6:
-        apply(store, true);
-        return true;
     case 7: {
-        auto now = capture_team(store);
+        auto now = fitting::active_look(capture_team(store));
         if (!store.mods_added || !valid_team(store, now)) {
             notice = tr("当前已生效外观含未解锁或缺失项，无法保存", "Active look has locked or missing items");
             notice_warn = true;
@@ -940,7 +924,7 @@ struct WardrobeLayout {
         status_line = {dock_panel.x + pad, r3y, iw, 20.f * s};
 
         const float tpw = std::min(368.f * s, view_rect.w - 16.f * s);
-        const float tph = std::min(250.f * s, view_rect.h - 16.f * s);
+        const float tph = std::min(306.f * s, view_rect.h - 16.f * s);
         tools_pop = {view_rect.x + view_rect.w - tpw - 8.f * s,
                      view_rect.y + view_rect.h - tph - 8.f * s, tpw, tph};
 
@@ -1698,6 +1682,7 @@ struct StandaloneWardrobePanel {
     struct ToolsDrawerRects {
         Rect close_btn{};
         std::array<Rect, 5> btns{};
+        Rect clothes{}, weapons{}, refresh{};
         Rect foot{};
     };
 
@@ -1707,12 +1692,16 @@ struct StandaloneWardrobePanel {
         const float iw = box.w - 2.f * pad;
         trc.close_btn = {box.x + box.w - 28.f * s, box.y + 4.f * s, 24.f * s, 22.f * s};
         const float y0 = box.y + 34.f * s;
-        const float bh = 32.f * s;
-        const float gap = 6.f * s;
-        for (int i = 0; i < 5; ++i) {
-            trc.btns[static_cast<size_t>(i)] = {box.x + pad, y0 + i * (bh + gap), iw, bh};
-        }
-        trc.foot = {box.x + pad, y0 + 5.f * (bh + gap) + 2.f * s, iw, 18.f * s};
+        const float step = (box.h - 58.f * s) / 7.f;
+        const float gap = 4.f * s;
+        const float bh = step - gap;
+        const float half = (iw - gap) * .5f;
+        trc.clothes = {box.x + pad, y0, half, bh};
+        trc.weapons = {box.x + pad + half + gap, y0, half, bh};
+        for (int i = 0; i < 5; ++i)
+            trc.btns[i] = {box.x + pad, y0 + (i + 1) * step, iw, bh};
+        trc.refresh = {box.x + pad, y0 + 6 * step, iw, bh};
+        trc.foot = {box.x + pad, y0 + 7 * step, iw, 18.f * s};
         return trc;
     }
 
@@ -1725,6 +1714,25 @@ struct StandaloneWardrobePanel {
         const auto trc = compute_tools_rects(box, s);
         if (hit_click(e, trc.close_btn)) {
             vp.close_drawers();
+            return true;
+        }
+        if (hit_click(e, trc.refresh)) {
+            actions::request_appearance_refresh();
+            session.pending = -1;
+            session.notice = tr("已请求刷新当前生效外观 · 探索时执行", "Active look will refresh in the field");
+            session.notice_warn = false;
+            vp.close_drawers();
+            return true;
+        }
+        if (hit_click(e, trc.clothes) || hit_click(e, trc.weapons)) {
+            const auto key = hit_click(e, trc.clothes) ? fitting::clothes_on : fitting::weapon_on;
+            auto &look = session.team_draft.desired;
+            look[key] = fitting::bool_flag(look, key) ? "false" : "true";
+            session.pending = -1;
+            session.notice.clear();
+            session.sync_draft_for_target(store);
+            refresh_roster_flags();
+            sync_model_only();
             return true;
         }
         static constexpr int kActs[5] = {10, 11, 12, 13, 14};
@@ -1759,6 +1767,11 @@ struct StandaloneWardrobePanel {
         const bool wcap = session.weapon_capable(store);
         const size_t uniq_cnt = store.index.showcase.unique_default_weapons.size();
 
+        const bool clothes = fitting::bool_flag(session.team_draft.desired, fitting::clothes_on);
+        const bool weapons = fitting::bool_flag(session.team_draft.desired, fitting::weapon_on);
+        ui::sdf::mini_pill(c, trc.clothes, clothes ? tr("服装幻化：开", "Outfits: On") : tr("服装幻化：关", "Outfits: Off"), clothes, alpha);
+        ui::sdf::mini_pill(c, trc.weapons, weapons ? tr("武器幻化：开", "Weapons: On") : tr("武器幻化：关", "Weapons: Off"), weapons, alpha);
+        ui::sdf::mini_pill(c, trc.refresh, tr("刷新已生效外观（不提交试穿）", "Refresh active look without applying"), false, alpha);
         const std::string labels[5] = {
             session.cross_type_weapons
                 ? tr("允许跨武器类型幻化（可能穿模）：开", "Cross-type weapons (may clip): ON")
@@ -1776,8 +1789,8 @@ struct StandaloneWardrobePanel {
             ui::sdf::mini_pill(c, trc.btns[static_cast<size_t>(i)], labels[i], active_hl[i], alpha, enabled[i]);
         }
         ui::sdf::label(c, trc.foot.x, trc.foot.y, 10.5f, kDim,
-                       tr("所有工具均先进入试穿预览，点击底部「确认换装」一次生效",
-                          "All tools stage into preview · click Apply once to commit"),
+                       tr("开关和试穿改动需点击「确认换装」生效",
+                          "Click Apply to commit switches and try-ons"),
                        trc.foot.w);
     }
 

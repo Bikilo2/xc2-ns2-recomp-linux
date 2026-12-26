@@ -83,6 +83,15 @@ inline wt::TransmogSlot effective_weapon(const codex::TeamLook& lk, uint32_t bla
     return decode(it->second)[idx];
 }
 
+// Validate and save the visible look without rewriting dormant F1 settings.
+inline codex::TeamLook active_look(codex::TeamLook look) {
+    if (!bool_flag(look, clothes_on))
+        for (auto& [key, val] : look)
+            if (is_outfit_key(key)) val = wardrobe::kValueGame;
+    if (!bool_flag(look, weapon_on) && look.contains(weapons)) look[weapons].clear();
+    return look;
+}
+
 struct PresetSummary {
     bool empty = true;
     bool clothes_enabled = false;
@@ -148,6 +157,10 @@ struct TeamDraft {
         desired = applied;
         for (const auto& [k, v] : preset) {
             if (k == "name") continue;
+            // A disabled preset channel only changes its switch. Preserve
+            // the player's dormant choices for a later explicit re-enable.
+            if (k == weapons && !bool_flag(preset, weapon_on)) continue;
+            if (is_outfit_key(k) && !bool_flag(preset, clothes_on)) continue;
             desired[k] = v;
         }
         if (desired.contains(weapons)) {
@@ -181,6 +194,7 @@ struct TeamDraft {
 
     void set_outfit(const std::string& key, const std::string& val) {
         if (key.empty() || !is_outfit_key(key)) return;
+        if (!bool_flag(desired, clothes_on) && (val.empty() || val == wardrobe::kValueGame)) return;
         const std::string norm = val.empty() ? std::string(wardrobe::kValueGame) : val;
         if (norm != wardrobe::kValueGame && !bool_flag(desired, clothes_on)) {
             // Activating wardrobe from OFF: zero dormant keys so only explicitly edited characters change.
@@ -210,6 +224,7 @@ struct TeamDraft {
 
     void set_weapon(uint32_t blade_id, wt::TransmogSlot slot) {
         if (blade_id < wt::kBladeIdMin) return;
+        if (!bool_flag(desired, weapon_on) && !slot.r && !slot.l) return;
         const size_t idx = slot_for(blade_id);
         if (idx >= wt::kBladeSlotCount) return;
 

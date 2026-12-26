@@ -103,12 +103,11 @@ struct FittingSession {
     bool restore_all_stock(const CodexStore &store);
     bool discard_draft(const CodexStore &store);
 
-    // Writes either all staged changes in `team_draft` (apply_slot == false) or
-    // persistent preset `slot` directly (apply_slot == true) in ONE actions::apply_appearance call.
-    void apply(CodexStore &store, bool apply_slot);
+    // Presets and individual edits share one staged transaction.
+    void apply(CodexStore &store);
 
     // Shared action dispatcher (0=outfit, 1=weapon, 2=apply pending team, 3=discard draft/reload F1,
-    // 4=slot, 5=load slot to draft, 6=apply slot directly, 7=save applied F1 to slot,
+    // 4=slot, 5=load slot to draft, 7=save applied look to slot,
     // 8=rename slot, 9=delete slot, 10=toggle cross-type, 11=lock own weapon,
     // 12=lock all unique weapons, 13=restore char stock, 14=restore all stock).
     // Returns true if the 3D preview model should be refreshed.

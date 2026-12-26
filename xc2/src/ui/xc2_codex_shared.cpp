@@ -340,6 +340,7 @@ void CodexStore::ensure_loading() {
         job = std::async(std::launch::async, world::load_index);
     } catch (const std::exception &e) {
         failed = true;
+        ui::set_fitting_unavailable(true);
         NXLOG_W("guide", "codex worker unavailable: %s", e.what());
     }
 }
@@ -410,6 +411,8 @@ bool CodexStore::poll_and_refresh(bool force_progress) {
             NXLOG_W("guide", "codex read failed: %s", e.what());
         }
         failed = !loaded;
+        ui::set_fitting_unavailable(failed || index.showcase.drivers.empty() ||
+                                    index.showcase.blades.empty() || index.showcase.weapons.empty());
         ++data_rev;
         changed = true;
     }

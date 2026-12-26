@@ -1,5 +1,7 @@
 # Modifications to fefw-recomp
 
+2026-12-26 — Added an optional visibility predicate for Gameplay toggles and their child controls in play_types.h and play_ui.cpp. Updated the generated configuration reference.
+
 2026-12-26 — Added a read-only mounted RomFS file probe and reader in `runtime/include/nxrt/services.h` and `runtime/src/services/fs.cpp` so the model viewer can preview virtual wardrobe slots.
 
 This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original GitHub repository now returns **404 / removed**; this vendored copy is preserved and maintained self-contained inside the Xenoblade Chronicles 2 NS2E recomp project). Upstream base and provenance: [UPSTREAM.md](UPSTREAM.md).

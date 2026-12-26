@@ -616,6 +616,15 @@ static void test_p3_team_draft_and_active_party() {
     assert(!td.outfit_is_applied("wardrobe_nia"));
     assert(!td.weapon_is_applied(1001u));
 
+    // Old inactive F1 overrides may refer to missing mods or locked weapons.
+    td.restore_character_stock("wardrobe_nia", 1001u);
+    assert(td.desired == live);
+    const auto visible = active_look(td.desired);
+    assert(visible.at(weapons).empty() && visible.at("wardrobe_nia") == "game");
+    td.desired[weapon_on] = "true";
+    assert(td.build_apply_changes().size() == 1 && td.desired_weapon(1001u).r == 99);
+    td.discard();
+
     // Stage Rex outfit from wardrobe=false -> dormant Nia cleared to "game", only Rex changes!
     td.set_outfit("wardrobe_rex", "prototype_suit");
     assert(td.dirty());
@@ -680,6 +689,11 @@ static void test_p3_team_draft_and_active_party() {
     td.reset_from_applied(active_live);
     assert(td.outfit_is_applied("wardrobe_nia"));
     assert(td.weapon_is_applied(1001u));
+    td.load_preset(live, 4);
+    assert(td.build_apply_changes().size() == 2);
+    assert(td.desired.at(weapons) == preset.at(weapons));
+    assert(td.desired.at("wardrobe_nia") == "candy_stripe");
+    td.discard();
     td.restore_all_stock();
     assert(td.dirty());
     assert(td.desired.at(clothes_on) == "false");

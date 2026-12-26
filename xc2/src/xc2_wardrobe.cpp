@@ -4,7 +4,7 @@
 // The game asks two functions which outfit a character wears: f_71003420d0 (Driver: the equipped accessories) and
 // f_7100341b50 (Blade: Poppi's parts, the equipped Aux Cores, then the New Style option for Pyra and Mythra). Both
 // return a model path such as "bl/bl110101", or null for the character's own model. Entry hooks answer for the
-// characters picked in F1 > Gameplay instead; nothing is equipped and the save is never written.
+// characters picked in the Fitting Room instead; nothing is equipped and the save is never written.
 // GameActions combines outfit and weapon changes before reloading field models.
 
 #include "xc2_wardrobe.h"
@@ -748,7 +748,7 @@ void arm_301(uint64_t main_base) {
     // (ensure_mod_slots runs on the first game tick - see poll_changes: it needs both the config
     // and the romfs mod overlay, which postdate the arm.)
     sync_config(false);
-    NXLOG_I("wardrobe", "wardrobe=%s ([xc2] wardrobe; F1 > Gameplay toggles it live)",
+    NXLOG_I("wardrobe", "wardrobe=%s ([xc2] wardrobe)",
             g_enabled.load(std::memory_order_relaxed) ? "on" : "off");
 
     nxrt::hook_add_entry(main_base + 0x3420d0ull, hook_driver_outfit);

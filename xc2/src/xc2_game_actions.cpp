@@ -15,6 +15,7 @@ using game::Position;
 constexpr char tag[] = "appearance";
 nxrt::GuestFn original = nullptr;
 std::mutex config_mutex;
+bool manual_requested = false;
 bool resample = true; // protected by config_mutex
 
 // All other state is owned exclusively by GameApplet::update.
@@ -129,7 +130,9 @@ void tick(::Ctx* c) {
         if (!lock || (--poll_in > 0 && !resample)) return;
         poll_in = 10;
         const auto outfits = wardrobe::poll_changes(c);
-        const auto weapons = wt::poll_changes();
+        auto weapons = wt::poll_changes();
+        weapons.manual |= manual_requested;
+        manual_requested = false;
         pending.merge(outfits, weapons);
         if (resample || outfits || weapons.any())
             NXLOG_I(tag, "sample outfits=0x%llx weapons=%zu manual=%d pending=%d",
@@ -148,6 +151,12 @@ void update(::Ctx* c) {
     original(c);
 }
 } // namespace
+
+void request_appearance_refresh() {
+    std::lock_guard lock(config_mutex);
+    manual_requested = true;
+    resample = true;
+}
 
 bool apply_appearance(const std::vector<std::pair<std::string, std::string>>& changes, std::string* error) {
     std::lock_guard lock(config_mutex);

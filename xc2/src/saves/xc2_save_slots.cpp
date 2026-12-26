@@ -1222,7 +1222,10 @@ void refresh_slots_locked(SaveSlotsState& s) {
 void load_autosave_config_locked(SaveSlotsState& s) {
     if (s.autosave_cfg_loaded) return;
     s.autosave_cfg_loaded = true;
-    s.autosave_cfg.enabled = nxrt::config_get_bool("xc2", "autosave", true);
+    // Preserve autosave for existing Hub opt-ins without enabling background
+    // saves for players who only gained F2 through the new UI default.
+    const bool opted_in = nxrt::config_has("xc2", "ui_conduit") && nxrt::config_get_bool("xc2", "ui_conduit", false);
+    s.autosave_cfg.enabled = nxrt::config_get_bool("xc2", "autosave", opted_in);
     s.autosave_cfg.on_post_battle = nxrt::config_get_bool("xc2", "autosave_post_battle", true);
     s.autosave_cfg.on_map_change = nxrt::config_get_bool("xc2", "autosave_map_change", true);
     s.autosave_cfg.periodic_min = static_cast<int>(

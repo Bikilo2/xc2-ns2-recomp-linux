@@ -115,6 +115,8 @@ void init_quick_hub(nxrt::gfx::Renderer* renderer = nullptr);
 void shutdown_quick_hub();
 
 bool quick_hub_enabled();
+bool legacy_appearance_ui();
+void set_fitting_unavailable(bool unavailable);
 bool quick_hub_open();
 void close_quick_hub();
 

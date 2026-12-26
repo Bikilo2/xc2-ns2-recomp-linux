@@ -92,6 +92,7 @@ struct QueuedAction {
 
 struct HubState {
     std::atomic<bool> enabled{false};
+    std::atomic<bool> fitting_unavailable{false};
     std::atomic<bool> hub_open{false};
     std::atomic<bool> hub_expanded{false};
     bool hub_expanded_loaded = false;
@@ -505,8 +506,8 @@ uint64_t request_clean_frame_capture() {
 void init_quick_hub(nxrt::gfx::Renderer* renderer) {
     auto& s = st();
     s.renderer = renderer;
-    const bool en = nxrt::config_get_bool("xc2", "ui_conduit", false);
-    s.enabled.store(en, std::memory_order_relaxed);
+    const bool en = nxrt::config_get_bool("xc2", "ui_conduit", true);
+    s.fitting_unavailable.store(false);
     if (!en) return;
 
     using L = nxrt::services::Language;
@@ -523,7 +524,13 @@ void init_quick_hub(nxrt::gfx::Renderer* renderer) {
     hub_desc.allow_sbs_mirror = true;
     s.hub_token = nxrt::gfx::register_canvas(nxrt::gfx::CanvasLayerId::ModalHub, hub_desc, draw_quick_hub);
 
-    push_toast("ConduitRT Quick Hub 就绪", "按 [F2] 打开现代存档管理与玩家中枢", 0x62E2F5FFu, 4.0f, 8);
+    if (!s.hub_token) {
+        shutdown_quick_hub();
+        return;
+    }
+    s.enabled.store(true, std::memory_order_release);
+    push_toast(tr("ConduitRT Quick Hub 就绪", "ConduitRT Quick Hub ready"),
+               tr("按 [F2] 打开存档管理、世界图鉴和试衣间", "Press [F2] for saves, World Codex and Fitting Room"), 0x62E2F5FFu, 4.0f, 8);
     NXLOG_I(kTag, "ConduitRT QuickHub armed ([xc2] ui_conduit = true, press F2 to toggle)");
 }
 
@@ -556,6 +563,14 @@ void shutdown_quick_hub() {
     }
     s.renderer = nullptr;
     s.enabled.store(false, std::memory_order_relaxed);
+}
+
+bool legacy_appearance_ui() {
+    return !quick_hub_enabled() || st().fitting_unavailable.load();
+}
+
+void set_fitting_unavailable(bool unavailable) {
+    st().fitting_unavailable.store(unavailable);
 }
 
 bool quick_hub_enabled() { return st().enabled.load(std::memory_order_relaxed); }
