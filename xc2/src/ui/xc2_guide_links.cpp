@@ -4,13 +4,14 @@
 namespace xc2::guide::detail {
 namespace {
 struct LinkLayout {
-    Rect back, list, action;
+    Rect back, list, action, details;
     float pitch;
     int capacity;
     LinkLayout(Rect r, float s) {
         back = {r.x, r.y, 114*s, 34*s};
         list = {r.x, r.y + 54*s, r.w, r.h - 112*s};
         action = {r.x + r.w - 196*s, r.y + r.h - 38*s, 196*s, 36*s};
+        details = {r.x + r.w - 156*s, r.y, 156*s, 34*s};
         pitch = 82*s;
         capacity = std::max(1, int(list.h / pitch));
     }
@@ -19,9 +20,10 @@ struct LinkLayout {
 
 std::string node_label(const world::AffinityNode &a) {
     std::string label = a.role == 0 ? tr("关键牵绊", "Key Affinity") :
-                        a.role <= 3 ? tr("必杀技 ", "Special ") : tr("战斗技能 ", "Battle Skill ");
-    if (a.role) label += std::to_string(a.role <= 3 ? a.role : a.role - 3);
-    return label + "   Lv. " + std::to_string(a.level);
+                        a.role <= 3 ? tr("必杀技 ", "Special ") :
+                        a.role <= 6 ? tr("战斗技能 ", "Battle Skill ") : tr("场景技能 ", "Field Skill ");
+    if (a.role) label += std::to_string((a.role - 1) % 3 + 1);
+    return label + " Lv. " + std::to_string(a.level);
 }
 std::string requirement_label(world::Requirement k) {
     using R = world::Requirement;
@@ -36,6 +38,17 @@ std::string requirement_label(world::Requirement k) {
     case R::Quest: return tr("任务进度", "Quest progress");
     case R::Trust: return tr("信赖度", "Trust");
     case R::FieldSkill: return tr("场景技能", "Field Skill");
+    case R::Chart: return tr("牵绊环等级", "Affinity Chart level");
+    case R::Party: return tr("队伍编成", "Party composition");
+    case R::Craft: return tr("用手艺制作全部可制作的道具", "Craft every available item");
+    case R::MercRank: return tr("提升佣兵团等级", "Raise Merc Group level");
+    case R::MercMission: return tr("完成佣兵团任务", "Complete a Merc Mission");
+    case R::Development: return tr("提升地区发展度", "Raise development level");
+    case R::Unique: return tr("讨伐不同种类的珍稀种", "Defeat different Unique Monsters");
+    case R::Delivery: return tr("填满食物箱", "Fill a food box");
+    case R::Dig: return tr("在各地采掘", "Excavate at different sites");
+    case R::Deeds: return tr("积累善行", "Perform good deeds");
+    case R::Visit: return tr("与同伴前往指定地点", "Visit a location with allies");
     case R::Stat: return tr("累计记录", "Activity record");
     default: return tr("条件尚未判明", "Unknown requirement");
     }
@@ -71,27 +84,51 @@ std::string stat_label(uint32_t id) {
     }
 }
 
-std::string gate_label(const world::AffinityNode &a, uint32_t scenario) {
-    std::string result;
-    for (const auto &g : a.gates) {
-        std::string label;
+struct Conditions {
+    std::string pending, other, met;
+    bool unresolved = false;
+};
+
+Conditions explain(const world::AffinityIndex &index, const world::AffinityNode &node,
+                   const codex::LiveProgressSnapshot &progress) {
+    Conditions out;
+    const auto *self = progress.affinity(node);
+    if (self && self->unlocked) return out;
+    auto append = [](std::string &dst, const std::string &label) {
+        if (dst.find(label) != std::string::npos) return;
+        if (!dst.empty()) dst += "   /   ";
+        dst += label;
+    };
+    for (const auto &g : node.gates) {
+        if (g.objective && g.kind == node.kind && g.kind != world::Requirement::Unknown) continue;
         if (g.story()) {
-            label = tr("主线进度", "Story");
-            if (scenario && (scenario >= 11000) == (g.minimum >= 11000)) {
-                if (scenario < g.minimum) label += tr("未到", " pending");
-                else if (scenario > g.maximum) label += tr("超出区间", " outside range");
-                else label += tr("在区间内", " in range");
-            }
-        } else if (g.kind != a.kind || g.kind == world::Requirement::Unknown) {
-            label = g.kind == world::Requirement::Unknown ? tr("其他条件待核实", "Other condition unknown")
-                                                          : requirement_label(g.kind);
-        }
-        if (!label.empty() && result.find(label) == std::string::npos) {
-            if (!result.empty()) result += "  /  ";
-            result += label;
-        }
+            const auto scenario = progress.scenario_flag;
+            if (!progress.valid || !progress.in_game || !scenario ||
+                (scenario >= 11000) != (g.minimum >= 11000)) {
+                append(out.other, tr("主线进度", "Story progress"));
+            } else if (scenario < g.minimum) {
+                std::string next = tr("推进主线", "Advance the story");
+                if (g.minimum < 11000 && scenario / 1000 < g.minimum / 1000)
+                    next += tr("至第 ", " to Chapter ") + std::to_string(g.minimum / 1000) + tr(" 章", "");
+                append(out.pending, next);
+            } else if (scenario > g.maximum) {
+                append(out.pending, tr("已超出主线条件范围", "Past the story window"));
+            } else append(out.met, tr("主线进度", "Story progress"));
+        } else if (g.kind == world::Requirement::Chart) {
+            const auto *need = index.prerequisite(node, g);
+            const auto *state = need ? progress.affinity(*need) : nullptr;
+            const auto label = need ? node_label(*need) :
+                tr("其他牵绊节点 Lv. ", "Other affinity node Lv. ") + std::to_string(g.minimum);
+            if (state && state->unlocked) append(out.met, label);
+            else if (state) append(out.pending, tr("先解锁", "Unlock ") + label);
+            else append(out.other, label);
+        } else if (g.kind != world::Requirement::Unknown) {
+            auto label = requirement_label(g.kind);
+            if (g.minimum) label += " " + std::to_string(g.minimum);
+            append(out.other, label);
+        } else out.unresolved = true;
     }
-    return result;
+    return out;
 }
 } // namespace
 
@@ -100,6 +137,7 @@ void WorldPanel::reset_pages() {
     history.clear();
     links.clear();
     affinity_cursor = -1;
+    affinity_detail = false;
 }
 
 void WorldPanel::save_page() {
@@ -113,6 +151,7 @@ void WorldPanel::save_page() {
         driver_scope, driver_outfit, visible_drivers.empty() ? size_t(-1) : visible_drivers[driver_selected],
         driver_stance});
     affinity_cursor = -1;
+    affinity_detail = false;
     links.clear();
 }
 
@@ -200,7 +239,11 @@ void WorldPanel::build_links() {
         };
         links = a.resolve(forward, forward ? chart(key) : key, [&](size_t j) {
             return forward ? monster_unlock(index.entries[j]).unlocked : blade_unlock(blades[j]).unlocked;
-        }, free_view, scenario);
+        }, free_view, scenario, [&](const auto &node, const auto &gate) {
+            const auto *need = a.prerequisite(node, gate);
+            const auto *state = need ? live_prog.affinity(*need) : nullptr;
+            return live_prog.in_game && state && state->unlocked;
+        });
         if (!forward) {
             std::erase_if(links, [&](const auto &link) {
                 return chart(blades[link.destination].id) != a.rows[link.row].blade;
@@ -215,6 +258,7 @@ void WorldPanel::build_links() {
         }
     }
     affinity_cursor = std::min(affinity_cursor, std::max(0, int(links.size()) - 1));
+    if (links.empty() || links[affinity_cursor].partner) affinity_detail = false;
 }
 
 bool WorldPanel::input_links(const Event &e, Rect r, float s) {
@@ -222,8 +266,17 @@ bool WorldPanel::input_links(const Event &e, Rect r, float s) {
     auto clicked = [&](Rect rect) {
         return e.mouse_click && e.mouse_in_safe && ui::sdf::rect_contains(e.mouse_x, e.mouse_y, rect);
     };
+    if (affinity_detail) {
+        if (e.cancel || e.action_x || clicked(l.back) || clicked(l.details) || clicked(l.action) || e.confirm)
+            affinity_detail = false;
+        return e.cancel;
+    }
     if (e.cancel || clicked(l.back)) { restore_page(); return true; }
     if (links.empty()) return false;
+    if ((e.action_x || clicked(l.details)) && !links[affinity_cursor].partner) {
+        affinity_detail = true;
+        return false;
+    }
     const int n = int(links.size());
     const int first = list_first(affinity_cursor, n, l.capacity);
     const int wheel = (e.mouse_wheel_y < 0) - (e.mouse_wheel_y > 0);
@@ -235,7 +288,10 @@ bool WorldPanel::input_links(const Event &e, Rect r, float s) {
     }
     if (!open) return false;
     const size_t dest = links[affinity_cursor].destination;
-    if (dest == world::AffinityLink::none) return false;
+    if (dest == world::AffinityLink::none) {
+        affinity_detail = true;
+        return false;
+    }
     if (mode == 4 && links[affinity_cursor].partner) {
         save_page();
         mode = 3;
@@ -275,11 +331,53 @@ void WorldPanel::draw_links(const Canvas &c, Rect r, float alpha) const {
         else if (totals.known)
             heading += tr("    已核对 ", "    Verified ") + std::to_string(totals.known) + " / 35";
     }
-    ui::sdf::label(c, r.x + 132*s, r.y + 5*s, 19, kGold, heading, r.w - 144*s);
+    ui::sdf::label(c, r.x + 132*s, r.y + 5*s, 19, kGold, heading, r.w - 302*s);
     if (links.empty()) {
         ui::sdf::box(c, l.list, false, alpha);
         ui::sdf::label(c, r.x + 22*s, l.list.y + 24*s, 16, kDim,
             tr("当前没有可查看的关联。", "No visible links for this entry."), r.w - 44*s);
+        return;
+    }
+    const auto &selected_link = links[affinity_cursor];
+    if (!selected_link.partner) {
+        ui::sdf::button(c, l.details, affinity_detail ? tr("列表  X", "List  X") : tr("条件详情  X", "Details  X"),
+                        affinity_detail, alpha, 14);
+    }
+    if (affinity_detail && !selected_link.partner) {
+        const auto &node = index.affinity.rows[selected_link.row];
+        const auto *state = live_prog.affinity(node);
+        const auto info = explain(index.affinity, node, live_prog);
+        ui::sdf::box(c, l.list, false, alpha);
+        const float x = l.list.x + 22*s, width = l.list.w - 44*s;
+        float y = l.list.y + 16*s;
+        auto line = [&](const std::string &text, uint32_t color, float size = 16.f) {
+            if (text.empty()) return;
+            const auto lines = ui::sdf::wrap_two_lines(c, size, text, width, en);
+            for (const auto *part : {&lines.first, &lines.second}) {
+                if (part->empty() || y + 23*s > l.list.y + l.list.h) continue;
+                ui::sdf::label(c, x, y, size, color, *part, width);
+                y += (size + 8)*s;
+            }
+            y += 6*s;
+        };
+        std::string title = node_label(node);
+        if (free_view) title += "   " + node.ability.get(en);
+        title += !state ? tr("    状态未知", "    Status unknown") :
+                 state->unlocked ? tr("    已解锁", "    Unlocked") : tr("    未解锁", "    Locked");
+        line(title, kGold, 19);
+        line(info.pending, kCyan);
+        std::string task = node.stat ? stat_label(node.stat) : requirement_label(node.kind);
+        if (state && state->target && node.slot == 1 && state->type == node.task_type)
+            task += "    " + std::to_string(state->current) + " / " + std::to_string(state->target);
+        else if (node.required) task += tr("    要求 ", "    Need ") + std::to_string(node.required);
+        line(task, kWhite);
+        if (!info.other.empty()) line(tr("相关条件  ", "Conditions  ") + info.other, kWhite);
+        if (free_view) line(node.description.get(en), kWhite);
+        else if (!node.description.get(en).empty())
+            line(tr("防剧透已隐藏任务原文", "Spoiler protection hides the original task text"), kDim, 14);
+        if (!info.met.empty()) line(tr("已满足  ", "Met  ") + info.met, kDim, 14);
+        if (info.unresolved) line(tr("另有附加条件，具体要求尚未确认", "An additional condition is not yet identified"), kDim, 14);
+        ui::sdf::button(c, l.action, tr("返回列表  A", "Back to list  A"), true, alpha, 14);
         return;
     }
     const int n = int(links.size());
@@ -301,7 +399,7 @@ void WorldPanel::draw_links(const Canvas &c, Rect r, float alpha) const {
         if (free_view && !a.ability.get(en).empty()) title += "  " + a.ability.get(en);
         if (a.slot > 1) title += tr("  条件 ", "  Slot ") + std::to_string(a.slot);
         title += "    " + (a.stat ? stat_label(a.stat) : requirement_label(a.kind));
-        const auto gates = gate_label(a, live_prog.valid && live_prog.in_game ? live_prog.scenario_flag : 0u);
+        const auto info = explain(index.affinity, a, live_prog);
 
         const auto *progress = live_prog.affinity(a);
         const bool counted = progress && progress->target && a.slot == 1 && progress->type == a.task_type;
@@ -318,7 +416,11 @@ void WorldPanel::draw_links(const Canvas &c, Rect r, float alpha) const {
             ui::sdf::label(c, status_x, box.y + 34*s, 14, kDim,
                 tr("要求  ", "Need  ") + std::to_string(a.required), 174*s);
         }
-        std::string detail = gates;
+        std::string detail = info.pending;
+        if (!info.other.empty()) {
+            if (!detail.empty()) detail += "   /   ";
+            detail += info.other;
+        }
         if (forward && link.destination != world::AffinityLink::none) {
             const auto &monster = index.entries[link.destination];
             if (!detail.empty()) detail += "   /   ";
@@ -329,12 +431,9 @@ void WorldPanel::draw_links(const Canvas &c, Rect r, float alpha) const {
             if (!detail.empty()) detail += "   /   ";
             detail += a.description.get(en);
         }
-        if (detail.empty() && a.kind != world::Requirement::NoTask)
-            detail = !a.purpose ? tr("未找到对应任务", "Task unavailable") :
-            free_view ? tr("无详细说明", "Details unavailable") :
-                        tr("防剧透已隐藏详情", "Details hidden by spoiler protection");
+        if (detail.empty() && !info.met.empty()) detail = tr("已满足  ", "Met  ") + info.met;
         const auto lines = ui::sdf::wrap_two_lines(c, 14, detail, text_width, en);
-        ui::sdf::label(c, box.x + 16*s, box.y + 32*s, 14, kDim, lines.first, text_width);
+        ui::sdf::label(c, box.x + 16*s, box.y + 32*s, 14, info.pending.empty() ? kDim : kCyan, lines.first, text_width);
         if (!lines.second.empty())
             ui::sdf::label(c, box.x + 16*s, box.y + 51*s, 14, kDim, lines.second, text_width);
     }
@@ -350,8 +449,9 @@ void WorldPanel::draw_links(const Canvas &c, Rect r, float alpha) const {
         else footer += tr("    暂无节点进度", "    Node progress unavailable");
     }
     ui::sdf::label(c, r.x, l.action.y + 8*s, 14, kDim, footer, r.w - 208*s);
-    const auto &selected_link = links[affinity_cursor];
-    if (selected_link.destination != world::AffinityLink::none)
+    if (selected_link.destination == world::AffinityLink::none)
+        ui::sdf::button(c, l.action, tr("条件详情  A", "Details  A"), true, alpha, 14);
+    else
         ui::sdf::button(c, l.action, !forward ? tr("查看异刃  A", "View Blade  A") :
             selected_link.partner ? tr("查看御刃者  A", "View Driver  A") :
                                     tr("查看怪物  A", "View monster  A"), true, alpha, 14);

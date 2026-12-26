@@ -101,7 +101,8 @@ struct AffinityProgress {
     bool unlocked{};
     bool operator==(const AffinityProgress &) const = default;
 };
-using AffinityChart = std::array<AffinityProgress, 35>;
+// Roles 7..9 are field skill dependencies. Keep them out of the chart total.
+using AffinityChart = std::array<AffinityProgress, 50>;
 
 inline AffinityChart read_affinity_chart(const uint8_t *blade, uint16_t id) {
     constexpr size_t first = 0xc4, stride = 0x90, node_size = 0x1c;
@@ -117,7 +118,7 @@ inline AffinityChart read_affinity_chart(const uint8_t *blade, uint16_t id) {
         return v;
     };
     AffinityChart chart{};
-    for (unsigned role = 0; role < 7; ++role) {
+    for (unsigned role = 0; role < 10; ++role) {
         const unsigned group = role ? role - 1 : 9;
         const auto *set = blade + first + group * stride;
         const auto set_id = word(set);
@@ -145,7 +146,7 @@ struct LiveProgressSnapshot {
 
     const AffinityProgress *affinity(const guide::world::AffinityNode &node) const {
         if (!valid || torna_chart(node.blade) != is_torna || !node.goal ||
-            node.role >= 7 || !node.level || node.level > 5) return nullptr;
+            node.role >= 10 || !node.level || node.level > 5) return nullptr;
         const auto it = charts.find(node.blade);
         if (it == charts.end()) return nullptr;
         const auto &p = it->second[node.role * 5 + node.level - 1];
@@ -162,6 +163,7 @@ struct LiveProgressSnapshot {
         for (const auto &link : links) {
             if (link.partner || link.row >= index.rows.size()) continue;
             const auto &node = index.rows[link.row];
+            if (node.role >= 7) continue;
             const auto *p = affinity(node);
             if (!p) continue;
             auto &used = seen[node.role * 5 + node.level - 1];

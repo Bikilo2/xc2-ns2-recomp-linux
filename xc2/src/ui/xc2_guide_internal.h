@@ -373,6 +373,7 @@ struct WorldPanel {
     };
     std::vector<Page> history;
     int affinity_cursor = -1;
+    bool affinity_detail = false;
     std::vector<world::AffinityLink> links;
     void save_page();
     void restore_page();

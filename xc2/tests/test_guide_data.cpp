@@ -126,6 +126,46 @@ static void test_affinity_progress() {
     assert(!parse_base_progress(base.data(), 100, snap, ProgressSource::Live) && snap.charts.empty());
 }
 
+static void test_affinity_prerequisites() {
+    using namespace world;
+    AffinityIndex index;
+    AffinityNode parent{};
+    parent.blade = 1; parent.set_id = 22; parent.role = 3; parent.level = 4;
+    parent.goal = 50;
+    index.add(parent);
+    AffinityNode child{};
+    child.blade = 1; child.set_id = 23; child.role = 2; child.level = 5; child.config = 9;
+    AffinityGate gate{9, 2, 4};
+    gate.kind = Requirement::Chart;
+    gate.set_id = 22;
+    child.gates.push_back(gate);
+    index.add(child);
+    const auto *target = index.prerequisite(child, gate);
+    assert(target && target->role == 3 && target->level == 4);
+    child.blade = 2;
+    assert(!index.prerequisite(child, gate));
+    child.blade = 1;
+    parent.role = 9; parent.set_id = gate.set_id = 55;
+    index.field_requirements.push_back(parent);
+    assert(index.prerequisite(child, gate)->role == 9);
+    gate.minimum = 0;
+    assert(!index.prerequisite(child, gate));
+    std::vector<Entry> e(1);
+    e[0].config = 9;
+    std::vector<BladeEntry> b(1);
+    b[0].id = 1;
+    index.bind(e, b);
+    auto visible = [](size_t) { return true; };
+    auto verified = [](const auto &, const auto &) { return true; };
+    assert(index.resolve(false, 9, visible).empty());
+    assert(index.resolve(false, 9, visible, false, 0, verified).size() == 1);
+    index.rows[1].gates.push_back({1, 2, 3001, 4001});
+    assert(index.resolve(false, 9, visible, false, 3000, verified).empty());
+    assert(index.resolve(true, 1, visible, false, 3001, verified).back().destination == 0);
+    index.rows[1].gates.push_back({4, 87});
+    assert(index.resolve(false, 9, visible, false, 3001, verified).empty());
+}
+
 static void test_affinity_links() {
     std::map<std::string, uint32_t> fields{{"TaskType1", 1}, {"TaskID1", 10}, {"TaskType3", 12},
         {"TaskID3", 40}, {"Branch3", 2}, {"TaskCondition4", 5}};
@@ -939,6 +979,7 @@ static void test_p3_team_draft_and_active_party() {
 int main() {
     test_travel_sequence();
     test_affinity_progress();
+    test_affinity_prerequisites();
     test_affinity_links();
     test_travel_evidence();
     test_world();

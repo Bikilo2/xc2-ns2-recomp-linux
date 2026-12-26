@@ -253,10 +253,13 @@ inline bool weapon_matches_owner(const WeaponEntry &we, const WeaponOwnerRef &ow
 
 // Keys are CHR_Bl and CHR_EnArrange ids, never enemy book numbers.
 // Only explicit, single-configuration battle objectives are actionable here.
-enum class Requirement { Unknown, NoTask, Battle, Collect, Use, Reach, Talk, BladeQuest, Quest, Trust, FieldSkill, Stat };
+enum class Requirement { Unknown, NoTask, Battle, Collect, Use, Reach, Talk, BladeQuest, Quest, Trust, FieldSkill, Stat,
+                         Chart, Party, Craft, MercRank, MercMission, Development, Unique, Delivery, Dig, Deeds, Visit };
 struct AffinityGate {
     uint32_t type, ref, minimum{}, maximum{};
     Requirement kind = Requirement::Unknown;
+    uint32_t set_id{};
+    bool objective{};
     bool story() const { return type == 1 && minimum && maximum >= minimum; }
 };
 struct AffinityNode {
@@ -269,10 +272,12 @@ struct AffinityNode {
     uint32_t set_id{}, quest{};
 
     // A scenario comparison is evidence for this range alone, never a node unlock.
-    bool can_route(bool free, uint32_t scenario) const {
+    bool can_route(bool free, uint32_t scenario, const auto &met) const {
         if (free) return true;
-        for (const auto &g : gates)
+        for (const auto &g : gates) {
+            if (g.kind == Requirement::Chart && met(*this, g)) continue;
             if (!g.story() || scenario < g.minimum || scenario > g.maximum) return false;
+        }
         return true;
     }
 };
@@ -290,6 +295,8 @@ struct AffinityIndex {
     std::map<uint32_t, std::vector<size_t>> monsters, blades;
     // Gallery and playable rows may share a character but use different charts.
     std::map<uint32_t, uint32_t> alternate_chart;
+    // Field skills can be prerequisites without belonging to the 35 displayed nodes.
+    std::vector<AffinityNode> field_requirements;
 
     uint32_t chart_for(uint32_t gallery_id, const auto &has_chart) const {
         const auto it = alternate_chart.find(gallery_id);
@@ -313,9 +320,26 @@ struct AffinityIndex {
         }
     }
 
-    template<class Visible>
+    const AffinityNode *prerequisite(const AffinityNode &node, const AffinityGate &gate) const {
+        if (gate.kind != Requirement::Chart || !gate.set_id || !gate.minimum || gate.minimum > 5) return nullptr;
+        const auto it = by_blade.find(node.blade);
+        if (it == by_blade.end()) return nullptr;
+        for (auto i : it->second) {
+            const auto &candidate = rows[i];
+            if (candidate.set_id == gate.set_id && candidate.level == gate.minimum) return &candidate;
+        }
+        for (const auto &candidate : field_requirements)
+            if (candidate.blade == node.blade && candidate.set_id == gate.set_id &&
+                candidate.level == gate.minimum) return &candidate;
+        return nullptr;
+    }
+
+    struct NoEvidence {
+        bool operator()(const AffinityNode &, const AffinityGate &) const { return false; }
+    };
+    template<class Visible, class Met = NoEvidence>
     std::vector<AffinityLink> resolve(bool from_blade, uint32_t id, Visible visible,
-                                      bool free = false, uint32_t scenario = 0) const {
+                                      bool free = false, uint32_t scenario = 0, Met met = {}) const {
         std::vector<AffinityLink> result;
         const auto &sources = from_blade ? by_blade : by_config;
         const auto &targets = from_blade ? monsters : blades;
@@ -324,7 +348,7 @@ struct AffinityIndex {
         for (auto i : source->second) {
             const auto dest = targets.find(from_blade ? rows[i].config : rows[i].blade);
             const auto before = result.size();
-            if (dest != targets.end() && rows[i].can_route(free, scenario)) {
+            if (dest != targets.end() && rows[i].can_route(free, scenario, met)) {
                 for (auto j : dest->second)
                     if (visible(j)) result.push_back({i, j});
             }
@@ -728,6 +752,9 @@ inline AffinityIndex load_affinity(const Table &blades, const Bytes &common, con
     arts_en.load(ms_en, "btl_arts_bl_ms");
     skills_cn.load(ms_cn, "btl_skill_bl_name");
     skills_en.load(ms_en, "btl_skill_bl_name");
+    Table affinity_levels, parties;
+    affinity_levels.load(common, "FLD_ConditionAchievement");
+    parties.load(common, "FLD_ConditionPT");
     Table conditions, objectives, scenarios, quest_flags, blade_quests, flags, talks, ideas, stats, collect, use;
     conditions.load(common, "FLD_ConditionList");
     objectives.load(common, "FLD_QuestCondition");
@@ -749,6 +776,7 @@ inline AffinityIndex load_affinity(const Table &blades, const Bytes &common, con
             const auto ref = num(conditions, list, ("Condition" + suffix).c_str());
             if (!type && !ref) continue;
             AffinityGate g{type, ref};
+            g.objective = objective;
             if (type == 1 && !num(scenarios, ref, "NotScenarioMin") && !num(scenarios, ref, "NotScenarioMax")) {
                 g.minimum = num(scenarios, ref, "ScenarioMin");
                 g.maximum = num(scenarios, ref, "ScenarioMax");
@@ -756,10 +784,36 @@ inline AffinityIndex load_affinity(const Table &blades, const Bytes &common, con
                 const auto q = num(quest_flags, ref, "QuestFlag1");
                 if (q) g.kind = q >= blade_quests.first && q - blade_quests.first < blade_quests.count
                     ? Requirement::BladeQuest : Requirement::Quest;
-            } else if (type == 4 && num(flags, ref, "FlagType") == 2 &&
-                       num(flags, ref, "FlagMin") == 2 && num(flags, ref, "FlagMax") == 2 &&
-                       num(talks, num(flags, ref, "FlagID"), "EventID")) {
-                g.kind = Requirement::Talk;
+            } else if (type == 9) {
+                g.set_id = num(affinity_levels, ref, "AchievementSetID");
+                g.minimum = num(affinity_levels, ref, "Value");
+                if (g.set_id && g.minimum && g.minimum <= 5) g.kind = Requirement::Chart;
+            } else if (type == 6 && num(parties, ref, "PCID1")) {
+                g.kind = Requirement::Party;
+            } else if (type == 4) {
+                const auto bits = num(flags, ref, "FlagType"), id = num(flags, ref, "FlagID");
+                const auto lo = num(flags, ref, "FlagMin"), hi = num(flags, ref, "FlagMax");
+                // Verified 3.0.1 flag families. A flag threshold is not necessarily a player count.
+                if (bits == 2 && lo == 2 && hi == 2 && num(talks, id, "EventID"))
+                    g.kind = Requirement::Talk;
+                else if (bits == 4 && id == 2 && lo && hi == 5) {
+                    g.kind = Requirement::MercRank;
+                    g.minimum = lo;
+                } else if (bits == 4 && (id == 636 || id == 637 || id == 638 || id == 639 ||
+                                         id == 640 || id == 642) && lo && hi == 5) {
+                    g.kind = Requirement::Development;
+                    g.minimum = lo;
+                } else if (bits == 4 && lo == 4 && hi == 4 &&
+                           ((id >= 223 && id <= 226) || (id >= 237 && id <= 243))) {
+                    g.kind = Requirement::MercMission;
+                } else if (objective && bits == 8) {
+                    if (node.blade >= 1127 && node.blade <= 1132 && id == 4278 + (node.blade - 1127))
+                        g.kind = Requirement::Craft;
+                    else if (id == 2164) { g.kind = Requirement::Unique; g.minimum = lo; }
+                    else if (id >= 2248 && id <= 2251) g.kind = Requirement::Delivery;
+                    else if (id == 2139) g.kind = Requirement::Dig;
+                    else if (id == 2134) g.kind = Requirement::Deeds;
+                } else if (objective && bits == 1 && id == 50172) g.kind = Requirement::Visit;
             } else if (type == 7 && num(ideas, ref, "TrustPoint")) {
                 g.kind = Requirement::Trust;
                 g.minimum = num(ideas, ref, "TrustPoint");
@@ -768,10 +822,14 @@ inline AffinityIndex load_affinity(const Table &blades, const Bytes &common, con
         }
         if (start == node.gates.size() || num(conditions, list, "Premise"))
             node.gates.push_back({0, list});
-        if (objective && node.gates.size() == start + 1) {
-            const auto &g = node.gates.back();
-            node.kind = g.kind;
-            if (g.kind == Requirement::Trust) node.required = g.minimum;
+        if (objective) {
+            const auto &first = node.gates[start];
+            if (std::all_of(node.gates.begin() + start, node.gates.end(), [&](const auto &g) {
+                    return g.kind == first.kind && g.minimum == first.minimum;
+                })) {
+                node.kind = first.kind;
+                if (first.kind != Requirement::Chart && !first.story()) node.required = first.minimum;
+            }
         }
     };
     AffinityIndex out;
@@ -853,6 +911,28 @@ inline AffinityIndex load_affinity(const Table &blades, const Bytes &common, con
                     out.add(std::move(row));
                 });
                 if (out.rows.size() == before) out.add(std::move(base));
+            }
+        }
+    }
+    for (const auto &node : out.rows) {
+        for (const auto &gate : node.gates) {
+            if (gate.kind != Requirement::Chart || out.prerequisite(node, gate)) continue;
+            for (uint32_t skill = 1; skill <= 3; ++skill) {
+                // The spelling is the retail column name.
+                const auto column = "FskillAchivement" + std::to_string(skill);
+                if (num(blades, node.blade, column.c_str()) != gate.set_id) continue;
+                const auto field = "AchievementID" + std::to_string(gate.minimum);
+                const auto goal = num(sets, gate.set_id, field.c_str());
+                if (!goal) continue;
+                AffinityNode required{};
+                required.blade = node.blade;
+                required.role = 6 + skill;
+                required.level = gate.minimum;
+                required.set_id = gate.set_id;
+                required.goal = goal;
+                required.quest = num(goals, goal, "Task");
+                out.field_requirements.push_back(std::move(required));
+                break;
             }
         }
     }
