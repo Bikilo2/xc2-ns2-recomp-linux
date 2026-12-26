@@ -191,12 +191,21 @@ struct HubLayout {
     Rect2D footer;
 };
 
-inline HubLayout compute_hub_layout(const Rect2D& safe_rect, float sc, float open_t) {
+inline HubLayout compute_hub_layout(const Rect2D& safe_rect, float sc, float open_t, bool expanded = false) {
     HubLayout L{};
-    const float margin_x = 40.f * sc;
-    const float margin_y = 36.f * sc;
-    const float w = (std::min)(safe_rect.w - margin_x * 2.f, 980.f * sc);
-    const float h = (std::min)(safe_rect.h - margin_y * 2.f, 700.f * sc);
+    float w = 0.f;
+    float h = 0.f;
+    if (expanded) {
+        const float margin_x = 18.f * sc;
+        const float margin_y = 14.f * sc;
+        w = (std::max)(320.f * sc, safe_rect.w - margin_x * 2.f);
+        h = (std::max)(240.f * sc, safe_rect.h - margin_y * 2.f);
+    } else {
+        const float margin_x = 40.f * sc;
+        const float margin_y = 36.f * sc;
+        w = (std::min)(safe_rect.w - margin_x * 2.f, 980.f * sc);
+        h = (std::min)(safe_rect.h - margin_y * 2.f, 700.f * sc);
+    }
     const float slide = (1.f - open_t) * 24.f * sc;
     L.panel = {
         safe_rect.x + (safe_rect.w - w) * 0.5f,
@@ -220,13 +229,18 @@ inline Rect2D language_button(const Rect2D& bar, bool english, float sc) {
     return {bar.x + bar.w - (english ? 66.f : 136.f) * sc, bar.y, 66.f * sc, bar.h};
 }
 
+// Right-aligned Standard/Fullscreen-Expand toggle placed cleanly to the left of "[G / R3] 中文 EN".
+inline Rect2D expand_button(const Rect2D& bar, float sc) {
+    return {bar.x + bar.w - 284.f * sc, bar.y, 74.f * sc, bar.h};
+}
+
 inline Rect2D compute_tab_rect(const Rect2D& tab_bar, int idx, int count, float sc) {
     if (count <= 0 || idx < 0 || idx >= count) return {};
     const float gap = 8.f * sc;
     const float max_tab_w = 210.f * sc;
-    // Reserve right-hand language switcher ("中文" + "EN" + "[G / R3]" hint) so tabs never overlap it.
-    const float lang_reserve = 212.f * sc;
-    const float usable_w = (std::max)(80.f * sc, tab_bar.w - lang_reserve);
+    // Reserve right-hand controls ("[展开/还原]" + "[G / R3]" + "中文" + "EN") so tabs never overlap them.
+    const float right_reserve = 296.f * sc;
+    const float usable_w = (std::max)(80.f * sc, tab_bar.w - right_reserve);
     const float avail = usable_w - gap * static_cast<float>(count - 1);
     const float tab_w = (std::min)(max_tab_w, (std::max)(72.f * sc, avail / static_cast<float>(count)));
     return {tab_bar.x + static_cast<float>(idx) * (tab_w + gap), tab_bar.y, tab_w, tab_bar.h};

@@ -74,11 +74,11 @@ void WorldPanel::open_fit() {
     int cur_outfit = 0;
     studio::WeaponStance cur_stance = studio::WeaponStance::Drawn;
     if (mode == 3 && !visible_drivers.empty()) {
-        tgt = {true, visible_drivers[std::clamp(driver_selected, 0, static_cast<int>(visible_drivers.size()) - 1)], true};
+        tgt = FittingTarget::driver(visible_drivers[std::clamp(driver_selected, 0, static_cast<int>(visible_drivers.size()) - 1)]);
         cur_outfit = driver_outfit;
         cur_stance = driver_stance;
     } else if (mode == 4 && !visible_blades.empty()) {
-        tgt = {false, visible_blades[std::clamp(blade_selected, 0, static_cast<int>(visible_blades.size()) - 1)], true};
+        tgt = FittingTarget::blade(visible_blades[std::clamp(blade_selected, 0, static_cast<int>(visible_blades.size()) - 1)]);
         cur_outfit = blade_outfit;
         cur_stance = blade_stance;
     } else {

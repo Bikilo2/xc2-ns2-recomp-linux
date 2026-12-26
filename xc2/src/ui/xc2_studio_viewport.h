@@ -70,6 +70,8 @@ public:
     void set_pure_view(bool enabled);
     void set_anim_bar_expanded(bool expanded) { session_.anim_bar_expanded = expanded; }
     void close_drawers() { session_.close_drawers(); }
+    void open_drawer(Drawer d);
+    void toggle_drawer(Drawer d);
     void open_quick_fit_drawer();
     void close_quick_fit_drawer();
 

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Shared Fitting Room core + Peer Standalone Fitting Room Quick Hub module ("wardrobe", order 30).
+// Shared Fitting Room core (multi-character pending TeamDraft, cross-type weapons + clipping
+// warning, lock own/all unique defaults, restore stock, Common Blades + Torna + Mods parity,
+// 8-slot Team Presets, natural-only wardrobe_unlocks, unified apply via GameActions)
+// shared by World Codex Quick Fitting drawer and the peer Standalone Fitting Room module ("wardrobe", order 30).
 #include "ui/xc2_fitting_room.h"
 #include "ui/xc2_hub_language.h"
 #include "ui/xc2_sdf_widgets.h"
@@ -27,24 +30,42 @@ constexpr uint32_t kCyan  = ui::sdf::kCyan;
 constexpr uint32_t kWhite = ui::sdf::kWhite;
 constexpr uint32_t kDim   = ui::sdf::kDim;
 constexpr uint32_t kMint  = ui::sdf::kMint;
+constexpr uint32_t kWarn  = 0xFFA84CFFu;  // Amber for cross-type clipping warnings & save guard
 
 Rect drawer_cell(Rect box, float s, int row, int col = 0, int cols = 1) {
-    const float pitch = box.h / 10.f;
+    const float pitch = box.h / 11.f;
     const float width = (box.w - 12.f * s) / static_cast<float>(cols);
     return {box.x + 6.f * s + col * width, box.y + row * pitch + 2.f * s,
             width - 3.f * s, pitch - 4.f * s};
 }
 
-Rect drawer_button(Rect box, float s, int id) {
-    if (id <= 1) return drawer_cell(box, s, id + 1);
-    if (id <= 3) return drawer_cell(box, s, 3, id - 2, 2);
-    if (id == 4) return drawer_cell(box, s, 4);
-    if (id <= 6) return drawer_cell(box, s, 6, id - 5, 2);
-    return drawer_cell(box, s, 7, id - 7, 3);
+// 12 interactive controls in the compact Codex Quick Fitting drawer (linear preview -> apply model):
+// 0=outfit, 1=weapon, 2=cross-type, 3=lock own default, 4=reset char, 5=apply, 6=revert,
+// 7=preset slot, 8=preview preset, 9=save active, 10=rename, 11=delete
+Rect quick_drawer_button(Rect box, float s, int id) {
+    switch (id) {
+    case 0: return drawer_cell(box, s, 1);           // outfit
+    case 1: return drawer_cell(box, s, 2);           // weapon
+    case 2: return drawer_cell(box, s, 3, 0, 3);     // cross-type toggle
+    case 3: return drawer_cell(box, s, 3, 1, 3);     // lock default weapon
+    case 4: return drawer_cell(box, s, 3, 2, 3);     // reset character
+    case 5: return drawer_cell(box, s, 4, 0, 2);     // confirm apply
+    case 6: return drawer_cell(box, s, 4, 1, 2);     // revert preview
+    case 7: return drawer_cell(box, s, 5);           // preset slot selector
+    case 8: return drawer_cell(box, s, 7, 0, 2);     // preview preset
+    case 9: return drawer_cell(box, s, 7, 1, 2);     // save active look
+    case 10: return drawer_cell(box, s, 8, 0, 2);    // rename
+    case 11: return drawer_cell(box, s, 8, 1, 2);    // delete
+    default: return drawer_cell(box, s, 1);
+    }
 }
 
 bool hit_click(const Event &e, Rect a) {
     return e.mouse_click && e.mouse_in_safe && ui::sdf::rect_contains(e.mouse_x, e.mouse_y, a);
+}
+
+bool in_rect(const Event &e, Rect a) {
+    return e.mouse_in_safe && ui::sdf::rect_contains(e.mouse_x, e.mouse_y, a);
 }
 
 }  // namespace
@@ -53,21 +74,76 @@ bool hit_click(const Event &e, Rect a) {
 // Shared FittingSession implementation (Codex Quick Fit + Standalone Fitting Room)
 // ============================================================================
 
+const world::DriverEntry *FittingSession::driver_entry(const CodexStore &store) const {
+    if (!target.valid || !target.is_driver()) return nullptr;
+    if (target.entry_index >= store.index.showcase.drivers.size()) return nullptr;
+    return &store.index.showcase.drivers[target.entry_index];
+}
+
+const world::BladeEntry *FittingSession::blade_entry(const CodexStore &store) const {
+    if (!target.valid || target.is_driver()) return nullptr;
+    if (target.is_common()) {
+        if (target.entry_index >= store.index.showcase.common_blades.size()) return nullptr;
+        return &store.index.showcase.common_blades[target.entry_index];
+    }
+    if (target.entry_index >= store.index.showcase.blades.size()) return nullptr;
+    return &store.index.showcase.blades[target.entry_index];
+}
+
+bool FittingSession::target_is_torna(const CodexStore &store) const {
+    if (const auto *d = driver_entry(store)) return d->torna;
+    if (const auto *b = blade_entry(store)) return b->torna;
+    return false;
+}
+
+uint32_t FittingSession::target_weapon_blade_id(const CodexStore &store) const {
+    if (const auto *d = driver_entry(store)) {
+        if (d->torna && d->def_blade_id >= fitting::wt::kBladeIdMin) {
+            return fitting::wt::canonical_blade_id(d->def_blade_id);
+        }
+        return 0u;
+    }
+    if (const auto *b = blade_entry(store)) {
+        return fitting::wt::canonical_blade_id(b->id);
+    }
+    return 0u;
+}
+
+uint8_t FittingSession::target_weapon_type(const CodexStore &store) const {
+    if (const auto *d = driver_entry(store)) return d->wpn_type;
+    if (const auto *b = blade_entry(store)) return b->wpn_type;
+    return 0u;
+}
+
+fitting::wt::TransmogSlot FittingSession::target_default_weapon(const CodexStore &store) const {
+    if (const auto *d = driver_entry(store)) return {d->def_wpn_r, d->def_wpn_l};
+    if (const auto *b = blade_entry(store)) return {b->def_wpn_r, b->def_wpn_l};
+    return {};
+}
+
+bool FittingSession::outfit_capable(const CodexStore &store) const {
+    return target.valid && !fit_key.empty() && !target_is_torna(store);
+}
+
 bool FittingSession::weapon_capable(const CodexStore &store) const {
-    if (!target.valid || target.is_driver || target.entry_index >= store.index.showcase.blades.size()) return false;
-    const auto &b = store.index.showcase.blades[target.entry_index];
-    return b.wpn_type != 0 && fitting::slot_for(b.id) < fitting::wt::kBladeSlotCount;
+    const uint32_t bid = target_weapon_blade_id(store);
+    return bid >= fitting::wt::kBladeIdMin &&
+           fitting::slot_for(bid) < fitting::wt::kBladeSlotCount &&
+           target_weapon_type(store) != 0u;
+}
+
+bool FittingSession::current_weapon_is_cross_type(const CodexStore &store) const {
+    if (!weapon_capable(store) || draft.weapon_idx < 0) return false;
+    const size_t wi = static_cast<size_t>(draft.weapon_idx);
+    if (wi >= store.index.showcase.weapons.size()) return false;
+    return fitting::is_cross_type_weapon(target_weapon_type(store), store.index.showcase.weapons[wi].wpn_type);
 }
 
 const std::vector<world::OutfitVariant> &FittingSession::looks(const CodexStore &store) const {
     static const std::vector<world::OutfitVariant> kEmpty{};
-    if (!target.valid) return kEmpty;
-    if (target.is_driver) {
-        if (target.entry_index >= store.index.showcase.drivers.size()) return kEmpty;
-        return store.index.showcase.drivers[target.entry_index].outfits;
-    }
-    if (target.entry_index >= store.index.showcase.blades.size()) return kEmpty;
-    return store.index.showcase.blades[target.entry_index].outfits;
+    if (const auto *d = driver_entry(store)) return d->outfits;
+    if (const auto *b = blade_entry(store)) return b->outfits;
+    return kEmpty;
 }
 
 fitting::Options FittingSession::options(const CodexStore &store, bool natural) const {
@@ -95,15 +171,24 @@ fitting::Options FittingSession::options(const CodexStore &store, bool natural) 
         add(wardrobe::Kind::Blade, b,
             codex::evaluate_blade_unlock(b.id, b.group, store.live_prog, !natural && store.free_view).unlocked);
     }
+    for (const auto &cb : store.index.showcase.common_blades) {
+        add(wardrobe::Kind::Blade, cb, true);
+    }
     return opts;
 }
 
 int FittingSession::find_weapon(const CodexStore &store, fitting::wt::TransmogSlot s) const {
+    if (s.r == 0u && s.l == 0u) return -1;
+    const uint8_t pref_wt = target_weapon_type(store);
+    int fallback = -1;
     for (size_t i = 0; i < store.index.showcase.weapons.size(); ++i) {
         const auto &we = store.index.showcase.weapons[i];
-        if (we.rsc_r == s.r && we.rsc_l == s.l && store.weapon_unlock(we).unlocked) return static_cast<int>(i);
+        if (we.rsc_r == s.r && we.rsc_l == s.l && store.weapon_unlock(we).unlocked) {
+            if (pref_wt != 0u && we.wpn_type == pref_wt) return static_cast<int>(i);
+            if (fallback < 0) fallback = static_cast<int>(i);
+        }
     }
-    return -1;
+    return fallback;
 }
 
 bool FittingSession::valid_team(const CodexStore &store, const codex::TeamLook &look) const {
@@ -115,6 +200,14 @@ bool FittingSession::valid_team(const CodexStore &store, const codex::TeamLook &
         if (find_weapon(store, sl) < 0) return false;
         for (const auto &b : sc.blades) {
             if (fitting::wt::canonical_blade_id(b.id) == id) return store.blade_unlock(b).unlocked;
+        }
+        for (const auto &d : sc.drivers) {
+            if (d.torna && d.def_blade_id && fitting::wt::canonical_blade_id(d.def_blade_id) == id) {
+                return store.driver_unlock(d).unlocked;
+            }
+        }
+        for (const auto &cb : sc.common_blades) {
+            if (fitting::wt::canonical_blade_id(cb.id) == id) return true;
         }
         return store.free_view || store.live_prog.owns_blade(id);
     });
@@ -144,251 +237,430 @@ bool FittingSession::save_book(CodexStore &store, const codex::LookBook &book) {
     }
     if (!store.save_wardrobe_book(book, unlocks)) {
         notice = tr("进度文件写入失败", "Progress save failed");
+        notice_warn = true;
         return false;
     }
     return true;
 }
 
+void FittingSession::sync_draft_for_target(const CodexStore &store) {
+    if (!target.valid) return;
+    const auto &lks = looks(store);
+    const std::string desired_v = outfit_capable(store) ? team_draft.desired_outfit(fit_key) : std::string(wardrobe::kValueGame);
+    const int idx = fitting::find_pick(lks, desired_v);
+    bool outfit_ok = false;
+    if (idx >= 0) {
+        if (const auto *d = driver_entry(store)) {
+            outfit_ok = store.driver_outfit_unlock(*d, idx).unlocked;
+        } else if (const auto *b = blade_entry(store)) {
+            outfit_ok = store.blade_outfit_unlock(*b, idx).unlocked;
+        }
+    }
+    draft.fit_game = !outfit_ok || desired_v == wardrobe::kValueGame;
+    draft.outfit_idx = outfit_ok ? idx : 0;
+    draft.outfit_changed = outfit_capable(store) && team_draft.outfit_is_dirty(fit_key);
+
+    const uint32_t bid = target_weapon_blade_id(store);
+    draft.weapon_idx = -1;
+    draft.weapon_changed = false;
+    if (weapon_capable(store)) {
+        const auto sl = team_draft.desired_weapon(bid);
+        if (sl.r != 0u || sl.l != 0u) {
+            draft.weapon_idx = find_weapon(store, sl);
+        }
+        draft.weapon_changed = team_draft.weapon_is_dirty(bid);
+    }
+
+    const std::string applied_v = outfit_capable(store) ? team_draft.applied_outfit(fit_key) : std::string(wardrobe::kValueGame);
+    const int app_idx = fitting::find_pick(lks, applied_v);
+    draft.saved_fit_game = (app_idx < 0 || applied_v == wardrobe::kValueGame);
+    draft.saved_outfit_idx = (app_idx >= 0) ? app_idx : 0;
+    draft.saved_weapon_idx = weapon_capable(store) ? find_weapon(store, team_draft.applied_weapon(bid)) : -1;
+}
+
 void FittingSession::begin_for(CodexStore &store, FittingTarget tgt, int initial_outfit,
                                studio::WeaponStance initial_stance) {
     store.ensure_mod_looks();
-    target = tgt;
-    stance = saved_stance = initial_stance;
+    team_draft.reset_from_applied(capture_team(store));
+    saved_stance = initial_stance;
     focus = 0;
     pending = -1;
     editing_name = false;
     notice.clear();
-    fit_key.clear();
-    if (tgt.valid) {
-        if (tgt.is_driver && tgt.entry_index < store.index.showcase.drivers.size()) {
-            fit_key = store.row_key(wardrobe::Kind::Driver, store.index.showcase.drivers[tgt.entry_index].id);
-        } else if (!tgt.is_driver && tgt.entry_index < store.index.showcase.blades.size()) {
-            fit_key = store.row_key(wardrobe::Kind::Blade, store.index.showcase.blades[tgt.entry_index].id);
-        }
-    }
-    draft.snapshot_baseline(initial_outfit, true, -1);
-    preview_team(store, capture_team(store), false);
+    notice_warn = false;
+    focus_target(store, tgt, initial_stance);
     draft.saved_outfit_idx = initial_outfit;
     save_book(store, store.sidecar_prog.wardrobe_presets);
 }
 
-void FittingSession::preview_team(const CodexStore &store, const codex::TeamLook &look, bool from_slot) {
-    if (!target.valid) return;
-    const auto &lks = looks(store);
-    const std::string v = (!fit_key.empty() && look.contains(fitting::clothes_on) &&
-                           look.at(fitting::clothes_on) == "true" && look.contains(fit_key))
-                              ? look.at(fit_key)
-                              : "game";
-    const int i = fitting::find_pick(lks, v);
-    bool available = false;
-    if (i >= 0) {
-        available = target.is_driver
-            ? store.driver_outfit_unlock(store.index.showcase.drivers[target.entry_index], i).unlocked
-            : store.blade_outfit_unlock(store.index.showcase.blades[target.entry_index], i).unlocked;
+void FittingSession::focus_target(const CodexStore &store, FittingTarget tgt, studio::WeaponStance keep_stance) {
+    target = tgt;
+    stance = keep_stance;
+    pending = -1;
+    fit_key.clear();
+    if (const auto *d = driver_entry(store)) {
+        fit_key = store.row_key(wardrobe::Kind::Driver, d->id);
+    } else if (const auto *b = blade_entry(store)) {
+        fit_key = store.row_key(wardrobe::Kind::Blade, b->id);
     }
-    draft.fit_game = !available || v == "game";
-    draft.outfit_idx = available ? i : 0;
-    draft.weapon_idx = -1;
-    draft.outfit_changed = from_slot && available && !fit_key.empty();
-    draft.weapon_changed = from_slot && weapon_capable(store);
-    if (weapon_capable(store) && look.contains(fitting::weapon_on) && look.at(fitting::weapon_on) == "true" &&
-        look.contains(fitting::weapons)) {
-        const auto &b = store.index.showcase.blades[target.entry_index];
-        const auto sl = fitting::decode(look.at(fitting::weapons))[fitting::slot_for(b.id)];
-        if (sl.r || sl.l) {
-            draft.weapon_idx = find_weapon(store, sl);
-            if (draft.weapon_idx < 0) {
-                available = false;
-                draft.weapon_changed = false;
-            } else {
-                stance = studio::WeaponStance::Drawn;
-            }
-        }
+    sync_draft_for_target(store);
+}
+
+void FittingSession::preview_team(const CodexStore &store, const codex::TeamLook &look, bool into_draft, int preset_slot) {
+    if (into_draft) {
+        team_draft.load_preset(look, preset_slot);
+    } else {
+        team_draft.reset_from_applied(look);
     }
-    if (!available) notice = tr("部分外观不可预览，显示基础造型", "Unavailable look · base preview");
+    sync_draft_for_target(store);
+    if (draft.weapon_idx >= 0) stance = studio::WeaponStance::Drawn;
 }
 
 void FittingSession::cancel_preview() {
     editing_name = false;
     pending = -1;
+    team_draft.discard();
     draft.cancel();
     stance = saved_stance;
+    notice.clear();
+    notice_warn = false;
+}
+
+void FittingSession::set_outfit_pick(const CodexStore &store, int outfit_idx, bool is_game) {
+    if (!outfit_capable(store)) return;
+    const auto &lks = looks(store);
+    const std::string val = is_game
+        ? std::string(wardrobe::kValueGame)
+        : ((outfit_idx >= 0 && static_cast<size_t>(outfit_idx) < lks.size())
+               ? fitting::value(lks[static_cast<size_t>(outfit_idx)])
+               : std::string(wardrobe::kValueGame));
+    const auto opts = options(store);
+    if (!opts.contains(fit_key) || !opts.at(fit_key).contains(val)) return;
+    team_draft.set_outfit(fit_key, val);
+    sync_draft_for_target(store);
+    notice.clear();
+    notice_warn = false;
+}
+
+void FittingSession::set_weapon_slot(const CodexStore &store, fitting::wt::TransmogSlot sl) {
+    if (!weapon_capable(store)) return;
+    const uint32_t bid = target_weapon_blade_id(store);
+    team_draft.set_weapon(bid, sl);
+    sync_draft_for_target(store);
+    if (sl.r != 0u || sl.l != 0u) stance = studio::WeaponStance::Drawn;
+    if (current_weapon_is_cross_type(store)) {
+        notice = tr("[!] 跨武器类型幻化可能出现穿模 · 当前为试穿预览，点「确认换装」生效",
+                    "[!] Cross-type weapon may clip · previewing, click Apply to equip");
+        notice_warn = true;
+    } else {
+        notice.clear();
+        notice_warn = false;
+    }
+}
+
+void FittingSession::set_weapon_pick(const CodexStore &store, int weapon_idx) {
+    if (!weapon_capable(store)) return;
+    if (weapon_idx < 0) {
+        set_weapon_slot(store, fitting::wt::TransmogSlot{0, 0});
+        return;
+    }
+    const size_t wi = static_cast<size_t>(weapon_idx);
+    if (wi >= store.index.showcase.weapons.size()) return;
+    const auto &we = store.index.showcase.weapons[wi];
+    if (!store.weapon_unlock(we).unlocked) return;
+    set_weapon_slot(store, fitting::wt::TransmogSlot{we.rsc_r, we.rsc_l});
 }
 
 void FittingSession::step_outfit(const CodexStore &store, int dir) {
-    if (!target.valid) return;
+    if (!outfit_capable(store)) return;
     const auto &lks = looks(store);
     const int n = static_cast<int>(lks.size()) + 1;
     int pos = draft.fit_game ? 0 : draft.outfit_idx + 1;
     const auto opts = options(store);
     for (int k = 0; k < n; ++k) {
         pos = (pos + dir + n) % n;
-        if (pos && (fit_key.empty() || !opts.contains(fit_key) || !opts.at(fit_key).contains(fitting::value(lks[pos - 1])))) {
-            continue;
+        if (pos == 0) {
+            set_outfit_pick(store, 0, true);
+            return;
         }
-        draft.preview_outfit(std::max(0, pos - 1), pos == 0);
-        if (fit_key.empty()) draft.outfit_changed = false;
-        break;
+        const std::string v = fitting::value(lks[static_cast<size_t>(pos - 1)]);
+        if (opts.contains(fit_key) && opts.at(fit_key).contains(v)) {
+            set_outfit_pick(store, pos - 1, false);
+            return;
+        }
     }
 }
 
 void FittingSession::step_weapon(const CodexStore &store, int dir) {
     if (!weapon_capable(store)) return;
-    const auto &b = store.index.showcase.blades[target.entry_index];
+    const uint8_t target_wt = target_weapon_type(store);
     const int n = static_cast<int>(store.index.showcase.weapons.size()) + 1;
     int widx = draft.weapon_idx;
     for (int k = 0; k < n; ++k) {
         widx = (widx + 1 + dir + n) % n - 1;
         if (widx < 0) break;
         const auto &we = store.index.showcase.weapons[static_cast<size_t>(widx)];
-        if (we.wpn_type == b.wpn_type && store.weapon_unlock(we).unlocked) break;
+        if ((cross_type_weapons || we.wpn_type == target_wt) && store.weapon_unlock(we).unlocked) break;
     }
-    draft.preview_weapon(widx);
-    stance = studio::WeaponStance::Drawn;
+    set_weapon_pick(store, widx);
 }
 
 void FittingSession::cycle_stance(int dir) {
     stance = static_cast<studio::WeaponStance>((static_cast<int>(stance) + (dir > 0 ? 1 : 2)) % 3);
 }
 
-void FittingSession::apply(CodexStore &store, bool team) {
-    const auto &saved = store.sidecar_prog.wardrobe_presets[static_cast<size_t>(slot)];
+bool FittingSession::lock_own_weapon(const CodexStore &store) {
+    if (!weapon_capable(store)) {
+        notice = tr("当前角色没有武器幻化槽", "No weapon transmog slot for this character");
+        notice_warn = false;
+        return false;
+    }
+    const auto def = target_default_weapon(store);
+    if (def.r == 0u && def.l == 0u) {
+        notice = tr("未找到该角色的初始武器外观", "Default weapon appearance unavailable");
+        notice_warn = false;
+        return false;
+    }
+    set_weapon_slot(store, def);
+    notice = tr("已设为锁定本角色初始武器（防核心芯片改外观）· 点「确认换装」生效",
+                "Staged default weapon lock (ignores Core Chip look) · click Apply");
+    notice_warn = false;
+    return true;
+}
+
+bool FittingSession::lock_all_unique_weapons(const CodexStore &store) {
+    const size_t n = team_draft.lock_all_unique_weapons(store.index.showcase.unique_default_weapons);
+    if (n == 0) {
+        notice = tr("武器名录尚未就绪", "Weapon catalog not ready");
+        notice_warn = false;
+        return false;
+    }
+    sync_draft_for_target(store);
+    if (draft.weapon_idx >= 0) stance = studio::WeaponStance::Drawn;
+    notice = std::string(tr("已为全部 ", "Staged default weapon lock for ")) + std::to_string(n) +
+             tr(" 位剧情/稀有/DLC/伊拉异刃锁定初始武器 · 点「确认换装」一次生效",
+                " Unique/Story/DLC/Torna Blades · click Apply once");
+    notice_warn = false;
+    return true;
+}
+
+bool FittingSession::restore_character_stock(const CodexStore &store) {
+    if (!target.valid) return false;
+    team_draft.restore_character_stock(outfit_capable(store) ? fit_key : std::string{},
+                                       target_weapon_blade_id(store));
+    sync_draft_for_target(store);
+    notice = tr("已将当前角色还原为游戏默认外观 · 点「确认换装」生效",
+                "Reset current character to game default · click Apply");
+    notice_warn = false;
+    return true;
+}
+
+bool FittingSession::restore_all_stock(const CodexStore &store) {
+    team_draft.restore_all_stock();
+    sync_draft_for_target(store);
+    notice = tr("已准备恢复全队游戏原版（将关闭服装与武器幻化）· 点「确认换装」生效",
+                "Staged full team reset to stock (disables transmog) · click Apply");
+    notice_warn = false;
+    return true;
+}
+
+bool FittingSession::discard_draft(const CodexStore &store) {
+    team_draft.reset_from_applied(capture_team(store));
+    sync_draft_for_target(store);
+    notice = tr("已撤销所有试穿改动，恢复当前已生效外观",
+                "Reverted all try-on changes to active in-game look");
+    notice_warn = false;
+    return true;
+}
+
+void FittingSession::apply(CodexStore &store, bool apply_slot) {
     std::vector<std::pair<std::string, std::string>> changes;
-    if (team) {
+    if (apply_slot) {
+        const auto &saved = store.sidecar_prog.wardrobe_presets[static_cast<size_t>(slot)];
         if (!valid_team(store, saved)) {
-            notice = tr("方案有锁定或缺失项，未应用", "Locked or missing items · unchanged");
+            notice = tr("该方案包含未解锁或缺失项，未能换装", "Preset has locked or missing items");
+            notice_warn = true;
             return;
         }
         for (const auto &kv : saved) {
             if (kv.first != "name") changes.emplace_back(kv);
         }
     } else {
-        if (draft.outfit_changed && !fit_key.empty()) {
-            const auto &lks = looks(store);
-            const std::string v = draft.fit_game ? "game" : fitting::value(lks[static_cast<size_t>(draft.outfit_idx)]);
-            const auto opts = options(store);
-            if (!opts.contains(fit_key) || !opts.at(fit_key).contains(v)) return;
-            changes.emplace_back(fit_key, v);
-            if (!draft.fit_game) changes.emplace_back(fitting::clothes_on, "true");
+        if (!valid_team(store, team_draft.desired)) {
+            notice = tr("试穿内容包含未解锁或缺失项，未能换装", "Selection has locked or missing items");
+            notice_warn = true;
+            return;
         }
-        if (draft.weapon_changed && weapon_capable(store)) {
-            const auto &b = store.index.showcase.blades[target.entry_index];
-            auto slots = fitting::decode(nxrt::config_get_str("xc2", fitting::weapons, ""));
-            auto &sl = slots[fitting::slot_for(b.id)];
-            sl = {};
-            if (draft.weapon_idx >= 0) {
-                const auto &we = store.index.showcase.weapons[static_cast<size_t>(draft.weapon_idx)];
-                if (!store.weapon_unlock(we).unlocked) return;
-                sl = {we.rsc_r, we.rsc_l};
-                changes.emplace_back(fitting::weapon_on, "true");
-            }
-            changes.emplace_back(fitting::weapons, fitting::encode(slots));
-        }
+        changes = team_draft.build_apply_changes();
     }
     if (changes.empty()) {
-        notice = tr("没有可应用的外观", "No applicable changes");
+        notice = tr("当前外观已生效，无需重复刷新", "Already active in-game");
+        notice_warn = false;
         return;
     }
     std::string err;
     if (!actions::apply_appearance(changes, &err)) {
-        notice = tr("配置写入失败", "Could not write settings");
+        notice = tr("换装配置写入失败", "Could not write appearance settings");
+        notice_warn = true;
         return;
     }
-    notice = tr("已写入 F1 · 场景允许时刷新", "Saved to F1 · reload when safe");
-    preview_team(store, capture_team(store), false);
-    draft.saved_outfit_idx = draft.outfit_idx;
-    draft.saved_fit_game = draft.fit_game;
-    draft.saved_weapon_idx = draft.weapon_idx;
+    team_draft.reset_from_applied(capture_team(store));
+    sync_draft_for_target(store);
     saved_stance = stance;
+    notice = tr("换装已确认 · 回到探索场景自动一次性刷新",
+                "Outfit applied · reloads once in the field");
+    notice_warn = false;
 }
 
 bool FittingSession::perform_action(CodexStore &store, int id, int dir) {
     notice.clear();
+    notice_warn = false;
     if (pending != id) pending = -1;
     auto book = store.sidecar_prog.wardrobe_presets;
     auto &cur_slot = book[static_cast<size_t>(slot)];
-    if (id >= 5 && id != 7 && cur_slot.empty()) {
-        notice = tr("空槽位 · 请先保存", "Empty slot · save first");
+
+    if ((id == 5 || id == 6 || id == 8 || id == 9) && cur_slot.empty()) {
+        notice = tr("空方案槽位 · 请先保存当前已生效外观", "Empty slot · save your active look first");
         return false;
     }
-    if ((id == 2 || id == 6 || id == 9 || (id == 7 && !cur_slot.empty())) && pending != id) {
+    // Strict linear flow (#1 + #2): never silently save stale Applied config while user has unapplied try-on edits.
+    if (id == 7 && team_draft.dirty()) {
+        notice = tr("你有未生效的试穿改动，请先点击「确认换装」再保存方案",
+                    "Unapplied try-on changes · click Apply first before saving");
+        notice_warn = true;
+        return false;
+    }
+    const bool needs_confirm = (id == 2 || id == 6 || id == 9 || (id == 7 && !cur_slot.empty()));
+    if (needs_confirm && pending != id) {
+        if (id == 2 && !team_draft.dirty()) {
+            notice = tr("当前没有待生效的试穿改动", "No pending try-on changes");
+            return false;
+        }
         pending = id;
-        notice = (id == 2) ? tr("再次确认 · 自动开启所需总开关", "Confirm · enables needed F1 switches")
-                           : tr("再次点击确认 · 返回取消", "Press again to confirm · Back cancels");
+        if (id == 2) {
+            const auto sum = team_draft.summary();
+            notice = std::string(tr("再次点击确认换装 · 一次性生效 ", "Click again to apply ")) +
+                     std::to_string(std::max<size_t>(1u, sum.total_items())) +
+                     tr(" 处改动", " change(s) at once");
+        } else if (id == 7) {
+            notice = tr("再次点击确认覆盖此套装方案 · [Esc/B] 取消",
+                        "Click again to overwrite this preset · [Esc/B] cancels");
+        } else {
+            notice = tr("再次点击确认 · [Esc/B] 取消", "Press again to confirm · [Esc/B] cancels");
+        }
         return false;
     }
     pending = -1;
-    if (id == 0) {
+
+    switch (id) {
+    case 0:
         step_outfit(store, dir);
         return true;
-    }
-    if (id == 1) {
+    case 1:
         step_weapon(store, dir);
         return true;
-    }
-    if (id == 2 || id == 6) {
-        apply(store, id == 6);
+    case 2:
+        apply(store, false);
         return true;
-    }
-    if (id == 3) {
-        preview_team(store, capture_team(store), false);
-        notice = tr("已还原当前 F1 外观", "Reloaded current F1 look");
-        return true;
-    }
-    if (id == 4) {
+    case 3:
+        return discard_draft(store);
+    case 4:
         slot = (slot + dir + static_cast<int>(book.size())) % static_cast<int>(book.size());
         return false;
-    }
-    if (id == 5) {
+    case 5:
         if (valid_team(store, cur_slot)) {
-            notice = tr("仅预览此角色 · 未应用", "Character preview only");
-            preview_team(store, cur_slot, true);
+            preview_team(store, cur_slot, true, slot);
+            notice = std::string(tr("正在试穿套装方案 #", "Previewing Preset #")) + std::to_string(slot + 1) +
+                     tr(" · 可切换角色检查，满意后点「确认换装」生效",
+                        " · inspect characters, then click Apply to equip");
             return true;
         }
-        notice = tr("方案有锁定或缺失项", "Locked or missing items");
+        notice = tr("该方案包含未解锁或缺失项，无法试穿", "Preset has locked or missing items");
+        notice_warn = true;
         return false;
-    }
-    if (id == 8) {
-        edit_name.clear();
-        editing_name = true;
-        letter = 0;
-        return false;
-    }
-    if (id == 7) {
+    case 6:
+        apply(store, true);
+        return true;
+    case 7: {
         auto now = capture_team(store);
         if (!store.mods_added || !valid_team(store, now)) {
-            notice = tr("F1 有锁定或不可用项，未保存", "Locked or missing F1 items · not saved");
+            notice = tr("当前已生效外观含未解锁或缺失项，无法保存", "Active look has locked or missing items");
+            notice_warn = true;
             return false;
         }
         if (cur_slot.contains("name")) now["name"] = cur_slot.at("name");
         cur_slot = std::move(now);
-    } else {
+        if (save_book(store, book)) {
+            notice = std::string(tr("已将当前生效外观保存至方案 #", "Saved active look to Preset #")) +
+                     std::to_string(slot + 1);
+        }
+        return false;
+    }
+    case 8:
+        edit_name = cur_slot.contains("name") ? cur_slot.at("name") : std::string{};
+        editing_name = true;
+        letter = 0;
+        return false;
+    case 9:
         cur_slot.clear();
+        if (save_book(store, book)) {
+            if (team_draft.loaded_preset_slot == slot) team_draft.loaded_preset_slot = -1;
+            notice = tr("套装方案已删除", "Preset deleted");
+        }
+        return false;
+    case 10:
+        cross_type_weapons = !cross_type_weapons;
+        notice = cross_type_weapons
+            ? tr("[!] 已允许跨武器类型幻化（不同类型武器可能穿模）",
+                 "[!] Cross-type weapon transmog ON (different types may clip)")
+            : tr("已切回仅同类型武器", "Same-type weapons only");
+        notice_warn = cross_type_weapons;
+        return false;
+    case 11:
+        return lock_own_weapon(store);
+    case 12:
+        return lock_all_unique_weapons(store);
+    case 13:
+        return restore_character_stock(store);
+    case 14:
+        return restore_all_stock(store);
+    default:
+        return false;
     }
-    if (save_book(store, book)) {
-        notice = (id == 7) ? tr("已保存全队 F1 配置", "F1 team saved") : tr("方案已删除", "Deleted");
-    }
-    return false;
 }
 
 studio::ModelRequest FittingSession::build_request(const CodexStore &store) const {
     if (!target.valid) return {};
-    if (target.is_driver) {
-        if (target.entry_index >= store.index.showcase.drivers.size()) return {};
-        const auto &d = store.index.showcase.drivers[target.entry_index];
-        return build_driver_request(d, draft.outfit_idx, stance);
-    }
-    if (target.entry_index >= store.index.showcase.blades.size()) return {};
-    auto dressed = store.index.showcase.blades[target.entry_index];
+    const world::WeaponEntry *override_we = nullptr;
     if (draft.weapon_idx >= 0 && static_cast<size_t>(draft.weapon_idx) < store.index.showcase.weapons.size()) {
         const auto &we = store.index.showcase.weapons[static_cast<size_t>(draft.weapon_idx)];
-        if (store.weapon_unlock(we).unlocked) {
-            if (we.rsc_r) { dressed.wpn_r_model = we.model_r; dressed.wpn_r_motion = we.motion_r; }
-            if (we.rsc_l) { dressed.wpn_l_model = we.model_l; dressed.wpn_l_motion = we.motion_l; }
-        }
+        if (store.weapon_unlock(we).unlocked) override_we = &we;
     }
-    return build_blade_request(dressed, draft.outfit_idx, stance);
+
+    if (const auto *d = driver_entry(store)) {
+        auto dressed = *d;
+        if (override_we) {
+            dressed.wpn_r_model = override_we->rsc_r ? override_we->model_r : std::string{};
+            dressed.wpn_r_motion = override_we->rsc_r ? override_we->motion_r : std::string{};
+            dressed.wpn_l_model = override_we->rsc_l ? override_we->model_l : std::string{};
+            dressed.wpn_l_motion = override_we->rsc_l ? override_we->motion_l : std::string{};
+        }
+        return build_driver_request(dressed, draft.outfit_idx, stance);
+    }
+    if (const auto *b = blade_entry(store)) {
+        auto dressed = *b;
+        if (override_we) {
+            dressed.wpn_r_model = override_we->rsc_r ? override_we->model_r : std::string{};
+            dressed.wpn_r_motion = override_we->rsc_r ? override_we->motion_r : std::string{};
+            dressed.wpn_l_model = override_we->rsc_l ? override_we->model_l : std::string{};
+            dressed.wpn_l_motion = override_we->rsc_l ? override_we->motion_l : std::string{};
+        }
+        return build_blade_request(dressed, draft.outfit_idx, stance);
+    }
+    return {};
 }
+
+// ---- Compact Quick Fitting overlay drawer (World Codex shortcut) ----
 
 bool FittingSession::input_quick_drawer(CodexStore &store, const Event &e, Rect box, Rect fit_btn,
                                         float s, bool &out_request_model_sync) {
@@ -401,9 +673,10 @@ bool FittingSession::input_quick_drawer(CodexStore &store, const Event &e, Rect 
         if (pending >= 0) {
             pending = -1;
             notice.clear();
+            notice_warn = false;
             return false;
         }
-        return true;  // signal caller to close quick fitting drawer
+        return true;
     }
     if (editing_name) {
         letter = (letter + 42 + e.right - e.left + 6 * (e.down - e.up)) % 42;
@@ -417,27 +690,31 @@ bool FittingSession::input_quick_drawer(CodexStore &store, const Event &e, Rect 
             else {
                 auto book = store.sidecar_prog.wardrobe_presets;
                 book[static_cast<size_t>(slot)]["name"] = edit_name;
-                if (save_book(store, book)) notice = tr("已更名", "Renamed");
+                if (save_book(store, book)) notice = tr("方案已更名", "Preset renamed");
                 editing_name = false;
             }
             break;
         }
         return false;
     }
+    static constexpr int kBtnCount = 12;
+    static constexpr int kActionMap[kBtnCount] = {0, 1, 10, 11, 13, 2, 3, 4, 5, 7, 8, 9};
     if (e.up || e.down) {
-        focus = (focus + 10 + e.down - e.up) % 10;
+        focus = (focus + kBtnCount + e.down - e.up) % kBtnCount;
         pending = -1;
         notice.clear();
+        notice_warn = false;
     }
-    for (int i = 0; i < 10; ++i) {
-        const Rect a = drawer_button(box, s, i);
-        const bool step = (i == 0 || i == 1 || i == 4);
+    for (int i = 0; i < kBtnCount; ++i) {
+        const Rect a = quick_drawer_button(box, s, i);
+        const int act = kActionMap[i];
+        const bool step = (act == 0 || act == 1 || act == 4);
         const bool click = hit_click(e, a);
         if (!click && !(focus == i && (e.confirm || (step && (e.left || e.right))))) continue;
         if (focus != i) pending = -1;
         focus = i;
         const int dir = (click ? (e.mouse_x < a.x + a.w * 0.5f) : e.left) ? -1 : 1;
-        out_request_model_sync = perform_action(store, i, dir);
+        out_request_model_sync = perform_action(store, act, dir);
         return false;
     }
     return false;
@@ -455,11 +732,11 @@ void FittingSession::draw_quick_drawer(const CodexStore &store, const Canvas &c,
 
     auto line = [&](int n, const std::string &text, uint32_t col) {
         const auto a = drawer_cell(box, s, n);
-        ui::sdf::label(c, a.x + 4.f * s, a.y + (a.h - 14.f * s) / 2.f, 12.f, col, text, a.w - 8.f * s);
+        ui::sdf::label(c, a.x + 4.f * s, a.y + (a.h - 14.f * s) / 2.f, 11.5f, col, text, a.w - 8.f * s);
     };
-    line(0, std::string(tr("试衣间   /   已记录 ", "FITTING ROOM   /   Logged ")) +
+    line(0, std::string(tr("快捷试衣  /  已记录 ", "QUICK FIT  /  Logged ")) +
             std::to_string(store.sidecar_prog.wardrobe_unlocks.size()) + tr(" 套", " looks"), kGold);
-    ui::sdf::label(c, box.x + box.w - 22.f * s, box.y + box.h / 20.f - 8.f * s, 14.f, kCyan, "×", 20.f * s);
+    ui::sdf::label(c, box.x + box.w - 22.f * s, box.y + box.h / 22.f - 7.f * s, 14.f, kCyan, "×", 20.f * s);
 
     if (editing_name) {
         line(1, edit_name + "_", kWhite);
@@ -468,55 +745,89 @@ void FittingSession::draw_quick_drawer(const CodexStore &store, const Canvas &c,
             ui::sdf::mini_pill(c, drawer_cell(box, s, 2 + i / 6, i % 6, 6),
                                i < 36 ? std::string(1, kLetters[i]) : symbols[i - 36], i == letter, alpha);
         }
-        line(9, tr("最多 16 字符 · 返回取消", "16 characters · Back cancels"), kDim);
+        line(10, tr("最多 16 字符 · 返回取消", "16 characters · Back cancels"), kDim);
         return;
     }
 
     const auto &cur_slot = store.sidecar_prog.wardrobe_presets[static_cast<size_t>(slot)];
     const auto &lks = looks(store);
-    const std::string outfit_name = (fit_key.empty() || lks.empty())
-        ? tr("仅供鉴赏", "Gallery only")
-        : (draft.fit_game ? tr("跟随游戏 · 基础模型", "Game · base preview")
-                          : lks[std::clamp(draft.outfit_idx, 0, static_cast<int>(lks.size()) - 1)].name.get(en));
+    const bool ocap = outfit_capable(store);
     const bool wcap = weapon_capable(store);
-    const std::string weapon_name = !wcap
-        ? tr("无武器选项", "No weapon options")
-        : (draft.weapon_idx < 0 ? tr("原武器", "Original weapon")
-                                : store.index.showcase.weapons[static_cast<size_t>(draft.weapon_idx)].name.get(en));
-    std::string title = std::to_string(slot + 1) + "/8   ";
+    const bool cross_warn = current_weapon_is_cross_type(store);
+
+    std::string outfit_name;
+    if (!ocap || lks.empty()) {
+        outfit_name = target_is_torna(store) ? tr("伊拉仅武器幻化", "Torna: weapon only") : tr("仅供鉴赏", "Gallery only");
+    } else if (draft.fit_game) {
+        outfit_name = tr("跟随游戏", "Game default");
+    } else {
+        const auto &ov = lks[std::clamp(draft.outfit_idx, 0, static_cast<int>(lks.size()) - 1)];
+        outfit_name = (ov.is_mod ? "[MOD] " : "") + ov.name.get(en);
+    }
+
+    std::string weapon_name;
+    if (!wcap) {
+        weapon_name = tr("无武器幻化", "No weapon transmog");
+    } else if (draft.weapon_idx < 0) {
+        weapon_name = tr("跟随核心芯片", "Follow Core Chip");
+    } else {
+        const auto &we = store.index.showcase.weapons[static_cast<size_t>(draft.weapon_idx)];
+        weapon_name = (cross_warn ? "[!] " : "") + we.name.get(en);
+    }
+
+    std::string title = std::string(tr("方案 ", "Preset ")) + std::to_string(slot + 1) + "/8 ";
     if (cur_slot.empty()) title += tr("空槽位", "Empty");
     else if (cur_slot.contains("name") && !cur_slot.at("name").empty()) title += cur_slot.at("name");
-    else title += tr("全队方案", "Team preset");
 
-    const std::string buttons[10] = {
+    static constexpr int kActionMap[12] = {0, 1, 10, 11, 13, 2, 3, 4, 5, 7, 8, 9};
+    const std::string buttons[12] = {
         "‹  " + outfit_name + "  ›",
         "‹  " + weapon_name + "  ›",
-        tr("应用到 F1", "Apply to F1"),
-        tr("重读 F1", "Reload F1"),
+        cross_type_weapons ? tr("跨类:开", "Cross:On") : tr("跨类:关", "Cross:Off"),
+        tr("锁定初始武器", "Own Wpn"),
+        tr("还原默认", "Reset"),
+        tr("确认换装", "Apply"),
+        tr("撤销试穿", "Revert"),
         "‹  " + title + "  ›",
-        tr("试穿方案", "Preview"),
-        tr("全队应用", "Apply team"),
-        cur_slot.empty() ? tr("保存 F1", "Save F1") : tr("覆盖快照", "Overwrite"),
+        tr("试穿预览", "Preview"),
+        cur_slot.empty() ? tr("保存已生效", "Save Active") : tr("覆盖方案", "Overwrite"),
         tr("更名", "Rename"),
         tr("删除", "Delete"),
     };
-    for (int i = 0; i < 10; ++i) {
-        const bool enabled = !(i == 0 && fit_key.empty()) && !(i == 1 && !wcap) &&
-                             !(cur_slot.empty() && i >= 5 && i != 7);
-        ui::sdf::mini_pill(c, drawer_button(box, s, i),
-                           pending == i ? tr("确认？", "Confirm?") : buttons[i],
-                           focus == i, alpha, enabled);
+    for (int i = 0; i < 12; ++i) {
+        const int act = kActionMap[i];
+        const bool enabled = !(act == 0 && !ocap) &&
+                             !((act == 1 || act == 11) && !wcap) &&
+                             !(act == 2 && !team_draft.dirty()) &&
+                             !(act == 3 && !team_draft.dirty()) &&
+                             !(cur_slot.empty() && (act == 5 || act == 8 || act == 9));
+        const bool active_hl = (focus == i) || (act == 10 && cross_type_weapons) ||
+                               (act == 2 && team_draft.dirty());
+        ui::sdf::mini_pill(c, quick_drawer_button(box, s, i),
+                           pending == act ? tr("确认？", "OK?") : buttons[i],
+                           active_hl, alpha, enabled);
     }
-    if (cur_slot.empty()) {
-        line(5, tr("保存 F1 当前全队配置与开关", "Save current F1 team and switches"), kDim);
+
+    const auto ps = fitting::summarize_team_look(cur_slot);
+    if (ps.empty) {
+        line(6, tr("套装方案 · 保存当前已生效的全队外观", "Presets · save currently active team look"), kDim);
     } else {
-        auto on = [&](const char *key) { return cur_slot.contains(key) && cur_slot.at(key) == "true"; };
-        line(5, std::string(on(fitting::clothes_on) ? tr("衣柜开", "Outfits on") : tr("衣柜关", "Outfits off")) +
-                "    ·    " +
-                (on(fitting::weapon_on) ? tr("武器幻化开", "Weapons on") : tr("武器幻化关", "Weapons off")), kCyan);
+        line(6, std::string(ps.clothes_enabled ? tr("服装开", "Outfits On") : tr("服装关", "Outfits Off")) +
+                "(" + std::to_string(ps.outfit_count) + ") · " +
+                (ps.weapon_enabled ? tr("武器开", "Weapons On") : tr("武器关", "Weapons Off")) +
+                "(" + std::to_string(ps.weapon_count) + ")", kCyan);
     }
-    line(8, notice.empty() ? tr("试穿不写入 · 先应用再保存", "Preview only · apply before saving") : notice, kGold);
-    line(9, tr("↑↓ 选择   ←→ 切换   A 确认   B 返回", "↑↓ Select   ←→ Cycle   A OK   B Back"), kDim);
+
+    if (!notice.empty()) {
+        line(9, notice, notice_warn ? kWarn : kGold);
+    } else if (cross_warn) {
+        line(9, tr("[!] 当前跨武器类型预览，实战可能穿模", "[!] Cross-type weapon · may clip in-game"), kWarn);
+    } else if (team_draft.dirty()) {
+        line(9, tr("● 试穿中 · 点击「确认换装」立即生效", "● Previewing · click Apply to equip"), kMint);
+    } else {
+        line(9, tr("切至「试衣间」页签可多人同时试穿一次换装", "Use Fitting Room tab for multi-char fitting"), kDim);
+    }
+    line(10, tr("↑↓ 选择  ←→ 切换  A 确认  B 返回", "↑↓ Select  ←→ Cycle  A OK  B Back"), kDim);
 }
 
 // ============================================================================
@@ -525,38 +836,50 @@ void FittingSession::draw_quick_drawer(const CodexStore &store, const Canvas &c,
 namespace {
 
 struct RosterItem {
-    bool is_driver = false;
+    FittingTargetKind kind = FittingTargetKind::Blade;
     size_t index = 0;
     uint32_t id = 0;
+    uint32_t weapon_blade_id = 0;
+    std::string outfit_key;
     bool unlocked = false;
-    bool prioritized = false;  // joined driver or owned blade
+    bool in_party = false;
+    int party_rank = 999;
+    bool owned_or_joined = false;
+    bool has_mods = false;
+    bool has_draft = false;
+    bool has_applied = false;
+
+    FittingTarget as_target() const { return {kind, index, true}; }
 };
 
 struct WardrobeLayout {
-    std::array<Rect, 3> filter_tabs{};  // All / Drivers / Blades
+    std::array<Rect, 6> filter_tabs{};  // Party / All / Drivers / Blades / Common / Mods
+    Rect state_banner{};
     Rect free_view_btn{};
     Rect list_panel{};
     Rect detail_panel{};
     Rect view_rect{};
     Rect dock_panel{};
-    // Dock Row 1: outfit selector, weapon selector, 3 stance pills
+
+    // Clean 2-Row Dock (replaces the old 3-row 19-pill cockpit!):
+    // Row 1: outfit, weapon, picker, stance x3
     Rect outfit_btn{};
     Rect weapon_btn{};
+    Rect picker_btn{};
     std::array<Rect, 3> stance_btn{};
-    // Dock Row 2: Apply char, Reload F1 | Slot selector, Preview, Apply Team, Save F1, Rename, Delete
-    Rect apply_char_btn{};
-    Rect reload_f1_btn{};
-    Rect slot_btn{};
-    Rect preview_slot_btn{};
-    Rect apply_team_btn{};
-    Rect save_f1_btn{};
-    Rect rename_btn{};
-    Rect delete_btn{};
-    // Dock Row 3: status line
+
+    // Row 2: presets_btn, tools_btn, revert_btn, apply_cta (only 4 spacious buttons!)
+    Rect presets_btn{};
+    Rect tools_btn{};
+    Rect revert_btn{};
+    Rect apply_cta{};
+
+    // Row 3: single concise status strip
     Rect status_line{};
-    // Locked state button
+
+    // Popover rects inside view_rect
+    Rect tools_pop{};
     Rect locked_free_btn{};
-    // Rename modal box (centered over dock/viewport)
     Rect rename_box{};
 
     float row_pitch = 52.f;
@@ -564,13 +887,19 @@ struct WardrobeLayout {
     float s_cached = 1.f;
 
     WardrobeLayout(Rect r, float s) : s_cached(s) {
-        const float top_h = 34.f * s;
-        const float lw = r.w * 0.31f;
-        const float fw = (lw - 10.f * s) / 3.f;
-        for (int i = 0; i < 3; ++i) {
-            filter_tabs[static_cast<size_t>(i)] = {r.x + i * (fw + 5.f * s), r.y, fw, top_h};
+        const float top_h = 32.f * s;
+        // Cap left roster width so Expanded Fullscreen mode gives all extra width to the 3D StudioViewport.
+        const float lw = std::min(r.w * 0.31f, 360.f * s);
+        const auto fspans = ui::studio_logic::compute_wardrobe_filter_tabs(r.x, lw, s);
+        for (int i = 0; i < 6; ++i) {
+            filter_tabs[static_cast<size_t>(i)] = {fspans[static_cast<size_t>(i)].x, r.y,
+                                                   fspans[static_cast<size_t>(i)].w, top_h};
         }
+
+        const float dx = r.x + lw + 14.f * s;
+        const float dw = r.w - lw - 14.f * s;
         free_view_btn = {r.x + r.w - 158.f * s, r.y, 158.f * s, top_h};
+        state_banner = {dx, r.y, std::max(80.f * s, free_view_btn.x - dx - 8.f * s), top_h};
 
         const float body_y = r.y + top_h + 10.f * s;
         const float body_h = r.h - top_h - 10.f * s;
@@ -578,41 +907,42 @@ struct WardrobeLayout {
         row_pitch = 52.f * s;
         visible_rows = std::max(1, static_cast<int>((list_panel.h - 8.f * s) / row_pitch));
 
-        const float dx = r.x + lw + 14.f * s;
-        const float dw = r.w - lw - 14.f * s;
         detail_panel = {dx, body_y, dw, body_h};
 
-        const float dock_h = 104.f * s;
+        const float dock_h = 98.f * s;
         view_rect = {dx + 6.f * s, body_y + 6.f * s, dw - 12.f * s, std::max(180.f * s, body_h - dock_h - 16.f * s)};
         dock_panel = {dx + 6.f * s, view_rect.y + view_rect.h + 6.f * s, dw - 12.f * s, dock_h};
 
         const float pad = 8.f * s;
         const float iw = dock_panel.w - 2.f * pad;
-        const float r1y = dock_panel.y + 7.f * s;
-        const float rh = 26.f * s;
-        const float stance_w = 68.f * s;
-        const float stance_total = stance_w * 3.f + 8.f * s;
-        const float sel_w = (iw - stance_total - 16.f * s) * 0.5f;
-        outfit_btn = {dock_panel.x + pad, r1y, sel_w, rh};
-        weapon_btn = {outfit_btn.x + outfit_btn.w + 6.f * s, r1y, sel_w, rh};
-        const float sx0 = weapon_btn.x + weapon_btn.w + 10.f * s;
-        for (int i = 0; i < 3; ++i) {
-            stance_btn[static_cast<size_t>(i)] = {sx0 + i * (stance_w + 4.f * s), r1y, stance_w, rh};
-        }
+        const float r1h = 26.f * s;
+        const float r2h = 28.f * s;
+        const float r1y = dock_panel.y + 8.f * s;
+        const float r2y = r1y + r1h + 6.f * s;
+        const float r3y = r2y + r2h + 6.f * s;
 
-        const float r2y = r1y + rh + 6.f * s;
-        const auto row2 = ui::studio_logic::compute_wardrobe_dock_row2(dock_panel.x + pad, iw, s);
-        auto span_rect = [&](size_t idx) { return Rect{row2[idx].x, r2y, row2[idx].w, rh}; };
-        apply_char_btn   = span_rect(0);
-        reload_f1_btn    = span_rect(1);
-        slot_btn         = span_rect(2);
-        preview_slot_btn = span_rect(3);
-        apply_team_btn   = span_rect(4);
-        save_f1_btn      = span_rect(5);
-        rename_btn       = span_rect(6);
-        delete_btn       = span_rect(7);
+        const auto row1 = ui::studio_logic::compute_wardrobe_dock_p3_row1(dock_panel.x + pad, iw, s);
+        auto r1 = [&](size_t i) { return Rect{row1[i].x, r1y, row1[i].w, r1h}; };
+        outfit_btn = r1(0);
+        weapon_btn = r1(1);
+        picker_btn = r1(2);
+        stance_btn[0] = r1(3);
+        stance_btn[1] = r1(4);
+        stance_btn[2] = r1(5);
 
-        status_line = {dock_panel.x + pad, r2y + rh + 5.f * s, iw, 22.f * s};
+        const auto row2 = ui::studio_logic::compute_wardrobe_dock_v2_row2(dock_panel.x + pad, iw, s);
+        auto r2 = [&](size_t i) { return Rect{row2[i].x, r2y, row2[i].w, r2h}; };
+        presets_btn = r2(0);
+        tools_btn   = r2(1);
+        revert_btn  = r2(2);
+        apply_cta   = r2(3);
+
+        status_line = {dock_panel.x + pad, r3y, iw, 20.f * s};
+
+        const float tpw = std::min(368.f * s, view_rect.w - 16.f * s);
+        const float tph = std::min(250.f * s, view_rect.h - 16.f * s);
+        tools_pop = {view_rect.x + view_rect.w - tpw - 8.f * s,
+                     view_rect.y + view_rect.h - tph - 8.f * s, tpw, tph};
 
         const float lbw = std::min(256.f * s, detail_panel.w - 48.f * s);
         locked_free_btn = {detail_panel.x + (detail_panel.w - lbw) * 0.5f,
@@ -630,15 +960,55 @@ struct WardrobeLayout {
     }
 };
 
+struct PickerEntry {
+    int kind = 0;         // Outfits: 0=game, 1=variant | Weapons: 0=chip(stock), 1=own_default, 2=weapon_index
+    int data_index = -1;  // outfit_idx or weapon_idx
+    fitting::wt::TransmogSlot slot{};
+    std::string label;
+    std::string tag;
+    uint32_t tag_color = kDim;
+    bool selected = false;
+    bool applied = false;
+    bool cross_type = false;
+    bool enabled = true;
+};
+
 struct StandaloneWardrobePanel {
+    using Drawer = ui::studio_logic::OverlayDrawer;
+
     std::mutex mu;
     bool active = false;
-    int filter_tab = 0;  // 0 = All, 1 = Drivers, 2 = Blades
+    bool session_initialized = false;
+    bool user_picked_tab = false;
+    int filter_tab = 0;  // 0=Party, 1=All, 2=Drivers, 3=Blades, 4=Common, 5=Mods
     int selected = 0;
     std::vector<RosterItem> roster;
     uint64_t seen_data_rev = ~0ull;
     uint64_t seen_state_rev = ~0ull;
     FittingSession session{};
+
+    // Appearance Picker drawer state (Drawer::QuickFit)
+    int picker_tab = 1;       // 0=Outfits, 1=Weapons
+    int picker_scroll = 0;
+    int picker_wt_filter = 0; // 0=All types (when cross-type ON), else index+1 into weapon_types
+
+    Drawer active_drawer() const { return ui::shared_studio_viewport().active_drawer(); }
+    bool picker_open() const { return active_drawer() == Drawer::QuickFit; }
+    bool presets_open() const { return active_drawer() == Drawer::FittingPresets; }
+    bool tools_open() const { return active_drawer() == Drawer::FittingTools; }
+
+    void refresh_roster_flags() {
+        for (auto &ri : roster) {
+            const bool o_dirty = !ri.outfit_key.empty() && session.team_draft.outfit_is_dirty(ri.outfit_key);
+            const bool w_dirty = ri.weapon_blade_id >= fitting::wt::kBladeIdMin &&
+                                 session.team_draft.weapon_is_dirty(ri.weapon_blade_id);
+            const bool o_app = !ri.outfit_key.empty() && session.team_draft.outfit_is_applied(ri.outfit_key);
+            const bool w_app = ri.weapon_blade_id >= fitting::wt::kBladeIdMin &&
+                               session.team_draft.weapon_is_applied(ri.weapon_blade_id);
+            ri.has_draft = o_dirty || w_dirty;
+            ri.has_applied = o_app || w_app;
+        }
+    }
 
     void rebuild_roster() {
         auto &store = shared_codex_store();
@@ -647,44 +1017,116 @@ struct StandaloneWardrobePanel {
             selected = 0;
             return;
         }
-        bool keep_driver = false;
+        bool has_prev = false;
+        FittingTargetKind keep_kind = FittingTargetKind::Blade;
         uint32_t keep_id = 0;
         if (!roster.empty() && selected >= 0 && selected < static_cast<int>(roster.size())) {
-            keep_driver = roster[static_cast<size_t>(selected)].is_driver;
+            has_prev = true;
+            keep_kind = roster[static_cast<size_t>(selected)].kind;
             keep_id = roster[static_cast<size_t>(selected)].id;
         }
 
+        if (!user_picked_tab) {
+            filter_tab = store.live_prog.has_active_party() ? 0 : 1;
+        }
+
         roster.clear();
-        auto push_drivers = [&]() {
-            for (size_t i = 0; i < store.index.showcase.drivers.size(); ++i) {
-                const auto &d = store.index.showcase.drivers[i];
-                const bool unl = store.driver_unlock(d).unlocked;
-                const bool joined = store.live_prog.driver_joined(d.id);
-                roster.push_back({true, i, d.id, unl, joined});
-            }
+        auto push_driver = [&](size_t i) {
+            const auto &d = store.index.showcase.drivers[i];
+            const bool unl = store.driver_unlock(d).unlocked;
+            const int rank = store.live_prog.active_party_rank_driver(d.id);
+            const bool in_p = rank >= 0;
+            const bool joined = store.live_prog.driver_joined(d.id);
+            const bool mods = store.character_has_mods(wardrobe::Kind::Driver, d.id);
+            const uint32_t wbid = (d.torna && d.def_blade_id >= fitting::wt::kBladeIdMin)
+                ? fitting::wt::canonical_blade_id(d.def_blade_id) : 0u;
+            const std::string okey = d.torna ? std::string{} : store.row_key(wardrobe::Kind::Driver, d.id);
+            roster.push_back({FittingTargetKind::Driver, i, d.id, wbid, okey, unl, in_p,
+                              in_p ? rank * 10 : 999, joined, mods, false, false});
         };
-        auto push_blades = [&]() {
+        auto push_blade = [&](size_t i) {
+            const auto &b = store.index.showcase.blades[i];
+            const bool unl = store.blade_unlock(b).unlocked;
+            const int rank = store.live_prog.active_party_rank_blade(b.id);
+            const bool in_p = rank >= 0;
+            const bool owned = store.live_prog.owns_blade(b.id);
+            const bool mods = store.character_has_mods(wardrobe::Kind::Blade, b.id);
+            const uint32_t wbid = fitting::wt::canonical_blade_id(b.id);
+            const std::string okey = b.torna ? std::string{} : store.row_key(wardrobe::Kind::Blade, b.id);
+            roster.push_back({FittingTargetKind::Blade, i, b.id, wbid, okey, unl, in_p,
+                              in_p ? (100 + rank) : 999, owned, mods, false, false});
+        };
+        auto push_common = [&](size_t i) {
+            const auto &cb = store.index.showcase.common_blades[i];
+            const int rank = store.live_prog.active_party_rank_blade(cb.id);
+            const bool in_p = rank >= 0;
+            const bool owned = store.live_prog.owns_blade(cb.id);
+            const bool mods = store.character_has_mods(wardrobe::Kind::Blade, cb.id);
+            const uint32_t wbid = fitting::wt::canonical_blade_id(cb.id);
+            const std::string okey = store.row_key(wardrobe::Kind::Blade, cb.id);
+            roster.push_back({FittingTargetKind::CommonBlade, i, cb.id, wbid, okey, true, in_p,
+                              in_p ? (200 + rank) : 999, owned, mods, false, false});
+        };
+
+        if (filter_tab == 0) {
+            for (size_t i = 0; i < store.index.showcase.drivers.size(); ++i) {
+                if (store.live_prog.in_active_party_driver(store.index.showcase.drivers[i].id)) push_driver(i);
+            }
             for (size_t i = 0; i < store.index.showcase.blades.size(); ++i) {
                 const auto &b = store.index.showcase.blades[i];
-                const bool unl = store.blade_unlock(b).unlocked;
-                const bool owned = store.live_prog.owns_blade(b.id);
-                roster.push_back({false, i, b.id, unl, owned});
+                if (b.group != world::BladeGroup::Common && store.live_prog.in_active_party_blade(b.id)) push_blade(i);
             }
-        };
-        if (filter_tab == 0 || filter_tab == 1) push_drivers();
-        if (filter_tab == 0 || filter_tab == 2) push_blades();
+            for (size_t i = 0; i < store.index.showcase.common_blades.size(); ++i) {
+                if (store.live_prog.in_active_party_blade(store.index.showcase.common_blades[i].id)) push_common(i);
+            }
+        } else if (filter_tab == 1) {
+            for (size_t i = 0; i < store.index.showcase.drivers.size(); ++i) push_driver(i);
+            for (size_t i = 0; i < store.index.showcase.blades.size(); ++i) {
+                if (store.index.showcase.blades[i].group != world::BladeGroup::Common) push_blade(i);
+            }
+            for (size_t i = 0; i < store.index.showcase.common_blades.size(); ++i) {
+                const auto &cb = store.index.showcase.common_blades[i];
+                const uint32_t wbid = fitting::wt::canonical_blade_id(cb.id);
+                if (store.live_prog.in_active_party_blade(cb.id) ||
+                    session.team_draft.weapon_is_dirty(wbid) ||
+                    session.team_draft.weapon_is_applied(wbid)) {
+                    push_common(i);
+                }
+            }
+        } else if (filter_tab == 2) {
+            for (size_t i = 0; i < store.index.showcase.drivers.size(); ++i) push_driver(i);
+        } else if (filter_tab == 3) {
+            for (size_t i = 0; i < store.index.showcase.blades.size(); ++i) {
+                if (store.index.showcase.blades[i].group != world::BladeGroup::Common) push_blade(i);
+            }
+        } else if (filter_tab == 4) {
+            for (size_t i = 0; i < store.index.showcase.common_blades.size(); ++i) push_common(i);
+        } else if (filter_tab == 5) {
+            for (size_t i = 0; i < store.index.showcase.drivers.size(); ++i) {
+                if (store.character_has_mods(wardrobe::Kind::Driver, store.index.showcase.drivers[i].id)) push_driver(i);
+            }
+            for (size_t i = 0; i < store.index.showcase.blades.size(); ++i) {
+                if (store.character_has_mods(wardrobe::Kind::Blade, store.index.showcase.blades[i].id)) push_blade(i);
+            }
+            for (size_t i = 0; i < store.index.showcase.common_blades.size(); ++i) {
+                if (store.character_has_mods(wardrobe::Kind::Blade, store.index.showcase.common_blades[i].id)) push_common(i);
+            }
+        }
 
-        // Sort: joined/owned party members first -> unlocked -> locked (stable within each tier)
+        refresh_roster_flags();
+
         std::stable_sort(roster.begin(), roster.end(), [](const RosterItem &a, const RosterItem &b) {
-            const int ta = a.prioritized ? 0 : (a.unlocked ? 1 : 2);
-            const int tb = b.prioritized ? 0 : (b.unlocked ? 1 : 2);
-            return ta < tb;
+            const int ta = ui::studio_logic::wardrobe_roster_tier(a.in_party, a.has_draft, a.owned_or_joined, a.unlocked);
+            const int tb = ui::studio_logic::wardrobe_roster_tier(b.in_party, b.has_draft, b.owned_or_joined, b.unlocked);
+            if (ta != tb) return ta < tb;
+            if (ta == 0 && a.party_rank != b.party_rank) return a.party_rank < b.party_rank;
+            return false;
         });
 
         int match = 0;
-        if (keep_id != 0) {
+        if (has_prev) {
             for (size_t i = 0; i < roster.size(); ++i) {
-                if (roster[i].is_driver == keep_driver && roster[i].id == keep_id) {
+                if (roster[i].kind == keep_kind && roster[i].id == keep_id) {
                     match = static_cast<int>(i);
                     break;
                 }
@@ -704,14 +1146,14 @@ struct StandaloneWardrobePanel {
         const auto *it = current_item();
         if (!store.loaded || !it || !it->unlocked) return meta;
         const bool en = ui::hub_english();
-        if (it->is_driver) {
+        if (it->kind == FittingTargetKind::Driver) {
             const auto &d = store.index.showcase.drivers[it->index];
             if (d.voice_id == 0) return meta;
             meta.valid = true;
             meta.speaker_id = d.voice_id;
             meta.speaker_name = d.name.get(en);
             meta.speaker_color = d.torna ? kCyan : kGold;
-        } else {
+        } else if (it->kind == FittingTargetKind::Blade) {
             const auto &b = store.index.showcase.blades[it->index];
             if (b.voice_id == 0) return meta;
             meta.valid = true;
@@ -726,38 +1168,38 @@ struct StandaloneWardrobePanel {
     ui::StudioViewportViewConfig view_config() const {
         ui::StudioViewportViewConfig cfg{};
         cfg.is_character = true;
-        cfg.allow_quick_fit = false;  // Already inside Standalone Fitting Room!
+        cfg.allow_quick_fit = false;
         cfg.can_cycle_stance = true;
         auto &store = shared_codex_store();
         const auto *it = current_item();
         if (!store.loaded || !it) return cfg;
         const bool en = ui::hub_english();
-        const char *stance_lbl = (session.stance == studio::WeaponStance::Drawn) ? tr("拔刀持握", "Drawn")
-                               : (session.stance == studio::WeaponStance::Sheathed) ? tr("收刀背负", "Sheathed")
+        const char *stance_lbl = (session.stance == studio::WeaponStance::Drawn) ? tr("拔刀", "Drawn")
+                               : (session.stance == studio::WeaponStance::Sheathed) ? tr("收刀", "Sheathed")
                                                                                     : tr("隐武", "Unarmed");
-        if (it->is_driver) {
-            const auto &d = store.index.showcase.drivers[it->index];
-            const auto &lks = session.looks(store);
-            const std::string ov_nm = session.draft.fit_game || lks.empty()
-                ? tr("游戏默认", "Game Default")
-                : lks[std::clamp(session.draft.outfit_idx, 0, static_cast<int>(lks.size()) - 1)].name.get(en);
-            cfg.header_top = std::string(tr("试衣间 · 御刃者 · ", "Fitting Room · Driver · ")) + ov_nm + " · " + stance_lbl;
-            cfg.header_title = d.name.get(en);
-            cfg.screenshot_tag = d.name.get(true);
-        } else {
-            const auto &b = store.index.showcase.blades[it->index];
-            const auto &lks = session.looks(store);
-            const std::string ov_nm = session.draft.fit_game || lks.empty()
-                ? tr("游戏默认", "Game Default")
-                : lks[std::clamp(session.draft.outfit_idx, 0, static_cast<int>(lks.size()) - 1)].name.get(en);
-            cfg.header_top = std::string(tr("试衣间 · 异刃 · ", "Fitting Room · Blade · ")) + ov_nm + " · " + stance_lbl;
-            cfg.header_title = b.name.get(en);
-            cfg.screenshot_tag = b.name.get(true);
+        const auto &lks = session.looks(store);
+        const std::string ov_nm = session.draft.fit_game || lks.empty()
+            ? tr("游戏默认", "Game Default")
+            : lks[std::clamp(session.draft.outfit_idx, 0, static_cast<int>(lks.size()) - 1)].name.get(en);
+        if (const auto *d = session.driver_entry(store)) {
+            cfg.header_top = std::string(d->torna ? tr("试衣间 · 伊拉御刃者 · ", "Fitting Room · Torna Driver · ")
+                                                  : tr("试衣间 · 御刃者 · ", "Fitting Room · Driver · ")) +
+                             ov_nm + " · " + stance_lbl;
+            cfg.header_title = d->name.get(en);
+            cfg.screenshot_tag = d->name.get(true);
+        } else if (const auto *b = session.blade_entry(store)) {
+            cfg.header_top = std::string(it->kind == FittingTargetKind::CommonBlade
+                                             ? tr("试衣间 · 普通异刃 · ", "Fitting Room · Common Blade · ")
+                                             : (b->torna ? tr("试衣间 · 伊拉异刃 · ", "Fitting Room · Torna Blade · ")
+                                                         : tr("试衣间 · 异刃 · ", "Fitting Room · Blade · "))) +
+                             ov_nm + " · " + stance_lbl;
+            cfg.header_title = b->name.get(en);
+            cfg.screenshot_tag = b->name.get(true);
         }
         return cfg;
     }
 
-    void select_current_for_fitting(bool reset_session) {
+    void focus_current_character(bool reset_team_draft) {
         auto &store = shared_codex_store();
         auto &vp = ui::shared_studio_viewport();
         vp.sync_voice(current_voice_meta(), active);
@@ -767,16 +1209,15 @@ struct StandaloneWardrobePanel {
             studio::set_active(false);
             return;
         }
-        if (reset_session) {
-            session.begin_for(store, {it->is_driver, it->index, true}, 0, studio::WeaponStance::Drawn);
+        if (reset_team_draft || !session_initialized) {
+            session.begin_for(store, it->as_target(), 0, studio::WeaponStance::Drawn);
+            session_initialized = true;
+        } else {
+            session.focus_target(store, it->as_target(), session.stance);
         }
-        const auto req = session.build_request(store);
-        if (req.model_path.empty()) {
-            studio::set_active(false);
-            return;
-        }
-        studio::set_active(true);
-        studio::request_model(req);
+        picker_scroll = 0;
+        refresh_roster_flags();
+        sync_model_only();
     }
 
     void sync_model_only() {
@@ -795,25 +1236,573 @@ struct StandaloneWardrobePanel {
         studio::request_model(req);
     }
 
+    // ---- Popover 1: Appearance Picker (Outfits & Weapons) ----
+
+    std::vector<PickerEntry> build_picker_entries(const CodexStore &store) const {
+        std::vector<PickerEntry> out;
+        const bool en = ui::hub_english();
+        if (picker_tab == 0) {
+            const bool ocap = session.outfit_capable(store);
+            const auto &lks = session.looks(store);
+            const std::string app_v = ocap ? session.team_draft.applied_outfit(session.fit_key) : std::string(wardrobe::kValueGame);
+            const std::string des_v = ocap ? session.team_draft.desired_outfit(session.fit_key) : std::string(wardrobe::kValueGame);
+            const auto opts = session.options(store);
+            {
+                PickerEntry e{};
+                e.kind = 0;
+                e.data_index = 0;
+                e.label = tr("跟随游戏（不更改）", "Follow Game (Unchanged)");
+                e.selected = session.draft.fit_game;
+                e.applied = (app_v == wardrobe::kValueGame);
+                e.enabled = ocap;
+                if (e.selected && des_v != app_v) { e.tag = tr("试穿中", "Preview"); e.tag_color = kMint; }
+                else if (e.applied && ocap) { e.tag = tr("已生效", "Active"); e.tag_color = kCyan; }
+                out.push_back(std::move(e));
+            }
+            for (size_t i = 0; i < lks.size(); ++i) {
+                const auto &ov = lks[i];
+                const std::string val = fitting::value(ov);
+                const bool unlocked = session.target.is_driver()
+                    ? (session.driver_entry(store) ? store.driver_outfit_unlock(*session.driver_entry(store), static_cast<int>(i)).unlocked : true)
+                    : (session.blade_entry(store) ? store.blade_outfit_unlock(*session.blade_entry(store), static_cast<int>(i)).unlocked : true);
+                const bool selectable = ocap && unlocked && !val.empty() &&
+                                        opts.contains(session.fit_key) && opts.at(session.fit_key).contains(val);
+                PickerEntry e{};
+                e.kind = 1;
+                e.data_index = static_cast<int>(i);
+                e.label = (ov.is_mod ? "[MOD] " : "") + ov.name.get(en);
+                e.selected = (!session.draft.fit_game && session.draft.outfit_idx == static_cast<int>(i));
+                e.applied = ocap && !val.empty() && (app_v == val);
+                e.enabled = selectable;
+                if (!unlocked) {
+                    e.tag = tr("锁定", "Locked"); e.tag_color = kDim;
+                } else if (!selectable) {
+                    e.tag = tr("仅鉴赏", "Gallery"); e.tag_color = kDim;
+                } else if (e.selected && des_v != app_v) {
+                    e.tag = tr("试穿中", "Preview"); e.tag_color = kMint;
+                } else if (e.applied) {
+                    e.tag = tr("已生效", "Active"); e.tag_color = kCyan;
+                } else if (ov.is_mod) {
+                    e.tag = "MOD"; e.tag_color = kGold;
+                }
+                out.push_back(std::move(e));
+            }
+            return out;
+        }
+
+        if (!session.weapon_capable(store)) return out;
+        const uint32_t bid = session.target_weapon_blade_id(store);
+        const uint8_t target_wt = session.target_weapon_type(store);
+        const auto app_sl = session.team_draft.applied_weapon(bid);
+        const auto des_sl = session.team_draft.desired_weapon(bid);
+        const auto def_sl = session.target_default_weapon(store);
+
+        {
+            PickerEntry e{};
+            e.kind = 0;
+            e.slot = {0, 0};
+            e.label = tr("跟随核心芯片（原版）", "Follow Core Chip (Stock)");
+            e.selected = (des_sl.r == 0u && des_sl.l == 0u);
+            e.applied = (app_sl.r == 0u && app_sl.l == 0u);
+            if (e.selected && (des_sl.r != app_sl.r || des_sl.l != app_sl.l)) {
+                e.tag = tr("试穿中", "Preview"); e.tag_color = kMint;
+            } else if (e.applied) {
+                e.tag = tr("已生效", "Active"); e.tag_color = kCyan;
+            }
+            out.push_back(std::move(e));
+        }
+        if (def_sl.r != 0u || def_sl.l != 0u) {
+            const int def_wi = session.find_weapon(store, def_sl);
+            const std::string def_nm = (def_wi >= 0)
+                ? store.index.showcase.weapons[static_cast<size_t>(def_wi)].name.get(en)
+                : (std::string("Rsc ") + std::to_string(def_sl.r));
+            PickerEntry e{};
+            e.kind = 1;
+            e.slot = def_sl;
+            e.label = std::string(tr("锁定初始武器 · ", "Lock Default · ")) + def_nm;
+            e.selected = (des_sl.r == def_sl.r && des_sl.l == def_sl.l);
+            e.applied = (app_sl.r == def_sl.r && app_sl.l == def_sl.l);
+            if (e.selected && (des_sl.r != app_sl.r || des_sl.l != app_sl.l)) {
+                e.tag = tr("试穿中", "Preview"); e.tag_color = kMint;
+            } else if (e.applied) {
+                e.tag = tr("已生效", "Active"); e.tag_color = kCyan;
+            } else {
+                e.tag = tr("本刃初始", "Default"); e.tag_color = kGold;
+            }
+            out.push_back(std::move(e));
+        }
+
+        uint8_t want_wt = 0u;
+        if (session.cross_type_weapons && picker_wt_filter > 0 &&
+            static_cast<size_t>(picker_wt_filter - 1) < store.index.showcase.weapon_types.size()) {
+            want_wt = store.index.showcase.weapon_types[static_cast<size_t>(picker_wt_filter - 1)].id;
+        }
+
+        for (size_t i = 0; i < store.index.showcase.weapons.size(); ++i) {
+            const auto &we = store.index.showcase.weapons[i];
+            if (!store.weapon_unlock(we).unlocked) continue;
+            if (!session.cross_type_weapons) {
+                if (we.wpn_type != target_wt) continue;
+            } else if (want_wt != 0u && we.wpn_type != want_wt) {
+                continue;
+            }
+            const bool is_cross = fitting::is_cross_type_weapon(target_wt, we.wpn_type);
+            PickerEntry e{};
+            e.kind = 2;
+            e.data_index = static_cast<int>(i);
+            e.slot = {we.rsc_r, we.rsc_l};
+            e.cross_type = is_cross;
+            e.label = session.cross_type_weapons
+                ? ("[" + we.wpn_type_name.get(en) + "] " + we.name.get(en))
+                : we.name.get(en);
+            e.selected = (des_sl.r == we.rsc_r && des_sl.l == we.rsc_l);
+            e.applied = (app_sl.r == we.rsc_r && app_sl.l == we.rsc_l);
+            if (e.selected && (des_sl.r != app_sl.r || des_sl.l != app_sl.l)) {
+                e.tag = is_cross ? tr("跨类试穿", "Cross Preview") : tr("试穿中", "Preview");
+                e.tag_color = is_cross ? kWarn : kMint;
+            } else if (e.applied) {
+                e.tag = is_cross ? tr("跨类生效", "Cross Active") : tr("已生效", "Active");
+                e.tag_color = is_cross ? kWarn : kCyan;
+            } else if (we.is_exclusive) {
+                e.tag = tr("专属", "Excl"); e.tag_color = kGold;
+            }
+            out.push_back(std::move(e));
+        }
+        return out;
+    }
+
+    bool handle_picker_input(CodexStore &store, const Event &e, Rect box, float s) {
+        auto &vp = ui::shared_studio_viewport();
+        if (e.cancel) {
+            vp.close_drawers();
+            return true;
+        }
+        const float pad = 8.f * s;
+        const float hdr_h = 26.f * s;
+        const Rect close_btn{box.x + box.w - 28.f * s, box.y + 4.f * s, 24.f * s, 22.f * s};
+        if (hit_click(e, close_btn)) {
+            vp.close_drawers();
+            return true;
+        }
+        const float tab_y = box.y + hdr_h + 4.f * s;
+        const float tab_w = (box.w - 2.f * pad - 6.f * s) * 0.5f;
+        const Rect tab_out{box.x + pad, tab_y, tab_w, 24.f * s};
+        const Rect tab_wpn{tab_out.x + tab_w + 6.f * s, tab_y, tab_w, 24.f * s};
+        if (hit_click(e, tab_out)) { picker_tab = 0; picker_scroll = 0; return true; }
+        if (hit_click(e, tab_wpn)) { picker_tab = 1; picker_scroll = 0; return true; }
+
+        float list_y = tab_y + 30.f * s;
+        if (picker_tab == 1) {
+            const float frow_h = 24.f * s;
+            const Rect cross_pill{box.x + pad, list_y, (box.w - 2.f * pad - 6.f * s) * 0.46f, frow_h};
+            const Rect wt_pill{cross_pill.x + cross_pill.w + 6.f * s, list_y,
+                               box.w - 2.f * pad - cross_pill.w - 6.f * s, frow_h};
+            if (hit_click(e, cross_pill)) {
+                session.perform_action(store, 10, 1);
+                picker_scroll = 0;
+                return true;
+            }
+            if (session.cross_type_weapons && hit_click(e, wt_pill)) {
+                const int wtn = static_cast<int>(store.index.showcase.weapon_types.size()) + 1;
+                const int dir = (e.mouse_x < wt_pill.x + wt_pill.w * 0.5f) ? -1 : 1;
+                picker_wt_filter = (picker_wt_filter + dir + wtn) % wtn;
+                picker_scroll = 0;
+                return true;
+            }
+            list_y += frow_h + 6.f * s;
+            if (session.cross_type_weapons) list_y += 20.f * s;
+        }
+
+        const Rect list_area{box.x + pad, list_y, box.w - 2.f * pad, box.y + box.h - list_y - 8.f * s};
+        const auto items = build_picker_entries(store);
+        const float pitch = 28.f * s;
+        const int vis = std::max(1, static_cast<int>(list_area.h / pitch));
+        const int max_scr = std::max(0, static_cast<int>(items.size()) - vis);
+        if (in_rect(e, list_area) && std::fabs(e.mouse_wheel_y) > 0.001f) {
+            picker_scroll = std::clamp(picker_scroll + (e.mouse_wheel_y < 0.f ? 2 : -2), 0, max_scr);
+            return true;
+        }
+        picker_scroll = std::clamp(picker_scroll, 0, max_scr);
+        for (int j = 0; j < vis && picker_scroll + j < static_cast<int>(items.size()); ++j) {
+            const Rect rrow{list_area.x, list_area.y + j * pitch, list_area.w - 6.f * s, pitch - 3.f * s};
+            if (!hit_click(e, rrow)) continue;
+            const auto &pe = items[static_cast<size_t>(picker_scroll + j)];
+            if (!pe.enabled) return true;
+            if (picker_tab == 0) {
+                session.set_outfit_pick(store, pe.data_index, pe.kind == 0);
+            } else {
+                if (pe.kind == 0) session.set_weapon_pick(store, -1);
+                else if (pe.kind == 1) session.lock_own_weapon(store);
+                else session.set_weapon_pick(store, pe.data_index);
+            }
+            refresh_roster_flags();
+            sync_model_only();
+            return true;
+        }
+        return in_rect(e, box) && (e.mouse_click || e.mouse_down || std::fabs(e.mouse_wheel_y) > 0.001f);
+    }
+
+    void draw_picker_drawer(const CodexStore &store, const Canvas &c, Rect box, float s, float alpha) const {
+        const bool en = ui::hub_english();
+        nxrt::gfx::SdfDrawParams bg{};
+        bg.mode = nxrt::gfx::SdfMode::ChamferBox;
+        bg.x = box.x; bg.y = box.y; bg.w = box.w; bg.h = box.h;
+        bg.bevel_px = 8.f * s; bg.border_px = 1.1f * s; bg.alpha = alpha;
+        bg.fill_rgba0 = 0x0E2232F8u; bg.fill_rgba1 = 0x06111AF8u; bg.border_rgba = 0x63CDE8B0u;
+        c.emit_sdf(bg);
+
+        const float pad = 8.f * s;
+        const float hdr_h = 26.f * s;
+        ui::sdf::label(c, box.x + pad + 2.f * s, box.y + 6.f * s, 13.f, kGold,
+                       tr("外观与武器选单", "Outfit & Weapon Picker"), box.w - 40.f * s);
+        ui::sdf::label(c, box.x + box.w - 22.f * s, box.y + 5.f * s, 14.f, kCyan, "×", 18.f * s);
+
+        const float tab_y = box.y + hdr_h + 4.f * s;
+        const float tab_w = (box.w - 2.f * pad - 6.f * s) * 0.5f;
+        const Rect tab_out{box.x + pad, tab_y, tab_w, 24.f * s};
+        const Rect tab_wpn{tab_out.x + tab_w + 6.f * s, tab_y, tab_w, 24.f * s};
+        ui::sdf::mini_pill(c, tab_out,
+                           std::string(tr("服装 (", "Outfits (")) + std::to_string(session.looks(store).size()) + ")",
+                           picker_tab == 0, alpha);
+        ui::sdf::mini_pill(c, tab_wpn,
+                           session.weapon_capable(store) ? tr("武器幻化", "Weapons") : tr("无武器幻化", "No Weapon"),
+                           picker_tab == 1, alpha, session.weapon_capable(store));
+
+        float list_y = tab_y + 30.f * s;
+        if (picker_tab == 1) {
+            const float frow_h = 24.f * s;
+            const Rect cross_pill{box.x + pad, list_y, (box.w - 2.f * pad - 6.f * s) * 0.46f, frow_h};
+            const Rect wt_pill{cross_pill.x + cross_pill.w + 6.f * s, list_y,
+                               box.w - 2.f * pad - cross_pill.w - 6.f * s, frow_h};
+            ui::sdf::mini_pill(c, cross_pill,
+                               session.cross_type_weapons ? tr("跨类型：开", "Cross-Type: On") : tr("仅同类型", "Same Type"),
+                               session.cross_type_weapons, alpha);
+            std::string wt_lbl = tr("当前武器大类", "Current Weapon Type");
+            if (session.cross_type_weapons) {
+                if (picker_wt_filter == 0 ||
+                    static_cast<size_t>(picker_wt_filter - 1) >= store.index.showcase.weapon_types.size()) {
+                    wt_lbl = tr("‹ 全部武器大类 ›", "‹ All Types ›");
+                } else {
+                    wt_lbl = "‹ " + store.index.showcase.weapon_types[static_cast<size_t>(picker_wt_filter - 1)].name.get(en) + " ›";
+                }
+            }
+            ui::sdf::mini_pill(c, wt_pill, wt_lbl, session.cross_type_weapons && picker_wt_filter > 0,
+                               alpha, session.cross_type_weapons);
+            list_y += frow_h + 6.f * s;
+            if (session.cross_type_weapons) {
+                ui::sdf::label(c, box.x + pad + 2.f * s, list_y + 1.f * s, 11.f, kWarn,
+                               tr("[!] 跨武器类型可能穿模，建议先预览再确认换装",
+                                  "[!] Cross-type weapons may clip · preview before applying"),
+                               box.w - 2.f * pad);
+                list_y += 20.f * s;
+            }
+        }
+
+        const Rect list_area{box.x + pad, list_y, box.w - 2.f * pad, box.y + box.h - list_y - 8.f * s};
+        const auto items = build_picker_entries(store);
+        if (items.empty()) {
+            ui::sdf::label(c, list_area.x + 6.f * s, list_area.y + 12.f * s, 12.5f, kDim,
+                           tr("此角色暂无可选项", "No options for this character"), list_area.w);
+            return;
+        }
+        const float pitch = 28.f * s;
+        const int vis = std::max(1, static_cast<int>(list_area.h / pitch));
+        const int max_scr = std::max(0, static_cast<int>(items.size()) - vis);
+        const int scr = std::clamp(picker_scroll, 0, max_scr);
+        for (int j = 0; j < vis && scr + j < static_cast<int>(items.size()); ++j) {
+            const auto &pe = items[static_cast<size_t>(scr + j)];
+            const Rect rrow{list_area.x, list_area.y + j * pitch, list_area.w - 8.f * s, pitch - 3.f * s};
+            ui::sdf::box(c, rrow, pe.selected, alpha);
+            const float tag_w = pe.tag.empty() ? 0.f : (ui::sdf::text_width(c, 10.5f * s, pe.tag) + 10.f * s);
+            const uint32_t col = !pe.enabled ? kDim : (pe.selected ? (pe.cross_type ? kWarn : kGold) : kWhite);
+            ui::sdf::label(c, rrow.x + 7.f * s, rrow.y + (rrow.h - 13.f * s) * 0.5f, 11.5f, col,
+                           pe.label, rrow.w - tag_w - 14.f * s);
+            if (!pe.tag.empty()) {
+                ui::sdf::label(c, rrow.x + rrow.w - tag_w - 2.f * s, rrow.y + (rrow.h - 12.f * s) * 0.5f,
+                               10.5f, pe.tag_color, pe.tag, tag_w);
+            }
+        }
+        ui::sdf::ScrollbarStyle sb{};
+        sb.mode = nxrt::gfx::SdfMode::ChamferBox;
+        sb.corner_px = 1.5f * s;
+        sb.min_thumb_h = 20.f * s;
+        sb.max_thumb_ratio = 1.f;
+        sb.track_rgba = 0x26445866u;
+        sb.thumb_rgba0 = 0x70DEEDBBu;
+        sb.thumb_rgba1 = 0x70DEEDBBu;
+        ui::sdf::scrollbar(c, {list_area.x + list_area.w - 4.f * s, list_area.y, 3.f * s, list_area.h},
+                           vis, static_cast<int>(items.size()), scr, alpha, sb);
+    }
+
+    // ---- Popover 2: 8-Slot Team Presets Drawer (Linear: Preview -> Apply) ----
+
+    struct PresetDrawerRects {
+        Rect close_btn{};
+        std::array<Rect, 8> slot_rows{};
+        Rect preview_btn{};
+        Rect save_btn{};
+        Rect rename_btn{};
+        Rect delete_btn{};
+        Rect hint_bar{};
+    };
+
+    PresetDrawerRects compute_preset_rects(Rect box, float s) const {
+        PresetDrawerRects pr{};
+        const float pad = 10.f * s;
+        const float iw = box.w - 2.f * pad;
+        pr.close_btn = {box.x + box.w - 28.f * s, box.y + 4.f * s, 24.f * s, 22.f * s};
+
+        const float list_top = box.y + 48.f * s;
+        const float foot_h = 84.f * s;
+        const float list_h = std::max(120.f * s, box.h - (list_top - box.y) - foot_h);
+        const float row_h = list_h / 8.f;
+        for (int i = 0; i < 8; ++i) {
+            pr.slot_rows[static_cast<size_t>(i)] = {box.x + pad, list_top + i * row_h, iw, std::max(18.f * s, row_h - 3.f * s)};
+        }
+
+        const float b1y = list_top + list_h + 6.f * s;
+        const float bh = 26.f * s;
+        const float half = (iw - 6.f * s) * 0.5f;
+        pr.preview_btn = {box.x + pad, b1y, half, bh};
+        pr.save_btn    = {box.x + pad + half + 6.f * s, b1y, half, bh};
+
+        const float b2y = b1y + bh + 5.f * s;
+        pr.rename_btn  = {box.x + pad, b2y, half, bh};
+        pr.delete_btn  = {box.x + pad + half + 6.f * s, b2y, half, bh};
+
+        pr.hint_bar = {box.x + pad, b2y + bh + 3.f * s, iw, 16.f * s};
+        return pr;
+    }
+
+    bool handle_presets_input(CodexStore &store, const Event &e, Rect box, float s) {
+        auto &vp = ui::shared_studio_viewport();
+        if (e.cancel) {
+            if (session.pending >= 0) {
+                session.pending = -1;
+                session.notice.clear();
+                session.notice_warn = false;
+                return true;
+            }
+            vp.close_drawers();
+            return true;
+        }
+        const auto pr = compute_preset_rects(box, s);
+        if (hit_click(e, pr.close_btn)) {
+            vp.close_drawers();
+            return true;
+        }
+        for (int i = 0; i < 8; ++i) {
+            if (hit_click(e, pr.slot_rows[static_cast<size_t>(i)])) {
+                session.slot = i;
+                session.pending = -1;
+                return true;
+            }
+        }
+        if (hit_click(e, pr.preview_btn)) {
+            if (session.perform_action(store, 5, 1)) {
+                rebuild_roster();
+                sync_model_only();
+                vp.close_drawers();
+            }
+            return true;
+        }
+        if (hit_click(e, pr.save_btn)) {
+            session.perform_action(store, 7, 1);
+            return true;
+        }
+        if (hit_click(e, pr.rename_btn)) {
+            session.perform_action(store, 8, 1);
+            return true;
+        }
+        if (hit_click(e, pr.delete_btn)) {
+            session.perform_action(store, 9, 1);
+            return true;
+        }
+        return in_rect(e, box) && (e.mouse_click || e.mouse_down || std::fabs(e.mouse_wheel_y) > 0.001f);
+    }
+
+    void draw_presets_drawer(const CodexStore &store, const Canvas &c, Rect box, float s, float alpha) const {
+        nxrt::gfx::SdfDrawParams bg{};
+        bg.mode = nxrt::gfx::SdfMode::ChamferBox;
+        bg.x = box.x; bg.y = box.y; bg.w = box.w; bg.h = box.h;
+        bg.bevel_px = 8.f * s; bg.border_px = 1.1f * s; bg.alpha = alpha;
+        bg.fill_rgba0 = 0x0E2232F8u; bg.fill_rgba1 = 0x06111AF8u; bg.border_rgba = 0xF5D27AB0u;
+        c.emit_sdf(bg);
+
+        const float pad = 10.f * s;
+        ui::sdf::label(c, box.x + pad, box.y + 7.f * s, 13.5f, kGold,
+                       tr("套装方案（全队 8 槽）", "Team Presets (8 Slots)"), box.w - 40.f * s);
+        ui::sdf::label(c, box.x + box.w - 22.f * s, box.y + 6.f * s, 14.f, kCyan, "×", 18.f * s);
+        ui::sdf::label(c, box.x + pad, box.y + 27.f * s, 11.f, kDim,
+                       tr("试穿后点底部「确认换装」生效 · 保存仅记录已生效外观",
+                          "Preview then click Apply · Save stores active in-game look"),
+                       box.w - 2.f * pad);
+
+        const auto pr = compute_preset_rects(box, s);
+        const auto &book = store.sidecar_prog.wardrobe_presets;
+        for (int i = 0; i < 8; ++i) {
+            const Rect rrow = pr.slot_rows[static_cast<size_t>(i)];
+            const auto &sl = book[static_cast<size_t>(i)];
+            const auto sum = fitting::summarize_team_look(sl);
+            const bool is_sel = (session.slot == i);
+            ui::sdf::box(c, rrow, is_sel, alpha);
+
+            std::string title = std::to_string(i + 1) + ". ";
+            if (sum.empty) {
+                title += tr("空槽位", "Empty Slot");
+            } else if (sl.contains("name") && !sl.at("name").empty()) {
+                title += sl.at("name");
+            } else {
+                title += std::string(tr("套装方案 ", "Preset ")) + std::to_string(i + 1);
+            }
+
+            std::string meta;
+            uint32_t mcol = kDim;
+            if (!sum.empty) {
+                meta = std::to_string(sum.outfit_count) + tr("衣 · ", "o / ") +
+                       std::to_string(sum.weapon_count) + tr("武", "w");
+                mcol = (session.team_draft.loaded_preset_slot == i) ? kMint : kCyan;
+            }
+            const float mw = meta.empty() ? 0.f : (ui::sdf::text_width(c, 11.f * s, meta) + 10.f * s);
+            const uint32_t tcol = sum.empty ? kDim : (is_sel ? kGold : kWhite);
+            ui::sdf::label(c, rrow.x + 8.f * s, rrow.y + (rrow.h - 13.f * s) * 0.5f, 11.5f, tcol,
+                           title, rrow.w - mw - 14.f * s);
+            if (!meta.empty()) {
+                ui::sdf::label(c, rrow.x + rrow.w - mw - 2.f * s, rrow.y + (rrow.h - 12.f * s) * 0.5f,
+                               11.f, mcol, meta, mw);
+            }
+        }
+
+        const bool occ = !book[static_cast<size_t>(session.slot)].empty();
+        const bool dirty = session.team_draft.dirty();
+        ui::sdf::mini_pill(c, pr.preview_btn, tr("试穿预览", "Preview"), occ, alpha, occ);
+        ui::sdf::mini_pill(c, pr.save_btn,
+                           session.pending == 7 ? tr("确认覆盖？", "Overwrite?")
+                                                : (occ ? tr("覆盖为已生效", "Save Active") : tr("保存已生效", "Save Active")),
+                           session.pending == 7, alpha, !dirty);
+        ui::sdf::mini_pill(c, pr.rename_btn, tr("更名", "Rename"), false, alpha, occ);
+        ui::sdf::mini_pill(c, pr.delete_btn,
+                           session.pending == 9 ? tr("确认删除？", "Delete?") : tr("删除", "Delete"),
+                           session.pending == 9, alpha, occ);
+
+        if (dirty) {
+            ui::sdf::label(c, pr.hint_bar.x, pr.hint_bar.y, 10.5f, kWarn,
+                           tr("[!] 有未生效的试穿改动，请先「确认换装」再保存",
+                              "[!] Click Apply first before saving a preset"),
+                           pr.hint_bar.w);
+        }
+    }
+
+    // ---- Popover 3: Quick Tools Popover (Full-Sentence F1 Parity Actions) ----
+
+    struct ToolsDrawerRects {
+        Rect close_btn{};
+        std::array<Rect, 5> btns{};
+        Rect foot{};
+    };
+
+    ToolsDrawerRects compute_tools_rects(Rect box, float s) const {
+        ToolsDrawerRects trc{};
+        const float pad = 10.f * s;
+        const float iw = box.w - 2.f * pad;
+        trc.close_btn = {box.x + box.w - 28.f * s, box.y + 4.f * s, 24.f * s, 22.f * s};
+        const float y0 = box.y + 34.f * s;
+        const float bh = 32.f * s;
+        const float gap = 6.f * s;
+        for (int i = 0; i < 5; ++i) {
+            trc.btns[static_cast<size_t>(i)] = {box.x + pad, y0 + i * (bh + gap), iw, bh};
+        }
+        trc.foot = {box.x + pad, y0 + 5.f * (bh + gap) + 2.f * s, iw, 18.f * s};
+        return trc;
+    }
+
+    bool handle_tools_input(CodexStore &store, const Event &e, Rect box, float s) {
+        auto &vp = ui::shared_studio_viewport();
+        if (e.cancel) {
+            vp.close_drawers();
+            return true;
+        }
+        const auto trc = compute_tools_rects(box, s);
+        if (hit_click(e, trc.close_btn)) {
+            vp.close_drawers();
+            return true;
+        }
+        static constexpr int kActs[5] = {10, 11, 12, 13, 14};
+        for (int i = 0; i < 5; ++i) {
+            if (!hit_click(e, trc.btns[static_cast<size_t>(i)])) continue;
+            const int act = kActs[i];
+            const bool synced = session.perform_action(store, act, 1);
+            if (act == 12 || act == 14) rebuild_roster();
+            else refresh_roster_flags();
+            if (synced) sync_model_only();
+            if (act != 10) vp.close_drawers();  // keep open on toggle; close after staging a batch action
+            return true;
+        }
+        return in_rect(e, box) && (e.mouse_click || e.mouse_down || std::fabs(e.mouse_wheel_y) > 0.001f);
+    }
+
+    void draw_tools_drawer(const CodexStore &store, const Canvas &c, Rect box, float s, float alpha) const {
+        nxrt::gfx::SdfDrawParams bg{};
+        bg.mode = nxrt::gfx::SdfMode::ChamferBox;
+        bg.x = box.x; bg.y = box.y; bg.w = box.w; bg.h = box.h;
+        bg.bevel_px = 8.f * s; bg.border_px = 1.1f * s; bg.alpha = alpha;
+        bg.fill_rgba0 = 0x0E2232F8u; bg.fill_rgba1 = 0x06111AF8u; bg.border_rgba = 0x63CDE8B0u;
+        c.emit_sdf(bg);
+
+        const float pad = 10.f * s;
+        ui::sdf::label(c, box.x + pad, box.y + 8.f * s, 13.5f, kGold,
+                       tr("快捷工具", "Quick Tools"), box.w - 40.f * s);
+        ui::sdf::label(c, box.x + box.w - 22.f * s, box.y + 6.f * s, 14.f, kCyan, "×", 18.f * s);
+
+        const auto trc = compute_tools_rects(box, s);
+        const bool ocap = session.outfit_capable(store);
+        const bool wcap = session.weapon_capable(store);
+        const size_t uniq_cnt = store.index.showcase.unique_default_weapons.size();
+
+        const std::string labels[5] = {
+            session.cross_type_weapons
+                ? tr("允许跨武器类型幻化（可能穿模）：开", "Cross-type weapons (may clip): ON")
+                : tr("允许跨武器类型幻化（可能穿模）：关", "Cross-type weapons (may clip): OFF"),
+            tr("锁定当前角色初始武器（防核心芯片改外观）", "Lock current character's default weapon"),
+            std::string(tr("全员锁定初始武器（全部 ", "Lock all ")) + std::to_string(uniq_cnt) +
+                tr(" 位剧情/稀有/伊拉异刃）", " Unique/Story/Torna default weapons"),
+            tr("还原当前角色为游戏默认外观", "Reset current character to game default"),
+            tr("全队恢复游戏原版（关闭所有幻化）", "Reset whole team to stock (disable transmog)"),
+        };
+        const bool enabled[5] = {true, wcap, uniq_cnt > 0, ocap || wcap, true};
+        const bool active_hl[5] = {session.cross_type_weapons, false, false, false, false};
+
+        for (int i = 0; i < 5; ++i) {
+            ui::sdf::mini_pill(c, trc.btns[static_cast<size_t>(i)], labels[i], active_hl[i], alpha, enabled[i]);
+        }
+        ui::sdf::label(c, trc.foot.x, trc.foot.y, 10.5f, kDim,
+                       tr("所有工具均先进入试穿预览，点击底部「确认换装」一次生效",
+                          "All tools stage into preview · click Apply once to commit"),
+                       trc.foot.w);
+    }
+
+    // ---- Module Lifecycle ----
+
     void opened(bool value) {
         std::lock_guard guard(mu);
         auto &store = shared_codex_store();
         auto &vp = ui::shared_studio_viewport();
         active = value;
         if (!value) {
-            // Unconditionally cancel unapplied preview draft & release single StudioViewport owner!
             session.cancel_preview();
+            session_initialized = false;
             vp.release(ui::studio_logic::ViewportOwner::FittingRoom);
             return;
         }
-        // Claim single StudioViewport owner with .mot animation bar COLLAPSED by default!
         vp.acquire(ui::studio_logic::ViewportOwner::FittingRoom, /*default_anim_bar_expanded=*/false);
         store.ensure_loading();
         store.poll_and_refresh(true);
         seen_data_rev = store.data_rev;
         seen_state_rev = store.state_rev;
+        user_picked_tab = false;
+        session_initialized = false;
         rebuild_roster();
-        select_current_for_fitting(true);
+        focus_current_character(true);
     }
 
     void tick(float dt_sec) {
@@ -828,20 +1817,26 @@ struct StandaloneWardrobePanel {
         if (data_changed || state_changed) {
             seen_data_rev = store.data_rev;
             seen_state_rev = store.state_rev;
+            if (data_changed && store.loaded && session_initialized) {
+                const auto live = session.capture_team(store);
+                for (const auto &[k, v] : live) {
+                    if (!session.team_draft.applied.contains(k)) session.team_draft.applied[k] = v;
+                    if (!session.team_draft.desired.contains(k)) session.team_draft.desired[k] = v;
+                }
+            }
             rebuild_roster();
-            select_current_for_fitting(data_changed);
+            focus_current_character(!session_initialized);
         }
 
         vp.tick(ui::studio_logic::ViewportOwner::FittingRoom, dt_sec, current_voice_meta());
 
-        // Preload / bake visible portraits through the single shared Portrait Atlas
         if (store.loaded && !roster.empty()) {
             const int n = static_cast<int>(roster.size());
             const int base = std::clamp(selected - 4, 0, std::max(0, n - 10));
             for (int j = 0; j < 10 && base + j < n; ++j) {
                 const auto &ri = roster[static_cast<size_t>(base + j)];
                 if (!ri.unlocked) continue;
-                if (ri.is_driver) {
+                if (ri.kind == FittingTargetKind::Driver) {
                     const auto &d = store.index.showcase.drivers[ri.index];
                     if (d.outfits.empty()) continue;
                     const std::string key = studio::make_key(d.outfits[0].model);
@@ -852,7 +1847,9 @@ struct StandaloneWardrobePanel {
                         studio::queue_portrait_bake(req);
                     }
                 } else {
-                    const auto &b = store.index.showcase.blades[ri.index];
+                    const auto &b = (ri.kind == FittingTargetKind::CommonBlade)
+                        ? store.index.showcase.common_blades[ri.index]
+                        : store.index.showcase.blades[ri.index];
                     if (b.outfits.empty()) continue;
                     const std::string key = studio::make_key(b.outfits[0].model);
                     studio::preload_portrait(key);
@@ -873,7 +1870,6 @@ struct StandaloneWardrobePanel {
         auto &vp = ui::shared_studio_viewport();
         WardrobeLayout w(r, s);
 
-        // Handle inline preset rename modal first
         if (session.editing_name) {
             if (e.cancel) {
                 session.editing_name = false;
@@ -891,7 +1887,7 @@ struct StandaloneWardrobePanel {
                 else {
                     auto book = store.sidecar_prog.wardrobe_presets;
                     book[static_cast<size_t>(session.slot)]["name"] = session.edit_name;
-                    if (session.save_book(store, book)) session.notice = tr("已更名", "Renamed");
+                    if (session.save_book(store, book)) session.notice = tr("方案已更名", "Preset renamed");
                     session.editing_name = false;
                 }
                 break;
@@ -905,6 +1901,17 @@ struct StandaloneWardrobePanel {
             ? Rect{r.x + 2.f * s, r.y + 2.f * s, r.w - 4.f * s, r.h - 4.f * s}
             : w.view_rect;
 
+        // Mutually exclusive Fitting Room popovers get priority inside view_rect when open
+        if (studio_visible && !vp.pure_view()) {
+            if (picker_open()) {
+                if (handle_picker_input(store, e, vp.quick_fit_drawer_rect(w.view_rect, s), s)) return true;
+            } else if (presets_open()) {
+                if (handle_presets_input(store, e, vp.quick_fit_drawer_rect(w.view_rect, s), s)) return true;
+            } else if (tools_open()) {
+                if (handle_tools_input(store, e, w.tools_pop, s)) return true;
+            }
+        }
+
         const auto vres = vp.handle_input(ui::studio_logic::ViewportOwner::FittingRoom, e, active_vr, s,
                                           studio_visible, view_config());
         if (vres.cycle_stance_dir != 0) {
@@ -917,6 +1924,7 @@ struct StandaloneWardrobePanel {
         if (e.cancel && session.pending >= 0) {
             session.pending = -1;
             session.notice.clear();
+            session.notice_warn = false;
             return true;
         }
 
@@ -925,16 +1933,17 @@ struct StandaloneWardrobePanel {
             store.set_free_view(!store.free_view);
             seen_state_rev = store.state_rev;
             rebuild_roster();
-            select_current_for_fitting(true);
+            focus_current_character(false);
             return false;
         }
-        for (int ti = 0; ti < 3; ++ti) {
+        for (int ti = 0; ti < 6; ++ti) {
             if (hit_click(e, w.filter_tabs[static_cast<size_t>(ti)]) ||
-                (e.action_l && ti == ((filter_tab + 1) % 3))) {
+                (e.action_l && ti == ((filter_tab + 1) % 6))) {
                 if (filter_tab != ti) {
                     filter_tab = ti;
+                    user_picked_tab = true;
                     rebuild_roster();
-                    select_current_for_fitting(true);
+                    focus_current_character(false);
                 }
                 return false;
             }
@@ -942,9 +1951,9 @@ struct StandaloneWardrobePanel {
 
         if (!store.loaded || roster.empty()) return false;
 
-        // Left character roster navigation (mouse + wheel + keyboard/gamepad Up/Down)
+        // Left character roster navigation — preserves multi-character pending try-on edits!
         const int n = static_cast<int>(roster.size());
-        const bool in_list = e.mouse_in_safe && ui::sdf::rect_contains(e.mouse_x, e.mouse_y, w.list_panel);
+        const bool in_list = in_rect(e, w.list_panel);
         const int wheel_step = (in_list && std::fabs(e.mouse_wheel_y) > 0.001f)
             ? (e.mouse_wheel_y < 0.f ? 2 : -2) : 0;
         int next_sel = std::clamp(selected + int(e.down) - int(e.up) + wheel_step, 0, n - 1);
@@ -954,45 +1963,66 @@ struct StandaloneWardrobePanel {
         }
         if (next_sel != selected) {
             selected = next_sel;
-            select_current_for_fitting(true);
+            focus_current_character(false);
             return false;
         }
 
-        // Locked entry -> allow unlocking Free View directly
         if (!cur->unlocked) {
             if (hit_click(e, w.locked_free_btn) || e.confirm) {
                 store.set_free_view(true);
                 seen_state_rev = store.state_rev;
                 rebuild_roster();
-                select_current_for_fitting(true);
+                focus_current_character(false);
             }
             return false;
         }
 
-        // Quick Left/Right steps outfit when not in Pure View
+        // Keyboard/Gamepad quick controls
         if (e.left || e.right) {
-            if (session.perform_action(store, 0, e.right ? 1 : -1)) sync_model_only();
+            if (session.perform_action(store, 0, e.right ? 1 : -1)) {
+                refresh_roster_flags();
+                sync_model_only();
+            }
             return false;
         }
         if (e.action_x) {
-            if (session.perform_action(store, 1, 1)) sync_model_only();
+            if (session.perform_action(store, 1, 1)) {
+                refresh_roster_flags();
+                sync_model_only();
+            }
             return false;
         }
         if (e.action_y) {
-            if (session.perform_action(store, 2, 1)) sync_model_only();
+            if (session.perform_action(store, 2, 1)) {
+                rebuild_roster();
+                sync_model_only();
+            }
             return false;
         }
 
-        // Fitting Dock clicks
+        // Clean 2-Row Dock clicks
         auto click_step = [&](Rect btn, int act_id) -> bool {
             if (!hit_click(e, btn)) return false;
             const int dir = (e.mouse_x < btn.x + btn.w * 0.5f) ? -1 : 1;
-            if (session.perform_action(store, act_id, dir)) sync_model_only();
+            if (session.perform_action(store, act_id, dir)) {
+                refresh_roster_flags();
+                sync_model_only();
+            }
             return true;
         };
         if (click_step(w.outfit_btn, 0)) return false;
         if (click_step(w.weapon_btn, 1)) return false;
-        if (click_step(w.slot_btn, 4))   return false;
+
+        if (hit_click(e, w.picker_btn)) {
+            if (picker_open()) {
+                vp.close_drawers();
+            } else {
+                picker_tab = session.weapon_capable(store) ? 1 : 0;
+                picker_scroll = 0;
+                vp.open_drawer(Drawer::QuickFit);
+            }
+            return false;
+        }
 
         for (int si = 0; si < 3; ++si) {
             if (hit_click(e, w.stance_btn[static_cast<size_t>(si)])) {
@@ -1001,13 +2031,31 @@ struct StandaloneWardrobePanel {
                 return false;
             }
         }
-        if (hit_click(e, w.apply_char_btn))   { if (session.perform_action(store, 2, 1)) sync_model_only(); return false; }
-        if (hit_click(e, w.reload_f1_btn))    { if (session.perform_action(store, 3, 1)) sync_model_only(); return false; }
-        if (hit_click(e, w.preview_slot_btn)) { if (session.perform_action(store, 5, 1)) sync_model_only(); return false; }
-        if (hit_click(e, w.apply_team_btn))   { if (session.perform_action(store, 6, 1)) sync_model_only(); return false; }
-        if (hit_click(e, w.save_f1_btn))      { session.perform_action(store, 7, 1); return false; }
-        if (hit_click(e, w.rename_btn))       { session.perform_action(store, 8, 1); return false; }
-        if (hit_click(e, w.delete_btn))       { session.perform_action(store, 9, 1); return false; }
+
+        if (hit_click(e, w.presets_btn)) {
+            session.pending = -1;
+            vp.toggle_drawer(Drawer::FittingPresets);
+            return false;
+        }
+        if (hit_click(e, w.tools_btn)) {
+            session.pending = -1;
+            vp.toggle_drawer(Drawer::FittingTools);
+            return false;
+        }
+        if (hit_click(e, w.revert_btn)) {
+            if (session.perform_action(store, 3, 1)) {
+                rebuild_roster();
+                sync_model_only();
+            }
+            return false;
+        }
+        if (hit_click(e, w.apply_cta)) {
+            if (session.perform_action(store, 2, 1)) {
+                rebuild_roster();
+                sync_model_only();
+            }
+            return false;
+        }
 
         return false;
     }
@@ -1027,17 +2075,63 @@ struct StandaloneWardrobePanel {
             return;
         }
 
-        // Top filter bar + Free View pill
-        ui::sdf::button(c, w.filter_tabs[0], tr("全部角色", "All"),    filter_tab == 0, alpha, 13.f);
-        ui::sdf::button(c, w.filter_tabs[1], tr("御刃者",   "Drivers"), filter_tab == 1, alpha, 13.f);
-        ui::sdf::button(c, w.filter_tabs[2], tr("异刃",     "Blades"),  filter_tab == 2, alpha, 13.f);
+        // Top 6-tab filter bar
+        const char *tab_lbls[6] = {
+            tr("队伍", "Party"),
+            tr("全部", "All"),
+            tr("御刃", "Drv"),
+            tr("异刃", "Bld"),
+            tr("普通", "Com"),
+            tr("模组", "Mod"),
+        };
+        for (int ti = 0; ti < 6; ++ti) {
+            ui::sdf::button(c, w.filter_tabs[static_cast<size_t>(ti)], tab_lbls[ti], filter_tab == ti, alpha, 12.f);
+        }
+
+        // Right top bar: crisp human-friendly state banner + Free View toggle
+        {
+            const auto psum = session.team_draft.summary();
+            const auto asum = fitting::summarize_team_look(session.team_draft.applied);
+            const bool cross_warn = session.current_weapon_is_cross_type(store);
+            std::string btxt;
+            uint32_t bcol = kCyan;
+            if (psum.any()) {
+                if (psum.total_items() == 0 && psum.switch_changes) {
+                    btxt = tr("● 试穿中（待确认）：将切换幻化总开关", "● Previewing: toggle transmog switches");
+                } else {
+                    btxt = std::string(tr("● 试穿中（待确认）：", "● Previewing (Pending): ")) +
+                           std::to_string(psum.outfit_changes) + tr(" 套服装 · ", " outfit(s) · ") +
+                           std::to_string(psum.weapon_changes) + tr(" 把武器", " weapon(s)");
+                }
+                if (session.team_draft.loaded_preset_slot >= 0) {
+                    btxt += std::string(tr("（方案 #", " (Preset #")) +
+                            std::to_string(session.team_draft.loaded_preset_slot + 1) + tr("）", ")");
+                }
+                bcol = kMint;
+            } else {
+                btxt = std::string(tr("当前已生效：", "Active: ")) +
+                       (asum.clothes_enabled ? tr("服装开", "Outfits On") : tr("服装关", "Outfits Off")) +
+                       "(" + std::to_string(asum.outfit_count) + ") · " +
+                       (asum.weapon_enabled ? tr("武器开", "Weapons On") : tr("武器关", "Weapons Off")) +
+                       "(" + std::to_string(asum.weapon_count) + ")";
+                bcol = kCyan;
+            }
+            if (cross_warn) {
+                btxt += tr("  |  [!] 跨类型武器可能穿模", "  |  [!] Cross-type may clip");
+                bcol = kWarn;
+            }
+            ui::sdf::flat_panel(c, w.state_banner, alpha);
+            ui::sdf::label(c, w.state_banner.x + 10.f * s, w.state_banner.y + (w.state_banner.h - 14.f * s) * 0.5f,
+                           12.f, bcol, btxt, w.state_banner.w - 20.f * s);
+        }
         draw_free_view_pill(c, w.free_view_btn, store.free_view, s, alpha);
 
         if (!store.loaded) {
             ui::sdf::box(c, {r.x, w.list_panel.y, r.w, w.list_panel.h}, false, alpha);
             ui::sdf::label(c, r.x + 32.f * s, w.list_panel.y + 56.f * s, 22.f, kGold,
                            store.failed ? tr("未能读取角色与外观名录", "Character wardrobe data unavailable")
-                                        : tr("正在载入御刃者 / 异刃与武器外观名录…", "Loading Drivers, Blades & Weapon skins…"),
+                                        : tr("正在载入御刃者 / 异刃 / 普通异刃与武器名录…",
+                                             "Loading Drivers, Blades, Common Blades & Weapon skins…"),
                            r.w - 64.f * s);
             return;
         }
@@ -1045,6 +2139,17 @@ struct StandaloneWardrobePanel {
         // Left character roster
         ui::sdf::flat_panel(c, w.list_panel, alpha);
         const int n = static_cast<int>(roster.size());
+        if (n == 0) {
+            const char *empty_msg = (filter_tab == 0)
+                ? tr("未检测到出战队伍，请先读档或切至「全部」", "No active party detected · load a save or switch to All")
+                : (filter_tab == 5)
+                    ? tr("尚未发现服装模组（放入 wardrobe/<模组名> 即可自动加载）",
+                         "No wardrobe mods found (drop into wardrobe/<folder>)")
+                    : tr("当前分类无条目", "No entries in this filter");
+            ui::sdf::label(c, w.list_panel.x + 14.f * s, w.list_panel.y + 20.f * s, 13.f, kDim,
+                           empty_msg, w.list_panel.w - 28.f * s);
+        }
+
         const int base = std::clamp(selected - w.visible_rows / 2, 0, std::max(0, n - w.visible_rows));
         for (int j = 0; j < w.visible_rows && base + j < n; ++j) {
             const int idx = base + j;
@@ -1062,30 +2167,50 @@ struct StandaloneWardrobePanel {
                 draw_locked_badge(c, pcell, s, alpha);
                 ui::sdf::label(c, tx, row.y + 6.f * s, 14.f, kDim, "???", tw);
                 ui::sdf::label(c, tx, row.y + 25.f * s, 11.f, kDim,
-                               ri.is_driver ? tr("未加入御刃者", "Locked Driver")
-                                            : tr("未结缘异刃", "Locked Blade"), tw);
+                               ri.kind == FittingTargetKind::Driver ? tr("未加入御刃者", "Locked Driver")
+                                                                    : tr("未结缘异刃", "Locked Blade"), tw);
                 continue;
             }
 
-            if (ri.is_driver) {
+            std::string badge;
+            uint32_t badge_col = kDim;
+            if (ri.has_draft) { badge = tr("试穿中", "Preview"); badge_col = kMint; }
+            else if (ri.has_applied) { badge = tr("已生效", "Active"); badge_col = kCyan; }
+            else if (ri.has_mods) { badge = "MOD"; badge_col = kGold; }
+            const float bw = badge.empty() ? 0.f : (ui::sdf::text_width(c, 10.5f * s, badge) + 8.f * s);
+
+            if (ri.kind == FittingTargetKind::Driver) {
                 const auto &d = store.index.showcase.drivers[ri.index];
                 const std::string pkey = d.outfits.empty() ? std::string{} : studio::make_key(d.outfits[0].model);
-                draw_portrait_badge(c, pcell, studio::portrait_texture(pkey), s, alpha, false);
-                ui::sdf::label(c, tx, row.y + 5.f * s, 14.f, is_sel ? kGold : kWhite, d.name.get(en), tw);
-                const std::string sub = std::string(ri.prioritized ? tr("在队 · ", "Joined · ") : "") +
-                                        (d.torna ? tr("伊拉御刃者", "Torna Driver") : tr("本篇御刃者", "Driver")) +
-                                        " · " + std::to_string(d.outfits.size()) + tr(" 套", " looks");
-                ui::sdf::label(c, tx, row.y + 25.f * s, 11.f, ri.prioritized ? kCyan : kDim, sub, tw);
+                draw_portrait_badge(c, pcell, studio::portrait_texture(pkey), s, alpha, ri.in_party);
+                ui::sdf::label(c, tx, row.y + 5.f * s, 13.5f, is_sel ? kGold : kWhite, d.name.get(en), tw - bw);
+                const std::string sub = std::string(ri.in_party ? tr("出战 · ", "Party · ")
+                                                                : (ri.owned_or_joined ? tr("在队 · ", "Joined · ") : "")) +
+                                        (d.torna ? tr("伊拉 · 可换武", "Torna · Wpn")
+                                                 : (std::to_string(d.outfits.size()) + tr(" 套服装", " looks"))) +
+                                        (ri.has_mods ? " · MOD" : "");
+                ui::sdf::label(c, tx, row.y + 25.f * s, 11.f, ri.in_party ? kGold : (ri.owned_or_joined ? kCyan : kDim),
+                               sub, tw);
             } else {
-                const auto &b = store.index.showcase.blades[ri.index];
+                const auto &b = (ri.kind == FittingTargetKind::CommonBlade)
+                    ? store.index.showcase.common_blades[ri.index]
+                    : store.index.showcase.blades[ri.index];
                 const std::string pkey = b.outfits.empty() ? std::string{} : studio::make_key(b.outfits[0].model);
                 draw_portrait_badge(c, pcell, studio::portrait_texture(pkey), s, alpha,
-                                    b.group == world::BladeGroup::Story);
-                ui::sdf::label(c, tx, row.y + 5.f * s, 14.f, is_sel ? kGold : kWhite, b.name.get(en), tw);
-                const std::string sub = std::string(ri.prioritized ? tr("持有 · ", "Owned · ") : "") +
-                                        element_name(b.element, en) + " · " + role_name(b.role, en) +
-                                        " · " + std::to_string(b.outfits.size()) + tr(" 套", " looks");
-                ui::sdf::label(c, tx, row.y + 25.f * s, 11.f, ri.prioritized ? element_color(b.element) : kDim, sub, tw);
+                                    ri.in_party || b.group == world::BladeGroup::Story);
+                ui::sdf::label(c, tx, row.y + 5.f * s, 13.5f, is_sel ? kGold : kWhite, b.name.get(en), tw - bw);
+                const std::string sub = std::string(ri.in_party ? tr("出战 · ", "Party · ")
+                                                                : (ri.owned_or_joined ? tr("持有 · ", "Owned · ") : "")) +
+                                        (ri.kind == FittingTargetKind::CommonBlade
+                                             ? (b.wpn_type_name.get(en) + tr(" · 普通异刃", " · Common"))
+                                             : (element_name(b.element, en) + std::string(" · ") +
+                                                b.wpn_type_name.get(en))) +
+                                        (ri.has_mods ? " · MOD" : "");
+                ui::sdf::label(c, tx, row.y + 25.f * s, 11.f,
+                               ri.in_party ? kGold : (ri.owned_or_joined ? element_color(b.element) : kDim), sub, tw);
+            }
+            if (!badge.empty()) {
+                ui::sdf::label(c, row.x + row.w - bw - 4.f * s, row.y + 6.f * s, 10.5f, badge_col, badge, bw);
             }
         }
         ui::sdf::ScrollbarStyle sb{};
@@ -1109,12 +2234,13 @@ struct StandaloneWardrobePanel {
             const float cy = w.detail_panel.y + w.detail_panel.h * 0.5f;
             const float em = 72.f * s;
             draw_locked_badge(c, {cx - em * 0.5f, cy - 118.f * s, em, em}, s, alpha);
-            const std::string hd = cur->is_driver ? tr("防剧透锁定 · 御刃者", "Spoiler Lock · Driver")
-                                                  : tr("防剧透锁定 · 异刃", "Spoiler Lock · Blade");
+            const std::string hd = cur->kind == FittingTargetKind::Driver
+                ? tr("防剧透锁定 · 御刃者", "Spoiler Lock · Driver")
+                : tr("防剧透锁定 · 异刃", "Spoiler Lock · Blade");
             const float hw = ui::sdf::text_width(c, 22.f * s, hd);
             ui::sdf::label(c, cx - std::min(hw, w.detail_panel.w - 48.f * s) * 0.5f, cy - 32.f * s,
                            22.f, kGold, hd, w.detail_panel.w - 48.f * s);
-            const codex::UnlockResult ur = cur->is_driver
+            const codex::UnlockResult ur = (cur->kind == FittingTargetKind::Driver)
                 ? store.driver_unlock(store.index.showcase.drivers[cur->index])
                 : store.blade_unlock(store.index.showcase.blades[cur->index]);
             const std::string rs = ur.reason(en).empty()
@@ -1135,7 +2261,16 @@ struct StandaloneWardrobePanel {
         // Top 3D Shared Studio Viewport
         vp.draw(c, w.view_rect, s, alpha, view_config());
 
-        // Bottom Fitting Dock
+        // Mutually exclusive Fitting Room popovers inside view_rect
+        if (picker_open()) {
+            draw_picker_drawer(store, c, vp.quick_fit_drawer_rect(w.view_rect, s), s, alpha);
+        } else if (presets_open()) {
+            draw_presets_drawer(store, c, vp.quick_fit_drawer_rect(w.view_rect, s), s, alpha);
+        } else if (tools_open()) {
+            draw_tools_drawer(store, c, w.tools_pop, s, alpha);
+        }
+
+        // Clean 2-Row Fitting Dock + Single Concise Status Strip
         nxrt::gfx::SdfDrawParams dk{};
         dk.mode = nxrt::gfx::SdfMode::ChamferBox;
         dk.x = w.dock_panel.x; dk.y = w.dock_panel.y; dk.w = w.dock_panel.w; dk.h = w.dock_panel.h;
@@ -1144,22 +2279,37 @@ struct StandaloneWardrobePanel {
         c.emit_sdf(dk);
 
         const auto &lks = session.looks(store);
-        const std::string outfit_lbl = (session.fit_key.empty() || lks.empty())
-            ? tr("服装：仅供鉴赏", "Outfit: Gallery only")
-            : std::string(tr("服装：‹ ", "Outfit: ‹ ")) +
-              (session.draft.fit_game ? tr("跟随游戏", "Game Default")
-                                      : lks[std::clamp(session.draft.outfit_idx, 0, static_cast<int>(lks.size()) - 1)].name.get(en)) +
-              " ›";
+        const bool ocap = session.outfit_capable(store);
         const bool wcap = session.weapon_capable(store);
-        const std::string weapon_lbl = !wcap
-            ? tr("武器：无幻化槽", "Weapon: N/A")
-            : std::string(tr("武器：‹ ", "Weapon: ‹ ")) +
-              (session.draft.weapon_idx < 0 ? tr("原武器", "Original")
-                                            : store.index.showcase.weapons[static_cast<size_t>(session.draft.weapon_idx)].name.get(en)) +
-              " ›";
+        const bool cross_warn = session.current_weapon_is_cross_type(store);
 
-        ui::sdf::mini_pill(c, w.outfit_btn, outfit_lbl, session.draft.outfit_changed, alpha, !session.fit_key.empty());
-        ui::sdf::mini_pill(c, w.weapon_btn, weapon_lbl, session.draft.weapon_changed, alpha, wcap);
+        // Row 1: Outfit, Weapon, Picker toggle, Stance x3
+        std::string outfit_lbl;
+        if (!ocap || lks.empty()) {
+            outfit_lbl = session.target_is_torna(store)
+                ? tr("服装：伊拉仅武器幻化", "Outfit: Torna weapon-only")
+                : tr("服装：仅供鉴赏", "Outfit: Gallery only");
+        } else if (session.draft.fit_game) {
+            outfit_lbl = tr("服装：‹ 跟随游戏 ›", "Outfit: ‹ Game ›");
+        } else {
+            const auto &ov = lks[std::clamp(session.draft.outfit_idx, 0, static_cast<int>(lks.size()) - 1)];
+            outfit_lbl = std::string(tr("服装：‹ ", "Outfit: ‹ ")) + (ov.is_mod ? "[MOD] " : "") + ov.name.get(en) + " ›";
+        }
+        std::string weapon_lbl;
+        if (!wcap) {
+            weapon_lbl = tr("武器：无武器幻化", "Weapon: N/A");
+        } else if (session.draft.weapon_idx < 0) {
+            weapon_lbl = tr("武器：‹ 跟随芯片 ›", "Weapon: ‹ Core Chip ›");
+        } else {
+            const auto &we = store.index.showcase.weapons[static_cast<size_t>(session.draft.weapon_idx)];
+            weapon_lbl = std::string(cross_warn ? tr("武器[跨类]：‹ ", "Wpn[Cross]: ‹ ") : tr("武器：‹ ", "Weapon: ‹ ")) +
+                         we.name.get(en) + " ›";
+        }
+
+        ui::sdf::mini_pill(c, w.outfit_btn, outfit_lbl, session.draft.outfit_changed, alpha, ocap);
+        ui::sdf::mini_pill(c, w.weapon_btn, weapon_lbl, session.draft.weapon_changed || cross_warn, alpha, wcap);
+        ui::sdf::mini_pill(c, w.picker_btn, picker_open() ? tr("收起", "Hide") : tr("选单", "Pick"),
+                           picker_open(), alpha);
 
         const char *st_lbl[3] = {tr("拔刀", "Drawn"), tr("收刀", "Sheathed"), tr("隐武", "Unarmed")};
         for (int si = 0; si < 3; ++si) {
@@ -1167,55 +2317,49 @@ struct StandaloneWardrobePanel {
                                static_cast<int>(session.stance) == si, alpha);
         }
 
-        const auto &cur_slot = store.sidecar_prog.wardrobe_presets[static_cast<size_t>(session.slot)];
-        std::string slot_lbl = "‹ " + std::to_string(session.slot + 1) + "/8 ";
-        if (cur_slot.empty()) slot_lbl += tr("空槽", "Empty");
-        else if (cur_slot.contains("name") && !cur_slot.at("name").empty()) slot_lbl += cur_slot.at("name");
-        else slot_lbl += tr("全队方案", "Team");
-        slot_lbl += " ›";
+        // Row 2: ONLY 4 spacious buttons — Presets, Quick Tools, Revert, Confirm Apply
+        size_t saved_presets = 0;
+        for (const auto &sl : store.sidecar_prog.wardrobe_presets) {
+            if (!sl.empty()) ++saved_presets;
+        }
+        const std::string presets_lbl = std::string(tr("套装方案 (", "Presets (")) +
+                                        std::to_string(saved_presets) + "/8)";
+        const auto psum = session.team_draft.summary();
+        const bool dirty = psum.any();
+        const std::string apply_lbl = (session.pending == 2)
+            ? tr("再次点击确认换装？", "Confirm Apply?")
+            : (dirty
+                   ? (std::string(tr("确认换装 (", "Apply (")) +
+                      std::to_string(std::max<size_t>(1u, psum.total_items())) + tr(") Y", ") Y"))
+                   : tr("当前已生效", "Active"));
 
-        ui::sdf::mini_pill(c, w.apply_char_btn,
-                           session.pending == 2 ? tr("确认？", "OK?") : tr("应用 Y", "Apply Y"),
-                           session.draft.dirty() || session.pending == 2, alpha,
-                           !session.fit_key.empty() || wcap);
-        ui::sdf::mini_pill(c, w.reload_f1_btn, tr("还原", "Reset"), false, alpha);
-        ui::sdf::mini_pill(c, w.slot_btn, slot_lbl, !cur_slot.empty(), alpha);
-        ui::sdf::mini_pill(c, w.preview_slot_btn, tr("试穿", "Try"), false, alpha, !cur_slot.empty());
-        ui::sdf::mini_pill(c, w.apply_team_btn,
-                           session.pending == 6 ? tr("确认？", "OK?") : tr("全队应用", "Team"),
-                           session.pending == 6, alpha, !cur_slot.empty());
-        ui::sdf::mini_pill(c, w.save_f1_btn,
-                           session.pending == 7 ? tr("确认？", "OK?")
-                                                : (cur_slot.empty() ? tr("保存 F1", "Save") : tr("覆盖快照", "Save")),
-                           session.pending == 7, alpha);
-        ui::sdf::mini_pill(c, w.rename_btn, tr("更名", "Name"), false, alpha, !cur_slot.empty());
-        ui::sdf::mini_pill(c, w.delete_btn,
-                           session.pending == 9 ? tr("确认？", "Del?") : tr("删除", "Del"),
-                           session.pending == 9, alpha, !cur_slot.empty());
+        ui::sdf::mini_pill(c, w.presets_btn, presets_lbl, presets_open(), alpha);
+        ui::sdf::mini_pill(c, w.tools_btn,
+                           session.cross_type_weapons ? tr("快捷工具 [!]", "Tools [!]") : tr("快捷工具", "Tools"),
+                           tools_open() || session.cross_type_weapons, alpha);
+        ui::sdf::mini_pill(c, w.revert_btn, tr("撤销试穿", "Revert"), false, alpha, dirty);
+        ui::sdf::mini_pill(c, w.apply_cta, apply_lbl, dirty || session.pending == 2, alpha, dirty);
 
+        // Row 3: Concise single-line human status strip (no engineering jargon)
         std::string status_txt;
         uint32_t status_col = kDim;
         if (!session.notice.empty()) {
             status_txt = session.notice;
-            status_col = kGold;
-        } else if (session.draft.dirty()) {
-            status_txt = tr("● 有未应用的试穿草稿 · 点击「应用此角色」写入 F1，切页自动取消预览",
-                            "● Unapplied try-on draft · Click Apply to write to F1, switching tabs cancels preview");
+            status_col = session.notice_warn ? kWarn : kGold;
+        } else if (cross_warn) {
+            status_txt = tr("[!] 当前跨武器类型预览，实战可能穿模 · 可继续切换角色搭配后统一「确认换装」",
+                            "[!] Cross-type weapon preview (may clip in-game) · click Apply when ready");
+            status_col = kWarn;
+        } else if (dirty) {
+            status_txt = tr("● 试穿中 · 可切换多名角色一起搭配，点「确认换装」一次生效（切页或关闭自动撤销）",
+                            "● Previewing · switch characters freely, then click Apply once (leaving reverts)");
             status_col = kMint;
-        } else if (!cur_slot.empty()) {
-            auto on = [&](const char *key) { return cur_slot.contains(key) && cur_slot.at(key) == "true"; };
-            status_txt = std::string(tr("当前方案：", "Slot: ")) +
-                         (on(fitting::clothes_on) ? tr("衣柜开", "Outfits On") : tr("衣柜关", "Outfits Off")) +
-                         " · " +
-                         (on(fitting::weapon_on) ? tr("武器幻化开", "Weapons On") : tr("武器幻化关", "Weapons Off")) +
-                         tr("   |   [←→] 换装  [X] 换武器  [Y] 应用  [H] 纯享  [P] 无UI截图",
-                            "   |   [←→] Outfit  [X] Weapon  [Y] Apply  [H] Pure  [P] Clean PNG");
-            status_col = kCyan;
         } else {
-            status_txt = tr("试穿完全隔离，绝不改写原版 .sav   |   [←→] 换装  [X] 换武器  [Y] 应用  [H] 纯享  [P] 无UI截图",
-                            "Safe preview, never edits .sav   |   [←→] Outfit  [X] Weapon  [Y] Apply  [H] Pure  [P] Clean PNG");
+            status_txt = tr("可连续试穿多名角色后一次「确认换装」 · [选单] 检索武器与模组 · [套装方案] 管理 8 组全队搭配",
+                            "Try on multiple characters then Apply once · [Pick] browses skins · [Presets] manages 8 slots");
+            status_col = kDim;
         }
-        ui::sdf::label(c, w.status_line.x, w.status_line.y + 2.f * s, 11.5f, status_col, status_txt, w.status_line.w);
+        ui::sdf::label(c, w.status_line.x, w.status_line.y + 1.f * s, 11.f, status_col, status_txt, w.status_line.w);
 
         // Inline rename modal overlay
         if (session.editing_name) {
@@ -1230,7 +2374,7 @@ struct StandaloneWardrobePanel {
                 const auto a = drawer_cell(rb, s, row_i);
                 ui::sdf::label(c, a.x + 6.f * s, a.y + (a.h - 14.f * s) * 0.5f, 12.5f, col, txt, a.w - 12.f * s);
             };
-            rline(0, std::string(tr("为方案 ", "Rename Slot ")) + std::to_string(session.slot + 1) + "/8", kGold);
+            rline(0, std::string(tr("重命名套装方案 ", "Rename Preset ")) + std::to_string(session.slot + 1) + "/8", kGold);
             rline(1, session.edit_name + "_", kWhite);
             const char *symbols[] = {"‹", "CLR", "␣", "-", "_", "OK"};
             for (int i = 0; i < 42; ++i) {
@@ -1238,7 +2382,7 @@ struct StandaloneWardrobePanel {
                                    i < 36 ? std::string(1, FittingSession::kLetters[i]) : symbols[i - 36],
                                    i == session.letter, alpha);
             }
-            rline(9, tr("最多 16 字符 · [B/Esc] 取消", "Max 16 chars · [B/Esc] Cancel"), kDim);
+            rline(10, tr("最多 16 字符 · [B/Esc] 取消", "Max 16 chars · [B/Esc] Cancel"), kDim);
         }
     }
 };
@@ -1250,11 +2394,11 @@ void register_fitting_room_module() {
     ui::HubModuleDesc d{};
     d.id = "wardrobe";
     d.title = "试衣间";
-    d.subtitle = "御刃者 / 异刃幻化试穿、武器外观与全队 8 槽方案";
-    d.footer_hint = "[↑↓] 角色  [←→] 服装  [X] 武器  [Y] 应用  [V] 语音  [H] 纯享  [P] 无UI截图  [R/RS] 复位";
+    d.subtitle = "当前队伍优先 · 多人试穿一次确认换装 · 套装方案与武器幻化";
+    d.footer_hint = "[L] 切分类  [↑↓] 角色  [←→] 服装  [X] 武器  [Y] 确认换装  [V] 语音  [H] 纯享  [P] 截图";
     d.title_en = "Fitting Room";
-    d.subtitle_en = "Driver / Blade outfits, weapon skins & 8-slot team presets";
-    d.footer_en = "[↑↓] Character  [←→] Outfit  [X] Weapon  [Y] Apply  [V] Voice  [H] Pure  [P] Clean PNG  [R/RS] Reset";
+    d.subtitle_en = "Active Party · Multi-char try-on & one-click Apply · Team Presets & Weapons";
+    d.footer_en = "[L] Filter  [↑↓] Character  [←→] Outfit  [X] Weapon  [Y] Apply  [V] Voice  [H] Pure  [P] PNG";
     d.order = 30;
     d.on_open = [p] { p->opened(true); };
     d.on_close = [p] { p->opened(false); };

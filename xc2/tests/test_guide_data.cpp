@@ -560,10 +560,145 @@ static void test_voice_curation() {
     assert(fb.all[fb.featured_idx[0]].event_name == "voice_15120101_Play" && fb.all[fb.featured_idx[0]].is_official_menu);
 }
 
+static void test_p3_team_draft_and_active_party() {
+    using namespace xc2::codex;
+    using namespace xc2::guide::fitting;
+
+    // 1. Active party parsing from synthetic bf2savefile.sav (Base Game + Aegis Mythra rule)
+    std::vector<uint8_t> sav(kSaveFileHeaderBias + kBaseOffNgPlus + 16u, 0u);
+    std::memcpy(sav.data(), &kBf2SaveMagic, 4);
+    uint8_t *base = sav.data() + kSaveFileHeaderBias;
+    const uint16_t ch5 = 5010u;
+    std::memcpy(base + kBaseOffScenarioFlag, &ch5, 2);
+    // Party slots: Rex (1), Nia (2), Morag (6)
+    const uint16_t party_ids[3] = {1u, 2u, 6u};
+    for (size_t s = 0; s < 3u; ++s) {
+        std::memcpy(base + kBaseOffPartyVanguard + s * kPartySlotStride, &party_ids[s], 2);
+    }
+    // Rex blades: Pyra (1001), Common Male Megalance (1052), Sever story row (1042 -> canon 1049)
+    const uint16_t rex_bl[3] = {1001u, 1052u, 1042u};
+    std::memcpy(base + kBaseOffDrivers + 0u * kDriverStride + kDriverOffBlades, rex_bl, 6);
+    // Nia blades: Dromarch (1004)
+    const uint16_t nia_bl[3] = {1004u, 0u, 0u};
+    std::memcpy(base + kBaseOffDrivers + 1u * kDriverStride + kDriverOffBlades, nia_bl, 6);
+
+    LiveProgressSnapshot snap{};
+    assert(parse_bf2_save_codex_progress(sav.data(), sav.size(), snap));
+    assert(snap.has_active_party());
+    assert(snap.active_party_rank_driver(1u) == 0);
+    assert(snap.active_party_rank_driver(2u) == 1);
+    assert(snap.active_party_rank_driver(6u) == 2);
+    assert(!snap.in_active_party_driver(4u));
+    assert(snap.in_active_party_blade(1001u));
+    assert(snap.in_active_party_blade(1002u));  // Mythra auto-included on Rex at Ch.5
+    assert(snap.in_active_party_blade(1052u));  // Common Blade in active party
+    assert(snap.in_active_party_blade(1042u));  // Sever canonical alias 1042 <-> 1049
+    assert(snap.in_active_party_blade(1049u));
+    assert(snap.in_active_party_blade(1004u));
+    assert(!snap.in_active_party_blade(1009u));
+    assert(torna_hero_to_blade_id(20u) == 1127u && torna_hero_to_blade_id(25u) == 1132u);
+    assert(torna_hero_to_blade_id(17u) == 0u);
+
+    // 2. TeamDraft 3-state separation (Applied vs Staged Draft vs Persistent Preset)
+    TeamLook live{
+        {"name", ""},
+        {clothes_on, "false"},
+        {weapon_on, "false"},
+        {weapons, "1001:99,0"},  // dormant F1 weapon while switch OFF
+        {"wardrobe_rex", "game"},
+        {"wardrobe_nia", "fancy_sundress"},  // dormant F1 outfit while switch OFF
+        {"wardrobe_pyra", "game"},
+    };
+    TeamDraft td{};
+    td.reset_from_applied(live);
+    assert(!td.dirty());
+    assert(td.build_apply_changes().empty());
+    assert(!td.outfit_is_applied("wardrobe_nia"));
+    assert(!td.weapon_is_applied(1001u));
+
+    // Stage Rex outfit from wardrobe=false -> dormant Nia cleared to "game", only Rex changes!
+    td.set_outfit("wardrobe_rex", "prototype_suit");
+    assert(td.dirty());
+    assert(td.outfit_is_dirty("wardrobe_rex"));
+    assert(!td.outfit_is_dirty("wardrobe_nia"));
+    assert(td.desired_outfit("wardrobe_nia") == "game");
+    assert(td.desired.at(clothes_on) == "true");
+    // Reverting Rex back to "game" restores clean Applied state (zero reload!)
+    td.set_outfit("wardrobe_rex", "game");
+    assert(!td.dirty());
+    assert(td.build_apply_changes().empty());
+
+    // Multi-character staging: Rex + Pyra outfits + Pyra weapon + Lora (Torna Driver 1124) + Common 1052
+    td.set_outfit("wardrobe_rex", "master_driver");
+    td.set_outfit("wardrobe_pyra", "blue_sky");
+    td.set_weapon(1001u, wt::TransmogSlot{110u, 0u});
+    td.set_weapon(1124u, wt::TransmogSlot{386u, 0u});  // Torna Driver Lora DefBlade1
+    td.set_weapon(1052u, wt::TransmogSlot{222u, 0u});  // Common Blade Male Megalance
+    const auto sum = td.summary();
+    assert(sum.outfit_changes == 2u && sum.weapon_changes == 3u && sum.total_items() == 5u);
+    assert(td.outfit_is_dirty("wardrobe_rex") && td.outfit_is_dirty("wardrobe_pyra"));
+    assert(td.weapon_is_dirty(1001u) && td.weapon_is_dirty(1124u) && td.weapon_is_dirty(1052u));
+    const auto batch = td.build_apply_changes();
+    assert(!batch.empty());
+
+    // Lock all unique defaults (including canonical alias 1042 -> 1049 and Torna 1124)
+    const std::vector<std::pair<uint32_t, uint32_t>> uniq_defs = {
+        {1001u, wt::pack_slot({101u, 0u})},
+        {1042u, wt::pack_slot({367u, 0u})},
+        {1124u, wt::pack_slot({386u, 0u})},
+    };
+    assert(td.lock_all_unique_weapons(uniq_defs) == 3u);
+    assert(td.desired_weapon(1001u).r == 101u);
+    assert(td.desired_weapon(1049u).r == 367u);
+    assert(td.desired_weapon(1124u).r == 386u);
+
+    // Restore single character stock
+    td.restore_character_stock("wardrobe_rex", 0u);
+    assert(!td.outfit_is_dirty("wardrobe_rex"));
+    assert(td.outfit_is_dirty("wardrobe_pyra"));
+
+    // Load persistent preset into draft & discard cleanly back to Applied
+    TeamLook preset = live;
+    preset["name"] = "NIGHT";
+    preset[clothes_on] = "true";
+    preset["wardrobe_nia"] = "candy_stripe";
+    preset[weapon_on] = "true";
+    preset[weapons] = "1001:55,0;1124:386,0";
+    const auto psum = summarize_team_look(preset);
+    assert(!psum.empty && psum.clothes_enabled && psum.weapon_enabled);
+    assert(psum.outfit_count == 1u && psum.weapon_count == 2u);
+
+    td.load_preset(preset, 3);
+    assert(td.loaded_preset_slot == 3);
+    assert(td.desired_outfit("wardrobe_nia") == "candy_stripe");
+    assert(td.desired_weapon(1001u).r == 55u);
+    td.discard();
+    assert(!td.dirty() && td.loaded_preset_slot == -1);
+
+    // Restore all stock from an active Applied config
+    TeamLook active_live = preset;
+    td.reset_from_applied(active_live);
+    assert(td.outfit_is_applied("wardrobe_nia"));
+    assert(td.weapon_is_applied(1001u));
+    td.restore_all_stock();
+    assert(td.dirty());
+    assert(td.desired.at(clothes_on) == "false");
+    assert(td.desired.at(weapon_on) == "false");
+    assert(td.desired.at(weapons).empty());
+    assert(td.desired_outfit("wardrobe_nia") == "game");
+    assert(td.desired_weapon(1001u).r == 0u);
+
+    // Cross-type detection
+    assert(!is_cross_type_weapon(1u, 1u));
+    assert(is_cross_type_weapon(1u, 10u));
+    assert(!is_cross_type_weapon(0u, 10u));
+}
+
 int main() {
     test_world();
     test_codex_progress();
     test_voice_curation();
+    test_p3_team_draft_and_active_party();
     assert(plain("[System:Color name=x ]Test[/System:Color]\r\n[ML:icon icon=ZR ]") == "Test\n[ZR]");
     assert(plain("[other] or [") == "[other] or [");
     Bytes b(164);

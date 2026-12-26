@@ -52,7 +52,8 @@ struct Layout {
     int visible;
 
     Layout(Rect r, float s) {
-        float w = r.w * .345f, x = r.x + w + 16 * s, dw = r.w - w - 16 * s, y = r.y + r.h - 46 * s;
+        // Cap left column width so Expanded Fullscreen mode gives all extra width to the right detail / 3D pane.
+        float w = std::min(r.w * .345f, 380.f * s), x = r.x + w + 16 * s, dw = r.w - w - 16 * s, y = r.y + r.h - 46 * s;
         list = {r.x, r.y + 42 * s, w, r.h - 42 * s};
         detail = {x, r.y, dw, r.h};
         pitch = 40 * s;
@@ -173,7 +174,7 @@ struct WorldLayout {
         drop_row_pitch = 44 * s;
         drop_visible = std::max(1, static_cast<int>(drop_list.h / drop_row_pitch));
 
-        view = {l.detail.x + 6 * s, l.detail.y + 6 * s, l.detail.w - 12 * s, std::min(284 * s, l.detail.h * 0.56f)};
+        view = {l.detail.x + 6 * s, l.detail.y + 6 * s, l.detail.w - 12 * s, l.detail.h * 0.56f};
 
         const float sy = l.detail.y + l.detail.h - 34 * s;
         const float sbw = 92 * s;

@@ -94,8 +94,18 @@ void test_drawer_exclusivity_and_layered_cancel() {
     assert(s.drawer == OverlayDrawer::Voice);
     s.toggle_drawer(OverlayDrawer::QuickFit);
     assert(s.drawer == OverlayDrawer::QuickFit);
-    s.toggle_drawer(OverlayDrawer::QuickFit);
+    s.toggle_drawer(OverlayDrawer::FittingPresets);
+    assert(s.drawer == OverlayDrawer::FittingPresets);
+    s.toggle_drawer(OverlayDrawer::FittingTools);
+    assert(s.drawer == OverlayDrawer::FittingTools);
+    s.toggle_drawer(OverlayDrawer::FittingTools);
     assert(s.drawer == OverlayDrawer::None);
+
+    // Pure View closes FittingPresets / FittingTools automatically
+    s.open_drawer(OverlayDrawer::FittingPresets);
+    s.set_pure_view(true);
+    assert(s.drawer == OverlayDrawer::None);
+    s.set_pure_view(false);
 
     // Layered cancel unwinding: Zero-HUD -> Drawer -> Pure View -> bubble out
     s.set_pure_view(true);
@@ -184,6 +194,41 @@ void test_wardrobe_dock_row2_bounds() {
     }
 }
 
+void test_p3_wardrobe_layouts_and_roster_tiers() {
+    // Roster tier priority: Active Party < Pending Draft < Owned/Joined < Unlocked < Locked
+    assert(wardrobe_roster_tier(true, false, false, true) == 0);
+    assert(wardrobe_roster_tier(true, true, true, true) == 0);
+    assert(wardrobe_roster_tier(false, true, true, true) == 1);
+    assert(wardrobe_roster_tier(false, false, true, true) == 2);
+    assert(wardrobe_roster_tier(false, false, false, true) == 3);
+    assert(wardrobe_roster_tier(false, false, false, false) == 4);
+
+    auto check_spans = [](const auto& spans, float x0, float total_w) {
+        assert(spans[0].x >= x0 - 0.05f);
+        for (size_t i = 0; i < spans.size(); ++i) {
+            assert(spans[i].w > 5.f);
+            if (i > 0) {
+                assert(spans[i].x >= spans[i - 1].x + spans[i - 1].w - 0.01f);
+            }
+        }
+        const auto& last = spans.back();
+        assert(last.x + last.w <= x0 + total_w + 0.1f);
+    };
+
+    for (float s : {0.5f, 1.0f, 1.5f, 2.0f}) {
+        for (float lw : {260.f * s, 360.f * s, 460.f * s}) {
+            check_spans(compute_wardrobe_filter_tabs(40.f * s, lw, s), 40.f * s, lw);
+        }
+        for (float dw : {480.f * s, 640.f * s, 820.f * s, 1400.f * s}) {
+            const float x0 = 120.f * s;
+            check_spans(compute_wardrobe_dock_p3_row1(x0, dw, s), x0, dw);
+            check_spans(compute_wardrobe_dock_v2_row2(x0, dw, s), x0, dw);
+            check_spans(compute_wardrobe_dock_p3_row2(x0, dw, s), x0, dw);
+            check_spans(compute_wardrobe_dock_p3_row3(x0, dw, s), x0, dw);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -194,6 +239,7 @@ int main() {
     test_fp16_conversion();
     test_fitting_draft_isolation();
     test_wardrobe_dock_row2_bounds();
+    test_p3_wardrobe_layouts_and_roster_tiers();
     std::printf("test_studio_viewport_logic: ALL PASS\n");
     return 0;
 }

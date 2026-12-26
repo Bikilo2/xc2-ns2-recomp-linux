@@ -75,10 +75,20 @@ void StudioViewportController::set_pure_view(bool enabled) {
     panning_ = false;
 }
 
-void StudioViewportController::open_quick_fit_drawer() {
-    session_.open_drawer(Drawer::QuickFit);
+void StudioViewportController::open_drawer(Drawer d) {
+    session_.open_drawer(d);
     dragging_ = false;
     panning_ = false;
+}
+
+void StudioViewportController::toggle_drawer(Drawer d) {
+    session_.toggle_drawer(d);
+    dragging_ = false;
+    panning_ = false;
+}
+
+void StudioViewportController::open_quick_fit_drawer() {
+    open_drawer(Drawer::QuickFit);
 }
 
 void StudioViewportController::close_quick_fit_drawer() {

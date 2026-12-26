@@ -118,6 +118,17 @@ void test_toast_queue_and_layout() {
     const HubLayout L_short = compute_hub_layout({106.f, 0.f, 1066.f, 600.f}, 600.f / 1080.f, 1.0f);
     EXPECT_TRUE(L_short.panel.y >= 16.f);
     EXPECT_TRUE(L_short.footer.y + L_short.footer.h <= 600.f);
+
+    // Fullscreen Expanded layout fills 16:9 safe_rect with narrow margins across 1080p / 21:9 / 4K.
+    const HubLayout L_exp = compute_hub_layout({0.f, 0.f, 1920.f, 1080.f}, 1.0f, 1.0f, true);
+    EXPECT_TRUE(L_exp.panel.w > 1800.f && L_exp.panel.h > 1000.f);
+    EXPECT_TRUE(L_exp.panel.x >= 16.f && L_exp.panel.x + L_exp.panel.w <= 1920.f - 16.f);
+    EXPECT_TRUE(L_exp.panel.y >= 12.f && L_exp.panel.y + L_exp.panel.h <= 1080.f - 12.f);
+    EXPECT_TRUE(L_exp.body.w > L.body.w * 1.8f && L_exp.body.h > L.body.h * 1.4f);
+
+    const HubLayout L_uw_exp = compute_hub_layout({440.f, 0.f, 2560.f, 1440.f}, 1440.f / 1080.f, 1.0f, true);
+    EXPECT_TRUE(L_uw_exp.panel.x >= 440.f && L_uw_exp.panel.x + L_uw_exp.panel.w <= 440.f + 2560.f);
+    EXPECT_TRUE(L_uw_exp.body.w > 2400.f);
 }
 
 }  // namespace
@@ -126,12 +137,15 @@ int main() {
     using namespace xc2::ui;
     for (float sc : {0.5f, 1.f, 2.f}) {
         const Rect2D bar{100, 70, 932*sc, 34*sc};
+        const auto exp = expand_button(bar, sc);
         const auto zh = language_button(bar, false, sc);
         const auto en = language_button(bar, true, sc);
-        // 3, 4, and 5 top-level Hub tabs must all stay strictly left of "[G / R3]" + "中文 / EN"
+        // Expand button sits cleanly to the left of "[G / R3]" + "中文 / EN"
+        EXPECT_TRUE(exp.x + exp.w <= zh.x - 68.f * sc);
+        // 3, 4, and 5 top-level Hub tabs must all stay strictly left of Expand + "[G / R3]" + "中文 / EN"
         for (int ntabs : {3, 4, 5}) {
             const auto tab = compute_tab_rect(bar, ntabs - 1, ntabs, sc);
-            EXPECT_TRUE(tab.x + tab.w <= zh.x - 68.f * sc);
+            EXPECT_TRUE(tab.x + tab.w <= exp.x - 4.f * sc);
         }
         EXPECT_TRUE(en.x > zh.x + zh.w);
         EXPECT_TRUE(point_in_rect(en.x + 20*sc, en.y + 15*sc, en));

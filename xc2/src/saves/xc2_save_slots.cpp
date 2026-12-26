@@ -270,6 +270,51 @@ bool capture_codex_progress_guest(uint64_t mb, bool cur_ira, xc2::codex::LivePro
         }
     }
 
+    if (cur_ira) {
+        const uint64_t ira_sd = gf + kGfDataOffIraSave;
+        if (nxrt::mem::is_mapped(ira_sd, 0x10D80u)) {
+            auto push_torna_hero = [&](uint16_t h) {
+                if (h >= 17u && h <= 19u) {
+                    xc2::codex::push_unique_u16(out.active_party_drivers, h);
+                } else if (const uint16_t bid = xc2::codex::torna_hero_to_blade_id(h); bid != 0u) {
+                    xc2::codex::push_unique_u16(out.active_party_blades, bid);
+                }
+            };
+            for (size_t s = 0; s < 3u; ++s) {
+                uint16_t v = 0, r1 = 0, r2 = 0;
+                xc2::game::read_guest(base_sd + kBaseOffPartyVanguard + s * 6ull, v);
+                xc2::game::read_guest(ira_sd + kIraOffPartyRear1 + s * 6ull, r1);
+                xc2::game::read_guest(ira_sd + kIraOffPartyRear2 + s * 6ull, r2);
+                push_torna_hero(v);
+                push_torna_hero(r1);
+                push_torna_hero(r2);
+            }
+        }
+    } else {
+        for (size_t s = 0; s < 3u; ++s) {
+            uint16_t did = 0;
+            if (!xc2::game::read_guest(base_sd + xc2::codex::kBaseOffPartyVanguard + s * xc2::codex::kPartySlotStride, did) ||
+                did < 1u || did > 16u) {
+                continue;
+            }
+            xc2::codex::push_unique_u16(out.active_party_drivers, did);
+            const uint64_t boff = base_sd + xc2::codex::kBaseOffDrivers +
+                                  static_cast<uint64_t>(did - 1u) * xc2::codex::kDriverStride +
+                                  xc2::codex::kDriverOffBlades;
+            for (size_t b = 0; b < 3u; ++b) {
+                uint16_t bid = 0;
+                if (!xc2::game::read_guest(boff + b * 2ull, bid) || bid < 1001u || bid > 1200u) continue;
+                xc2::codex::push_unique_u16(
+                    out.active_party_blades,
+                    static_cast<uint16_t>(xc2::weapon_transmog::canonical_blade_id(bid)));
+                if (did == 1u && bid == 1001u &&
+                    (out.chapter >= 3u || out.ng_plus || out.owned_blades.contains(1002u))) {
+                    xc2::codex::push_unique_u16(out.active_party_blades, 1002u);
+                }
+            }
+        }
+    }
+
     for (uint32_t bid = 1u; bid <= xc2::codex::kMaxBookId; ++bid) {
         uint32_t k = 0;
         const uint64_t addr = base_sd + xc2::codex::kBaseOffBookKills +

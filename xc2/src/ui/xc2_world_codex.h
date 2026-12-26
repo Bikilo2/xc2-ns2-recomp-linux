@@ -2,6 +2,7 @@
 #pragma once
 #include "xc2_guide_data.h"
 #include "../xc2_wardrobe_logic.h"
+#include "../xc2_weapon_transmog_logic.h"
 #include <array>
 #include <cstdio>
 #include <optional>
@@ -108,6 +109,7 @@ struct OutfitVariant {
     bool is_default = false;
     bool is_ns2 = false;
     std::string f1_value{}; // empty for gallery-only variants
+    bool is_mod = false;
 };
 
 struct DriverEntry {
@@ -119,8 +121,11 @@ struct DriverEntry {
     std::string battle_motion; // <mot>_<wt:02d> for main-game drivers, base_motion for Torna
     std::string head_bone;
     std::string center_bone;
+    uint32_t def_blade_id = 0; // CHR_Dr.DefBlade1 (e.g. 1124=Lora, 1125=Addam, 1126=Hugo in Torna)
     uint8_t wpn_type = 0;
     uint8_t role = 0; // 1=TNK, 2=ATK, 3=HLR
+    uint16_t def_wpn_r = 0;
+    uint16_t def_wpn_l = 0;
     Text wpn_type_name;
     std::string wpn_r_model, wpn_r_motion;
     std::string wpn_l_model, wpn_l_motion;
@@ -137,6 +142,8 @@ struct BladeEntry {
     uint8_t element = 0; // 0..8
     uint8_t role = 0;    // 1=TNK, 2=ATK, 3=HLR (from ITM_PcWpnType.Role)
     uint8_t wpn_type = 0;
+    uint16_t def_wpn_r = 0;
+    uint16_t def_wpn_l = 0;
     Text name;
     Text wpn_type_name;
     Text cast;        // Voice actor from menu_cast_name
@@ -197,11 +204,13 @@ struct WeaponTypeInfo {
 struct ShowcaseIndex {
     std::vector<DriverEntry> drivers;
     std::vector<BladeEntry> blades;
+    std::vector<BladeEntry> common_blades;  // All F1-classified Common Blade templates (CHR_Bl)
     std::vector<WeaponEntry> weapons;
     std::vector<WeaponTypeInfo> weapon_types;
     std::vector<WeaponOwnerRef> weapon_owners;
     std::set<uint32_t> weapon_users;
     std::map<uint32_t, uint32_t> default_weapons;
+    std::vector<std::pair<uint32_t, uint32_t>> unique_default_weapons;  // canonical_id -> packed {r, l} (F1 parity)
 };
 
 inline bool weapon_is_owner_signature(const WeaponEntry &we, const WeaponOwnerRef &owner) {
@@ -1114,10 +1123,15 @@ inline Index load_index() {
                 uint16_t r = 0, l = 0;
                 resolve_blade_wpns(id, wt, r, l);
                 if (!wt) continue;
+                const uint32_t canon = weapon_transmog::canonical_blade_id(id);
                 sc.weapon_users.insert(id);
+                sc.weapon_users.insert(canon);
                 std::string m, mot;
-                if ((r || l) && (!r || rsc_resolve(r, m, mot)) && (!l || rsc_resolve(l, m, mot)))
-                    sc.default_weapons[id] = uint32_t(r) | (uint32_t(l) << 16);
+                if ((r || l) && (!r || rsc_resolve(r, m, mot)) && (!l || rsc_resolve(l, m, mot))) {
+                    const uint32_t packed = uint32_t(r) | (uint32_t(l) << 16);
+                    sc.default_weapons[id] = packed;
+                    if (!sc.default_weapons.contains(canon)) sc.default_weapons[canon] = packed;
+                }
             }
             auto append_wardrobe_outfits = [&](wardrobe::Kind kind, uint32_t cid, std::vector<OutfitVariant> &dst) {
                 const int widx = wardrobe::find_character(kind, cid);
@@ -1206,7 +1220,10 @@ inline Index load_index() {
                 uint32_t bwt = 0;
                 uint16_t rr = 0, rl = 0;
                 resolve_blade_wpns(db1, bwt, rr, rl);
+                d.def_blade_id = db1;
                 d.wpn_type = static_cast<uint8_t>(bwt);
+                d.def_wpn_r = rr;
+                d.def_wpn_l = rl;
                 uint32_t wt_mot = 0;
                 d.wpn_type_name = wt_info(bwt, d.role, wt_mot);
                 rsc_resolve(rr, d.wpn_r_model, d.wpn_r_motion);
@@ -1307,6 +1324,8 @@ inline Index load_index() {
                 uint16_t rr = 0, rl = 0;
                 resolve_blade_wpns(b.id, bwt, rr, rl);
                 b.wpn_type = static_cast<uint8_t>(bwt);
+                b.def_wpn_r = rr;
+                b.def_wpn_l = rl;
                 uint32_t wt_mot = 0;
                 b.wpn_type_name = wt_info(bwt, b.role, wt_mot);
                 rsc_resolve(rr, b.wpn_r_model, b.wpn_r_motion);
@@ -1344,6 +1363,107 @@ inline Index load_index() {
                 b.menu_voices[1] = fmt_menu_voice(chr_bl.text(br, "MnuVoice2"));
                 b.menu_voices[2] = fmt_menu_voice(chr_bl.text(br, "MnuVoice3"));
                 sc.blades.push_back(std::move(b));
+            }
+
+            // 2b. All F1-classified Common Blade templates (CHR_Bl) + Unique/Torna default weapon list (F1 parity).
+            {
+                std::set<uint32_t> seen_unique_def;
+                auto record_unique_def = [&](uint32_t raw_bid, uint16_t rr, uint16_t rl) {
+                    const uint32_t cid = weapon_transmog::canonical_blade_id(raw_bid);
+                    if (cid < weapon_transmog::kBladeIdMin ||
+                        (cid - weapon_transmog::kBladeIdMin) >= weapon_transmog::kBladeSlotCount)
+                        return;
+                    if ((rr == 0u && rl == 0u) || !seen_unique_def.insert(cid).second) return;
+                    sc.unique_default_weapons.emplace_back(
+                        cid, weapon_transmog::pack_slot(weapon_transmog::TransmogSlot{rr, rl}));
+                };
+                for (const auto &b : sc.blades) {
+                    if (b.group != BladeGroup::Common) record_unique_def(b.id, b.def_wpn_r, b.def_wpn_l);
+                }
+                for (const auto &d : sc.drivers) {
+                    if (d.torna && d.def_blade_id >= weapon_transmog::kBladeIdMin) {
+                        record_unique_def(d.def_blade_id, d.def_wpn_r, d.def_wpn_l);
+                    }
+                }
+
+                std::set<uint32_t> torna_blade_set;
+                for (const auto &d : sc.drivers) {
+                    if (d.torna && d.def_blade_id) torna_blade_set.insert(d.def_blade_id);
+                }
+                for (uint32_t bid = 1127u; bid <= 1132u; ++bid) torna_blade_set.insert(bid);
+
+                auto common_body_label = [](const std::string &model) -> Text {
+                    if (model.rfind("bl/bl2001", 0) == 0) return {"男性", "Male"};
+                    if (model.rfind("bl/bl2002", 0) == 0) return {"女性", "Female"};
+                    if (model.rfind("bl/bl2003", 0) == 0) return {"巨汉", "Brute"};
+                    if (model.rfind("bl/bl2004", 0) == 0) return {"兽型", "Beast"};
+                    return {"通用", "Common"};
+                };
+
+                for (uint32_t br = 0; br < chr_bl.count; ++br) {
+                    const uint32_t bid = chr_bl.first + br;
+                    if (bid < weapon_transmog::kBladeIdMin ||
+                        (bid - weapon_transmog::kBladeIdMin) >= weapon_transmog::kBladeSlotCount)
+                        continue;
+                    if (weapon_transmog::canonical_blade_id(bid) != bid) continue;
+                    if (torna_blade_set.contains(bid)) continue;
+                    const uint32_t wt = chr_bl.number(br, "WeaponType");
+                    if (!wt || wt > 255u) continue;
+                    const uint32_t nm_id = chr_bl.number(br, "Name");
+                    const uint32_t pr = chr_bl.number(br, "PrivateWpnR");
+                    const uint32_t pl = chr_bl.number(br, "PrivateWpnL");
+                    const uint32_t flag = chr_bl.number(br, "Flag");
+                    const bool has_sort = (chr_bl.number(br, "sortCN") != 0u) || (chr_bl.number(br, "sortGB") != 0u);
+                    const std::string raw_cn = (nm_id && bl_cn.count && nm_id >= bl_cn.first && nm_id - bl_cn.first < bl_cn.count)
+                        ? bl_cn.text(nm_id - bl_cn.first, "name") : std::string{};
+                    const std::string raw_en = (nm_id && bl_en.count && nm_id >= bl_en.first && nm_id - bl_en.first < bl_en.count)
+                        ? bl_en.text(nm_id - bl_en.first, "name") : std::string{};
+                    const bool has_ml = (raw_cn.find("[ML:") != std::string::npos) ||
+                                        (raw_en.find("[ML:") != std::string::npos);
+                    const auto cls = weapon_transmog::classify_blade_row(
+                        has_sort, nm_id, has_ml, flag,
+                        weapon_transmog::contains_japanese_kana(raw_cn),
+                        weapon_transmog::contains_japanese_kana(raw_en),
+                        pr != 0u || pl != 0u);
+                    if (cls != weapon_transmog::BladeClass::Common) continue;
+
+                    const std::string m1 = chr_bl.text(br, "Model");
+                    if (!model_ok(m1)) continue;
+                    BladeEntry cb{};
+                    cb.id = bid;
+                    cb.group = BladeGroup::Common;
+                    cb.element = static_cast<uint8_t>(chr_bl.number(br, "Atr"));
+                    uint32_t bwt = 0;
+                    uint16_t rr = 0, rl = 0;
+                    resolve_blade_wpns(bid, bwt, rr, rl);
+                    cb.wpn_type = static_cast<uint8_t>(bwt);
+                    cb.def_wpn_r = rr;
+                    cb.def_wpn_l = rl;
+                    uint32_t wt_mot = 0;
+                    cb.wpn_type_name = wt_info(bwt, cb.role, wt_mot);
+                    const Text body = common_body_label(m1);
+                    const std::string wcn = cb.wpn_type_name.cn.empty() ? ("#" + std::to_string(bwt)) : cb.wpn_type_name.cn;
+                    const std::string wen = cb.wpn_type_name.en.empty() ? ("#" + std::to_string(bwt)) : cb.wpn_type_name.en;
+                    cb.name = {
+                        "普通异刃 · " + body.cn + " [" + wcn + "] #" + std::to_string(bid),
+                        "Common · " + body.en + " [" + wen + "] #" + std::to_string(bid),
+                    };
+                    cb.outfits.push_back({m1, {}, {"经典造型", "Classic"}, true, false});
+                    cb.base_motion = chr_bl.text(br, "Motion");
+                    if (!mot_ok(cb.base_motion)) cb.base_motion.clear();
+                    const std::string vmot = make_vanguard_motion_stem(cb.base_motion);
+                    cb.drawn_motion = mot_ok(vmot) ? vmot : cb.base_motion;
+                    cb.head_bone = "JU_head";
+                    cb.center_bone = chr_bl.text(br, "CenterBone");
+                    if (cb.center_bone.empty()) cb.center_bone = "JU_spB";
+                    rsc_resolve(rr, cb.wpn_r_model, cb.wpn_r_motion);
+                    rsc_resolve(rl, cb.wpn_l_model, cb.wpn_l_motion);
+                    cb.mount_r_out = chr_bl.text(br, "WpnrOut");
+                    cb.mount_l_out = chr_bl.text(br, "WpnlOut");
+                    if (cb.mount_r_out.empty()) cb.mount_r_out = "EX_wp_R";
+                    if (cb.mount_l_out.empty()) cb.mount_l_out = "EX_wp_L";
+                    sc.common_blades.push_back(std::move(cb));
+                }
             }
 
             // 3. Weapons (All audited unique ITM_PcWpn + Core Chip + Exclusive Blade weapon appearances)

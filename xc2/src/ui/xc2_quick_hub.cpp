@@ -93,6 +93,8 @@ struct QueuedAction {
 struct HubState {
     std::atomic<bool> enabled{false};
     std::atomic<bool> hub_open{false};
+    std::atomic<bool> hub_expanded{false};
+    bool hub_expanded_loaded = false;
     std::atomic<bool> pending_open_after_cap{false};
     std::atomic<float> anim_time{0.f};
     std::atomic<float> hub_open_t{0.f};
@@ -299,7 +301,8 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
     if (open_t <= 0.005f) return;
 
     const float sc = c.scale;
-    const logic::HubLayout L = logic::compute_hub_layout(to_logic_rect(c.safe_rect), sc, open_t);
+    const bool expanded = s.hub_expanded.load(std::memory_order_relaxed);
+    const logic::HubLayout L = logic::compute_hub_layout(to_logic_rect(c.safe_rect), sc, open_t, expanded);
 
     // Subtle dark scrim inside safe_rect.
     {
@@ -360,6 +363,23 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
     c.measure_text(13.5f * sc, top_hint, &hw, &hh);
     c.text(L.header.x + L.header.w - hw, L.header.y + 9.f * sc, 13.5f * sc,
            0x87AFC400u | static_cast<uint32_t>(std::clamp(open_t * 224.f, 0.f, 224.f)), top_hint);
+
+    {
+        const auto er = logic::expand_button(L.tab_bar, sc);
+        nxrt::gfx::SdfDrawParams eb{};
+        eb.x = er.x; eb.y = er.y; eb.w = er.w; eb.h = er.h;
+        eb.mode = nxrt::gfx::SdfMode::ChamferBox;
+        eb.bevel_px = 7.f * sc; eb.border_px = 1.3f * sc; eb.alpha = open_t;
+        eb.fill_rgba0 = expanded ? 0x174462FFu : 0x0A1B2EE0u;
+        eb.fill_rgba1 = expanded ? 0x102F4AFFu : 0x071526E0u;
+        eb.border_rgba = expanded ? 0x6BE7F8FFu : 0x4A85A388u;
+        c.emit_sdf(eb);
+        const char* ename = expanded ? xc2::ui::tr("还原", "Compact") : xc2::ui::tr("全屏", "Expand");
+        float ew = 0, eh = 0;
+        c.measure_text(14.5f * sc, ename, &ew, &eh);
+        c.text(er.x + (er.w - ew) * 0.5f, er.y + (er.h - eh) * 0.5f, 14.5f * sc,
+               (expanded ? 0x8CF2FFFFu : 0xA8C8DA00u) | a_byte, ename);
+    }
 
     const auto left = logic::language_button(L.tab_bar, false, sc);
     c.text(left.x - 64.f * sc, left.y + 9.f * sc, 13.f * sc, 0x94BDD500u | a_byte, "[G / R3]");
@@ -780,9 +800,14 @@ void tick_quick_hub(float dt_sec) {
     const uint32_t vp_w = s.last_vp_w.load(std::memory_order_relaxed);
     const uint32_t vp_h = s.last_vp_h.load(std::memory_order_relaxed);
     const nxrt::gfx::RectF safe_gfx = nxrt::gfx::compute_safe_rect_16x9(vp_w, vp_h);
+    if (!s.hub_expanded_loaded) {
+        s.hub_expanded_loaded = true;
+        s.hub_expanded.store(nxrt::config_get_bool("xc2", "hub_expanded", false), std::memory_order_relaxed);
+    }
+    const bool expanded = s.hub_expanded.load(std::memory_order_relaxed);
     const logic::Rect2D safe_rect = to_logic_rect(safe_gfx);
     const float sc = (safe_rect.h > 0.f) ? (safe_rect.h / 1080.0f) : 1.0f;
-    const logic::HubLayout L = logic::compute_hub_layout(safe_rect, sc, next);
+    const logic::HubLayout L = logic::compute_hub_layout(safe_rect, sc, next, expanded);
 
     if (visually_open && !areas.load()) {
         try {
@@ -881,6 +906,16 @@ void tick_quick_hub(float dt_sec) {
                                                                static_cast<float>(vp_h), safe_rect, &mx, &my);
             if (qa.mouse_click) {
                 if (!in_safe) continue;
+                if (logic::point_in_rect(mx, my, logic::expand_button(L.tab_bar, sc))) {
+                    const bool next_exp = !s.hub_expanded.load(std::memory_order_relaxed);
+                    s.hub_expanded.store(next_exp, std::memory_order_relaxed);
+                    const std::string val = next_exp ? "true" : "false";
+                    std::string werr;
+                    if (!nxrt::config_write_keys("xc2", {{"hub_expanded", val}}, &werr)) {
+                        nxrt::config_set("xc2", "hub_expanded", val.c_str());
+                    }
+                    continue;
+                }
                 if (logic::point_in_rect(mx, my, logic::language_button(L.tab_bar, false, sc))) {
                     hub_language.store(HubLanguage::Chinese);
                     continue;

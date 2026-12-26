@@ -43,12 +43,15 @@ namespace stdfs = std::filesystem;
 // Verified Retail 3.0.1 read-only offsets inside GfData.base_save_data (file offset = base + 0x10).
 constexpr uint32_t kBf2SaveMagic        = 0x0003a15bu;
 constexpr size_t   kSaveFileHeaderBias  = 0x000010u;
-constexpr size_t   kBaseOffDrivers      = 0x000040u;  // 16 drivers, stride 0x5a0 (+0x0C is_joined, +0x0E driver_id)
+constexpr size_t   kBaseOffDrivers      = 0x000040u;  // 16 drivers, stride 0x5a0 (+0x0C is_joined, +0x0E driver_id, +0x12 3x u16 blades)
 constexpr size_t   kDriverStride        = 0x0005a0u;
+constexpr size_t   kDriverOffBlades     = 0x000012u;
 constexpr size_t   kDriverCount         = 16u;
 constexpr size_t   kBaseOffBladeTable   = 0x005a2cu;  // 422 slots, stride 0x8a4 (+0 u16 acquired, +6 u16 blade_id)
 constexpr size_t   kBladeSlotStride     = 0x0008a4u;
 constexpr size_t   kBladeSlotCount      = 422u;
+constexpr size_t   kBaseOffPartyVanguard = 0x0e9884u; // 3 active party slots, stride 6 (u16 driver_id / Torna vanguard)
+constexpr size_t   kPartySlotStride     = 6u;
 constexpr size_t   kBaseOffBookSeenBits = 0x0fbbc4u;  // 1-bit flag at bit index (0xbdce + book_id)
 constexpr uint32_t kBookSeenBitBase     = 0x00bdceu;
 constexpr size_t   kBaseOffScenarioFlag = 0x104bc6u;  // u16 ScenarioFlag
@@ -92,6 +95,8 @@ struct LiveProgressSnapshot {
     bool ng_plus = false;
     std::unordered_set<uint16_t> joined_drivers;
     std::unordered_set<uint16_t> owned_blades;
+    std::vector<uint16_t> active_party_drivers;  // ordered active party drivers (Base 1..16, Torna 17..19)
+    std::vector<uint16_t> active_party_blades;   // ordered engaged blades (Base CHR_Bl, Torna 1127..1132)
     std::unordered_map<uint32_t, uint32_t> native_book_kills;
     std::unordered_set<uint32_t> native_book_seen;
 
@@ -106,12 +111,40 @@ struct LiveProgressSnapshot {
     }
 
     bool owns_blade(uint32_t blade_id) const {
-        return valid && blade_id <= 0xFFFFu && owned_blades.contains(static_cast<uint16_t>(blade_id));
+        if (!valid || blade_id > 0xFFFFu) return false;
+        if (owned_blades.contains(static_cast<uint16_t>(blade_id))) return true;
+        const uint32_t canon = weapon_transmog::canonical_blade_id(blade_id);
+        return canon != blade_id && canon <= 0xFFFFu && owned_blades.contains(static_cast<uint16_t>(canon));
     }
 
     bool driver_joined(uint32_t driver_id) const {
         return valid && driver_id <= 0xFFFFu && joined_drivers.contains(static_cast<uint16_t>(driver_id));
     }
+
+    bool has_active_party() const {
+        return valid && (!active_party_drivers.empty() || !active_party_blades.empty());
+    }
+
+    int active_party_rank_driver(uint32_t driver_id) const {
+        if (!valid || driver_id > 0xFFFFu) return -1;
+        for (size_t i = 0; i < active_party_drivers.size(); ++i) {
+            if (active_party_drivers[i] == static_cast<uint16_t>(driver_id)) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    int active_party_rank_blade(uint32_t blade_id) const {
+        if (!valid || blade_id > 0xFFFFu) return -1;
+        const uint16_t raw = static_cast<uint16_t>(blade_id);
+        const uint16_t canon = static_cast<uint16_t>(weapon_transmog::canonical_blade_id(blade_id));
+        for (size_t i = 0; i < active_party_blades.size(); ++i) {
+            if (active_party_blades[i] == raw || active_party_blades[i] == canon) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    bool in_active_party_driver(uint32_t driver_id) const { return active_party_rank_driver(driver_id) >= 0; }
+    bool in_active_party_blade(uint32_t blade_id) const { return active_party_rank_blade(blade_id) >= 0; }
 
     bool operator==(const LiveProgressSnapshot& o) const {
         return valid == o.valid &&
@@ -122,11 +155,22 @@ struct LiveProgressSnapshot {
                ng_plus == o.ng_plus &&
                joined_drivers == o.joined_drivers &&
                owned_blades == o.owned_blades &&
+               active_party_drivers == o.active_party_drivers &&
+               active_party_blades == o.active_party_blades &&
                native_book_kills == o.native_book_kills &&
                native_book_seen == o.native_book_seen;
     }
     bool operator!=(const LiveProgressSnapshot& o) const { return !(*this == o); }
 };
+
+inline void push_unique_u16(std::vector<uint16_t>& vec, uint16_t id) {
+    if (!id) return;
+    if (std::find(vec.begin(), vec.end(), id) == vec.end()) vec.push_back(id);
+}
+
+inline uint16_t torna_hero_to_blade_id(uint16_t hero_id) {
+    return (hero_id >= 20u && hero_id <= 25u) ? static_cast<uint16_t>(1127u + (hero_id - 20u)) : 0u;
+}
 
 // Pure read-only parser for a bf2savefile.sav memory buffer (header + base_save_data @ +0x10).
 inline bool parse_bf2_save_codex_progress(const uint8_t* data, size_t size, LiveProgressSnapshot& out) {
@@ -166,6 +210,28 @@ inline bool parse_bf2_save_codex_progress(const uint8_t* data, size_t size, Live
         std::memcpy(&bid, base + off + 6u, 2);
         if (acq != 0u && bid != 0u) {
             out.owned_blades.insert(bid);
+        }
+    }
+
+    if (kBaseOffPartyVanguard + 3u * kPartySlotStride <= base_sz) {
+        for (size_t s = 0; s < 3u; ++s) {
+            uint16_t did = 0;
+            std::memcpy(&did, base + kBaseOffPartyVanguard + s * kPartySlotStride, 2);
+            if (did < 1u || did > 16u) continue;
+            push_unique_u16(out.active_party_drivers, did);
+            const size_t boff = kBaseOffDrivers + static_cast<size_t>(did - 1u) * kDriverStride + kDriverOffBlades;
+            if (boff + 6u <= base_sz) {
+                for (size_t b = 0; b < 3u; ++b) {
+                    uint16_t bid = 0;
+                    std::memcpy(&bid, base + boff + b * 2u, 2);
+                    if (bid < 1001u || bid > 1200u) continue;
+                    push_unique_u16(out.active_party_blades, static_cast<uint16_t>(weapon_transmog::canonical_blade_id(bid)));
+                    if (did == 1u && bid == 1001u &&
+                        (out.chapter >= 3u || out.ng_plus || out.owned_blades.contains(1002u))) {
+                        push_unique_u16(out.active_party_blades, 1002u);
+                    }
+                }
+            }
         }
     }
 

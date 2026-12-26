@@ -88,6 +88,8 @@ struct CodexStore {
     uint32_t monster_best_time(const world::Entry &e) const;
 
     std::string row_key(wardrobe::Kind kind, uint32_t id) const;
+    size_t mod_count_for(wardrobe::Kind kind, uint32_t id) const;
+    bool character_has_mods(wardrobe::Kind kind, uint32_t id) const { return mod_count_for(kind, id) > 0; }
     bool save_wardrobe_book(const codex::LookBook &book, const std::vector<std::string> &unlocks);
 };
 

@@ -26,9 +26,11 @@ enum class ViewportOwner : uint8_t {
 // Mutually exclusive viewport overlay drawers (at most one open at any time).
 enum class OverlayDrawer : uint8_t {
     None = 0,
-    StudioSettings = 1,  // Collapsible [影棚 ▾] low-frequency controls popover
+    StudioSettings = 1,  // Collapsible [影棚] low-frequency controls popover
     Voice = 2,           // Voice Studio drawer
-    QuickFit = 3,        // Quick Fitting drawer (Codex shortcut only)
+    QuickFit = 3,        // Codex Quick Fitting drawer / Fitting Room Appearance Picker
+    FittingPresets = 4,  // Standalone Fitting Room 8-slot Team Presets drawer
+    FittingTools = 5,    // Standalone Fitting Room Quick Tools popover
 };
 
 // Canonical World Codex 7-tab visual order:
@@ -118,7 +120,7 @@ struct ViewportSessionState {
         if (pure_view == enabled) return;
         pure_view = enabled;
         pure_hud_hidden = false;
-        if (enabled && (drawer == OverlayDrawer::Voice || drawer == OverlayDrawer::QuickFit)) {
+        if (enabled && drawer != OverlayDrawer::StudioSettings) {
             drawer = OverlayDrawer::None;
         }
     }
@@ -320,6 +322,158 @@ inline std::array<DockSpan, 8> compute_wardrobe_dock_row2(float x0, float total_
         out[static_cast<size_t>(i)] = {x, w[static_cast<size_t>(i)]};
         x += w[static_cast<size_t>(i)] + gap;
         if (i == 1) x += group_extra;
+    }
+    return out;
+}
+
+// ---- P3 Standalone Fitting Room layout & roster sorting helpers (zero ImGui/Vulkan deps) ----
+
+// Roster sort tier: 0 = Active Party, 1 = Has Pending Draft, 2 = Joined/Owned, 3 = Unlocked, 4 = Locked.
+inline int wardrobe_roster_tier(bool in_party, bool has_draft, bool owned_or_joined, bool unlocked) {
+    if (in_party) return 0;
+    if (has_draft) return 1;
+    if (owned_or_joined) return 2;
+    if (unlocked) return 3;
+    return 4;
+}
+
+// 6 compact filter tabs over the left roster panel:
+// [0:Party, 1:All, 2:Drivers, 3:Blades, 4:Common, 5:Mods]
+inline std::array<DockSpan, 6> compute_wardrobe_filter_tabs(float x0, float total_w, float s) {
+    const float gap = 3.f * s;
+    const float w = std::max(1.f, (total_w - 5.f * gap) / 6.f);
+    std::array<DockSpan, 6> out{};
+    for (int i = 0; i < 6; ++i) {
+        out[static_cast<size_t>(i)] = {x0 + i * (w + gap), w};
+    }
+    return out;
+}
+
+// P3 Dock Row 1: [0:outfit(elastic), 1:weapon(elastic), 2:picker, 3:stance0, 4:stance1, 5:stance2]
+inline std::array<DockSpan, 6> compute_wardrobe_dock_p3_row1(float x0, float total_w, float s) {
+    const float gap = 4.f * s;
+    const float group_gap = 6.f * s;
+    const float gaps = 4.f * gap + group_gap;
+    float picker_w = 54.f * s;
+    float stance_w = 56.f * s;
+    const float fixed = picker_w + 3.f * stance_w;
+    const float min_sel = 110.f * s;
+    const float avail = std::max(1.f, total_w - gaps);
+    float sel_w = 0.f;
+    if (avail >= fixed + 2.f * min_sel) {
+        sel_w = (avail - fixed) * 0.5f;
+    } else {
+        const float k = avail / (fixed + 2.f * min_sel);
+        picker_w *= k;
+        stance_w *= k;
+        sel_w = min_sel * k;
+    }
+    const std::array<float, 6> ws = {sel_w, sel_w, picker_w, stance_w, stance_w, stance_w};
+    std::array<DockSpan, 6> out{};
+    float x = x0;
+    for (int i = 0; i < 6; ++i) {
+        out[static_cast<size_t>(i)] = {x, ws[static_cast<size_t>(i)]};
+        x += ws[static_cast<size_t>(i)] + ((i == 2) ? group_gap : gap);
+    }
+    return out;
+}
+
+// P3 Dock Row 2 (F1 parity + Multi-Char Draft Apply):
+// [0:cross_toggle, 1:lock_own, 2:lock_all, 3:reset_char, 4:reset_all, 5:discard, 6:apply_all(elastic)]
+inline std::array<DockSpan, 7> compute_wardrobe_dock_p3_row2(float x0, float total_w, float s) {
+    std::array<float, 7> w = {
+        86.f * s,  // cross-type toggle
+        62.f * s,  // lock own default weapon
+        76.f * s,  // lock all unique defaults
+        68.f * s,  // reset current char to stock
+        68.f * s,  // reset whole team to stock
+        68.f * s,  // discard staged draft
+        0.f,       // apply pending team plan (elastic, primary CTA)
+    };
+    const float gap = 4.f * s;
+    const float group_gap = 8.f * s;
+    const float gaps = 5.f * gap + group_gap;
+    float fixed_sum = 0.f;
+    for (int i = 0; i < 6; ++i) fixed_sum += w[static_cast<size_t>(i)];
+    const float min_apply_w = 108.f * s;
+    const float avail = std::max(1.f, total_w - gaps);
+    if (avail >= fixed_sum + min_apply_w) {
+        w[6] = avail - fixed_sum;
+    } else {
+        w[6] = min_apply_w;
+        const float k = avail / (fixed_sum + min_apply_w);
+        for (float& bw : w) bw *= k;
+    }
+    std::array<DockSpan, 7> out{};
+    float x = x0;
+    for (int i = 0; i < 7; ++i) {
+        out[static_cast<size_t>(i)] = {x, w[static_cast<size_t>(i)]};
+        x += w[static_cast<size_t>(i)] + ((i == 4) ? group_gap : gap);
+    }
+    return out;
+}
+
+// P3 Dock Row 3 (Persistent 8-slot Snapshots):
+// [0:slot_selector(elastic), 1:load_to_draft, 2:apply_slot, 3:save_applied, 4:rename, 5:delete]
+inline std::array<DockSpan, 6> compute_wardrobe_dock_p3_row3(float x0, float total_w, float s) {
+    std::array<float, 6> w = {
+        0.f,       // slot selector (elastic)
+        74.f * s,  // load snapshot -> draft
+        74.f * s,  // apply snapshot directly
+        76.f * s,  // save applied F1 -> snapshot
+        48.f * s,  // rename
+        48.f * s,  // delete
+    };
+    const float gap = 4.f * s;
+    const float gaps = 5.f * gap;
+    float fixed_sum = 0.f;
+    for (int i = 1; i < 6; ++i) fixed_sum += w[static_cast<size_t>(i)];
+    const float min_slot_w = 140.f * s;
+    const float avail = std::max(1.f, total_w - gaps);
+    if (avail >= fixed_sum + min_slot_w) {
+        w[0] = avail - fixed_sum;
+    } else {
+        w[0] = min_slot_w;
+        const float k = avail / (fixed_sum + min_slot_w);
+        for (float& bw : w) bw *= k;
+    }
+    std::array<DockSpan, 6> out{};
+    float x = x0;
+    for (int i = 0; i < 6; ++i) {
+        out[static_cast<size_t>(i)] = {x, w[static_cast<size_t>(i)]};
+        x += w[static_cast<size_t>(i)] + gap;
+    }
+    return out;
+}
+
+// P3 decluttered 2-row Fitting Room dock (replaces the old 3-row 19-pill dock):
+// Row 1: [0:outfit(elastic), 1:weapon(elastic), 2:picker, 3:stance0, 4:stance1, 5:stance2] (reuse compute_wardrobe_dock_p3_row1)
+// Row 2: [0:presets_btn, 1:tools_btn, 2:revert_btn, 3:apply_cta(elastic)] — only 4 clean buttons!
+inline std::array<DockSpan, 4> compute_wardrobe_dock_v2_row2(float x0, float total_w, float s) {
+    std::array<float, 4> w = {
+        152.f * s,  // 套装方案 (1/8)
+        104.f * s,  // 快捷工具
+        98.f * s,   // 撤销试穿
+        0.f,        // 确认换装 (N) Y (elastic primary CTA)
+    };
+    const float gap = 6.f * s;
+    const float group_gap = 12.f * s;
+    const float gaps = 2.f * gap + group_gap;
+    const float fixed_sum = w[0] + w[1] + w[2];
+    const float min_cta_w = 136.f * s;
+    const float avail = std::max(1.f, total_w - gaps);
+    if (avail >= fixed_sum + min_cta_w) {
+        w[3] = avail - fixed_sum;
+    } else {
+        w[3] = min_cta_w;
+        const float k = avail / (fixed_sum + min_cta_w);
+        for (float& bw : w) bw *= k;
+    }
+    std::array<DockSpan, 4> out{};
+    float x = x0;
+    for (int i = 0; i < 4; ++i) {
+        out[static_cast<size_t>(i)] = {x, w[static_cast<size_t>(i)]};
+        x += w[static_cast<size_t>(i)] + ((i == 1) ? group_gap : gap);
     }
     return out;
 }

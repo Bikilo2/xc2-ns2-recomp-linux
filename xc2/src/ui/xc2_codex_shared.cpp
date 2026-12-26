@@ -378,12 +378,16 @@ void CodexStore::ensure_mod_looks() {
         auto append = [&](auto &rows) {
             for (auto &row : rows) {
                 if (row.id == m.id) {
-                    row.outfits.push_back({m.model, {}, {m.zh, m.en}, false, false, m.value});
+                    row.outfits.push_back({m.model, {}, {m.zh, m.en}, false, false, m.value, true});
                 }
             }
         };
-        if (m.kind == wardrobe::Kind::Driver) append(index.showcase.drivers);
-        else append(index.showcase.blades);
+        if (m.kind == wardrobe::Kind::Driver) {
+            append(index.showcase.drivers);
+        } else {
+            append(index.showcase.blades);
+            append(index.showcase.common_blades);
+        }
     }
     ++data_rev;
 }
@@ -477,6 +481,14 @@ std::string CodexStore::row_key(wardrobe::Kind kind, uint32_t id) const {
         if (m.kind == kind && m.id == id) return m.key;
     }
     return {};
+}
+
+size_t CodexStore::mod_count_for(wardrobe::Kind kind, uint32_t id) const {
+    size_t cnt = 0;
+    for (const auto &m : mod_looks) {
+        if (m.kind == kind && m.id == id) ++cnt;
+    }
+    return cnt;
 }
 
 bool CodexStore::save_wardrobe_book(const codex::LookBook &book, const std::vector<std::string> &unlocks) {
