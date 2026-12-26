@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui/xc2_hub_language.h"
 #include "saves/xc2_save_slots.h"
+#include "saves/xc2_travel_sequence.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -191,7 +193,10 @@ struct GuestBridge {
     std::mutex travel_mu;
     TravelRequest pending_travel{};
     bool pending_travel_ready = false;
-    std::atomic<uint64_t> travel_cancelled{0};
+    std::atomic<uint64_t> travel_cancelled{0}, travel_completed{0};
+    // Only touched on the game thread. Never dereference a retired task.
+    uint64_t jump_task = 0, jump_serial = 0, jump_session = 0;
+    unsigned jump_wait = 0;
 
     // Game-thread-only Skip Travel orchestration state (4A.2).
     enum class MapStage : int { None = 0, WantConfirm = 1, ConfirmOpen = 2, CursorOnly = 3, Done = 4 };
@@ -407,6 +412,10 @@ bool query_task_id_active_guest(::Ctx* c, uint64_t mb, uint32_t task_id) {
     return active;
 }
 
+constexpr auto read_sequence = [](uint64_t addr, auto& value) {
+    return game::read_guest(addr, value);
+};
+
 void wrap_game_applet_update(::Ctx* c) {
     auto& g = bridge();
     const uint64_t mb = g.main_base.load(std::memory_order_relaxed);
@@ -440,12 +449,25 @@ void wrap_game_applet_update(::Ctx* c) {
         g.publish_field(raw_on_title || load_ph != static_cast<int>(HotLoadPhase::Idle) ? 0 : map_id, cur_ira, raw_on_title);
         g.save_task_busy.store(busy, std::memory_order_relaxed);
 
+        if (g.jump_task) {
+            if (g.jump_session != travel_session() || !g.jump_wait) {
+                g.travel_cancelled.store(g.jump_serial);
+                g.jump_task = 0;
+            } else if (sequence::jump_retired(read_sequence, game::deref_ptr(mb + kRvaSeqMgrPtr), g.jump_task)) {
+                g.travel_completed.store(g.jump_serial);
+                NXLOG_I(kTag, "native skip travel sequence finished (serial=%llu)",
+                        static_cast<unsigned long long>(g.jump_serial));
+                g.jump_task = 0;
+            } else --g.jump_wait;
+        }
+
         // Retail call_skiptravel callback, registered at +314a84. It consumes
         // no arguments and runs the native permission checks and menu flow.
         // Never bypass native restrictions or write landmark discovery flags.
         {
             std::lock_guard<std::mutex> tlk(g.travel_mu);
             if (g.pending_travel_ready) {
+                g.jump_task = 0;
                 g.armed_travel = g.pending_travel;
                 g.pending_travel = {};
                 g.pending_travel_ready = false;
@@ -455,6 +477,7 @@ void wrap_game_applet_update(::Ctx* c) {
             }
         }
         if (g.travel_open_grace) {
+            if (g.armed_travel.visit != codex_field().token) g.travel_open_grace = 1;
             --g.travel_open_grace;
             if (!g.travel_open_grace && g.has_armed_travel) {
                 const uint64_t cancelled_ser = g.armed_travel.serial;
@@ -481,20 +504,19 @@ void wrap_game_applet_update(::Ctx* c) {
                        fs.block == game::FieldBlock::None && nxrt::fn_lookup(mb + kRvaCallSkipTravel)) {
                 g.travel_wait = 0;
                 const uint64_t seq_mgr = xc2::game::deref_ptr(mb + kRvaSeqMgrPtr);
-                uint32_t seq_q_before = 0, seq_q_after = 0;
-                const bool have_seq = seq_mgr && xc2::game::read_guest(seq_mgr + 8424ull, seq_q_before);
+                uint32_t seq_q_before = 0;
+                const bool have_seq = seq_mgr && game::read_guest(seq_mgr + 0x20e8, seq_q_before);
                 const ::Ctx saved = *c;
                 nxrt::dispatch_call(c, mb + kRvaCallSkipTravel);
+                const bool accepted = uint32_t(c->x[0]) == 1;
                 *c = saved;
-                const bool queued = !have_seq ||
-                                    (xc2::game::read_guest(seq_mgr + 8424ull, seq_q_after) && seq_q_after != seq_q_before);
+                const bool queued = accepted && have_seq && sequence::new_travel_task(read_sequence, mb, seq_mgr, true, seq_q_before);
                 if (queued) {
                     // Screen fade-out (~14 ticks at 30 Hz = ~470 ms) + async mnu018_world_map archive load can
                     // easily exceed 16 ticks (~530 ms); give a generous 180-tick (~6 s at 30 Hz) safety window.
                     g.travel_open_grace = 180u;
-                    NXLOG_I(kTag, "requested native skip travel menu from map=%u -> target_map=%u lm_row=%u grp=%u (queued=%d)",
-                            map_id, g.armed_travel.target_map, g.armed_travel.landmark_row, g.armed_travel.menu_group,
-                            have_seq ? int(seq_q_after - seq_q_before) : -1);
+                    NXLOG_I(kTag, "requested native skip travel menu from map=%u -> target_map=%u lm_row=%u grp=%u (task=0x59)",
+                            map_id, g.armed_travel.target_map, g.armed_travel.landmark_row, g.armed_travel.menu_group);
                 } else {
                     const uint64_t cancelled_ser = g.armed_travel.serial;
                     g.has_armed_travel = false;
@@ -797,7 +819,8 @@ void wrap_world_map_create(::Ctx* c) {
     const uint64_t menu = c ? c->x[0] : 0;
 
     if (g.orig_world_map_create) g.orig_world_map_create(c);
-    if (!mb || !c || !menu || !g.has_armed_travel) return;
+    if (!mb || !c || !menu || !g.has_armed_travel || !g.travel_open_grace ||
+        g.armed_travel.visit != codex_field().token) return;
 
     const TravelRequest req = g.armed_travel;
     g.has_armed_travel = false;
@@ -874,13 +897,49 @@ void wrap_world_map_create(::Ctx* c) {
         !xc2::game::read_guest(menu + 0x2f0ull, point_list_b) || !point_list_b) {
         return;
     }
+    // Snapshot values, never vector pointers: the native population helpers can reallocate.
+    using Item = std::array<uint32_t, 6>;
+    const uint64_t item_addr = scratch + 0x20;
+    auto clear_fn = [](uint64_t list) {
+        const auto vt = game::deref_ptr(list);
+        return vt ? game::deref_ptr(vt + 0x10) : 0;
+    };
+    const auto pt_clear = clear_fn(point_list), zone_clear = clear_fn(zone_list), titan_clear = clear_fn(titan_list);
+    if (!pt_clear || !zone_clear || !titan_clear) return;
+    struct Snapshot {
+        std::vector<Item> rows;
+        uint32_t selection{};
+    } zones, points;
+    auto snapshot = [&](uint64_t list, Snapshot& out) {
+        uint32_t n = 0;
+        uint64_t begin = 0, end = 0;
+        if (!game::read_guest(list + 0x20, n) || n > 4096 ||
+            !game::read_guest(list + 0x38, begin) || !game::read_guest(list + 0x40, end) ||
+            end < begin || end - begin < n * sizeof(Item)) return false;
+        out.selection = uint32_t(guest_call_s(c, scratch, mb + kRvaUiListGetSel, list));
+        out.rows.resize(n);
+        for (size_t i = 0; i < n; ++i)
+            if (!game::read_guest(begin + i * sizeof(Item), out.rows[i])) return false;
+        return true;
+    };
+    if (!snapshot(zone_list, zones) || !snapshot(point_list, points)) return;
+    auto restore = [&](uint64_t list, uint64_t clear, const Snapshot& old) {
+        guest_call_s(c, scratch, clear, list);
+        for (const auto& row : old.rows) {
+            game::write_guest(item_addr, row);
+            guest_call_s(c, scratch, mb + kRvaListPush24, list, item_addr);
+        }
+        if (!old.rows.empty()) guest_call_s(c, scratch, mb + kRvaUiListSetSel, list, old.selection);
+    };
     uint32_t titan_cnt = static_cast<uint32_t>(guest_call_s(c, scratch, mb + kRvaUiListCount, titan_list));
-    if (titan_cnt == 0) {
+    const bool filled_titans = titan_cnt == 0;
+    if (filled_titans) {
         guest_call_s(c, scratch, mb + kRvaPopulateTitanList, titan_list);
         titan_cnt = static_cast<uint32_t>(guest_call_s(c, scratch, mb + kRvaUiListCount, titan_list));
     }
     const int titan_idx = find_in_ui_list_u32(titan_list, titan_cnt, 8ull, req.target_map);
     if (titan_idx < 0) {
+        if (filled_titans) guest_call_s(c, scratch, titan_clear, titan_list);
         NXLOG_I(kTag, "codex travel target_map=%u not in titan list (cnt=%u), keeping vanilla map",
                 req.target_map, titan_cnt);
         return;
@@ -893,19 +952,19 @@ void wrap_world_map_create(::Ctx* c) {
     xc2::game::read_guest(menu + 0x2f78ull, old_bdat);
     const uint32_t old_sel_map = static_cast<uint32_t>(guest_call_s(c, scratch, mb + kRvaGetSelectedMapId));
 
+    auto rollback = [&](bool touched_points) {
+        guest_call_s(c, scratch, mb + kRvaSetSelectedMapId, old_sel_map);
+        game::write_guest(menu + 0x2f78, old_bdat);
+        restore(zone_list, zone_clear, zones);
+        if (touched_points) restore(point_list, pt_clear, points);
+        if (filled_titans) guest_call_s(c, scratch, titan_clear, titan_list);
+        NXLOG_I(kTag, "codex travel: restored original lists for map=%u", old_sel_map);
+    };
     guest_call_s(c, scratch, mb + kRvaSetSelectedMapId, req.target_map);
     xc2::game::write_guest(menu + 0x2f78ull, target_bdat);
     guest_call_s(c, scratch, mb + kRvaPopulateZoneList, menu, zone_list);
     const uint32_t zone_cnt = static_cast<uint32_t>(guest_call_s(c, scratch, mb + kRvaUiListCount, zone_list));
-    if (zone_cnt == 0) {
-        guest_call_s(c, scratch, mb + kRvaSetSelectedMapId, old_sel_map);
-        xc2::game::write_guest(menu + 0x2f78ull, old_bdat);
-        if (old_bdat) guest_call_s(c, scratch, mb + kRvaPopulateZoneList, menu, zone_list);
-        NXLOG_I(kTag, "codex travel target_map=%u zone list empty, restored vanilla map", req.target_map);
-        return;
-    }
-
-    guest_call_s(c, scratch, mb + kRvaUiListSetSel, titan_list, static_cast<uint32_t>(titan_idx));
+    if (!zone_cnt) { rollback(false); return; }
     int zone_idx = req.menu_group ? find_in_ui_list_u32(zone_list, zone_cnt, 0x18ull, req.menu_group) : -1;
     const bool matched_zone = (zone_idx >= 0);
     if (!matched_zone) zone_idx = 0;
@@ -913,21 +972,9 @@ void wrap_world_map_create(::Ctx* c) {
     if (const uint64_t zptr = ui_list_elem_ptr(zone_list, static_cast<uint32_t>(zone_idx), 0x18ull)) {
         xc2::game::read_guest(zptr, active_zone_grp);
     }
-    guest_call_s(c, scratch, mb + kRvaUiListSetSel, zone_list, static_cast<uint32_t>(zone_idx));
-    guest_call_s(c, scratch, mb + kRvaUiListSetSel, zone_list_b, static_cast<uint32_t>(zone_idx));
-
-    // 5. Clear & populate point_list (menu+0x2e8) with natively discovered landmarks in active_zone_grp.
-    const uint64_t pt_vt = xc2::game::deref_ptr(point_list);
-    const uint64_t pt_clear = pt_vt ? xc2::game::deref_ptr(pt_vt + 0x10ull) : 0;
-    if (!pt_clear) return;
-    guest_call_s(c, scratch, pt_clear, point_list);
-
-    const uint8_t one8 = 1u;
-    xc2::game::write_guest(menu + 0x2f70ull, one8);
-    xc2::game::write_guest(zone_list + 0x71ull, one8);
-    xc2::game::write_guest(point_list + 0x71ull, one8);
-
-    const uint64_t item_addr = scratch + 0x20ull;  // 24 bytes
+    // Prepare all rows before touching the old points, cursor or mode flags.
+    std::vector<Item> staged;
+    bool jump_matches = false;
     for (uint32_t r = 0; r < row_cnt; ++r) {
         const uint32_t row_id = id_top + r;
         const uint32_t grp = static_cast<uint32_t>(
@@ -944,27 +991,24 @@ void wrap_world_map_create(::Ctx* c) {
             guest_call_s(c, scratch, mb + kRvaBdatReadCol, target_bdat, mb + kRvaStrColStoffCndId, row_id)) & 0xFFFFu;
         const uint16_t prio = static_cast<uint16_t>(
             guest_call_s(c, scratch, mb + kRvaBdatReadCol, target_bdat, mb + kRvaStrColMenuPriority, row_id) & 0xFFFFu);
-        const uint64_t zero = 0;
-        xc2::game::write_guest(item_addr + 0x00ull, zero);
-        xc2::game::write_guest(item_addr + 0x08ull, zero);
-        xc2::game::write_guest(item_addr + 0x10ull, zero);
-        xc2::game::write_guest(item_addr + 0x00ull, row_id);
-        xc2::game::write_guest(item_addr + 0x04ull, msgid);
-        xc2::game::write_guest(item_addr + 0x08ull, stoff);
-        xc2::game::write_guest(item_addr + 0x14ull, prio);
+        staged.push_back({row_id, msgid, stoff, 0, 0, prio});
+        if (row_id == req.landmark_row && mj == req.jump_id) jump_matches = true;
+    }
+    if (staged.empty()) { rollback(false); return; }
+    guest_call_s(c, scratch, pt_clear, point_list);
+    for (const auto& row : staged) {
+        game::write_guest(item_addr, row);
         guest_call_s(c, scratch, mb + kRvaListPush24, point_list, item_addr);
     }
+    const auto pt_cnt = uint32_t(guest_call_s(c, scratch, mb + kRvaUiListCount, point_list));
+    if (pt_cnt != staged.size()) { rollback(true); return; }
 
-    const uint32_t pt_cnt = static_cast<uint32_t>(guest_call_s(c, scratch, mb + kRvaUiListCount, point_list));
-    if (pt_cnt == 0) {
-        guest_call_s(c, scratch, mb + kRvaSetSelectedMapId, old_sel_map);
-        xc2::game::write_guest(menu + 0x2f78ull, old_bdat);
-        if (old_bdat) guest_call_s(c, scratch, mb + kRvaPopulateZoneList, menu, zone_list);
-        NXLOG_I(kTag, "codex travel target_map=%u grp=%u point list empty, restored vanilla map",
-                req.target_map, active_zone_grp);
-        return;
-    }
-
+    guest_call_s(c, scratch, mb + kRvaUiListSetSel, titan_list, uint32_t(titan_idx));
+    guest_call_s(c, scratch, mb + kRvaUiListSetSel, zone_list, uint32_t(zone_idx));
+    guest_call_s(c, scratch, mb + kRvaUiListSetSel, zone_list_b, uint32_t(zone_idx));
+    game::write_guest(menu + 0x2f70, uint8_t{1});
+    game::write_guest(zone_list + 0x71, uint8_t{1});
+    game::write_guest(point_list + 0x71, uint8_t{1});
     guest_call_s(c, scratch, mb + kRvaSortPointList, point_list);
     const uint64_t init_m1 = 0xFFFFFFFF00000000ull;
     xc2::game::write_guest(item_addr, init_m1);
@@ -980,7 +1024,7 @@ void wrap_world_map_create(::Ctx* c) {
             g.active_map.msg_id = live_msg;
         }
         const bool can_jump = lm_elem && (guest_call_s(c, scratch, mb + kRvaLandmarkCanJump, lm_elem) & 1ull) != 0;
-        if (can_jump && req.auto_confirm) {
+        if (can_jump && req.auto_confirm && jump_matches) {
             g.active_map.stage = GuestBridge::MapStage::WantConfirm;
             NXLOG_I(kTag, "codex travel retargeted -> Level 1 (direct confirm) map=%u grp=%u row=%u idx=%d/%u",
                     req.target_map, active_zone_grp, req.landmark_row, lm_idx, pt_cnt);
@@ -1037,13 +1081,17 @@ void wrap_world_map_point_event(::Ctx* c) {
     const bool ours = mb && c && widget && msg && g.active_map.active &&
                       xc2::game::read_guest(widget + 0x20ull, menu) && menu == g.active_map.menu &&
                       xc2::game::read_guest(msg, msg_type);
-    if (ours && msg_type == 0x41u) {
-        xc2::game::read_guest(msg + 0x08ull, dlg_id);
-        xc2::game::read_guest(msg + 0x10ull, dlg_res);
-    }
-
+    const uint64_t serial = g.active_map.serial;
+    uint64_t helper = 0;
+    uint32_t expected = 0, before = 0;
+    const bool reply = ours && msg_type == 0x41u &&
+        game::read_guest(msg + 8, dlg_id) && game::read_guest(msg + 16, dlg_res) &&
+        game::read_guest(menu + 0x2f68, helper) && helper &&
+        game::read_guest(helper + 12, expected) && expected == dlg_id;
+    const auto mgr = reply && !dlg_res ? game::deref_ptr(mb + kRvaSeqMgrPtr) : 0;
+    const bool watch = mgr && game::read_guest(mgr + 0x1220, before);
     if (g.orig_world_map_point_event) g.orig_world_map_point_event(c);
-    if (!ours) return;
+    if (!ours || !g.active_map.active || g.active_map.menu != menu || g.active_map.serial != serial) return;
 
     const uint64_t scratch = (c->x[31] & ~0xfull) - 0x200ull;
     if (!nxrt::mem::is_mapped(scratch, 0x200u)) return;
@@ -1093,30 +1141,35 @@ void wrap_world_map_point_event(::Ctx* c) {
         g.active_map.stage = GuestBridge::MapStage::ConfirmOpen;
         NXLOG_I(kTag, "opened native skip travel confirm dialog (map=%u row=%u msg=%u)",
                 g.active_map.target_map, row_id, g.active_map.msg_id);
-    } else if (msg_type == 0x41u) {
-        uint64_t dialog_helper = 0;
-        uint32_t expected_id = 0;
-        if (xc2::game::read_guest(menu + 0x2f68ull, dialog_helper) && dialog_helper &&
-            xc2::game::read_guest(dialog_helper + 0x0Cull, expected_id) && expected_id == dlg_id) {
-            if (dlg_res == 0u) {
-                g.active_map.confirmed = true;
-                g.active_map.stage = GuestBridge::MapStage::Done;
-                NXLOG_I(kTag, "native skip travel confirmed (serial=%llu map=%u row=%u)",
-                        static_cast<unsigned long long>(g.active_map.serial),
-                        g.active_map.target_map, g.active_map.landmark_row);
-            } else if (g.active_map.stage == GuestBridge::MapStage::ConfirmOpen) {
-                g.active_map.stage = GuestBridge::MapStage::Done;
-                if (g.active_map.serial) {
-                    g.travel_cancelled.store(g.active_map.serial, std::memory_order_release);
-                }
-                uint32_t root_handle = 0;
-                xc2::game::read_guest(menu + 0x18ull, root_handle);
-                guest_call_s(c, scratch, mb + kRvaMenuPopFocus);
-                guest_call_s(c, scratch, mb + kRvaMenuHideFooter, ui_handle, 0u, 0u, 0u);
-                if (root_handle) guest_call_s(c, scratch, mb + kRvaMenuClose, root_handle, 1u, 1u);
-                NXLOG_I(kTag, "native skip travel cancelled (serial=%llu), closed world map",
-                        static_cast<unsigned long long>(g.active_map.serial));
+    } else if (reply) {
+        if (dlg_res == 0u) {
+            const auto task = watch ? sequence::new_travel_task(read_sequence, mb, mgr, false, before) : 0;
+            if (!task) {
+                if (serial) g.travel_cancelled.store(serial);
+                NXLOG_I(kTag, "native skip travel: no matching map jump, not resuming");
+                return;
             }
+            g.jump_task = task;
+            g.jump_serial = serial;
+            g.jump_session = travel_session();
+            g.jump_wait = 9000;
+            g.active_map.confirmed = true;
+            g.active_map.stage = GuestBridge::MapStage::Done;
+            NXLOG_I(kTag, "native skip travel confirmed (serial=%llu map=%u row=%u)",
+                    static_cast<unsigned long long>(g.active_map.serial),
+                    g.active_map.target_map, g.active_map.landmark_row);
+        } else if (g.active_map.stage == GuestBridge::MapStage::ConfirmOpen) {
+            g.active_map.stage = GuestBridge::MapStage::Done;
+            if (g.active_map.serial) {
+                g.travel_cancelled.store(g.active_map.serial, std::memory_order_release);
+            }
+            uint32_t root_handle = 0;
+            xc2::game::read_guest(menu + 0x18ull, root_handle);
+            guest_call_s(c, scratch, mb + kRvaMenuPopFocus);
+            guest_call_s(c, scratch, mb + kRvaMenuHideFooter, ui_handle, 0u, 0u, 0u);
+            if (root_handle) guest_call_s(c, scratch, mb + kRvaMenuClose, root_handle, 1u, 1u);
+            NXLOG_I(kTag, "native skip travel cancelled (serial=%llu), closed world map",
+                    static_cast<unsigned long long>(g.active_map.serial));
         }
     }
 }
@@ -3577,18 +3630,23 @@ uint64_t travel_session() {
     return g.session.load();
 }
 
-void request_travel_target(const TravelRequest& req) {
-    if (!req.visit || codex_field().token != req.visit) return;
+bool request_travel_target(const TravelRequest& req) {
+    if (!req.visit || codex_field().token != req.visit) return false;
     auto& g = bridge();
     std::lock_guard<std::mutex> lk(g.travel_mu);
     g.pending_travel = req;
     g.pending_travel_ready = true;
+    return true;
 }
 
 void request_travel_menu(uint64_t visit) {
     TravelRequest req{};
     req.visit = visit;
     request_travel_target(req);
+}
+
+uint64_t travel_completed_serial() {
+    return bridge().travel_completed.load();
 }
 
 uint64_t travel_cancelled_serial() {

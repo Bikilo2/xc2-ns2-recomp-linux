@@ -26,6 +26,7 @@ std::string node_label(const world::AffinityBattle &a) {
 } // namespace
 
 void WorldPanel::reset_pages() {
+    restore_landmark = 0;
     history.clear();
     links.clear();
     affinity_cursor = -1;
@@ -33,11 +34,12 @@ void WorldPanel::reset_pages() {
 
 void WorldPanel::save_page() {
     if (history.size() >= 32) history.erase(history.begin());
+    const auto* lm = mode == 0 && hint.manual_pick ? selected_landmark() : nullptr;
     history.push_back({mode, affinity_cursor, blade_role_filter, blade_group_filter, blade_outfit,
         blade_stance, visible_blades.empty() ? size_t(-1) : visible_blades[blade_selected],
         count() ? visible[selected] : size_t(-1), active_site_raw_index(),
         scope, roster_filter, cat_filter, detail_tab, monster_drop_sel, segment, target,
-        drop_kind_filter, drop_selected, source_selected});
+        drop_kind_filter, drop_selected, source_selected, lm ? lm->row : 0u});
     affinity_cursor = -1;
     links.clear();
 }
@@ -50,6 +52,8 @@ void WorldPanel::restore_page() {
     }
     const auto p = history.back();
     history.pop_back();
+    hint = {};
+    restore_landmark = 0;
     mode = p.mode;
     affinity_cursor = p.affinity_cursor;
     blade_role_filter = p.role;
@@ -76,6 +80,7 @@ void WorldPanel::restore_page() {
         segment = p.segment;
         target = p.target;
         monster_drop_sel = p.drop_row;
+        if (active_site_raw_index() == p.site) restore_landmark = p.manual_landmark;
     }
     detail_tab = p.tab;
     if (mode == 1 && p.item < int(visible_drops.size())) {

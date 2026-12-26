@@ -51,8 +51,9 @@ struct TravelRequest {
     bool auto_confirm = true;    // Level 1: open native confirm dialog if natively permitted
 };
 void request_travel_menu(uint64_t visit);
-void request_travel_target(const TravelRequest& req);
+bool request_travel_target(const TravelRequest& req);
 uint64_t travel_cancelled_serial();
+uint64_t travel_completed_serial();
 // Read-only live GfData (in-game) or disk bf2savefile.sav (title screen) progress snapshot for World Codex.
 xc2::codex::LiveProgressSnapshot codex_progress_snapshot();
 uint64_t codex_progress_rev();

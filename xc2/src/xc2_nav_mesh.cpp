@@ -1488,7 +1488,10 @@ struct WorkerState {
     uint64_t patrol_ticket = 0, patrol_done = 0;
     int patrol_choice = -1;
     std::string patrol_map;
-    uint32_t patrol_map_id = 0;
+    uint64_t landmark_ticket = 0, landmark_done = 0;
+    std::string landmark_map;
+    std::vector<NavVec3> landmark_goals;
+    uint32_t landmark_map_id = 0;
     NavVec3 patrol_start{};
     std::vector<NavVec3> patrol_goals, travel_starts;
     std::vector<LandmarkEstimate> landmark_estimates;
@@ -1538,17 +1541,22 @@ void worker_loop() {
         {
             std::unique_lock<std::mutex> lk(ws().mu);
             ws().cv.wait(lk, [&] {
-                return ws().stop_req || ws().req_gen != done_gen || !ws().patrol_goals.empty();
+                return ws().stop_req || ws().req_gen != done_gen || !ws().patrol_goals.empty() || !ws().landmark_goals.empty();
             });
             if (ws().stop_req) break;
             if (!ws().patrol_goals.empty()) {
                 patrol = ws().patrol_ticket;
                 goals.swap(ws().patrol_goals);
+                allow_vicinity = true;
+                map_res = ws().patrol_map;
+                start_p = ws().patrol_start;
+            } else if (ws().req_gen == done_gen && !ws().landmark_goals.empty()) {
+                patrol = ws().landmark_ticket;
+                goals.swap(ws().landmark_goals);
                 starts.swap(ws().travel_starts);
                 allow_vicinity = ws().allow_vicinity;
-                map_res = ws().patrol_map;
-                map_id = ws().patrol_map_id;
-                start_p = ws().patrol_start;
+                map_res = ws().landmark_map;
+                map_id = ws().landmark_map_id;
             } else {
                 done_gen = ws().req_gen;
                 map_res = ws().req_map;
@@ -1616,9 +1624,18 @@ void worker_loop() {
                     }
                     if (est.kind == RouteKind::Unknown && map_id) {
                         // Check if a staged (Climb/Jump/Warp/Shortcut) approach reaches any goal.
-                        const size_t probe_n = std::min<size_t>(goals.size(), 8u);
+                        // Start with the closest samples for this landing, then expand if
+                        // none works. Route cost is the first leg, not total journey time.
+                        std::vector<size_t> order;
+                        order.reserve(goals.size());
+                        for (size_t gi = 0; gi < goals.size(); ++gi) order.push_back(gi);
+                        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                            return surface::len(starts[i], goals[a]) < surface::len(starts[i], goals[b]);
+                        });
                         float best_partial = 1e30f;
-                        for (size_t gi = 0; gi < probe_n; ++gi) {
+                        for (size_t n = 0; n < order.size(); ++n) {
+                            if (n >= 8 && est.kind == RouteKind::Partial) break;
+                            const auto gi = order[n];
                             PathResult path;
                             if (planner.route(starts[i], goals[gi], path) && path.partial &&
                                 path.path_len < best_partial) {
@@ -1645,17 +1662,19 @@ void worker_loop() {
                     if (a.kind != RouteKind::Unknown && a.walk_len != b.walk_len) return a.walk_len < b.walk_len;
                     return a.index < b.index;
                 });
-                if (!estimates.empty() &&
-                    (estimates.front().kind == RouteKind::Complete || estimates.front().kind == RouteKind::Viewpoint)) {
-                    choice = estimates.front().index;
-                }
             }
             std::lock_guard<std::mutex> lk(ws().mu);
-            ws().observation_choice = nearby;
-            ws().observation = observation;
-            ws().landmark_estimates = std::move(estimates);
-            ws().patrol_done = patrol;
-            ws().patrol_choice = choice;
+            if (!starts.empty()) {
+                if (patrol == ws().landmark_ticket) {
+                    ws().landmark_estimates = std::move(estimates);
+                    ws().landmark_done = patrol;
+                }
+            } else {
+                ws().observation_choice = nearby;
+                ws().observation = observation;
+                ws().patrol_done = patrol;
+                ws().patrol_choice = choice;
+            }
             continue;
         }
         if (mesh.map_res != map_res || mesh.polys.empty()) {
@@ -1787,10 +1806,6 @@ uint64_t request_patrol(const std::string& map, NavVec3 player, std::vector<NavV
     std::lock_guard<std::mutex> lk(ws().mu);
     if (!ws().running || map.empty() || goals.empty()) return 0;
     ws().patrol_map = map;
-    ws().patrol_map_id = 0;
-    ws().travel_starts.clear();
-    ws().landmark_estimates.clear();
-    ws().allow_vicinity = true;
     ws().patrol_start = player;
     ws().patrol_goals = std::move(goals);
     ws().cv.notify_one();
@@ -1801,14 +1816,14 @@ uint64_t request_landmark(const std::string& map, std::vector<NavVec3> starts,
                           std::vector<NavVec3> goals, bool patrol, uint32_t map_id) {
     std::lock_guard lock(ws().mu);
     if (!ws().running || starts.empty() || goals.empty() || map.empty()) return 0;
-    ws().patrol_map = map;
-    ws().patrol_map_id = map_id;
-    ws().patrol_goals = std::move(goals);
+    ws().landmark_map = map;
+    ws().landmark_map_id = map_id;
+    ws().landmark_goals = std::move(goals);
     ws().travel_starts = std::move(starts);
     ws().landmark_estimates.clear();
     ws().allow_vicinity = patrol;
     ws().cv.notify_one();
-    return ++ws().patrol_ticket;
+    return ++ws().landmark_ticket;
 }
 
 bool poll_patrol(uint64_t ticket, int& choice, std::optional<NavVec3>* observation) {
@@ -1827,8 +1842,8 @@ bool poll_patrol(uint64_t ticket, int& choice, std::optional<NavVec3>* observati
 bool poll_landmarks(uint64_t ticket, std::vector<LandmarkEstimate>& out) {
     out.clear();
     std::lock_guard<std::mutex> lk(ws().mu);
-    if (ticket && ws().running && ticket == ws().patrol_ticket && ticket != ws().patrol_done) return false;
-    if (ticket && ticket == ws().patrol_done && ticket == ws().patrol_ticket) {
+    if (ticket && ws().running && ticket == ws().landmark_ticket && ticket != ws().landmark_done) return false;
+    if (ticket && ticket == ws().landmark_done && ticket == ws().landmark_ticket) {
         out = ws().landmark_estimates;
     }
     return true;

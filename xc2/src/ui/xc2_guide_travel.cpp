@@ -109,9 +109,18 @@ void WorldPanel::update_hint(float dt) {
                 hint.candidates.push_back({i, disc, lm.landing.has_value(), nav::RouteKind::Unknown, 0.f, best_d});
             }
             sort_candidates(hint.candidates);
+            if (restore_landmark) {
+                for (size_t i = 0; i < hint.candidates.size(); ++i) {
+                    if (it->second[hint.candidates[i].landmark_idx].row != restore_landmark) continue;
+                    hint.picked = int(i);
+                    hint.manual_pick = true;
+                    break;
+                }
+            }
         }
     }
 
+    restore_landmark = 0;
     if (hint.ticket) {
         std::vector<nav::LandmarkEstimate> estimates;
         if (nav::poll_landmarks(hint.ticket, estimates)) {
@@ -192,7 +201,6 @@ void WorldPanel::start_travel() {
     journey.pop = e.isUnique ? e.pop : e.sites[site].pop;
     journey.target = target;
     journey.segment = segment;
-    if (located) journey.last = player;
     journey.reservation = nav::reserve_world_pin("待抵达 · " + e.name.cn, "Pending · " + e.name.en);
 
     const auto *cand = active_travel_candidate();
@@ -220,7 +228,10 @@ void WorldPanel::start_travel() {
                                     : tr("请在原生地图确认旅行", "Confirm travel on the game map"),
                    sub, 0x62E2F5FFu, 5.f);
     ui::close_quick_hub();
-    saves::request_travel_target(req);
+    if (!saves::request_travel_target(req)) {
+        nav::cancel_world_reservation(journey.reservation);
+        journey = {};
+    }
 }
 
 // This runs on the Hub tick even while the panel is closed. Retain identities,
@@ -240,18 +251,16 @@ void WorldPanel::resume_travel(saves::CodexField live, float dt) {
     }
     if (!live.map() || !loaded || ui::quick_hub_open()) return;
     if (live.map() != j.map) {
-        if (live.map() != saves::CodexField{j.visit}.map() || j.arrival) cancel();
+        if (live.map() != saves::CodexField{j.visit}.map() || j.arrival ||
+            saves::travel_completed_serial() == j.serial) cancel();
         return;
     }
+    // A field visit may survive a same-map jump. Require the exact native
+    // sequence to finish even if the player was already standing at the landing.
+    if (saves::travel_completed_serial() != j.serial) return;
     Point player_now{};
     if (!saves::travel_position(live.token, player_now.x, player_now.y, player_now.z)) {
         j.stable = 0;
-        return;
-    }
-    // Some same-map transfers retain the visit. Require a discontinuity,
-    // not elapsed time or accumulated walking, before accepting that case.
-    if (!j.arrival && live.token == j.visit && (!j.last || distance(player_now, *j.last) < 15.f)) {
-        j.last = player_now;
         return;
     }
     if (j.arrival != live.token || !j.last || distance(player_now, *j.last) > 4.f) {

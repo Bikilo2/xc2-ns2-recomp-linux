@@ -306,6 +306,10 @@ struct CustomPinState {
     std::mutex mu;
     bool active = false;
     uint64_t serial = 0, reserved = 0;
+    std::string pending_cn, pending_en;
+    const std::string& picker_label() const {
+        return reserved ? (ui::hub_english() ? pending_en : pending_cn) : label();
+    }
     uint32_t map_id = 0;
     Vec3 pos{};
     uint64_t visit = 0;
@@ -2417,10 +2421,9 @@ bool pin_collection(uint64_t visit, float x, float y, float z, const std::string
 uint64_t reserve_world_pin(const std::string& cn, const std::string& en) {
     auto& p = custom_pin();
     std::lock_guard lock(p.mu);
-    p.active = false;
-    p.name = cn;
-    p.english_name = en;
-    p.group = kWorldGroup;
+    // Keep the active pin intact until a matching arrival commits its replacement.
+    p.pending_cn = cn;
+    p.pending_en = en;
     return p.reserved = ++p.serial;
 }
 
@@ -2473,8 +2476,11 @@ void expire_world_pin(uint64_t visit) {
 bool clear_collection_pin() {
     auto& p = custom_pin();
     std::lock_guard<std::mutex> lk(p.mu);
-    if ((!p.active && !p.reserved) || !p.from_codex()) return false;
-    p.reserved = 0;
+    if (p.reserved) {
+        p.reserved = 0;
+        return true;
+    }
+    if (!p.active || !p.from_codex()) return false;
     p.active = false;
     p.name.clear();
     return true;
@@ -2483,7 +2489,7 @@ bool clear_collection_pin() {
 std::string collection_pin_name() {
     auto& p = custom_pin();
     std::lock_guard<std::mutex> lk(p.mu);
-    return (p.active || p.reserved) && p.from_codex() ? p.label() : std::string{};
+    return (p.reserved || (p.active && p.from_codex())) ? p.picker_label() : std::string{};
 }
 
 nxrt::gfx::PickerCallbacks make_picker_callbacks() {
@@ -2602,7 +2608,7 @@ nxrt::gfx::PickerCallbacks make_picker_callbacks() {
         std::lock_guard<std::mutex> lk(custom_pin().mu);
         custom_pin().entries = std::move(new_entries);
         out_has_pin = custom_pin().reserved || (custom_pin().active && custom_pin().map_id == map_id);
-        out_pin_name = out_has_pin ? custom_pin().label() : std::string();
+        out_pin_name = out_has_pin ? custom_pin().picker_label() : std::string();
     };
 
     cb.select = [](uint64_t id) {
@@ -2622,7 +2628,10 @@ nxrt::gfx::PickerCallbacks make_picker_callbacks() {
 
     cb.clear = []() {
         std::lock_guard<std::mutex> lk(custom_pin().mu);
-        custom_pin().reserved = 0;
+        if (custom_pin().reserved) {
+            custom_pin().reserved = 0;
+            return;
+        }
         custom_pin().active = false;
         custom_pin().name.clear();
         NXLOG_I(kTag, "custom pin cleared (auto quest tracking restored)");

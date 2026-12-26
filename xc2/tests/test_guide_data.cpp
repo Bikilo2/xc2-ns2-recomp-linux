@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Synthetic host tests, no game archive required.
 #include "../src/ui/xc2_codex_progress.h"
+#include "../src/saves/xc2_travel_sequence.h"
 #include "../src/ui/xc2_fitting.h"
 #include "../src/ui/xc2_world_codex.h"
 #include "../src/voice/xc2_voice_curation.h"
@@ -13,6 +14,46 @@ using namespace xc2::guide;
 
 static void set(Bytes &b, size_t at, uint32_t value) {
     std::memcpy(b.data() + at, &value, 4);
+}
+
+static void test_travel_sequence() {
+    using namespace xc2::saves::sequence;
+    Bytes memory(0x5000);
+    const uint64_t mgr = 0x100, menu = 0x3000, jump = 0x3100, mb = 0x100000;
+    auto read = [&](uint64_t addr, auto& value) {
+        if (addr > memory.size() - sizeof(value)) return false;
+        std::memcpy(&value, memory.data() + addr, sizeof(value));
+        return true;
+    };
+    // Five tasks inserted at the front. Unrelated work and stale slots must not qualify.
+    set(memory, mgr + 0x20e4, 123);
+    set(memory, mgr + 0x20e8, 5);
+    memory[mgr + 0x2060 + 127] = 37;
+    set(memory, mgr + 0x1850 + 16 * 37, menu);
+    set(memory, menu + 12, 1);
+    set(memory, menu + 16, 0x58);
+    assert(!new_travel_task(read, mb, mgr, true, 0));
+    set(memory, menu + 16, 0x59);
+    assert(new_travel_task(read, mb, mgr, true, 0) == menu);
+    assert(!new_travel_task(read, mb, mgr, true, 5));
+    set(memory, mgr + 0x121c, 250);
+    set(memory, mgr + 0x1220, 6);
+    set(memory, mgr + 0x1018 + 2 * 253, 256);
+    set(memory, mgr + 8 + 16 * 256, jump);
+    assert(!new_travel_task(read, mb, mgr, false, 0));
+    set(memory, jump, uint32_t(mb + 0xe2f898));
+    assert(new_travel_task(read, mb, mgr, false, 0) == jump);
+    set(memory, mgr + 0x1220, 2);
+    set(memory, mgr + 0x14, 1);
+    set(memory, mgr + 8 + 16, menu);
+    set(memory, mgr + 0x14 + 16, 256);
+    assert(!jump_retired(read, mgr, jump));
+    set(memory, mgr + 0x14 + 16, 0);
+    assert(!jump_retired(read, mgr, jump)); // truncated chain
+    set(memory, mgr + 0x1220, 1);
+    assert(jump_retired(read, mgr, jump));
+    set(memory, mgr + 0x14, 257);
+    assert(!jump_retired(read, mgr, jump));
 }
 
 static void test_affinity_links() {
@@ -802,6 +843,7 @@ static void test_p3_team_draft_and_active_party() {
 }
 
 int main() {
+    test_travel_sequence();
     test_affinity_links();
     test_travel_evidence();
     test_world();

@@ -333,6 +333,7 @@ struct WorldPanel {
             return entry == i && site == s && target == t && segment == seg && free_view == fv && prog_rev == rev;
         }
     } hint;
+    uint32_t restore_landmark = 0;
     struct Journey {
         uint64_t reservation{}, session{}, visit{}, arrival{}, ticket{}, serial{};
         uint32_t map{}, config{}, pop{};
@@ -365,6 +366,7 @@ struct WorldPanel {
         int scope, roster, category, tab, drop_row, segment;
         Target target;
         int kind, item, source;
+        uint32_t manual_landmark;
     };
     std::vector<Page> history;
     int affinity_cursor = -1;
