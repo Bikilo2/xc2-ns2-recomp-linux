@@ -202,7 +202,12 @@ bool load_arh_index(const std::filesystem::path& romfs_dir, ArhIndex& out, bool 
         // without maintaining a hardcoded path list inside xc2_nav_mesh.
         const bool is_menu_wilay = (full.rfind("/menu/image/", 0) == 0 && full.size() > 6 &&
                                     full.compare(full.size() - 6, 6, ".wilay") == 0);
-        const bool guide = full.ends_with("_map_gimmick.lvb") || full.ends_with("_jump.lvb") ||
+        // Heart-to-Hearts use field anchors and innkeeper scripts. Only the
+        // shared archive reader needs these, not the pathfinding worker.
+        const bool talks = include_models &&
+                           ((full.starts_with("/gmk/") && full.ends_with("_kizuna_talk.lvb")) ||
+                            (full.starts_with("/script/jp/tlk") && full.ends_with(".sb")));
+        const bool guide = talks || full.ends_with("_map_gimmick.lvb") || full.ends_with("_jump.lvb") ||
                            full.ends_with("_warp.lvb") || full.ends_with("_frm.lvb") ||
                            full.ends_with("_enemy.lvb") || full.ends_with("_grave.lvb") ||
                            full.ends_with("_collection.lvb") || full == "/bdat/common.bdat" ||

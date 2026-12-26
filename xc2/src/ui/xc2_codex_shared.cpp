@@ -407,6 +407,14 @@ bool CodexStore::poll_and_refresh(bool force_progress) {
                     "world codex: %zu unique, %zu normal, %zu drops, %zu drivers, %zu blades, %zu weapons",
                     uniq, norm, index.drops.size(), index.showcase.drivers.size(),
                     index.showcase.blades.size(), index.showcase.weapons.size());
+            size_t sites = 0, staged = 0, hosts = 0;
+            for (const auto &talk : index.talks) {
+                sites += talk.final.map != 0;
+                staged += talk.staged;
+                hosts += talk.staged && talk.first.map != 0;
+            }
+            NXLOG_I("guide", "heart-to-hearts: %zu/%zu destinations, %zu/%zu prerequisite hosts",
+                    sites, index.talks.size(), hosts, staged);
         } catch (const std::exception &e) {
             NXLOG_W("guide", "codex read failed: %s", e.what());
         }
