@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "xc2_game_actions.h"
 #include "xc2_game_state.h"
+#include "aegis/xc2_dual_aegis.h"
 #include "xc2_wardrobe.h"
 #include "xc2_weapon_transmog.h"
 #include "nxrt/config.h"
@@ -52,6 +53,7 @@ bool affects_party(::Ctx* c, uint64_t req, bool torna) {
     // Torna may return an empty formation even for a live party.
     if (torna) return pending.weapons.any();
     if (pending.weapons.manual) return true;
+    const auto companion = aegis::companion_blade_id();
     for (int i = 0; i < 3; ++i) {
         const uint64_t slot = req + 20ull * i;
         uint32_t driver = 0;
@@ -62,6 +64,11 @@ bool affects_party(::Ctx* c, uint64_t req, bool torna) {
             uint16_t blade = 0;
             game::read_guest(slot + 8 + 2*b, blade);
             const auto shown = wardrobe::resolve_display_blade_id(driver, blade, mythra);
+            const auto extra = wardrobe::resolve_companion_blade_id(driver, blade, companion);
+            if (extra && wardrobe::affects(pending.outfits, wardrobe::Kind::Blade, extra)) {
+                NXLOG_I(tag, "dual outfit match driver=%u shown=%u companion=%u", driver, shown, extra);
+                return true;
+            }
             if (wardrobe::affects(pending.outfits, wardrobe::Kind::Blade, shown) ||
                 pending.weapons.matches(driver, blade, shown)) return true;
         }

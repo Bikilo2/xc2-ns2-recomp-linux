@@ -53,8 +53,6 @@ constexpr uint64_t kRvaTaskMgrHasFn            = 0x6415a0ull;  // TaskManager::h
 constexpr uint64_t kRvaTaskMgrHasId            = 0x641640ull;  // TaskManager::hasPendingTaskId(u32 id) -> bit 0 (used by System Menu save wait)
 
 constexpr uint64_t kRvaReturnTitleGuardU64     = 0x11a9858ull; // u64 == 0 required by f_710038b5b0
-constexpr uint64_t kRvaMapIdSingleton          = 0x1070f88ull; // ptr -> +0x0C u32 currentMapBdatId
-constexpr uint64_t kRvaGameTypeSingleton       = 0x0f26a78ull; // ptr -> +0x08 u32 == 1 when Torna (isIra() f_7100305bc0)
 constexpr uint64_t kRvaGfDataSingleton         = 0x0f2d2c0ull; // GfData::s_instance (f_7100272ca0 / f_7100272ce0)
 
 constexpr uint64_t kGfDataOffBaseSave          = 0x000020ull;  // base_save_data inside GfData
@@ -130,19 +128,22 @@ struct GuestBridge {
     nxrt::HleFn orig_title_update = nullptr;
 
     // Live guest state published every frame by GameApplet::update.
-    std::atomic<bool> field_ready{false};
-    std::atomic<bool> in_battle{false};
-    std::atomic<bool> in_event{false};
-    std::atomic<bool> merc_assault{false};
+    static_assert(std::atomic<xc2::game::FieldFrame>::is_always_lock_free);
+    std::atomic<xc2::game::FieldFrame> field{};
     std::atomic<bool> save_task_busy{false};
-    std::atomic<bool> is_ira{false};
-    std::atomic<uint32_t> live_map_id{0};
     std::atomic<uint64_t> codex_visit{0};
-    void publish_field(uint32_t id, bool torna) {
+    bool last_title = false; // game thread only
+    void publish_field(uint32_t id, bool torna, bool title) {
         const auto previous = codex_visit.load();
         const uint64_t key = id | (uint64_t(id && torna) << 32);
-        if ((previous & 0x1ffffffffull) != key)
-            codex_visit.store((((previous >> 33) + 1) << 33) | key);
+        if ((previous & 0x1ffffffffull) == key && last_title == title) return;
+        std::lock_guard lock(codex_prog_mu);
+        last_title = title;
+        codex_visit.store((((previous >> 33) + 1) << 33) | key);
+        codex_prog = {};
+        codex_disk_probed = false;
+        last_codex_guest_sample = {};
+        codex_prog_rev.fetch_add(1, std::memory_order_release);
     }
 
     std::mutex live_mu;
@@ -174,13 +175,6 @@ struct GuestBridge {
 GuestBridge& bridge() {
     static GuestBridge g;
     return g;
-}
-
-bool read_is_ira(uint64_t mb) {
-    if (!mb) return false;
-    const uint64_t obj = xc2::game::deref_ptr(mb + kRvaGameTypeSingleton);
-    uint32_t v = 0;
-    return obj && xc2::game::read_guest(obj + 8ull, v) && v == 1u;
 }
 
 bool capture_live_torna_snapshot_guest(uint64_t mb, LiveTornaSnapshot& out) {
@@ -239,37 +233,9 @@ bool capture_codex_progress_guest(uint64_t mb, bool cur_ira, xc2::codex::LivePro
     const uint64_t base_sd = gf + kGfDataOffBaseSave;
     if (!nxrt::mem::is_mapped(base_sd, 0x10B000u)) return false;
 
-    uint16_t scen = 0;
-    uint8_t ng = 0;
-    if (!xc2::game::read_guest(base_sd + xc2::codex::kBaseOffScenarioFlag, scen)) return false;
-    xc2::game::read_guest(base_sd + xc2::codex::kBaseOffNgPlus, ng);
-
-    out.scenario_flag = scen;
-    out.chapter = xc2::codex::chapter_from_scenario(scen);
-    out.ng_plus = (ng != 0u);
-    out.is_torna = cur_ira;
-    out.in_game = true;
-
-    for (size_t d = 0; d < xc2::codex::kDriverCount; ++d) {
-        const uint64_t off = base_sd + xc2::codex::kBaseOffDrivers + d * xc2::codex::kDriverStride;
-        uint16_t joined = 0, did = 0;
-        if (xc2::game::read_guest(off + 0x0Cull, joined) &&
-            xc2::game::read_guest(off + 0x0Eull, did) &&
-            joined != 0u && did >= 1u && did <= 32u) {
-            out.joined_drivers.insert(did);
-        }
-    }
-
-    for (size_t slot = 0; slot < xc2::codex::kBladeSlotCount; ++slot) {
-        const uint64_t off = base_sd + xc2::codex::kBaseOffBladeTable + slot * xc2::codex::kBladeSlotStride;
-        uint16_t acq = 0, bid = 0;
-        if (xc2::game::read_guest(off, acq) &&
-            xc2::game::read_guest(off + 6ull, bid) &&
-            acq != 0u && bid != 0u) {
-            out.owned_blades.insert(bid);
-        }
-    }
-
+    // The complete base range was checked above. No Guest pointer escapes this tick.
+    if (!xc2::codex::parse_base_progress(reinterpret_cast<const uint8_t*>(base_sd), 0x10B000u,
+                                         out, xc2::codex::ProgressSource::Live, cur_ira)) return false;
     if (cur_ira) {
         const uint64_t ira_sd = gf + kGfDataOffIraSave;
         if (nxrt::mem::is_mapped(ira_sd, 0x10D80u)) {
@@ -290,56 +256,7 @@ bool capture_codex_progress_guest(uint64_t mb, bool cur_ira, xc2::codex::LivePro
                 push_torna_hero(r2);
             }
         }
-    } else {
-        for (size_t s = 0; s < 3u; ++s) {
-            uint16_t did = 0;
-            if (!xc2::game::read_guest(base_sd + xc2::codex::kBaseOffPartyVanguard + s * xc2::codex::kPartySlotStride, did) ||
-                did < 1u || did > 16u) {
-                continue;
-            }
-            xc2::codex::push_unique_u16(out.active_party_drivers, did);
-            const uint64_t boff = base_sd + xc2::codex::kBaseOffDrivers +
-                                  static_cast<uint64_t>(did - 1u) * xc2::codex::kDriverStride +
-                                  xc2::codex::kDriverOffBlades;
-            for (size_t b = 0; b < 3u; ++b) {
-                uint16_t bid = 0;
-                if (!xc2::game::read_guest(boff + b * 2ull, bid) || bid < 1001u || bid > 1200u) continue;
-                xc2::codex::push_unique_u16(
-                    out.active_party_blades,
-                    static_cast<uint16_t>(xc2::weapon_transmog::canonical_blade_id(bid)));
-                if (did == 1u && bid == 1001u &&
-                    (out.chapter >= 3u || out.ng_plus || out.owned_blades.contains(1002u))) {
-                    xc2::codex::push_unique_u16(out.active_party_blades, 1002u);
-                }
-            }
-        }
     }
-
-    for (uint32_t bid = 1u; bid <= xc2::codex::kMaxBookId; ++bid) {
-        uint32_t k = 0;
-        const uint64_t addr = base_sd + xc2::codex::kBaseOffBookKills +
-                              (static_cast<uint64_t>(bid) + xc2::codex::kBookKillIndexBias) * 4ull;
-        if (xc2::game::read_guest(addr, k) && k > 0u && k < 10000000u) {
-            out.native_book_kills.emplace(bid, k);
-        }
-    }
-
-    const uint32_t first_w = (xc2::codex::kBookSeenBitBase + 1u) >> 5u;
-    const uint32_t last_w = (xc2::codex::kBookSeenBitBase + xc2::codex::kMaxBookId) >> 5u;
-    std::vector<uint32_t> seen_words(static_cast<size_t>(last_w - first_w + 1u), 0u);
-    for (uint32_t w = first_w; w <= last_w; ++w) {
-        xc2::game::read_guest(base_sd + xc2::codex::kBaseOffBookSeenBits + static_cast<uint64_t>(w) * 4ull,
-                              seen_words[static_cast<size_t>(w - first_w)]);
-    }
-    for (uint32_t bid = 1u; bid <= xc2::codex::kMaxBookId; ++bid) {
-        const uint32_t idx = xc2::codex::kBookSeenBitBase + bid;
-        const uint32_t w = idx >> 5u;
-        if ((seen_words[static_cast<size_t>(w - first_w)] >> (idx & 31u)) & 1u) {
-            out.native_book_seen.insert(bid);
-        }
-    }
-
-    out.valid = true;
     return true;
 }
 
@@ -408,14 +325,10 @@ void wrap_game_applet_update(::Ctx* c) {
     auto& g = bridge();
     const uint64_t mb = g.main_base.load(std::memory_order_relaxed);
     if (mb && c) {
-        const xc2::game::FieldState fs = xc2::game::field_state();
-        const bool in_battle = xc2::game::game_mode_bit(0) || xc2::game::game_mode_bit(1);
-        const bool in_event = xc2::game::is_event_active();
-        const bool merc = xc2::game::game_mode_bit(xc2::game::kModeBitMercAssault);
-        uint32_t map_id = 0;
-        if (const uint64_t mp = xc2::game::deref_ptr(mb + kRvaMapIdSingleton)) {
-            xc2::game::read_guest(mp + 0x0Cull, map_id);
-        }
+        const auto fs = xc2::game::sample_field(mb);
+        const bool in_battle = fs.in_battle, in_event = fs.in_event;
+        const bool merc = fs.block == xc2::game::FieldBlock::MercAssault;
+        const uint32_t map_id = fs.map_id;
 
         const bool raw_on_title = g.in_title_screen.load(std::memory_order_acquire);
         if (raw_on_title) {
@@ -436,15 +349,10 @@ void wrap_game_applet_update(::Ctx* c) {
             query_task_id_active_guest(c, mb, g.guest_save_task_id);
         const bool busy = save_fn_busy || own_task_active;
 
-        const bool cur_ira = read_is_ira(mb);
-        g.field_ready.store(fs.block == xc2::game::FieldBlock::None, std::memory_order_relaxed);
-        g.in_battle.store(in_battle, std::memory_order_relaxed);
-        g.in_event.store(in_event, std::memory_order_relaxed);
-        g.merc_assault.store(merc, std::memory_order_relaxed);
-        g.live_map_id.store(map_id, std::memory_order_relaxed);
-        g.publish_field(raw_on_title || load_ph != static_cast<int>(HotLoadPhase::Idle) ? 0 : map_id, cur_ira);
+        const bool cur_ira = fs.torna;
+        g.field.store(fs, std::memory_order_relaxed);
+        g.publish_field(raw_on_title || load_ph != static_cast<int>(HotLoadPhase::Idle) ? 0 : map_id, cur_ira, raw_on_title);
         g.save_task_busy.store(busy, std::memory_order_relaxed);
-        g.is_ira.store(cur_ira, std::memory_order_relaxed);
 
         // Snapshot live Torna party & stats when Hub is open or saving in Torna (read-only).
         if (cur_ira && !on_title &&
@@ -459,7 +367,7 @@ void wrap_game_applet_update(::Ctx* c) {
         }
 
         // Read-only World Codex progress sample (~1 s interval in-game, faster when F2 Hub is open).
-        if (!on_title && map_id != 0u && load_ph == static_cast<int>(HotLoadPhase::Idle)) {
+        if (!raw_on_title && map_id != 0u && load_ph == static_cast<int>(HotLoadPhase::Idle)) {
             const auto now_tp = std::chrono::steady_clock::now();
             const auto interval = xc2::ui::quick_hub_open()
                                       ? std::chrono::milliseconds(500)
@@ -467,13 +375,13 @@ void wrap_game_applet_update(::Ctx* c) {
             bool need_sample = false;
             {
                 std::lock_guard<std::mutex> clk(g.codex_prog_mu);
-                need_sample = !g.codex_prog.valid || !g.codex_prog.in_game ||
-                              (now_tp - g.last_codex_guest_sample >= interval);
+                need_sample = now_tp - g.last_codex_guest_sample >= interval;
                 if (need_sample) g.last_codex_guest_sample = now_tp;
             }
             if (need_sample) {
                 xc2::codex::LiveProgressSnapshot snap{};
-                if (capture_codex_progress_guest(mb, cur_ira, snap)) {
+                if (!capture_codex_progress_guest(mb, cur_ira, snap)) snap = {};
+                {
                     std::lock_guard<std::mutex> clk(g.codex_prog_mu);
                     if (g.codex_prog != snap) {
                         g.codex_prog = std::move(snap);
@@ -592,9 +500,11 @@ void wrap_title_main_screen_update(::Ctx* c) {
 
     if (mb && c && state && tctx &&
         g.hotload_phase.load(std::memory_order_acquire) == static_cast<int>(HotLoadPhase::WaitingTitleIntercept)) {
-        const bool cur_ira = read_is_ira(mb);
+        const bool cur_ira = xc2::game::is_torna(mb);
         const bool want_torna = g.hotload_want_torna.load(std::memory_order_acquire);
-        g.is_ira.store(cur_ira, std::memory_order_relaxed);
+        auto frame = g.field.load();
+        frame.torna = cur_ira;
+        g.field.store(frame);
 
         if (nxrt::mem::is_mapped(tctx, 544) && nxrt::mem::is_mapped(state, 32)) {
             const uint32_t zero32 = 0;
@@ -643,7 +553,7 @@ void wrap_title_main_screen_update(::Ctx* c) {
     }
 
     g.title_ctx.store(tctx, std::memory_order_release);
-    g.publish_field(0, false);
+    g.publish_field(0, false, true);
     g.in_title_screen.store(true, std::memory_order_release);
     if (g.orig_title_update) g.orig_title_update(c);
     g.in_title_screen.store(false, std::memory_order_release);
@@ -899,7 +809,7 @@ SaveSlotsState& mod() {
 
 std::string resolve_area_name_locked(const SaveSlotsState& s, uint32_t mapjump_id, bool slot_is_torna,
                                      const std::string& cached) {
-    const bool cur_ira = bridge().is_ira.load(std::memory_order_relaxed);
+    const bool cur_ira = bridge().field.load().torna;
     if (slot_is_torna) {
         return !cached.empty() ? cached : "黄金之国伊拉";
     }
@@ -1037,7 +947,7 @@ void refresh_slots_locked(SaveSlotsState& s) {
         }
     }
 
-    const bool cur_ira = bridge().is_ira.load(std::memory_order_relaxed);
+    const bool cur_ira = bridge().field.load().torna;
     LiveTornaSnapshot live_torna{};
     if (cur_ira) {
         std::lock_guard<std::mutex> llk(bridge().live_mu);
@@ -1260,14 +1170,15 @@ void refresh_env_locked(SaveSlotsState& s) {
 
     const bool raw_title = g.in_title_screen.load(std::memory_order_acquire);
     const bool title_ready = raw_title && (g.title_ready_frames.load(std::memory_order_acquire) >= 2u);
-    const bool field_ready = g.field_ready.load(std::memory_order_relaxed);
-    const bool has_map = (g.live_map_id.load(std::memory_order_relaxed) != 0u);
+    const auto frame = g.field.load();
+    const bool field_ready = frame.block == xc2::game::FieldBlock::None;
+    const bool has_map = (frame.map_id != 0u);
 
     s.env.field_ready = field_ready;
     s.env.has_map = has_map;
-    s.env.in_battle = g.in_battle.load(std::memory_order_relaxed);
-    s.env.in_event = g.in_event.load(std::memory_order_relaxed);
-    s.env.merc_assault = g.merc_assault.load(std::memory_order_relaxed);
+    s.env.in_battle = frame.in_battle;
+    s.env.in_event = frame.in_event;
+    s.env.merc_assault = frame.block == xc2::game::FieldBlock::MercAssault;
     s.env.on_title_screen = title_ready;
     s.env.save_task_busy = g.save_task_busy.load(std::memory_order_relaxed) || s.pending_save.active || s.io_in_flight;
     s.env.has_commit_or_journal = commit_busy;
@@ -1328,8 +1239,9 @@ void capture_thumb_into_job(PendingSaveJob& job) {
 }
 
 logic::SlotEntry build_live_backup_meta_locked(const SaveSlotsState& s, const std::string& label) {
-    const bool cur_ira = bridge().is_ira.load(std::memory_order_relaxed);
-    const uint32_t live_map = bridge().live_map_id.load(std::memory_order_relaxed);
+    const auto frame = bridge().field.load();
+    const bool cur_ira = frame.torna;
+    const uint32_t live_map = frame.map_id;
     LiveTornaSnapshot live_torna{};
     if (cur_ira) {
         std::lock_guard<std::mutex> llk(bridge().live_mu);
@@ -1370,8 +1282,9 @@ void launch_async_slot_snapshot_locked(SaveSlotsState& s) {
     const std::string stamp = now_pretty_stamp();
     std::vector<uint8_t> thumb_rgba = s.pending_save.thumb_ready ? s.pending_save.thumb_rgba : std::vector<uint8_t>{};
 
-    const bool cur_ira = bridge().is_ira.load(std::memory_order_relaxed);
-    const uint32_t live_map = bridge().live_map_id.load(std::memory_order_relaxed);
+    const auto frame = bridge().field.load();
+    const bool cur_ira = frame.torna;
+    const uint32_t live_map = frame.map_id;
     LiveTornaSnapshot live_torna{};
     if (cur_ira) {
         std::lock_guard<std::mutex> llk(bridge().live_mu);
@@ -1579,7 +1492,7 @@ void execute_hot_load_locked(SaveSlotsState& s, const std::string& id, const std
         return;
     }
 
-    const bool cur_ira = bridge().is_ira.load(std::memory_order_relaxed);
+    const bool cur_ira = bridge().field.load().torna;
     // WYSIWYG mode selection: use the exact mode resolved and displayed on the card (`slot_is_torna`).
     bool want_torna = slot_is_torna;
     if (want_torna && !prev.has_torna && prev.has_base) want_torna = false;
@@ -1998,13 +1911,14 @@ void on_tick_module(float dt_sec, bool hub_open) {
         lph == static_cast<int>(HotLoadPhase::Idle) &&
         bridge().armed.load(std::memory_order_acquire)) {
         const auto& g = bridge();
-        const uint32_t map_id = g.live_map_id.load(std::memory_order_relaxed);
+        const auto frame = g.field.load();
+        const uint32_t map_id = frame.map_id;
         const bool on_title = g.in_title_screen.load(std::memory_order_acquire);
         logic::NativeSaveEnv nenv{};
-        nenv.field_ready = g.field_ready.load(std::memory_order_relaxed);
+        nenv.field_ready = frame.block == xc2::game::FieldBlock::None;
         nenv.has_map = (map_id != 0u);
-        nenv.in_battle = g.in_battle.load(std::memory_order_relaxed);
-        nenv.in_event = g.in_event.load(std::memory_order_relaxed);
+        nenv.in_battle = frame.in_battle;
+        nenv.in_event = frame.in_event;
         nenv.on_title_screen = on_title;
         nenv.save_task_busy = g.save_task_busy.load(std::memory_order_relaxed);
         const bool safe_now = logic::evaluate_native_save_gate(nenv).allowed;
@@ -3082,15 +2996,14 @@ CodexField codex_field() {
 
 xc2::codex::LiveProgressSnapshot codex_progress_snapshot() {
     auto& g = bridge();
-    const bool on_title = g.in_title_screen.load(std::memory_order_acquire);
-    const uint32_t live_map = g.live_map_id.load(std::memory_order_relaxed);
-    if (!on_title && live_map != 0u) {
-        std::lock_guard<std::mutex> clk(g.codex_prog_mu);
-        if (g.codex_prog.valid && g.codex_prog.in_game) {
-            return g.codex_prog;
-        }
+    if (g.hotload_phase.load() != static_cast<int>(HotLoadPhase::Idle)) return {};
+    if (!g.in_title_screen.load(std::memory_order_acquire)) {
+        std::lock_guard lock(g.codex_prog_mu);
+        if (!g.field.load().map_id || !(g.codex_visit.load() & 0xffffffffull)) return {};
+        return g.codex_prog;
     }
-    // Title screen or pre-field fallback: read-only inspect the latest bf2savefile.sav on disk (cached 2 s).
+    // Only the title screen can use disk progress. Never substitute a
+    // different playthrough while changing maps or loading another save.
     const auto now_tp = std::chrono::steady_clock::now();
     bool need_probe = false;
     {

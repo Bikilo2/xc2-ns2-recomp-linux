@@ -147,6 +147,7 @@ uint64_t g_main_base = 0;
 std::atomic<bool> g_hooks_armed{false};
 std::atomic<bool> g_env_forced{false};
 std::atomic<bool> g_enabled{false};
+std::atomic<uint16_t> g_companion_id{0};
 std::atomic<bool> g_ever_activated{false};
 nxrt::GuestFn g_orig_game_applet_update = nullptr;
 nxrt::GuestFn g_orig_task_field_sensor_execute = nullptr;
@@ -428,6 +429,7 @@ void deactivate_companion(::Ctx* c, const char* reason, bool became_active_blade
     NXLOG_I("aegis", "Dual Aegis deactivated (reason=%s, handle=0x%llx, became_active=%d)",
             reason, static_cast<unsigned long long>(old_h), became_active_blade ? 1 : 0);
 
+    g_companion_id.store(0, std::memory_order_relaxed);
     g_state.active = false;
     g_state.waking_handle = kInvalidHandle;
     g_state.waking_ticks = 0;
@@ -484,7 +486,7 @@ void tick_dual_aegis(::Ctx* c) {
     }
 
     // 2. Check battle mode bits early (fast memory read).
-    if (game::game_mode_bit(0) || game::game_mode_bit(1)) {
+    if (game::battle_mode_active()) {
         if (g_state.active) deactivate_companion(c, "battle_mode_bit", false);
         reset_pending_wake();
         log_skip_once(20u, "battle mode bit active");
@@ -780,6 +782,7 @@ void tick_dual_aegis(::Ctx* c) {
     g_state.active_blade_handle = active_h;
     g_state.orig_hierarchy = orig_hier;
     g_state.mythra_was_active = mythra_active;
+    g_companion_id.store(mythra_active ? kBladeIdPyra : kBladeIdMythra, std::memory_order_relaxed);
     g_state.logged_skip_reason = false;
 
     const uint64_t final_other_obj = call_get_obj(c, other_h);
@@ -935,6 +938,10 @@ void wrap_ai_ctrl_update(::Ctx* c) {
 }
 
 }  // namespace
+
+uint16_t companion_blade_id() {
+    return g_companion_id.load(std::memory_order_relaxed);
+}
 
 bool enabled() {
     return g_enabled.load(std::memory_order_relaxed);

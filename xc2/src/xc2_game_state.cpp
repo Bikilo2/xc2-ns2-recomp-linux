@@ -100,20 +100,35 @@ bool is_event_active() {
     return ev && read_guest(ev + 0x78ull, flags) && (flags & 2u) != 0;  // GfGameEvent::isEvent()
 }
 
-bool game_mode_bit(int bit) {
+static uint32_t mode_mask() {
     const uint64_t mb = main_base();
     if (!mb) return false;
     const uint64_t mode_obj = deref_ptr(mb + 0x11a9000ull + 2968ull);
     uint8_t active = 0;
     uint32_t mask = 0;
     if (!mode_obj || !read_guest(mode_obj + 0x4000ull + 224ull, active) || active != 1u) return false;
-    return read_guest(mode_obj + 0x4000ull + 200ull, mask) && (mask & (1u << bit)) != 0;
+    return read_guest(mode_obj + 0x4000ull + 200ull, mask) ? mask : 0;
 }
 
-FieldState field_state() {
+bool battle_mode_active() { return (mode_mask() & 3u) != 0; }
+
+// Navigation fades with the battle scene, which may outlast the mode bits.
+bool battle_scene_active(uint64_t mb) {
+    uint64_t obj = 0;
+    uint8_t flags = 0;
+    return safe_read(mb + 0x10708e8ull, obj) && obj && safe_read(obj + 0x148ull, flags) && (flags & 2u);
+}
+
+bool is_torna(uint64_t mb) {
+    uint32_t mode = 0;
+    const auto obj = mb ? deref_ptr(mb + 0x0f26a78ull) : 0;
+    return obj && read_guest(obj + 8, mode) && mode == 1u;
+}
+
+static FieldState probe_field(uint32_t mask, bool event) {
     FieldState s;
     const uint64_t mb = main_base();
-    if (game_mode_bit(kModeBitMercAssault)) {
+    if (mask & (1u << kModeBitMercAssault)) {
         s.block = FieldBlock::MercAssault;
         return s;
     }
@@ -132,7 +147,7 @@ FieldState field_state() {
     }
 
     // 2. Skip during cutscenes/events.
-    if (is_event_active()) {
+    if (event) {
         s.block = FieldBlock::Event;
         return s;
     }
@@ -147,6 +162,22 @@ FieldState field_state() {
     read_guest(mgr + 0x1840ull, locked);
     if (locked == 1u) s.block = FieldBlock::PartyMgrLocked;
     return s;
+}
+
+FieldState field_state() {
+    return probe_field(mode_mask(), is_event_active());
+}
+
+FieldFrame sample_field(uint64_t mb) {
+    FieldFrame frame;
+    if (!mb) return frame;
+    const auto mask = mode_mask();
+    frame.in_event = is_event_active();
+    frame.in_battle = (mask & 3u) != 0;
+    frame.block = probe_field(mask, frame.in_event).block;
+    frame.torna = is_torna(mb);
+    read_current_map_id(mb, frame.map_id);
+    return frame;
 }
 
 uint64_t queued_party_tasks() {

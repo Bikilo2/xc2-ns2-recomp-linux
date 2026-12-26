@@ -86,6 +86,8 @@ inline uint32_t chapter_from_scenario(uint16_t scenario_flag) {
     return (ch >= 1u && ch <= 20u) ? ch : 1u;
 }
 
+enum class ProgressSource { Unknown, Live, TitleSave };
+
 struct LiveProgressSnapshot {
     bool valid = false;
     bool in_game = false;
@@ -99,6 +101,10 @@ struct LiveProgressSnapshot {
     std::vector<uint16_t> active_party_blades;   // ordered engaged blades (Base CHR_Bl, Torna 1127..1132)
     std::unordered_map<uint32_t, uint32_t> native_book_kills;
     std::unordered_set<uint32_t> native_book_seen;
+
+    ProgressSource source() const {
+        return !valid ? ProgressSource::Unknown : in_game ? ProgressSource::Live : ProgressSource::TitleSave;
+    }
 
     uint32_t native_kills_for(uint32_t book_id) const {
         if (!valid || !book_id) return 0u;
@@ -172,24 +178,18 @@ inline uint16_t torna_hero_to_blade_id(uint16_t hero_id) {
     return (hero_id >= 20u && hero_id <= 25u) ? static_cast<uint16_t>(1127u + (hero_id - 20u)) : 0u;
 }
 
-// Pure read-only parser for a bf2savefile.sav memory buffer (header + base_save_data @ +0x10).
-inline bool parse_bf2_save_codex_progress(const uint8_t* data, size_t size, LiveProgressSnapshot& out) {
+// Shared layout of mapped GfData and the payload after the disk header.
+inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgressSnapshot& out,
+                                ProgressSource source, bool torna = false) {
     out = {};
-    if (!data || size < kSaveFileHeaderBias + kBaseOffNgPlus + 1u) return false;
-    uint32_t magic = 0;
-    std::memcpy(&magic, data, 4);
-    if (magic != kBf2SaveMagic) return false;
-
-    const uint8_t* base = data + kSaveFileHeaderBias;
-    const size_t base_sz = size - kSaveFileHeaderBias;
-
+    if (!base || base_sz <= kBaseOffNgPlus || source == ProgressSource::Unknown) return false;
     uint16_t sc = 0;
     std::memcpy(&sc, base + kBaseOffScenarioFlag, 2);
     out.scenario_flag = sc;
     out.chapter = chapter_from_scenario(sc);
     out.ng_plus = (base[kBaseOffNgPlus] != 0u);
-    out.is_torna = false;
-    out.in_game = false;
+    out.is_torna = torna;
+    out.in_game = source == ProgressSource::Live;
 
     for (size_t d = 0; d < kDriverCount; ++d) {
         const size_t off = kBaseOffDrivers + d * kDriverStride;
@@ -213,7 +213,7 @@ inline bool parse_bf2_save_codex_progress(const uint8_t* data, size_t size, Live
         }
     }
 
-    if (kBaseOffPartyVanguard + 3u * kPartySlotStride <= base_sz) {
+    if (!torna && kBaseOffPartyVanguard + 3u * kPartySlotStride <= base_sz) {
         for (size_t s = 0; s < 3u; ++s) {
             uint16_t did = 0;
             std::memcpy(&did, base + kBaseOffPartyVanguard + s * kPartySlotStride, 2);
@@ -260,6 +260,18 @@ inline bool parse_bf2_save_codex_progress(const uint8_t* data, size_t size, Live
 
     out.valid = true;
     return true;
+}
+
+// Pure read-only parser for a bf2savefile.sav memory buffer (header + base_save_data @ +0x10).
+inline bool parse_bf2_save_codex_progress(const uint8_t* data, size_t size, LiveProgressSnapshot& out) {
+    out = {};
+    if (!data || size < kSaveFileHeaderBias + kBaseOffNgPlus + 1u) return false;
+    uint32_t magic = 0;
+    std::memcpy(&magic, data, 4);
+    if (magic != kBf2SaveMagic) return false;
+
+    return parse_base_progress(data + kSaveFileHeaderBias, size - kSaveFileHeaderBias,
+                               out, ProgressSource::TitleSave);
 }
 
 // Read-only stream inspector for a bf2savefile.sav on disk (fallback when on Title Screen).

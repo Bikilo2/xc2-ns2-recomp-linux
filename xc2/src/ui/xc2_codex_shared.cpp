@@ -426,7 +426,7 @@ bool CodexStore::poll_and_refresh(bool force_progress) {
     const uint64_t srev = codex_tracker::revision();
     if (force_progress || lrev != live_prog_rev) {
         live_prog = saves::codex_progress_snapshot();
-        live_prog_rev = saves::codex_progress_rev();
+        live_prog_rev = lrev;  // a concurrent publication must stay visible to the next tick
         ++state_rev;
         changed = true;
     }

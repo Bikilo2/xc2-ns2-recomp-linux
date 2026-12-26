@@ -3,6 +3,7 @@
 // Codex 3+3 tab order, pure-view zero-HUD, PNG screenshot naming, FP16->u8, and FittingDraft.
 #include "../src/ui/xc2_studio_viewport_logic.h"
 
+#include "../src/studio/xc2_actor_rig.h"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -231,7 +232,26 @@ void test_p3_wardrobe_layouts_and_roster_tiers() {
 
 }  // namespace
 
+static void test_actor_rig() {
+    using namespace xc2::studio;
+    ModelRequest req{};
+    req.head_bone = "custom";
+    req.center_bone = "center";
+    auto lookup = [](std::string_view name) {
+        return name == "custom" ? 7 : name == "head" ? 3 : name == "center" ? 0 : name == "JU_hip" ? 2 : -1;
+    };
+    auto rig = ActorRigProfile::resolve(req, 8, lookup);
+    assert(rig.head == 7 && rig.track == 2);
+    assert(ActorRigProfile::resolve(req, 4, lookup).head == 3);
+    assert(ActorRigProfile::resolve(req, 0, lookup).track == -1);
+    assert(ActorRigProfile::supports_pose(false, 8, rig.track));
+    assert(!ActorRigProfile::supports_pose(true, 8, rig.track));
+    assert(ActorRigProfile::character_materials("bl/example"));
+    assert(!ActorRigProfile::character_materials("wp/example"));
+}
+
 int main() {
+    test_actor_rig();
     test_codex_tab_order();
     test_single_owner_handoff_and_release();
     test_drawer_exclusivity_and_layered_cancel();

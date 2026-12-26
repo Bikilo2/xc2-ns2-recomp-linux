@@ -36,8 +36,7 @@ constexpr uint64_t kGfInfoCamPos         = 0x11a9b20;  // float[3]
 constexpr uint64_t kGfInfoCamTgt         = 0x11a9b40;  // float[3]
 constexpr uint64_t kMenuLocationSingleton = 0x11ac248; // ptr -> cat 4 (+0x18..+0x2C), cat 0..3 (+0x48 + cat*0x430)
 constexpr uint64_t kGmkManagerSingleton   = 0x1070978; // ptr -> +0xF358/+0xF360 GmkSet* vector -> +0x1B8 GmkList*[] ('LDMK')
-constexpr uint64_t kBattleSingleton       = 0x10708e8; // ptr -> +0x148 u8 bit 1 = GfGameBattle::isBattle()
-constexpr uint64_t kEventSingleton        = 0x11a8db8; // ptr -> +0x78  u32 bit 1 = GfGameEvent::isEvent() (cutscenes/events)
+
 constexpr uint64_t kDataBdatSingleton     = 0x0f2d290; // ptr -> +0x10 + idx*8 decrypted BDAT table pointers (526 entries)
 constexpr uint32_t kBdatIdxFldMapList     = 93u;       // [93]  (0x05d) FLD_maplist ("resource" -> "ma05a", etc.)
 constexpr uint32_t kBdatIdxSysMapJumpList = 189u;      // [189] (0x0bd) SYS_MapJumpList ("MapList" -> FLD_maplist row ID)
@@ -363,16 +362,11 @@ struct NavMarker {
 
 bool read_player_pos(uint64_t mb, const Vec3& cam_tgt, Vec3& out) {
     game::Position pos{};
-    if (game::control_position(mb, pos)) {
-        out = {pos.x, pos.y, pos.z};
-        return true;
-    }
-    // 2. Fallback: camera target is always anchored near the player's chest during field exploration.
-    if (is_finite3(cam_tgt) && (std::fabs(cam_tgt.x) + std::fabs(cam_tgt.y) + std::fabs(cam_tgt.z) > 1e-3f)) {
-        out = cam_tgt;
-        return true;
-    }
-    return false;
+    const bool found = game::control_position(mb, pos);
+    const auto sample = game::navigation_position(found, pos, {cam_tgt.x, cam_tgt.y, cam_tgt.z});
+    if (sample.source == game::PositionSource::Unknown) return false;
+    out = {sample.value.x, sample.value.y, sample.value.z};
+    return true;
 }
 
 using game::read_current_map_id;
@@ -402,22 +396,6 @@ struct OffMapTarget {
     uint64_t vt_rva = 0;
     uint32_t target_id = 0;  // e.g. NpcID at impl+0x18 for kVtTalkNpcId
 };
-
-bool read_in_battle(uint64_t mb) {
-    uint64_t ptr = 0;
-    uint8_t flags = 0;
-    if (!safe_read(mb + off301::kBattleSingleton, ptr) || !ptr) return false;
-    if (!safe_read(ptr + 0x148ull, flags)) return false;
-    return ((flags >> 1) & 1u) != 0u;
-}
-
-bool read_in_event(uint64_t mb) {
-    uint64_t ptr = 0;
-    uint32_t flags = 0;
-    if (!safe_read(mb + off301::kEventSingleton, ptr) || !ptr) return false;
-    if (!safe_read(ptr + 0x78ull, flags)) return false;
-    return (flags & 2u) != 0u;
-}
 
 void collect_locators(uint64_t mb, uint32_t current_map_id, std::vector<NavMarker>& out, OffMapTarget& out_offmap) {
     out_offmap = OffMapTarget{};
@@ -2133,8 +2111,8 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     uint32_t map_id = 0;
     if (!read_current_map_id(mb, map_id)) return;
 
-    const bool in_battle = read_in_battle(mb);
-    const bool in_event = read_in_event(mb);
+    const bool in_battle = game::battle_scene_active(mb);
+    const bool in_event = game::is_event_active();
     const bool hide_now = in_battle || in_event;
     static float s_vis_alpha = 1.0f;
     static int64_t s_last_vis_ms = 0;

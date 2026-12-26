@@ -50,16 +50,29 @@ bool is_event_active();
 // The game's own mode mask (f_71003d0950): bit n is set while the mode byte is 1. Bits 0/1 are on during battles;
 // bit 9 is on while the party is in a Mercenary Assault.
 constexpr int kModeBitMercAssault = 9;
-bool game_mode_bit(int bit);
+bool battle_mode_active();
+bool battle_scene_active(uint64_t mb);
+bool is_torna(uint64_t mb);
 
 // Why the field cannot take a party change right now (checked in this order, Mercenary Assault first).
-enum class FieldBlock { None, MercAssault, NoGameState, GameStatePaused, Event, PartyMgrMissing, PartyMgrLocked };
+enum class FieldBlock : uint8_t { None, MercAssault, NoGameState, GameStatePaused, Event, PartyMgrMissing, PartyMgrLocked };
 struct FieldState {
     FieldBlock block = FieldBlock::None;
     uint8_t state_active = 0;  // GameMain state bytes, for the log line of NoGameState / GameStatePaused
     uint8_t state_paused = 0;
 };
 FieldState field_state();
+
+// GameApplet publishes these correlated values in a single atomic load/store.
+// No map (0) is distinct from paused gameplay on a valid map.
+struct FieldFrame {
+    uint32_t map_id = 0;
+    FieldBlock block = FieldBlock::NoGameState;
+    bool in_battle = false;
+    bool in_event = false;
+    bool torna = false;
+};
+FieldFrame sample_field(uint64_t mb);
 
 // Party-change tasks still queued in the party manager.
 uint64_t queued_party_tasks();

@@ -584,6 +584,16 @@ static void test_p3_team_draft_and_active_party() {
 
     LiveProgressSnapshot snap{};
     assert(parse_bf2_save_codex_progress(sav.data(), sav.size(), snap));
+    assert(snap.source() == ProgressSource::TitleSave);
+    LiveProgressSnapshot field;
+    assert(parse_base_progress(base, sav.size() - kSaveFileHeaderBias, field, ProgressSource::Live));
+    assert(field.source() == ProgressSource::Live);
+    field.in_game = false;
+    assert(field == snap);
+    assert(parse_base_progress(base, sav.size() - kSaveFileHeaderBias, field, ProgressSource::Live, true));
+    assert(field.is_torna && !field.has_active_party());
+    assert(!parse_base_progress(base, 16, field, ProgressSource::Live));
+    assert(field.source() == ProgressSource::Unknown);
     assert(snap.has_active_party());
     assert(snap.active_party_rank_driver(1u) == 0);
     assert(snap.active_party_rank_driver(2u) == 1);
