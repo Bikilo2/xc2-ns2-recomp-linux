@@ -111,7 +111,7 @@ TOP_LEVEL_DIRS = {".github", "config", "crates", "docs", "launcher", "licenses",
 TOP_LEVEL_FILES = {
     ".editorconfig", ".gitattributes", ".gitignore", "AGENTS.md", "CHANGELOG.md", "CONTRIBUTING.md", "LICENSE",
     "LICENSE.nxnative.MIT", "README.md", "SECURITY.md", "STATUS.md", "THIRD_PARTY_NOTICES.md", "controls.ini",
-    "deepseek.md", "gemini.md",
+    "deepseek.md", "gemini.md", "gpt.md",
 }
 
 

@@ -150,6 +150,7 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
 * **Vendored Libraries & AI-Assisted Development** — SDL3, Vulkan-Headers, VMA, Dav1d, FFmpeg, Dear ImGui ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). Architecture, on-hardware testing, and final code review/merging are led by the human maintainer, with AI assistance:
   * Paired with **DeepSeek** ([deepseek.md](deepseek.md))
   * **Gemini 4** ([gemini.md](gemini.md)) — assisting maintenance starting from v0.2.1
+  * **GPT** ([gpt.md](gpt.md)) — since v0.4.0, “the real brains behind the project and its chief auditor,” in the maintainer’s words.
 
 **Licence:** Project code is licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)). Third-party dependencies retain their respective licences. **No licence here grants any rights to Nintendo's copyrighted game code or assets; lifted user binaries remain the property of their respective rights holders.**
 
@@ -309,6 +310,7 @@ ExeFS (NSO) ──nxrecomp 举升──▶ C++ ──Zig / clang-cl──▶ 模
 * **依赖与 AI 辅助研发** —— SDL3、Vulkan-Headers、VMA、dav1d、FFmpeg、Dear ImGui 等第三方库见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。项目架构设计、实机测试与代码审查合入均由人类维护者主导把关，AI 协作如下：
   * 开发过程与 **DeepSeek** 结对协作（[deepseek.md](deepseek.md)）
   * **Gemini 4**（[gemini.md](gemini.md)）—— 自 v0.2.1 版本起辅助项目维护
+  * **GPT**（[gpt.md](gpt.md)）—— 自 v0.4.0 起参与项目。维护者称 GPT 为“项目的真正大脑和最高审计师”。
 
 **开源许可：** 本项目自有代码采用 **GPL-3.0-or-later**（[LICENSE](LICENSE)）；第三方组件保留其各自许可。**此处任何许可均不授予任天堂游戏代码或资源的任何权利；由玩家自行构建产出的举升二进制文件不属于本仓库分发内容，权利仍归原权利方所有。**
 
