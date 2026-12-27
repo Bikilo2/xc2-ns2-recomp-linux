@@ -335,8 +335,21 @@ void arm_frame_rate(uint64_t main_base, nxrt::FrameLimiter* limiter) {
                 g_fps_limiter_step.store(static_cast<float>(target), std::memory_order_relaxed);
                 double step = target;
                 if (follow) {
-                    const double recent_ms = limiter->recent_mean_ms(5, 250.0);
-                    if (recent_ms > 0.0) step = (std::max)(target, recent_ms / 1000.0);
+                    // Measure actual game-present intervals via lock-free frame_times_recent (1:1 with real game
+                    // presents) rather than FrameLimiter::recent_mean_ms. When DLSS-G / FSR 3 FG disables the runtime
+                    // low-latency backend, pace_boundary_due() can coalesce presents with present_ahead=1 and inflate
+                    // limiter intervals to 25-33 ms while the game still runs at 60 fps, speeding up the clock (#268).
+                    float recent[5];
+                    const size_t n = nxrt::frame_times_recent(recent, 5);
+                    double sum = 0.0;
+                    size_t cnt = 0;
+                    for (size_t i = 0; i < n; ++i) {
+                        if (recent[i] > 0.0f && recent[i] < 250.0f) {
+                            sum += static_cast<double>(recent[i]);
+                            ++cnt;
+                        }
+                    }
+                    if (cnt >= 2) step = (std::max)(target, (sum / static_cast<double>(cnt)) / 1000.0);
                     step = (std::min)(step, 1.0 / 15.0);
                 }
                 g_fps_game_step.store(static_cast<float>(step), std::memory_order_relaxed);
