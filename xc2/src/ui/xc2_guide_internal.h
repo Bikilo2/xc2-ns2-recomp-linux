@@ -93,8 +93,8 @@ struct FieldGuidePanel {
 };
 
 struct WorldLayout {
-    // 3 + 6 grouped Codex tabs: [Blades, Drivers, Weapons] | [Monsters, Drops, Gather, Shops, Lessons, Talks]
-    Rect blades, drivers, weapons, tab_divider, monsters, drops, gathering, shops, lessons, talks;
+    // 3 + 7 grouped Codex tabs: [Blades, Drivers, Weapons] | [Monsters, Drops, Gather, Shops, Quests, Lessons, Talks]
+    Rect blades, drivers, weapons, tab_divider, monsters, drops, gathering, shops, quests, lessons, talks;
     Rect body, clear, free_view_btn, affinity;
     std::array<Rect, 3> scope;
     std::array<Rect, 3> roster;     // All / Unique / Normal (or All / Main / Torna)
@@ -121,19 +121,20 @@ struct WorldLayout {
     WorldLayout(Rect r, float s) {
         auto tab = [&](float x, float w) { return Rect{r.x + x * s, r.y, w * s, 34 * s}; };
         // Group 1 (3D Showcase): Blades -> Drivers -> Weapons
-        blades      = tab(0, 50);
-        drivers     = tab(53, 56);
-        weapons     = tab(112, 58);
-        tab_divider = {r.x + 173*s, r.y + 6*s, 1.5f*s, 22*s};
-        monsters    = tab(177, 58);
-        drops       = tab(238, 46);
-        gathering   = tab(287, 50);
-        shops       = tab(340, 48);
-        lessons     = tab(391, 52);
-        talks       = tab(446, 44);
+        blades      = tab(0, 48);
+        drivers     = tab(51, 54);
+        weapons     = tab(108, 56);
+        tab_divider = {r.x + 167*s, r.y + 6*s, 1.5f*s, 22*s};
+        monsters    = tab(171, 54);
+        drops       = tab(228, 44);
+        gathering   = tab(275, 48);
+        shops       = tab(326, 46);
+        quests      = tab(375, 48);
+        lessons     = tab(426, 50);
+        talks       = tab(479, 44);
 
-        scope = {tab(494, 44), tab(541, 44), tab(588, 44)};
-        affinity = tab(636, 52);
+        scope = {tab(527, 42), tab(572, 42), tab(617, 42)};
+        affinity = tab(663, 50);
         free_view_btn = {r.x + r.w - 148 * s, r.y, 148 * s, 34 * s};
         clear = {free_view_btn.x - 92 * s, r.y, 88 * s, 34 * s};
 
@@ -327,7 +328,7 @@ struct WorldPanel {
     uint32_t restore_landmark = 0;
     struct Journey {
         uint64_t reservation{}, session{}, visit{}, arrival{}, ticket{}, serial{};
-        uint32_t map{}, config{}, pop{}, talk{}, material{}, shop{};
+        uint32_t map{}, config{}, pop{}, talk{}, material{}, shop{}, quest_uid{}, community_flag{};
         bool salvage{};
         int talk_state{};
         bool torna{};
@@ -413,8 +414,26 @@ struct WorldPanel {
         std::string action;
     } shop_route;
     uint64_t shop_session{};
+    struct QuestPage {
+        uint32_t quest_uid{}, community_flag{};
+        int filter{}, cursor{};
+        size_t anchor_idx{};
+        bool anchor_manual{};
+    } quest_page;
+    struct QuestRoute {
+        uint64_t visit{}, revision{}, ticket{};
+        uint32_t quest_uid{}, community_flag{}, pop_row{}, landing{};
+        bool walk{}, checked{};
+        nav::RouteKind kind = nav::RouteKind::Unknown;
+        float length{};
+        std::optional<Point> origin;
+        std::vector<uint32_t> starts;
+        std::string action;
+    } quest_route;
+    uint64_t quest_session{};
     enum class TalkAction { Info, Open, Route, Blade, Driver, Node, Material, Site, Monster, Pin,
-                            Shop, Pouch, Chip, ShopPin, ShopNpcCycle };
+                            Shop, Pouch, Chip, ShopPin, ShopNpcCycle,
+                            Quest, Community, QuestPin, QuestAnchorCycle };
     struct TalkLine {
         std::string text;
         TalkAction action{};
@@ -429,6 +448,19 @@ struct WorldPanel {
     };
     mutable MaterialDirectory directory;
     mutable MaterialDirectory shop_directory;
+    mutable MaterialDirectory quest_directory;
+    int quest_live_state(const world::QuestEntry &q) const;
+    const world::QuestAnchor *active_quest_anchor() const;
+    bool quest_visible(const world::QuestEntry &q) const;
+    bool community_visible(const world::CommunityMember &m) const;
+    uint32_t linked_quest() const;
+    void open_quest(uint32_t uid);
+    void open_community(uint32_t hflag);
+    void update_quest_route();
+    void route_quest();
+    std::vector<TalkLine> quest_lines() const;
+    bool input_quests(const Event &e, Rect r, float s);
+    void draw_quests(const Canvas &c, Rect r, float alpha) const;
     const world::ShopNpc *active_shop_npc(const world::ShopEntry &sh) const;
     bool shop_visible(const world::ShopEntry &sh) const;
     bool pouch_visible(const world::PouchItemEntry &p) const;
@@ -475,6 +507,7 @@ struct WorldPanel {
         bool detail;
         MaterialPage material;
         ShopPage shop;
+        QuestPage quest;
     };
     std::vector<Page> history;
     int affinity_cursor = -1;

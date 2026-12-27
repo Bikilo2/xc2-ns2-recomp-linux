@@ -22,10 +22,11 @@ void test_codex_tab_order() {
     assert(codex_tab_position(1) == 4);
     assert(codex_tab_position(2) == 5);
     assert(codex_tab_position(8) == 6);
-    assert(codex_tab_position(6) == 7);
-    assert(codex_tab_position(7) == 8);
+    assert(codex_tab_position(9) == 7);
+    assert(codex_tab_position(6) == 8);
+    assert(codex_tab_position(7) == 9);
 
-    // Full forward cycle: Blades -> Drivers -> Weapons -> Monsters -> Drops -> Gather -> Shops -> Lessons -> Talks -> Blades
+    // Full forward cycle: Blades -> Drivers -> Weapons -> Monsters -> Drops -> Gather -> Shops -> Quests -> Lessons -> Talks -> Blades
     int m = kCodexDefaultMode;
     m = next_codex_mode(m, 1); assert(m == 3);
     m = next_codex_mode(m, 1); assert(m == 5);
@@ -33,6 +34,7 @@ void test_codex_tab_order() {
     m = next_codex_mode(m, 1); assert(m == 1);
     m = next_codex_mode(m, 1); assert(m == 2);
     m = next_codex_mode(m, 1); assert(m == 8);
+    m = next_codex_mode(m, 1); assert(m == 9);
     m = next_codex_mode(m, 1); assert(m == 6);
     m = next_codex_mode(m, 1); assert(m == 7);
     m = next_codex_mode(m, 1); assert(m == 4);
@@ -46,6 +48,7 @@ void test_codex_tab_order() {
     assert(!is_codex_showcase_mode(1));
     assert(!is_codex_showcase_mode(2));
     assert(!is_codex_showcase_mode(8));
+    assert(!is_codex_showcase_mode(9));
     assert(!is_codex_showcase_mode(6));
 }
 

@@ -244,6 +244,49 @@ struct LiveProgressSnapshot {
         return it == owned_chips.end() ? 0 : static_cast<int>(it->second);
     }
 
+    // Native 2-bit flag bank (0xfdbc4): Mercenaries [34768..35567], Quests [35760..37711],
+    // Torna Community HitonowaFlag [60672..60895]; 1-bit bank (0xfbbc4): NpcMeetFlag [54848..55071];
+    // 4-bit bank (0x101bc4): Torna Community Level flag 0x28c (0x29b6b0 / 0x29b8a0 / 0x2a4b40).
+    static constexpr uint32_t kMercFlagBase = 34768u;
+    static constexpr uint32_t kQuestFlagBase = 35760u;
+    static constexpr uint32_t kHitoFlagBase = 60672u;
+    static constexpr uint32_t kNpcMeetBase = 54848u;
+    std::array<uint32_t, 50> merc_flag_words{};
+    std::array<uint32_t, 122> quest_flag_words{};
+    std::array<uint32_t, 14> hitonowa_words{};
+    std::array<uint32_t, 7> npc_meet_words{};
+    uint8_t community_level = 0;
+
+    int quest_flag_state(uint32_t flag_id, bool is_merc = false) const {
+        if (!valid || !flag_id) return -1;
+        if (is_merc) {
+            if (is_torna || flag_id < kMercFlagBase) return -1;
+            const uint32_t off = flag_id - kMercFlagBase;
+            if (off >= merc_flag_words.size() * 16u) return -1;
+            return static_cast<int>((merc_flag_words[off / 16u] >> (2u * (off % 16u))) & 3u);
+        }
+        if (flag_id < kQuestFlagBase) return -1;
+        const uint32_t off = flag_id - kQuestFlagBase;
+        if (off >= quest_flag_words.size() * 16u) return -1;
+        return static_cast<int>((quest_flag_words[off / 16u] >> (2u * (off % 16u))) & 3u);
+    }
+    int hitonowa_state(uint32_t flag_id) const {
+        if (!valid || !is_torna || flag_id < kHitoFlagBase) return -1;
+        const uint32_t off = flag_id - kHitoFlagBase;
+        if (off >= hitonowa_words.size() * 16u) return -1;
+        return static_cast<int>((hitonowa_words[off / 16u] >> (2u * (off % 16u))) & 3u);
+    }
+    int npc_met_state(uint32_t flag_id) const {
+        if (!valid || !is_torna || flag_id < kNpcMeetBase) return -1;
+        const uint32_t off = flag_id - kNpcMeetBase;
+        if (off >= npc_meet_words.size() * 32u) return -1;
+        return static_cast<int>((npc_meet_words[off / 32u] >> (off % 32u)) & 1u);
+    }
+    int torna_community_level() const {
+        if (!valid || !is_torna) return -1;
+        return static_cast<int>(community_level);
+    }
+
     bool discovered(uint32_t row) const {
         if (!valid || !in_game || !row || row > 4096) return false;
         const auto bit = (0xc7d9u & 31u) + row;
@@ -319,7 +362,10 @@ struct LiveProgressSnapshot {
                dev_levels == o.dev_levels && merc_rank == o.merc_rank &&
                shop_purchase_masks == o.shop_purchase_masks &&
                owned_precious == o.owned_precious && owned_pouch == o.owned_pouch &&
-               owned_chips == o.owned_chips;
+               owned_chips == o.owned_chips &&
+               merc_flag_words == o.merc_flag_words && quest_flag_words == o.quest_flag_words &&
+               hitonowa_words == o.hitonowa_words && npc_meet_words == o.npc_meet_words &&
+               community_level == o.community_level;
     }
     bool operator!=(const LiveProgressSnapshot& o) const { return !(*this == o); }
 };
@@ -344,7 +390,35 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
     out.chapter = chapter_from_scenario(sc);
     out.ng_plus = (base[kBaseOffNgPlus] != 0u);
     out.is_torna = torna;
+    auto flag4 = [&](uint32_t id) -> uint8_t {
+        const size_t off = kBaseOffFlags4Bit + static_cast<size_t>(id >> 3u) * 4u;
+        if (off + 4u > base_sz) return 0u;
+        uint32_t w = 0;
+        std::memcpy(&w, base + off, 4);
+        return static_cast<uint8_t>((w >> ((id & 7u) * 4u)) & 0xFu);
+    };
+    {
+        constexpr size_t q_off = 0xfdbc4u + (LiveProgressSnapshot::kQuestFlagBase / 16u) * 4u;
+        if (q_off + sizeof(out.quest_flag_words) <= base_sz) {
+            std::memcpy(out.quest_flag_words.data(), base + q_off, sizeof(out.quest_flag_words));
+        }
+    }
+    if (torna) {
+        constexpr size_t h_off = 0xfdbc4u + (LiveProgressSnapshot::kHitoFlagBase / 16u) * 4u;
+        constexpr size_t m_off = kBaseOffBookSeenBits + (LiveProgressSnapshot::kNpcMeetBase / 32u) * 4u;
+        if (h_off + sizeof(out.hitonowa_words) <= base_sz) {
+            std::memcpy(out.hitonowa_words.data(), base + h_off, sizeof(out.hitonowa_words));
+        }
+        if (m_off + sizeof(out.npc_meet_words) <= base_sz) {
+            std::memcpy(out.npc_meet_words.data(), base + m_off, sizeof(out.npc_meet_words));
+        }
+        out.community_level = flag4(0x28cu);
+    }
     if (!torna) {
+        constexpr size_t merc_off = 0xfdbc4u + (LiveProgressSnapshot::kMercFlagBase / 16u) * 4u;
+        if (merc_off + sizeof(out.merc_flag_words) <= base_sz) {
+            std::memcpy(out.merc_flag_words.data(), base + merc_off, sizeof(out.merc_flag_words));
+        }
         std::memcpy(out.talk_flags.data(), base + 0xfdbc4u, sizeof(out.talk_flags));
         std::memcpy(out.quest_words.data(), base + 0xfdbc4u + 35840/4, sizeof(out.quest_words));
         for (size_t i=0; i<out.talk_owners.size(); ++i) {
@@ -353,13 +427,6 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
             std::memcpy(&out.talk_bonds[i],p+2,2);
             std::memcpy(&out.talk_owners[i],p+4,2);
         }
-        auto flag4 = [&](uint32_t id) -> uint8_t {
-            const size_t off = kBaseOffFlags4Bit + static_cast<size_t>(id >> 3u) * 4u;
-            if (off + 4u > base_sz) return 0u;
-            uint32_t w = 0;
-            std::memcpy(&w, base + off, 4);
-            return static_cast<uint8_t>((w >> ((id & 7u) * 4u)) & 0xFu);
-        };
         out.merc_rank = flag4(2u);
         for (uint32_t t = 1u; t <= 7u; ++t) out.dev_levels[t] = flag4(0x27bu + t);
         if (kBaseOffBookKills + out.shop_purchase_masks.size() * 4u <= base_sz) {

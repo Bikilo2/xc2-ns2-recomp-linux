@@ -395,7 +395,7 @@ struct AffinityGate {
     Requirement kind = Requirement::Unknown;
     uint32_t set_id{};
     bool objective{};
-    uint32_t exclude_min{}, exclude_max{}, talk{};
+    uint32_t exclude_min{}, exclude_max{}, talk{}, quest_id{};
     bool excluded(uint32_t scenario) const {
         return exclude_min && scenario >= exclude_min && scenario <= exclude_max;
     }
@@ -583,6 +583,7 @@ struct ShopCondItem {
     Text name;
     bool is_contract{};
     std::vector<Text> merc_missions, quests;
+    std::vector<uint32_t> quest_uids;
 };
 struct ShopCondQuest {
     uint32_t quest_id{}, min_stage{}, max_stage{};
@@ -593,6 +594,7 @@ struct ShopCondition {
     bool any_of{};
     uint32_t scen_min{}, scen_max{}, not_scen_min{}, not_scen_max{};
     uint32_t merc_rank_min{}, merc_rank_max{};
+    uint32_t community_lv_min{}, community_lv_max{};
     uint32_t talk_id{};
     Text talk_name;
     std::vector<ShopCondItem> items;
@@ -661,9 +663,86 @@ struct ShopCatalog {
     std::map<uint32_t, ChipItemEntry> chips;
     std::map<uint32_t, ShopCondition> conditions;
 };
+enum class QuestKind : uint8_t { Side = 0, Blade = 1, Merc = 2, Torna = 3 };
+inline constexpr uint32_t quest_uid(uint32_t id, bool torna) {
+    return (torna ? 100000u : 0u) + id;
+}
+struct QuestAnchor {
+    uint32_t map{}, pop_row{}, npc_id{};
+    bool torna{}, has_point{};
+    Point point{};
+    Text area, npc_name;
+    uint32_t scen_min{}, scen_max{}, time_mask{}, quest_flag{}, condition{};
+};
+struct QuestStage {
+    uint32_t id{}, flag_cld{}, next_a{}, next_b{}, map_id{};
+    std::vector<Text> logs;
+    std::vector<uint32_t> enemy_configs;
+    std::vector<uint32_t> material_ids;
+    std::vector<uint32_t> npc_ids;
+    std::optional<QuestAnchor> anchor;
+};
+struct QuestRewardItem {
+    uint32_t item_id{}, count{};
+    Text name;
+    bool is_pouch{}, is_chip{}, is_material{}, is_contract{};
+};
+struct QuestEntry {
+    uint32_t uid{}, id{}, flag_prt{}, zone_map{}, client_npc{};
+    QuestKind kind{};
+    bool torna{}, is_story_sub{}, is_mini{}, repeatable{};
+    Text title, summary, result_a, result_b, zone_name, client_name;
+    std::vector<uint32_t> blade_ids;
+    std::vector<Text> field_skill_names;
+    uint32_t reward_exp{}, reward_gold{}, reward_sp{}, reward_trust{}, reward_dev{};
+    std::vector<QuestRewardItem> reward_items;
+    std::vector<uint32_t> unlocked_shops;
+    std::vector<uint32_t> community_flags;
+    std::vector<std::pair<uint32_t, Text>> affinity_blades;
+    // Mercenary Mission fields (kind == QuestKind::Merc)
+    uint32_t merc_id{}, duration_min{}, merc_category{}, unlock_cond{};
+    std::vector<Text> merc_reqs;
+    // Accept / placement metadata
+    uint32_t accept_cond{}, accept_scen_min{}, accept_scen_max{}, accept_time{};
+    std::vector<QuestAnchor> anchors;
+    std::vector<QuestStage> stages;
+};
+struct CommunityLocation {
+    uint8_t area_num{};
+    Text area_name, landmark_name;
+    uint32_t cond_id{};
+};
+struct CommunityMember {
+    uint32_t hitonowa_flag{}, meet_flag{}, primary_npc{};
+    std::vector<uint32_t> npc_ids;
+    Text name, job, quote;
+    std::vector<CommunityLocation> locations;
+    std::vector<uint32_t> quest_uids;
+    std::vector<QuestAnchor> anchors;
+};
+struct QuestCatalog {
+    std::map<uint32_t, QuestEntry> quests;
+    std::map<uint32_t, CommunityMember> community;
+    std::array<uint32_t, 6> community_thresholds{1u, 16u, 32u, 48u, 64u, 89u};
+    std::map<uint32_t, ShopCondition> conditions;
+    std::map<uint32_t, std::vector<uint32_t>> item_to_quests;
+    const QuestEntry *find(uint32_t id, bool torna) const {
+        const auto it = quests.find(quest_uid(id, torna));
+        return it == quests.end() ? nullptr : &it->second;
+    }
+    const QuestEntry *find_uid(uint32_t uid) const {
+        const auto it = quests.find(uid);
+        return it == quests.end() ? nullptr : &it->second;
+    }
+    const CommunityMember *find_community(uint32_t hflag) const {
+        const auto it = community.find(hflag);
+        return it == community.end() ? nullptr : &it->second;
+    }
+};
 struct Index {
     std::map<uint32_t, Material> materials;
     ShopCatalog shops;
+    QuestCatalog quests;
     std::vector<Talk> talks;
     std::map<std::string, Text> talk_actions;
     EnvironmentIndex environment;
@@ -1093,8 +1172,11 @@ inline AffinityIndex load_affinity(const Table &blades, const Table &configs, co
                 g.maximum = num(scenarios, ref, "ScenarioMax");
             } else if (type == 2) {
                 const auto q = num(quest_flags, ref, "QuestFlag1");
-                if (q) g.kind = q >= blade_quests.first && q - blade_quests.first < blade_quests.count
-                    ? Requirement::BladeQuest : Requirement::Quest;
+                if (q) {
+                    g.quest_id = q;
+                    g.kind = q >= blade_quests.first && q - blade_quests.first < blade_quests.count
+                        ? Requirement::BladeQuest : Requirement::Quest;
+                }
             } else if (type == 9) {
                 g.set_id = num(affinity_levels, ref, "AchievementSetID");
                 g.minimum = num(affinity_levels, ref, "Value");
@@ -1313,6 +1395,7 @@ inline std::map<uint32_t, Point> formation_points(const Bytes &b) {
 #include "xc2_codex_talks.h"
 #include "xc2_codex_materials.h"
 #include "xc2_codex_shops.h"
+#include "xc2_codex_quests.h"
 namespace xc2::guide::world {
 inline Index load_index() {
     Index index;
@@ -2699,6 +2782,7 @@ inline Index load_index() {
     index.affinity.bind(index.entries, index.showcase.blades);
     load_talks(index, common, gmk, ms_cn, ms_gb, map_areas);
     load_shops(index, common, gmk, ms_cn, ms_gb, maps, map_areas, torna_maps, lookup_quest);
+    load_quests(index, common, gmk, ms_cn, ms_gb, maps, map_areas, torna_maps);
     return index;
 }
 } // namespace xc2::guide::world

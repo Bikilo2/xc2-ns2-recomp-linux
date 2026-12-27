@@ -68,13 +68,25 @@ int eval_cond_talk(const world::ShopCondition &c, const codex::LiveProgressSnaps
     return st == 2 ? 1 : 0;
 }
 
-int eval_shop_condition(const world::ShopCondition &c, const codex::LiveProgressSnapshot &prog) {
+int eval_cond_quest_shop(const world::ShopCondQuest &sq, const world::QuestCatalog &qc,
+                         const codex::LiveProgressSnapshot &prog) {
+    const auto *qe = qc.find(sq.quest_id, sq.is_torna);
+    if (!qe || !qe->flag_prt || !prog.valid || prog.is_torna != qe->torna) return -1;
+    const int st = prog.quest_flag_state(qe->flag_prt, qe->kind == world::QuestKind::Merc);
+    if (st < 0) return -1;
+    const uint32_t lo = sq.min_stage;
+    const uint32_t hi = sq.max_stage ? sq.max_stage : 3u;
+    return (uint32_t(st) >= lo && uint32_t(st) <= hi) ? 1 : 0;
+}
+
+int eval_shop_condition(const world::ShopCondition &c, const codex::LiveProgressSnapshot &prog,
+                        const world::QuestCatalog *qc = nullptr) {
     std::vector<int> states;
     if (c.scen_min || c.scen_max) states.push_back(eval_cond_story(c, prog));
     if (c.merc_rank_min || c.merc_rank_max) states.push_back(eval_cond_merc(c, prog));
     if (c.talk_id) states.push_back(eval_cond_talk(c, prog));
     for (const auto &ci : c.items) states.push_back(eval_cond_item(ci, prog));
-    for (size_t i = 0; i < c.quests.size(); ++i) states.push_back(-1);
+    for (const auto &sq : c.quests) states.push_back(qc ? eval_cond_quest_shop(sq, *qc, prog) : -1);
     if (c.has_party) states.push_back(-1);
     if (c.ach_set) states.push_back(-1);
     if (c.env_time || c.env_weather || c.env_tide) states.push_back(-1);
@@ -595,7 +607,7 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
                 int cond_state = -1;
                 if (want_add && sl.condition_id) {
                     if (auto cit = index.shops.conditions.find(sl.condition_id); cit != index.shops.conditions.end())
-                        cond_state = eval_shop_condition(cit->second, live_prog);
+                        cond_state = eval_shop_condition(cit->second, live_prog, &index.quests);
                 }
                 const uint32_t col = !want_add ? (act != A::Info ? kWhite : kWhite)
                                                : (cond_state == 1 ? kMint : cond_state == 0 ? kAmber : kWhite);
@@ -623,7 +635,15 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
                                 cl += tr("（任务：", " (Quest: ") + ci.quests.front().get(en) + (en ? ")" : "）");
                             }
                             cl += "    " + std::string(status_tag(ok, en));
-                            add(std::move(cl), A::Info, 0, ok == 1 ? kMint : ok == 0 ? kAmber : kDim);
+                            uint32_t link_uid = 0;
+                            for (uint32_t uid : ci.quest_uids) {
+                                if (const auto *qe = index.quests.find_uid(uid); qe && quest_visible(*qe)) {
+                                    link_uid = uid;
+                                    break;
+                                }
+                            }
+                            add(std::move(cl), link_uid ? A::Quest : A::Info, link_uid,
+                                ok == 1 ? kMint : ok == 0 ? kAmber : (link_uid ? kCyan : kDim));
                         }
                         if (c.merc_rank_min || c.merc_rank_max) {
                             const int ok = eval_cond_merc(c, live_prog);
@@ -649,13 +669,21 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
                             std::string tl = tr("   ↳ 牵绊对话 · 需要完成 ", "   ↳ Heart-to-Heart · Need ") +
                                              (!c.talk_name.get(en).empty() ? c.talk_name.get(en) : tr("指定牵绊对话", "Heart-to-Heart")) +
                                              "    " + status_tag(ok, en);
-                            add(std::move(tl), A::Info, 0, ok == 1 ? kMint : ok == 0 ? kAmber : kDim);
+                            uint32_t link_talk = 0;
+                            for (const auto &t : index.talks)
+                                if (t.id == c.talk_id && talk_visible(t)) { link_talk = t.id; break; }
+                            add(std::move(tl), link_talk ? A::Open : A::Info, link_talk,
+                                ok == 1 ? kMint : ok == 0 ? kAmber : (link_talk ? kCyan : kDim));
                         }
                         for (const auto &q : c.quests) {
+                            const int ok = eval_cond_quest_shop(q, index.quests, live_prog);
+                            const auto *qe = index.quests.find(q.quest_id, q.is_torna);
+                            const uint32_t link_uid = (qe && quest_visible(*qe)) ? qe->uid : 0u;
                             std::string ql = tr("   ↳ 任务条件 · 需要 ", "   ↳ Quest · Need ") +
                                              (!q.title.get(en).empty() ? q.title.get(en) : tr("指定任务进度", "Specific quest stage")) +
-                                             "    " + status_tag(-1, en);
-                            add(std::move(ql), A::Info, 0, kDim);
+                                             "    " + status_tag(ok, en);
+                            add(std::move(ql), link_uid ? A::Quest : A::Info, link_uid,
+                                ok == 1 ? kMint : ok == 0 ? kAmber : (link_uid ? kCyan : kDim));
                         }
                         if (c.has_party) {
                             std::string pl = tr("   ↳ 队伍条件 · 需要指定角色在队", "   ↳ Party · Specific members");
@@ -980,6 +1008,8 @@ bool WorldPanel::input_shops(const Event &e, Rect r, float s) {
     if (line.action == A::Shop) open_shop(uint32_t(line.key));
     else if (line.action == A::Pouch) open_pouch(uint32_t(line.key));
     else if (line.action == A::Chip) open_chip(uint32_t(line.key));
+    else if (line.action == A::Quest) open_quest(uint32_t(line.key));
+    else if (line.action == A::Open) open_talk(uint32_t(line.key));
     else if (line.action == A::Monster) jump_to_monster_entry(line.key);
     else if (line.action == A::ShopPin) route_shop();
     else if (line.action == A::ShopNpcCycle) {

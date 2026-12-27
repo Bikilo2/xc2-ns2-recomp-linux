@@ -1198,9 +1198,90 @@ static void test_shop_economy_progress() {
     assert(world::format_pouch_buff_line("伤害障壁\n最大HP[ML:PouchParam ]%", 15.0f) == "伤害障壁 最大HP15%");
 }
 
+static void test_quests_and_community_progress() {
+    using namespace xc2::codex;
+    Bytes base(0x10B000u, 0u);
+    auto set_2bit = [&](uint32_t id, uint32_t val) {
+        const size_t off = 0xfdbc4u + static_cast<size_t>(id >> 4u) * 4u;
+        uint32_t w = 0;
+        std::memcpy(&w, base.data() + off, 4);
+        const uint32_t sh = (id & 15u) * 2u;
+        w = (w & ~(3u << sh)) | ((val & 3u) << sh);
+        std::memcpy(base.data() + off, &w, 4);
+    };
+    auto set_1bit = [&](uint32_t id) {
+        const size_t off = kBaseOffBookSeenBits + static_cast<size_t>(id >> 5u) * 4u;
+        uint32_t w = 0;
+        std::memcpy(&w, base.data() + off, 4);
+        w |= (1u << (id & 31u));
+        std::memcpy(base.data() + off, &w, 4);
+    };
+    auto set_4bit = [&](uint32_t id, uint32_t val) {
+        const size_t off = kBaseOffFlags4Bit + static_cast<size_t>(id >> 3u) * 4u;
+        uint32_t w = 0;
+        std::memcpy(&w, base.data() + off, 4);
+        const uint32_t sh = (id & 7u) * 4u;
+        w = (w & ~(0xFu << sh)) | ((val & 0xFu) << sh);
+        std::memcpy(base.data() + off, &w, 4);
+    };
+
+    // Merc flag 34768 -> completed (2), Normal FlagPRT 35839 -> route B (3), active FlagCLD 37693 -> 1.
+    set_2bit(34768u, 2u);
+    set_2bit(35839u, 3u);
+    set_2bit(37693u, 1u);
+    // Torna HitonowaFlag 60676 -> joined (1), 60677 -> lost (2), 60678 -> rejoined (3); NpcMeetFlag 54867 -> met (1);
+    // Torna Community Level 4-bit flag 0x28c -> Lv.4.
+    set_2bit(60676u, 1u);
+    set_2bit(60677u, 2u);
+    set_2bit(60678u, 3u);
+    set_1bit(54867u);
+    set_4bit(0x28cu, 4u);
+
+    LiveProgressSnapshot main_p;
+    assert(parse_base_progress(base.data(), base.size(), main_p, ProgressSource::Live, false));
+    assert(main_p.quest_flag_state(34768u, true) == 2);
+    assert(main_p.quest_flag_state(34769u, true) == 0);
+    assert(main_p.quest_flag_state(35839u, false) == 3);
+    assert(main_p.quest_flag_state(37693u, false) == 1);
+    // Main campaign must not report Torna Hitonowa / Community Level.
+    assert(main_p.hitonowa_state(60676u) == -1);
+    assert(main_p.npc_met_state(54867u) == -1);
+    assert(main_p.torna_community_level() == -1);
+
+    LiveProgressSnapshot torna_p;
+    assert(parse_base_progress(base.data(), base.size(), torna_p, ProgressSource::Live, true));
+    assert(torna_p.quest_flag_state(34768u, true) == -1); // Merc is main-only.
+    assert(torna_p.quest_flag_state(35839u, false) == 3); // Torna shares 2-bit quest bank.
+    assert(torna_p.hitonowa_state(60676u) == 1);
+    assert(torna_p.hitonowa_state(60677u) == 2);
+    assert(torna_p.hitonowa_state(60678u) == 3);
+    assert(torna_p.hitonowa_state(60679u) == 0);
+    assert(torna_p.npc_met_state(54867u) == 1);
+    assert(torna_p.npc_met_state(54866u) == 0);
+    assert(torna_p.torna_community_level() == 4);
+
+    // Community level threshold calculation (FLD_wildcardData 76..80,95 = 1,16,32,48,64,89).
+    const std::array<uint32_t, 6> thresh{1u, 16u, 32u, 48u, 64u, 89u};
+    assert(world::community_level_from_count(0u, thresh) == 0u);
+    assert(world::community_level_from_count(1u, thresh) == 1u);
+    assert(world::community_level_from_count(15u, thresh) == 1u);
+    assert(world::community_level_from_count(16u, thresh) == 2u);
+    assert(world::community_level_from_count(48u, thresh) == 4u);
+    assert(world::community_level_from_count(89u, thresh) == 6u);
+
+    // Kana placeholder filter & Main/Torna quest_uid isolation.
+    assert(world::quest_has_kana("聞きこみ調査"));
+    assert(world::quest_has_kana("ユニーク討伐コンプリート"));
+    assert(!world::quest_has_kana("虎的秘密收藏品"));
+    assert(!world::quest_has_kana("寻找科学·数学的老师"));
+    assert(!world::quest_has_kana("M.O.M.O."));
+    assert(world::quest_uid(2001u, false) != world::quest_uid(2001u, true));
+}
+
 int main() {
     test_gathering_rank();
     test_shop_economy_progress();
+    test_quests_and_community_progress();
     test_travel_sequence();
     test_talk_progress();
     test_affinity_progress();
@@ -1215,6 +1296,7 @@ int main() {
     assert(plain("[System:Color name=x ]Test[/System:Color]\r\n[ML:icon icon=ZR ]") == "Test\n[ZR]");
     assert(plain("[other] or [") == "[other] or [");
     assert(plain("激活\\[光天化日\\]") == "激活[光天化日]");
+    assert(plain("受大家照顾了嗼[ML:Dash ]") == "受大家照顾了嗼—");
     Bytes b(164);
     std::memcpy(b.data(), "SB  ", 4);
     b[4] = 2;

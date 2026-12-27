@@ -272,6 +272,36 @@ void WorldPanel::resume_travel(saves::CodexField live, float dt) {
         return;
     }
     if ((j.stable += dt) < .2f) return;
+    if (j.community_flag) {
+        const auto *m = index.quests.find_community(j.community_flag);
+        if (!m || !index.resources.contains(j.map)) { cancel(); return; }
+        for (const auto &anc : m->anchors) {
+            if (!anc.has_point || anc.pop_row != j.pop || anc.map != j.map || anc.torna != j.torna) continue;
+            if (!nav::pin_world(live.token, index.resources.at(j.map), anc.point.x, anc.point.y, anc.point.z,
+                                m->name.cn, m->name.en, j.reservation)) { cancel(); return; }
+            ui::push_toast(tr("已续接人和之力导航", "Community NPC route resumed"), m->name.get(ui::hub_english()));
+            journey = {};
+            return;
+        }
+        cancel();
+        return;
+    }
+    if (j.quest_uid) {
+        const auto *q = index.quests.find_uid(j.quest_uid);
+        if (!q || !index.resources.contains(j.map)) { cancel(); return; }
+        auto try_pin = [&](const world::QuestAnchor &anc) -> bool {
+            if (!anc.has_point || anc.pop_row != j.pop || anc.map != j.map || anc.torna != j.torna) return false;
+            if (!nav::pin_world(live.token, index.resources.at(j.map), anc.point.x, anc.point.y, anc.point.z,
+                                q->title.cn, q->title.en, j.reservation)) { cancel(); return true; }
+            ui::push_toast(tr("已续接任务导航", "Quest route resumed"), q->title.get(ui::hub_english()));
+            journey = {};
+            return true;
+        };
+        for (const auto &anc : q->anchors) if (try_pin(anc)) return;
+        for (const auto &st : q->stages) if (st.anchor && try_pin(*st.anchor)) return;
+        cancel();
+        return;
+    }
     if (j.shop) {
         const auto sit = index.shops.shops.find(j.shop);
         if (sit == index.shops.shops.end() || !index.resources.contains(j.map)) { cancel(); return; }

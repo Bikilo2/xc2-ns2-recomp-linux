@@ -92,7 +92,7 @@ bool WorldPanel::selected_entry_unlocked() const {
 void WorldPanel::sync_studio_selection() {
     auto &vp = ui::shared_studio_viewport();
     vp.sync_voice(current_voice_meta(), active);
-    if (!active || affinity_cursor >= 0 || mode == 1 || mode == 2 || mode == 6 || mode == 7 || mode == 8) {
+    if (!active || affinity_cursor >= 0 || mode == 1 || mode == 2 || mode == 6 || mode == 7 || mode == 8 || mode == 9) {
         vp.set_pure_view(false);
         studio::set_active(false);
         return;
@@ -202,6 +202,7 @@ void WorldPanel::opened(bool value) {
         const auto previous = talk_page.id;
         const auto material = material_page.id;
         const auto kept_shop = shop_page;
+        const auto kept_quest = quest_page;
         reset_pages();
         if (mode == 7 && previous && talk_session && talk_session == saves::travel_session())
             talk_page.id = previous;
@@ -213,6 +214,10 @@ void WorldPanel::opened(bool value) {
             shop_session && shop_session == saves::travel_session())
             shop_page = kept_shop;
         else shop_session = 0;
+        if (mode == 9 && (kept_quest.quest_uid || kept_quest.community_flag) &&
+            quest_session && quest_session == saves::travel_session())
+            quest_page = kept_quest;
+        else quest_session = 0;
         scope = 0;
     }
     field = live;
@@ -257,6 +262,10 @@ void WorldPanel::tick(float dt_sec) {
         return;
     }
     if (affinity_cursor >= 0) return;
+    if (mode == 9) {
+        update_quest_route();
+        return;
+    }
     if (mode == 8) {
         update_shop_route();
         return;
@@ -304,6 +313,7 @@ bool WorldPanel::input(const Event &e, Rect r, float s) {
         mode = next_mode;
         if (mode == 6) lessons.opened(true);
         if (mode == 1) filter_drops();
+        if (mode == 9 && field.torna()) quest_page.filter = 4; // Default to Community when entering Quests in Torna.
         sync_studio_selection();
     };
 
@@ -350,10 +360,15 @@ bool WorldPanel::input(const Event &e, Rect r, float s) {
         if (clicked(w.drops))     { switch_mode(1); return false; }
         if (clicked(w.gathering)) { switch_mode(2); return false; }
         if (clicked(w.shops))     { switch_mode(8); return false; }
+        if (clicked(w.quests))    { switch_mode(9); return false; }
         if (clicked(w.talks))     { switch_mode(7); return false; }
         if (clicked(w.lessons))   { switch_mode(6); return false; }
     }
 
+    if (mode == 9) {
+        if (saves::codex_field().token != field.token) return false;
+        return input_quests(e, w.body, s);
+    }
     if (mode == 8) {
         if (saves::codex_field().token != field.token) return false;
         return input_shops(e, w.body, s);
@@ -426,7 +441,7 @@ void WorldPanel::draw(const Canvas &c, Rect r, float alpha) const {
         return;
     }
 
-    // 3 + 6 grouped Codex tabs: [Blades, Drivers, Weapons] | [Monsters, Drops, Gather, Shops, Lessons, Talks]
+    // 3 + 7 grouped Codex tabs: [Blades, Drivers, Weapons] | [Monsters, Drops, Gather, Shops, Quests, Lessons, Talks]
     ui::sdf::button(c, w.blades,    tr("异刃",   "Blades"),   mode == 4, alpha, 12.5f);
     ui::sdf::button(c, w.drivers,   tr("御刃者", "Drivers"),  mode == 3, alpha, 12.5f);
     ui::sdf::button(c, w.weapons,   tr("武器",   "Weapons"),  mode == 5, alpha, 12.5f);
@@ -435,12 +450,18 @@ void WorldPanel::draw(const Canvas &c, Rect r, float alpha) const {
     ui::sdf::button(c, w.drops,     tr("掉落",   "Drops"),    mode == 1, alpha, 12.5f);
     ui::sdf::button(c, w.gathering, tr("采集",   "Gather"),   mode == 2, alpha, 12.5f);
     ui::sdf::button(c, w.shops,     tr("商铺",   "Shops"),    mode == 8, alpha, 12.5f);
+    ui::sdf::button(c, w.quests,    tr("任务",   "Quests"),   mode == 9, alpha, 12.5f);
     ui::sdf::button(c, w.lessons,   tr("教学",   "Lessons"),  mode == 6, alpha, 12.5f);
 
     if ((mode == 3 || mode == 4 || mode == 0) && !fit_open && vp.active_drawer() == ui::studio_logic::OverlayDrawer::None && selected_entry_unlocked())
         ui::sdf::button(c, w.affinity, tr("牵绊", "Links"), false, alpha, 12.f);
 
     ui::sdf::button(c, w.talks, tr("对话", "Talks"), mode == 7, alpha, 12.f);
+    if (mode == 9) {
+        draw_free_view_toggle(c, w, s, alpha);
+        draw_quests(c, w.body, alpha);
+        return;
+    }
     if (mode == 8) {
         draw_free_view_toggle(c, w, s, alpha);
         draw_shops(c, w.body, alpha);

@@ -66,6 +66,8 @@ inline std::string plain(const std::string &s) {
                 if (tag.starts_with("ML:icon icon=")) {
                     const auto key = tag.substr(13);
                     out += "[" + key.substr(0, key.find(' ')) + "]";
+                } else if (tag.starts_with("ML:Dash")) {
+                    out += "—";
                 } else if (!tag.starts_with("System:") && !tag.starts_with("/System:")) {
                     out += s.substr(i, end + 1 - i);
                 }
