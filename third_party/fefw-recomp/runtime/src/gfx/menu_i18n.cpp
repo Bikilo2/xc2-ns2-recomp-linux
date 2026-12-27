@@ -552,7 +552,7 @@ const Entry kTable[] = {
     {"Ray March Length", "Ray-March-Länge"},
     {"Read-only stats to pbr_diag.json; no visual change", "Schreibgeschützte Statistik nach pbr_diag.json; keine visuelle Änderung"},
     {"Real-time water / metal / wet reflections", "Echtzeit-Reflexionen für Wasser / Metall / Nässe"},
-    {"Reduces input-to-display latency via AMD Anti-Lag 2 or NVIDIA Reflex.", "Verringert die Latenz von Eingabe bis Anzeige über AMD Anti-Lag 2 oder NVIDIA Reflex."},
+    {"Reduces input latency with AMD Anti-Lag 2 or NVIDIA Reflex. FSR 3 frame generation disables Anti-Lag 2 to avoid stutter.", "Verringert die Eingabelatenz mit AMD Anti-Lag 2 oder NVIDIA Reflex. FSR-3-Frame-Generation schaltet Anti-Lag 2 ab, um Ruckeln zu vermeiden."},
     {"Reduces redundant barriers for slightly higher speed; turn off if driver artifacts appear.", "Verringert überflüssige Barrieren für etwas mehr Tempo; schalte es aus, wenn Treiberartefakte auftreten."},
     {"Refresh", "Aktualisieren"},
     {"Refresh audio devices", "Audiogeräte aktualisieren"},
