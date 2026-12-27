@@ -77,6 +77,7 @@ The tools under `third_party/fefw-recomp/tools/` keep their licence copies next 
 | zstd | idem | BSD-3-Clause |
 | astc-encoder / bc7enc_rdo | texture transcoder step | Apache-2.0 / MIT |
 | Ryujinx packages | `third_party/fefw-recomp/tools/shaders/scripts/setup_ryujinx.ps1` | MIT |
+| `xc3_lib` / `xc3_model` (0.23.0) | `crates/ontos/Cargo.toml` | MIT |
 
 ## External tools the build expects on the machine
 

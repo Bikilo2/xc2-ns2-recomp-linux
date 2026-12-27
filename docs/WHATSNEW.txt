@@ -1,71 +1,71 @@
-XC2 NS2 Recomp v0.5.1 — A Closer Look at Alrest
-换个角度，再看一眼幽界 · v0.5.1 更新速览
+XC2 NS2 Recomp v0.6.0 — The Conduit Opens
+门扉开启（Conduit）· v0.6.0 更新速览
 ============================================================
 
-按惯例，每个大版本之后都会有一个用来快速修复的小版本——不过这一版
-也许并没有那么「小」：除了社区贡献与集中修稳反馈问题，还把本地分支
-打磨许久的 6DoF 自由相机与隐藏 HUD 纯净摄影、以及延迟 PBR R0-R5-A
-大步演进一并带进了主线。
+在 v0.5.0 铺设的架构地基之上，全新的 Conduit（F2 全景枢纽）正式上线：
+一切增强都为让热爱这款游戏的玩家更完整、更愉快地体验旅程，同时严格保留
+你关掉全部改进、享受原汁原味魅力的权利。
 
-1. 社区贡献：掌机模式 16:10 / 原生分辨率根因修复（PR #257，感谢 @ItsPoofy）
-   修复 #250：掌机模式下跳过底座超宽与分辨率覆写，与引擎原生 1920x1080
-   裁剪严格对齐，消除 16:10 掌机画面畸变。
+1. 现代多槽位存档管理器 & Quick Hub（F2）
+   - 多槽位手动存读档 + 定时自动存档 + 统一 15 份安全轮转备份。
+   - 标题界面直接读档，支持本篇与《黄金之国伊拉》无缝热切换。
+   - 帧尾 Fence 异步回读缩略图（消除 ~85 ms 卡顿），支持界面内中/英即切。
 
-2. 6DoF 自由相机 & 隐藏 2D HUD 纯净摄影（F1 -> 玩法，#219）
-   在 F1 -> 玩法 开启「自由相机」（默认关闭），随时按 Insert 切出全自由度
-   镜头、按 H 隐藏 2D HUD（兼容 SDR/HDR），支持 Shift+Insert 固定机位走
-   角色、3 组机位预设、滚转/FOV/速度实时调节。
+2. 世界百科 World Codex（F2 · 全 10 标签双语图鉴 + 原生导航）
+   - 基于本地 3.0.1 归档实时解析（零游戏数据分发），覆盖怪物/珍稀种、
+     素材/采集、收纳包/晶片/商铺/权利书、任务/佣兵团/伊拉人和之力、
+     异刃牵绊圆环/牵绊对话与战斗教学。
+   - 严格防剧透门控，支持直接唤起原版快速旅行确认框并接力 3D 导航。
 
-3. 延迟 PBR 管线演进（R0-R5-A）与 Hi-Z 位掩码 SSGI 转正默认开
-   - R5-A Hi-Z 位掩码 SSGI 正式转正为默认 SSGI 路径，几乎零额外耗时。
-   - 新一代物理延迟水面（R3-A）+ 全游戏 61 变体自动识别前向瀑布（R3-B）。
-   - 远景屏幕空间阴影 + 局部光防漏光阴影 + 默认真太阳角与 PCSS（R4-A）。
-   - 曝光空间保色 ToneMap（R2-A）、前景安全全分辨率景深（R2-B）及
-     画风保真融合材质工作流与启动器规范审计回退（R4-B）。
+3. Ontos 3D 鉴赏室、Voice Studio 与实时 3D 试衣间（F2）
+   - 自研免 spch 加载器（基于 xc3_lib/xc3_model 0.23.0）+ 独立 Vulkan
+     4x MSAA 视口，展示全量御刃者、65 异刃、304 武器与普通怪物，支持
+     PBR/M3 光照、.mot 动作、微表情、动态镜头与纯净 PNG 截图。
+   - Voice Studio 语音试听（实时 RMS 口型同步 + 双语字幕）与 F2 实时
+     3D 试衣间（换装/武器幻化预览、多角色批量应用与预设恢复）。
 
-4. 稳定性与社区反馈集中修复
-   - 4K AV1 过场播片 OOM 崩溃根治（#264/#265/#261）：GPU 动态池从 114 MiB
-     扩至 178 MiB（+64 MiB）。
-   - 延迟前 G-Buffer 贴花丢失修复（#262）：屋顶/墙面青苔与地面标识完整恢复。
-   - 光焰同屏动态槽位保护：适配剧情/佣兵团离队与 NG+ 编队变化。
-   - 衣柜 Mod F1 选项实时同步（#246）、AMD RADV 六角盾牌 NaN 安全 MinMax
-     修复（#249）、XeGTAO 草地 AO 权重守恒（#266）、非 NTFS 盘安装诊断（#263）。
+4. 11 项稳定性、帧率、显示与 PBR 渲染修复 + GitHub Discussions 上线
+   - 帧限制器休眠（#279）、无锁 fps_follow（#268）、FSR 3 补帧禁 Anti-Lag 2
+     （#269/#276）、AMD 集显大池按需导入（#245/#154/#274）、Win32 全屏对齐
+     （#277）、野外切领队坐标修复（#271）、自动对焦 DoF（#273）、暗室眼部
+     与角色阴影（#270）、体积雾闪烁/光球修复（#272）及 #278/#281 诊断增强。
+   - 正式开启 GitHub Discussions，明确主线边界与社区 Mod/金手指交流区。
 
 * 完整说明、升级提示、致谢与已知问题请查看同目录下的 RELEASE-NOTES.md
 
 ------------------------------------------------------------
-What's New in v0.5.1 (Quick Overview)
+What's New in v0.6.0 (Quick Overview)
 ------------------------------------------------------------
 
-Every major release is followed by a quick fix-up point release—except v0.5.1
-turned out not quite so small, pairing a full sweep of community fixes with
-a locally polished 6DoF Free Camera & Hide HUD photo mode plus a major
-R0-R5-A leap for the Deferred PBR pipeline.
+Building on the decoupling laid in v0.5.0, the Conduit (F2) gateway is now
+live—designed to let fans enjoy Alrest more completely and joyfully while
+strictly preserving your right to toggle everything off for a stock run.
 
-1. Community PR: Handheld 16:10 / Native Res Fix (PR #257, thanks @ItsPoofy)
-   Fixes #250: skips docked ultrawide/native_res overrides in handheld mode so
-   output aligns cleanly with the engine's 1920x1080 crop without distortion.
+1. Modern Multi-Slot Save Manager & Quick Hub (F2)
+   - Multi-slot manual saves, periodic auto-saves, and 15-backup rotation.
+   - Title-screen loading & Base <-> Torna hot-loading without restarting.
+   - Fence-deferred async thumbnails (~85 ms hitch removed) + live EN/ZH switch.
 
-2. 6DoF Free Camera & Hide 2D HUD Photo Mode (F1 -> Gameplay, #219)
-   Enable "Free Camera" in F1 -> Gameplay (off by default), then press Insert
-   for full 6DoF flight, H to hide the 2D HUD (SDR & HDR compatible),
-   Shift+Insert to park the camera while moving characters, plus 3 pose presets.
+2. World Codex (F2 · 10-Tab Bilingual Encyclopedia & Native Navigation)
+   - Parsed live from your own local 3.0.1 archive (zero game data shipped):
+     Monsters/Uniques, Materials/Gathering, Pouch/Chips/Shops/Deeds, Quests/
+     Merc/Torna Community, Blade Affinity/Heart-to-Hearts, and Battle Lessons.
+   - Spoiler-safe visibility gates + native Skip Travel hand-off & 3D routing.
 
-3. Deferred PBR Evolution (R0-R5-A) & Default-On Hi-Z Bitmask SSGI
-   - R5-A Hi-Z Visibility Bitmask SSGI promoted to the default SSGI path.
-   - Next-gen physical deferred water (R3-A) & auto-detected forward waterfalls
-     across all 61 variants (R3-B).
-   - Far screen-space shadows, Top-2 local-light anti-leak shadows, default PCSS
-     and true sun angle (R4-A).
-   - Exposure-space hue-preserving ToneMap (R2-A), foreground-safe full-res DoF
-     (R2-B), and Painterly Style Fusion with launcher spec audit/rollback (R4-B).
+3. Ontos 3D Studio, Voice Studio & Live 3D Fitting Room (F2)
+   - Custom spch-free loader (built on xc3_lib/xc3_model 0.23.0) + dedicated
+     Vulkan 4x MSAA viewport for all Drivers, 65 Blades, 304 Weapons, and
+     normal monsters, with PBR/M3 lighting, .mot playback, micro-expressions,
+     dynamic camera, and clean PNG capture.
+   - Voice Studio with live RMS lip-sync & bilingual subtitles, plus live 3D
+     Fitting Room preview, multi-character batch apply, and team presets.
 
-4. Stability & Community Issue Fixes
-   - 4K AV1 cutscene OOM crash fix (#264/#265/#261): expanded GPU dynamic pool
-     from 114 MiB to 178 MiB (+64 MiB).
-   - Pre-deferred G-Buffer decals restored (#262: roof/wall moss & markings).
-   - Dual Aegis live party/slot guard for story/Merc absences & NG+ layouts.
-   - Wardrobe F1 live sync (#246), AMD RADV NaN-safe SPIR-V minmax (#249),
-     XeGTAO foliage AO conservation (#266), and non-NTFS setup diagnostics (#263).
+4. 11 Stability, Pacing, Display & PBR Fixes + GitHub Discussions
+   - Frame-limiter sleep (#279), lock-free fps_follow (#268), FSR 3 FG
+     Anti-Lag 2 suppression (#269/#276), AMD iGPU lazy pool imports
+     (#245/#154/#274), Win32 fullscreen snap (#277), field leader-switch warp
+     fix (#271), auto-focus DoF (#273), dark-room eyes & shadows (#270),
+     volumetric fog/orbs (#272), plus #278/#281 diagnostics.
+   - Official GitHub Discussions launched with clear mainline scope.
 
 * Full release notes, upgrade steps, credits & known issues: see RELEASE-NOTES.md
