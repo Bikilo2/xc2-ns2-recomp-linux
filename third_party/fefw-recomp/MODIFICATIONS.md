@@ -677,3 +677,8 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 - `runtime/src/gfx/nvn/nvn_gpu_pool.cpp` and `nvn_pool_policy.h` use the same aligned pool layout for prefetch and first use. On AMD integrated GPUs without mirror capture, default to lazy disjoint imports for direct host pools of 256 MiB or more. Keep the smaller movie pool contiguous. Direct non-NVIDIA chunks cannot overlap, including explicit opt-in.
 - `runtime/src/gfx/nvn/nvn_gpu.cpp`, `nvn_gpu_internal.h` and `nvn_gpu_pool.cpp` report live external host allocations, the latest accepted NVN batch and Vulkan heap budgets. Distinguish submit-time device memory exhaustion from confirmed device loss.
 - Update `runtime/docs/CONFIG.md` and extend `runtime/tests/gfx/test_nvn_pool_import.cpp` with policy checks, split NV12 copies and import accounting. This mitigates host import pressure in #245, #154 and #274. Confirmation on affected hardware is pending.
+
+## 2026-12-27 - NVIDIA device loss diagnostics (#278)
+
+- Add an opt-in exact fragment shader override in `runtime/src/gfx/nvn/nvn_replay.cpp` to test feedback copies independently of mirror capture and global feedback reuse. Document it in runtime/docs/CONFIG.md.
+- Label render passes opened by feedback draws with the opening fragment shader and feedback path. Mark both sides of the guest upscaler replay on devices supporting NVIDIA diagnostic checkpoints.

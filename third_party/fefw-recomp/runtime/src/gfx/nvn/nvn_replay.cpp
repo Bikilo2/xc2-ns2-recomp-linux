@@ -1179,7 +1179,7 @@ void flush_rt_cpu_readback() {
 // Starts a pass on the current render targets if none is open for them. False when there is nothing to render to. `writes`: the program
 // writes images or buffers, so a draw without render targets still has an effect; it gets a pass without attachments over its viewports
 // (Fortune's Weave's SSAO deinterleaves depth and stores its occlusion into 2D arrays from such draws).
-bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general = false, uint32_t color_general = 0, uint32_t color_feedback = 0) {
+bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general = false, uint32_t color_general = 0, uint32_t color_feedback = 0, bool feedback_draw = false) {
     const bool want_int_out = int_outputs_wanted();
     if (P.open && P.targets_clean && P.int_outputs == want_int_out && P.depth_ro == depth_ro && P.depth_general == depth_general &&
         P.color_general == color_general && (P.color_feedback & color_feedback) == color_feedback &&
@@ -1349,9 +1349,11 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
     gstamp("pass setup");
     if (device().features().device_diagnostic_checkpoints) {
         char cp[96];
-        std::snprintf(cp, sizeof cp, "pass %ux%u c%u:%u d:%u", extent.width, extent.height,
+        std::snprintf(cp, sizeof cp, "pass %ux%u c%u:%u d:%u%s%s", extent.width, extent.height,
                       S.ncolor, S.ncolor ? static_cast<unsigned>(P.color_fmt[0]) : 0u,
-                      have_depth ? static_cast<unsigned>(P.depth_fmt) : 0u);
+                      have_depth ? static_cast<unsigned>(P.depth_fmt) : 0u,
+                      feedback_draw ? (color_feedback ? " opens hw fs " : " opens copy fs ") : "",
+                      feedback_draw && S.stage[kFragment] ? S.stage[kFragment]->hash.c_str() : "");
         device().cmd_checkpoint(F->cb, cp);
     }
     vkCmdBeginRendering(F->cb, &ri);
@@ -2176,7 +2178,10 @@ void feedback_prepare(const ProgLayout& pl) {
         // across subdivided quads), AMD RDNA 2 exhibits 128-row CB-tile read-after-write stripes; fall through to
         // FbClone + g_fb_valid snapshot reuse for blended self-writes while keeping zero-copy for opaque draws.
         static const bool fb_reuse = nxrt::config_get_bool("nvn", "fb_reuse", true);
-        if (fb_reuse && device().features().attachment_feedback_loop_layout && tex_has_feedback_loop(r.tex)) {
+        // Diagnostic A/B: force a fresh snapshot only for this exact fragment shader (#278).
+        static const std::string copy_fs = nxrt::config_get_str("nvn", "fb_copy_fs", "");
+        const bool force_copy = !copy_fs.empty() && S.stage[kFragment] && S.stage[kFragment]->hash == copy_fs;
+        if (fb_reuse && !force_copy && device().features().attachment_feedback_loop_layout && tex_has_feedback_loop(r.tex)) {
             bool blended_self_write = false;
             if (!S.rasterizer_discard && S.stage[kFragment] && S.color.blend_enable_mask != 0) {
                 uint32_t fs_out_mask = 0;
@@ -2218,7 +2223,7 @@ void feedback_prepare(const ProgLayout& pl) {
         // in the same render-target set without an intervening barrier, clear, copy, dispatch or non-feedback write reuse
         // the snapshot taken before the first draw — matching console texture-cache semantics and avoiding ~96 full-screen
         // 1440p copies and 5-MRT pass breaks per frame (~30 ms GPU saved in Uraya).
-        if (fb_reuse && g_fb_valid.count(r.tex)) {
+        if (fb_reuse && !force_copy && g_fb_valid.count(r.tex)) {
             g_fb_use[r.tex] = c;
             continue;
         }
@@ -2238,7 +2243,8 @@ void feedback_prepare(const ProgLayout& pl) {
         vkCmdCopyImage(F->cb, tex_image(r.tex), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(c), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(regions.size()), regions.data());
         tex_mark_gpu_written(c);
         tex_transition(c, *F, tex_sampled_layout(c));
-        g_fb_valid.insert(r.tex);
+        if (force_copy) g_fb_valid.erase(r.tex);  // the snapshot predates the forced draw's writes
+        else g_fb_valid.insert(r.tex);
         g_fb_use[r.tex] = c;
         {   // one line per fragment shader that samples its own colour attachment (HANDOVER 51: which draws the copy covers)
             static std::set<std::string> told;
@@ -5071,7 +5077,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         }
     }
     rs_mark(kRsFb);
-    if (!ensure_pass(g_want_depth_ro, g_prog_writes, g_depth_general, g_color_general, g_color_feedback)) {
+    if (!ensure_pass(g_want_depth_ro, g_prog_writes, g_depth_general, g_color_general, g_color_feedback, !g_fb_use.empty())) {
         // which draw, and what its targets are (the first of each vertex/fragment shader pair)
         const std::string vs = S.stage[kVertex] ? S.stage[kVertex]->hash : "-", fs = S.stage[kFragment] ? S.stage[kFragment]->hash : "-";
         if (first_time_key("draw-no-target " + vs + " " + fs)) {
@@ -8220,7 +8226,9 @@ void run_list(const CmdList& list, int depth) {
             case Op::ResolveDepth: note_unsupported("ResolveDepthBuffer"); break;
             case Op::EvaluateDlss:                                                    // the host upscaler (api_dlss_replay.cpp) binds its own compute state
                 end_pass();
+                device().cmd_checkpoint(F->cb, "upscaler begin");
                 dlss_replay(*F, r.payload<P_EvaluateDlss>().eval);
+                device().cmd_checkpoint(F->cb, "upscaler end");
                 g_dirty = kAllDirty;
                 gstamp("dlss");
                 break;

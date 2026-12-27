@@ -89,6 +89,21 @@ class Reports(unittest.TestCase):
         self.assertTrue(report.finish_frame_csv(path))
         self.assertFalse(path.exists())
 
+    def test_validation_status(self):
+        log = self.root / "validation.log"
+        for text, status in [
+            ("gfx: device ready: GPU, validation on, headless", b"validation active."),
+            ("gfx: device ready: GPU, validation off, window", b"validation inactive."),
+            ("VK_LAYER_KHRONOS_validation is not installed\ngfx: device ready: GPU, validation off, window",
+             b"requested but layer missing"),
+            ("NXRT_GFX_VALIDATION=1", b"validation status unknown"),
+        ]:
+            with self.subTest(status=status):
+                log.write_text(text, encoding="utf-8")
+                files = self.collect("--from-log", str(log))
+                for name in ("README.txt", "vuids.txt"):
+                    self.assertIn(status, files[name])
+
     def test_historical(self):
         old = self.root / "old.log"
         old.write_bytes(b"old")

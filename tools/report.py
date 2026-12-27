@@ -274,9 +274,17 @@ def main():
         sys.exit("no log at %s; refusing to substitute another session" % log)
     with open(log, encoding="utf-8", errors="ignore") as f:
         lines = [l.rstrip("\n") for l in f]
-    if any("VK_LAYER_KHRONOS_validation is not installed" in l for l in lines):
-        print("note: the Vulkan validation layer is not installed on this machine, so vuids.txt will be empty -")
+    ready = next((line for line in reversed(lines) if "gfx: device ready:" in line), "")
+    validation = "Vulkan validation status unknown (no confirmed device status)."
+    if "validation on," in ready:
+        validation = "Vulkan validation active."
+    elif any("VK_LAYER_KHRONOS_validation is not installed" in l for l in lines):
+        validation = "Vulkan validation inactive (requested but layer missing). An empty list is inconclusive."
+        print("note: the log reports a missing Vulkan validation layer -")
         print("      nothing in this run checked the API usage. The rest of the report is still useful.")
+
+    elif "validation off," in ready:
+        validation = "Vulkan validation inactive. An empty list is inconclusive."
 
     # 1. the validation layer, which is the whole point
     vuids = [l for l in lines if "VUID-" in l or "Undefined-Value-" in l]
@@ -287,7 +295,7 @@ def main():
             counts[m.group(1)] = counts.get(m.group(1), 0) + 1
     summary = ["count  id"] + ["%-6d %s" % (n, k) for k, n in sorted(counts.items(), key=lambda kv: -kv[1])]
     section(out_dir, "vuids.txt",
-            summary + ["", "--- first 20 full messages ---"] + vuids[:20])
+            [validation, ""] + summary + ["", "--- first 20 full messages ---"] + vuids[:20])
 
     # 2. what the driver says it can do
     section(out_dir, "features.txt",
@@ -327,7 +335,7 @@ def main():
 
     (Path(out_dir) / "run.log").write_bytes(Path(log).read_bytes())
 
-    readme = """Rendering report, %s
+    readme = """Rendering report, %s\n%s
 
 run.log            the whole log of one run
 vuids.txt          every VUID by count, then the first 20 in full
@@ -338,7 +346,7 @@ frame-times.csv    one line per presented frame (when generated)
 xc2_boot_*.txt     freeze / crash / device-lost dumps from the run (when generated)
 
 Attach the zip to the issue as-is. Nothing here is game data: it is the log, the settings and the timing.
-""" % stamp
+""" % (stamp, validation)
     with open(os.path.join(out_dir, "README.txt"), "w", encoding="utf-8") as f:
         f.write(readme)
 
