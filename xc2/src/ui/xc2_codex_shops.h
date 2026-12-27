@@ -112,7 +112,8 @@ inline std::string format_pouch_buff_line(std::string tmpl, float param) {
 }
 
 inline bool shop_is_placeholder_text(const std::string &s) {
-    return s.empty() || s.find("【ショップ名") != std::string::npos || s.find("■削除予定") != std::string::npos;
+    return s.empty() || s.find("【ショップ名") != std::string::npos ||
+           s.find("■削除予定") != std::string::npos || text_has_kana(s);
 }
 
 inline void load_shops(Index &index, const Bytes &common, const Bytes &gmk, const Bytes &cn, const Bytes &en,
@@ -294,7 +295,7 @@ inline void load_shops(Index &index, const Bytes &common, const Bytes &gmk, cons
                 const auto pira = t.number(row, "PriceIra");
                 if (pira) price = pira;
             }
-            return !name.cn.empty();
+            return !name.cn.empty() && !shop_is_placeholder_text(name.cn);
         };
         if (check(fav_tbl, ms_fav, ShopItemKind::Pouch)) return true;
         if (check(chip_tbl, ms_chip, ShopItemKind::Chip, true)) return true;
@@ -592,7 +593,7 @@ inline void load_shops(Index &index, const Bytes &common, const Bytes &gmk, cons
     for (uint32_t i = 0; i < fav_tbl.count; ++i) {
         const uint32_t fid = fav_tbl.first + i;
         const Text nm = msg_text(ms_fav, fav_tbl.number(i, "Name"));
-        if (nm.cn.empty() || shop_is_placeholder_text(nm.cn)) continue;
+        if (nm.cn.empty() || shop_is_placeholder_text(nm.cn) || text_has_kana(nm.cn)) continue;
         PouchItemEntry p{};
         p.id = fid;
         p.name = nm;

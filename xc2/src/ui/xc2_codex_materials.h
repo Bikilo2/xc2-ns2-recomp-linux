@@ -212,7 +212,7 @@ inline void load_materials(Index &index, const Bytes &common, const Bytes &gmk, 
         if (it == items.end()) {
             ItemKind kind{};
             Text name;
-            if (!resolve(id, kind, name) || kind != ItemKind::Collectible) continue;
+            if (!resolve(id, kind, name) || kind != ItemKind::Collectible || text_has_kana(name.cn)) continue;
             it = items.try_emplace(id).first;
             it->second.name = std::move(name);
         }

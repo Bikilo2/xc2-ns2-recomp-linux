@@ -797,6 +797,20 @@ inline std::string clean_msg_line(std::string s) {
     return out;
 }
 
+// Detect untranslated Japanese kana (Hiragana U+3041..3096, Katakana letters U+30A1..30FA;
+// excludes middle dot U+30FB and prolonged sound mark U+30FC).
+inline bool text_has_kana(const std::string &s) {
+    for (size_t i = 0; i + 2 < s.size(); ++i) {
+        const auto b0 = static_cast<unsigned char>(s[i]);
+        const auto b1 = static_cast<unsigned char>(s[i + 1]);
+        const auto b2 = static_cast<unsigned char>(s[i + 2]);
+        if (b0 != 0xE3u) continue;
+        const uint32_t cp = ((b0 & 0x0Fu) << 12u) | ((b1 & 0x3Fu) << 6u) | (b2 & 0x3Fu);
+        if ((cp >= 0x3041u && cp <= 0x3096u) || (cp >= 0x30A1u && cp <= 0x30FAu)) return true;
+    }
+    return false;
+}
+
 inline int8_t signed_i8(uint32_t v) {
     return static_cast<int8_t>(v & 0xFFu);
 }
@@ -2716,11 +2730,14 @@ inline Index load_index() {
                 ++wen_cnt[{we.wpn_type, we.name.en}];
             }
             sc.weapons.reserve(wpn_map.size());
+            std::map<std::pair<uint8_t, std::string>, int> wcn_ord, wen_ord;
             for (auto &[k, we] : wpn_map) {
-                if (wcn_cnt[{we.wpn_type, we.name.cn}] > 1)
-                    we.name.cn += " (#" + std::to_string(we.rsc_r ? we.rsc_r : we.rsc_l) + ")";
-                if (wen_cnt[{we.wpn_type, we.name.en}] > 1)
-                    we.name.en += " (#" + std::to_string(we.rsc_r ? we.rsc_r : we.rsc_l) + ")";
+                const auto ckey = std::make_pair(we.wpn_type, we.name.cn);
+                const auto ekey = std::make_pair(we.wpn_type, we.name.en);
+                if (wcn_cnt[ckey] > 1)
+                    we.name.cn += " · " + std::to_string(++wcn_ord[ckey]);
+                if (wen_cnt[ekey] > 1)
+                    we.name.en += " · " + std::to_string(++wen_ord[ekey]);
                 sc.weapons.push_back(std::move(we));
             }
             std::stable_sort(sc.weapons.begin(), sc.weapons.end(), [](const WeaponEntry &a, const WeaponEntry &b) {
@@ -2733,7 +2750,7 @@ inline Index load_index() {
                 uint8_t role = 0;
                 uint32_t dummy_mot = 0;
                 Text nm = wt_info(wt, role, dummy_mot);
-                if (nm.cn.empty()) nm = {"类型 #" + std::to_string(wt), "Type #" + std::to_string(wt)};
+                if (nm.cn.empty()) nm = {"类型 " + std::to_string(wt), "Type " + std::to_string(wt)};
                 sc.weapon_types.push_back({wt, role, std::move(nm)});
             }
 

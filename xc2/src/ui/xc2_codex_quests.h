@@ -10,15 +10,7 @@ namespace xc2::guide::world {
 // Filter cut/untranslated JP debug quests (Hiragana U+3041..3096, Katakana letters U+30A1..30FA;
 // intentionally excludes middle dot U+30FB and prolonged sound mark U+30FC).
 inline bool quest_has_kana(const std::string &s) {
-    for (size_t i = 0; i + 2 < s.size(); ++i) {
-        const auto b0 = static_cast<unsigned char>(s[i]);
-        const auto b1 = static_cast<unsigned char>(s[i + 1]);
-        const auto b2 = static_cast<unsigned char>(s[i + 2]);
-        if (b0 != 0xE3u) continue;
-        const uint32_t cp = ((b0 & 0x0Fu) << 12u) | ((b1 & 0x3Fu) << 6u) | (b2 & 0x3Fu);
-        if ((cp >= 0x3041u && cp <= 0x3096u) || (cp >= 0x30A1u && cp <= 0x30FAu)) return true;
-    }
-    return false;
+    return text_has_kana(s);
 }
 
 inline bool quest_is_placeholder(const std::string &s) {
