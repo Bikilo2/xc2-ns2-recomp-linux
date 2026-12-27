@@ -690,3 +690,7 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 ## 2026-12-27 - Fullscreen window bounds snap on Win32 (#277)
 
 - In runtime/include/nxrt/platform.h, runtime/src/gfx/platform.cpp and runtime/src/gfx/play/play.cpp, add `platform::ensure_fullscreen_bounds()` and run it after entering fullscreen and on play-mode startup so any Win32 decorated-to-borderless frame offset (e.g. `(-8,-31)` leaving the taskbar visible) is logged and snapped to `MONITORINFO::rcMonitor` with `SWP_FRAMECHANGED`. Covered in `runtime/tests/gfx/test_platform.cpp`.
+
+## 2026-12-27 - Skip PBR DoF replacement on auto-focus variant (#273)
+
+- In runtime/src/gfx/nvn/nvn_replay_pbr_hdr.cpp, stop intercepting `b05ab4239763ca67` (whose focus distance and inverse range come from dynamic vertex-shader outputs rather than `fp_c3[1].xy`) and do not `fabs()` non-positive `inv_range` values on `5902c268704f4372` / `793ac0c55f8945df`. Prevents cutscene-wide blur when M2 PBR DoF is enabled.
