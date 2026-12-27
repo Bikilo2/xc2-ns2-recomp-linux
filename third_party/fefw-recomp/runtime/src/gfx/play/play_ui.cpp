@@ -1069,8 +1069,8 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
     card_group("低延迟", "Low Latency");
     int lmode = static_cast<int>(l.mode);
     if (card_choice("lat_mode", "低延迟模式 (Anti-Lag 2 / Reflex)", "Low latency mode",
-                    "启用 AMD Anti-Lag 2 或 NVIDIA Reflex 降低从手柄/键鼠输入到屏幕显示的延迟。",
-                    "Reduces input-to-display latency via AMD Anti-Lag 2 or NVIDIA Reflex.",
+                    "通过 AMD Anti-Lag 2 或 NVIDIA Reflex 降低输入延迟。使用 FSR 3 补帧时会自动停用 Anti-Lag 2，以免卡顿。",
+                    "Reduces input latency with AMD Anti-Lag 2 or NVIDIA Reflex. FSR 3 frame generation disables Anti-Lag 2 to avoid stutter.",
                     &lmode, kLatencyZh, kLatencyEn, 4, true)) {
         l.mode = static_cast<extras::LatencyMode>(lmode);
         mark(p);

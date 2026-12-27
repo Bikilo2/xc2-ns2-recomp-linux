@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Low-latency modes (include/nxrt/lowlat.h): NVIDIA Reflex (VK_NV_low_latency2) and AMD Anti-Lag 2 (VK_AMD_anti_lag).
 #include "nxrt/lowlat.h"
+#include "extras/framegen_ffx.h"
 #include "extras/temporal.h"
 
 #include <algorithm>
@@ -192,6 +193,13 @@ LowLatency::LowLatency(gfx::Device& dev) : impl_(new Impl) {
     const gfx::DeviceFeatures& f = dev.features();
     if (s.cfg.mode != LatencyMode::Off) {
         if (f.low_latency2) { s.reflex = true; backend_ = Backend::Reflex; }
+        // FFX presents extra frames on its own queue. Pairing that path with
+        // Anti-Lag 2 can stall the game for ~200 ms (#269, #276). Decide once
+        // per device, before any input/present markers, even if FG pauses.
+        else if (f.anti_lag && ffx_fg_installed(dev)) {
+            NXLOG_I(kTag, "FSR 3 frame generation installed: disabling AMD Anti-Lag 2 to avoid pacing stalls");
+            s.cfg.mode = LatencyMode::Off;
+        }
         else if (f.anti_lag) { s.antilag = true; backend_ = Backend::AntiLag; }
         else NXLOG_W(kTag, "low latency requested, but the GPU has neither VK_NV_low_latency2 (with present id) nor VK_AMD_anti_lag: off");
     }

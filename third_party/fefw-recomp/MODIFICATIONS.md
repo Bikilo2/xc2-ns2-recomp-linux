@@ -666,3 +666,8 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 ## retain contact shadows behind character blockers
 
 - Use bounded character thickness for point-light contact shadows on scene surfaces. Regenerate the contact-shadow shader.
+
+## 2026-12-27 - AMD frame pacing with FSR 3 frame generation
+
+- `runtime/src/gfx/extras/framegen_ffx.{h,cpp}` and `lowlat.cpp` check whether this device installed the FFX presentation hooks. Suppress Anti-Lag 2 for that session to prevent recurring stalls (#269, #276). Keep the user's saved latency setting and normal frame pacing.
+- Explain the exception in `runtime/src/gfx/play/play_ui.cpp` and `runtime/docs/CONFIG.md`.
