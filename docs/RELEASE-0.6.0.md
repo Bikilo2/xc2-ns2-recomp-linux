@@ -49,7 +49,7 @@ Built to replace Alt+Tabbing to external wikis and spreadsheets, the **World Cod
 
 - **Ontos 3D Model Studio**: A custom `spch`-free model loader (`crates/ontos`, built on top of `xc3_lib` / `xc3_model` 0.23.0) paired with a dedicated Vulkan 4× MSAA viewport inside `F2`, showcasing **all Drivers, 65 Blades, 304 Weapons (including dual-wield & outfits), and normal monsters** directly from your local `/model/` archive—complete with Studio PBR/M3 lighting & shadow maps, live `.mot` animation playback with TRS crossfading, dynamic follow camera (`Confront` / `Resonance` modes), **micro-expressions** (morph targets, `FC_*` facial bone overlays, blinking & saccades), 4 UI themes (Obsidian default), and clean PNG capture.
 - **Voice Studio**: Browse and play in-game voice lines with live **RMS lip-sync** and bilingual subtitles.
-- **Live 3D Fitting Room**: Shares the same viewport core so you can preview outfits and weapon transmogs in 3D before applying them—supporting multi-character batch apply and team preset restore (`F2` is now the default appearance hub, with `F1` fallback retained).
+- **Live 3D Fitting Room**: Built directly on the Live Wardrobe ([#212](https://github.com/weile10000/xc2-ns2-recomp/pull/212), **@Revelans**) and Live Weapon Transmog ([#232](https://github.com/weile10000/xc2-ns2-recomp/pull/232), **@MoFan13**) foundations, sharing the same 3D viewport core so you can preview outfits and weapon skins in 3D before applying them—supporting multi-character batch apply and team preset restore. The original F1 Gameplay appearance controls have been consolidated into **F2** as the default appearance hub (with F1 fallback retained).
 
 ---
 
@@ -101,6 +101,7 @@ We have officially opened **[GitHub Discussions](https://github.com/weile10000/x
 
 ## Credits & legal notice
 
+- **Appearance foundation (Wardrobe & Weapon Transmog)** — Special thanks again to **@Revelans** ([#212](https://github.com/weile10000/xc2-ns2-recomp/pull/212), Live Wardrobe & Switch 1→2 costume repair) and **@MoFan13** ([#232](https://github.com/weile10000/xc2-ns2-recomp/pull/232), Runtime-BDAT Live Weapon Transmog). Their original systems remain the core engine behind the new **F2 Live 3D Fitting Room**, where the former F1 appearance entry has now been consolidated (with F1 fallback preserved).
 - **Model & asset format foundation (`xc3_lib` / `xc3_model`)** — Heartfelt thanks to **[@ScanMountGoat](https://github.com/ScanMountGoat)** and contributors of **[xc3_lib](https://github.com/ScanMountGoat/xc3_lib)** (`xc3_lib` & `xc3_model` 0.23.0, MIT). Our `crates/ontos` C-FFI loader, `spch`-free XC2 3.0.1 pipeline, and Vulkan `StudioViewport` / Fitting Room renderer are built in-house on top of `xc3_lib` / `xc3_model`'s authoritative binary format parsing, LOD import, skinning/skeleton structures, Murmur3 bone hashing, and XC2 material/alpha-mask rules.
 - **Community testing & reports** — Thank you to everyone who submitted logs, screenshots, and diagnostic bundles across `#154`, `#245`, `#268`, `#269`, `#270`, `#271`, `#272`, `#273`, `#274`, `#276`, `#277`, `#278`, `#279`, and `#281`.
 - **Upstream & references** — **[nxrecomp](https://github.com/drakolordx7/nxrecomp)**, `Goldoire/fefw-recomp` *(vendored fork in `third_party/fefw-recomp/`)*, **Ryujinx** (MIT), **[@capibawa](https://github.com/capibawa)** (`nxnative`), **[AksharDP/xc2-recomp](https://github.com/AksharDP/xc2-recomp)**, **[Lichii](https://github.com/zortos293/Lichii)**, and **[Skyrim Community Shaders](https://github.com/doodlum/skyrim-community-shaders)**. Third-party libraries keep their own licences — see `licenses/` and `THIRD_PARTY_NOTICES.md`.
@@ -156,7 +157,7 @@ We have officially opened **[GitHub Discussions](https://github.com/weile10000/x
 
 - **Ontos 3D 模型鉴赏室**：基于 `xc3_lib` / `xc3_model` 0.23.0 构建的自研免 `spch` 轻量化解析器（`crates/ontos`）+ 独立 Vulkan 4× MSAA 3D 视口，直接从本地 `/model/` 归档实时渲染**全量御刃者、65 位异刃、304 把武器（含双持与服装）及普通怪物**；支持 PBR/M3 角色光照与阴影、`.mot` 实时动作播放与平滑过渡、动态跟随镜头（`Confront` / `Resonance` 模式）、**微表情系统**（Morph 变形、`FC_*` 面部骨骼叠加、自然眨眼与扫视）、4 套主题（默认 Obsidian）及纯净 PNG 截图。
 - **Voice Studio 语音鉴赏室**：游戏内语音试听播放器，自带实时 **RMS 口型同步** 与双语字幕。
-- **实时 3D 试衣间（Fitting Room）**：与 3D 视口共享内核，换装与武器幻化可先 3D 实时预览再一键应用，支持多角色批量应用与队伍预设恢复（默认以 `F2` 作为外观主入口，保留 `F1` 兼容）。
+- **实时 3D 试衣间（Fitting Room）**：直接建立在 **@Revelans**（PR [#212](https://github.com/weile10000/xc2-ns2-recomp/pull/212) 实时衣橱与 NS1→NS2 服装修复）与 **@MoFan13**（PR [#232](https://github.com/weile10000/xc2-ns2-recomp/pull/232) 运行时 BDAT 实时武器幻化）的底座之上，并与 3D 视口共享内核，换装与武器幻化可先 3D 实时预览再一键应用，支持多角色批量应用与队伍预设恢复。原 **F1 玩法**中的默认外观入口已整合升级至 **F2 试衣间**（保留 `F1` 回退兼容）。
 
 ---
 
@@ -203,6 +204,7 @@ We have officially opened **[GitHub Discussions](https://github.com/weile10000/x
 
 ## 致谢与法律声明
 
+- **外观与幻化底座再次致谢（衣橱 & 武器幻化）** —— 再次诚挚感谢 **@Revelans**（PR [#212](https://github.com/weile10000/xc2-ns2-recomp/pull/212) 实时衣橱与 NS1→NS2 服装修复）与 **@MoFan13**（PR [#232](https://github.com/weile10000/xc2-ns2-recomp/pull/232) 运行时 BDAT 实时武器幻化）。两位贡献者的底层实现依然是全新 **F2 实时 3D 试衣间** 的核心引擎，原 F1 玩法中的外观入口已顺滑整合至 F2（并保留 F1 回退兼容）。
 - **模型与资产格式底座（`xc3_lib` / `xc3_model`）** —— 衷心感谢 **[@ScanMountGoat](https://github.com/ScanMountGoat)** 及 **[xc3_lib](https://github.com/ScanMountGoat/xc3_lib)**（`xc3_lib` 与 `xc3_model` 0.23.0，MIT 协议）的全部贡献者。我们在其权威的二进制格式解析、LOD 导入、蒙皮/骨架数据结构、Murmur3 骨骼哈希及 XC2 材质/Alpha-mask 规则基础上，自研构建了 `crates/ontos` 免 `spch` C-FFI 加载层与独立的 Vulkan `StudioViewport` / 试衣间渲染管线。
 - **社区反馈与测试** —— 衷心感谢在 `#154`、`#245`、`#268`、`#269`、`#270`、`#271`、`#272`、`#273`、`#274`、`#276`、`#277`、`#278`、`#279` 与 `#281` 中提供日志、截图与诊断包的每一位玩家和开发者。
 - **上游与参考项目** —— **[nxrecomp](https://github.com/drakolordx7/nxrecomp)**、`Goldoire/fefw-recomp` *（派生副本保留于 `third_party/fefw-recomp/`）*、**Ryujinx**（MIT）、**[@capibawa](https://github.com/capibawa)**（`nxnative`）、**[AksharDP/xc2-recomp](https://github.com/AksharDP/xc2-recomp)**、**[Lichii](https://github.com/zortos293/Lichii)** 与 **[Skyrim Community Shaders](https://github.com/doodlum/skyrim-community-shaders)**。第三方库保留各自许可证，详见 `licenses/` 与 `THIRD_PARTY_NOTICES.md`。
