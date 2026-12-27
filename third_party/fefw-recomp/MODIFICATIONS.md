@@ -694,3 +694,8 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 ## 2026-12-27 - Skip PBR DoF replacement on auto-focus variant (#273)
 
 - In runtime/src/gfx/nvn/nvn_replay_pbr_hdr.cpp, stop intercepting `b05ab4239763ca67` (whose focus distance and inverse range come from dynamic vertex-shader outputs rather than `fp_c3[1].xy`) and do not `fabs()` non-positive `inv_range` values on `5902c268704f4372` / `793ac0c55f8945df`. Prevents cutscene-wide blur when M2 PBR DoF is enabled.
+
+## 2026-12-27 - Fix PBR glowing eyes and blocked point-light character shadows (#270)
+
+- In `runtime/scripts/pbr_shaders/deferred/char_crystal_anime.glsl` and `composite/character_m3.glsl`, scale `sclera_warm`, `iris_shift`, `env_sky_eye`, and M3 `baked_dot` sparkle by `eye_light_floor` / `eye_light` and lower the dark-room `eye_light` floor from `0.55` to `0.14` so eyes no longer glow in dark/indoor rooms.
+- In `runtime/scripts/pbr_shaders/stages/pbr_contact_shadows.comp`, expand the character blocker volume check in `cs_trace_local_light` when the character is physically adjacent to the receiver (`center_z - scene_dist < min(dist + 0.5, 2.0)`) so cast shadows remain intact when a character moves in front of a point light. Regenerated `pbr_shaders.inc` (22/22 `spirv-val` PASS).

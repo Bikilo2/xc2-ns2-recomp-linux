@@ -114,13 +114,20 @@ float cs_trace_local_light(vec2 uv, vec3 view_pos, float center_z, vec3 normal_v
         float seg_thick = mix(0.40, 2.50, smoothstep(0.05, 0.28, t));
         float thickness = base_thick * (0.42 + 0.075 * ray_dist) * seg_thick;
         float min_bias = (0.010 + 0.0022 * ray_dist) * (1.0 + 0.6 * (1.0 - n_dot_l));
-        // Character blocker volume fix: thin front-depth test can miss character torso; widen thickness near receiver.
-        if ((flags & 3u) != 2u && depth_diff > thickness * 0.65 && depth_diff < base_thick * 2.2) {
-            uint blocker = uint(textureLod(u_gbuf_etc, suv, 0.0).a * 255.0 + 0.1) & 3u;
-            if (blocker == 2u) {
-                vec3 blocker_n = unpack_normal_rgba(textureLod(u_gbuf_nom, suv, 0.0), true, pc.params.z > 0.5);
-                float facing = abs(dot(blocker_n, normalize(sample_pos_vs)));
-                thickness = max(thickness, 2.0 * base_thick * facing);
+        // Character blocker volume fix (#270): when a character stands between the camera and a point light,
+        // the front-depth buffer only sees their front surface while the floor-to-light ray passes 0.5-1.5 m
+        // behind it. Retain occlusion when the character is physically adjacent to the receiver (rejecting
+        // distant foreground silhouettes via center_z - scene_dist).
+        if ((flags & 3u) != 2u && depth_diff > thickness * 0.65) {
+            float max_char_diff = min(dist + 0.35, 1.65);
+            if (depth_diff < max_char_diff && (center_z - scene_dist) < min(dist + 0.5, 2.0)) {
+                uint blocker = uint(textureLod(u_gbuf_etc, suv, 0.0).a * 255.0 + 0.1) & 3u;
+                if (blocker == 2u) {
+                    vec3 blocker_n = unpack_normal_rgba(textureLod(u_gbuf_nom, suv, 0.0), true, pc.params.z > 0.5);
+                    float facing = abs(dot(blocker_n, normalize(sample_pos_vs)));
+                    float char_thick = max(2.2 * base_thick, min(dist, 1.45) * mix(0.55, 1.0, facing));
+                    thickness = max(thickness, char_thick);
+                }
             }
         }
         if (depth_diff > min_bias && depth_diff < thickness) {

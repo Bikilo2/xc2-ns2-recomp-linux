@@ -16,9 +16,10 @@
         float d_vis = have_sm ? (sun_vis * mix(1.0, cs, 0.35)) : mix(1.0, cs, 0.35);
         float n_vis = mix(mix(0.55, 1.0, cs), mix(0.30, 1.0, cs), pt_w_char);
         float k_vis = mix(n_vis, d_vis, day_b);
-        float eye_light_floor = (ubo.gen2_char_cfg0.x > 0.5)
+        float eye_floor_raw = (ubo.gen2_char_cfg0.x > 0.5)
             ? max(max(sun_w, pt_w_char), 0.58)
             : max(max(sun_w, pt_w_char), 0.25);
+        float eye_light_floor = min(eye_floor_raw, max(est_lit * 1.8, 0.08));
 
         // 4.5a) Official XC2 toon gradient (mode 1 finished-rgb multiply; mode 2 already applied to albedo_lin above)
         if (ubo.toon_cfg.x > 0.5 && ubo.toon_cfg.x < 1.5) {
@@ -102,7 +103,7 @@
             float env_local_l = max(dot(env_local_eye, luma_w), 1e-4);
             env_local_eye *= min(1.0, (eye_luma_alb * 0.26) / env_local_l) * env_gate;
             float env_sky_l = max(dot(env_eye_sky, luma_w), 1e-4);
-            vec3 env_sky_eye = env_eye_sky * (min(1.0, (eye_luma_alb * 0.52) / env_sky_l) * eye_sky_vis) * env_gate;
+            vec3 env_sky_eye = env_eye_sky * (min(1.0, (eye_luma_alb * 0.52) / env_sky_l) * eye_sky_vis) * env_gate * eye_light_floor;
             float eye_f5 = 0.10 + 0.90 * pow(1.0 - clamp(NdotV, 0.0, 1.0), 4.5);
 
             // 2) Iris refraction & limbal ring + upper-lid depth contrast
@@ -121,13 +122,13 @@
                 float sc_sh = (1.0 - smoothstep(0.08, 0.60, est_lit)) * smoothstep(0.005, 0.04, est_lit);
                 sclera_clean = mix(vec3(0.92, 0.96, 1.04), eye_kcol, 0.25) * albedo_lin * sc_sh * sclera_w * 0.26 * eye_light_floor;
             }
-            vec3 sclera_warm = vec3(0.18, 0.10, 0.08) * sclera_w * (1.0 - day_b);
+            vec3 sclera_warm = vec3(0.18, 0.10, 0.08) * sclera_w * (1.0 - day_b) * eye_light_floor;
 
             vec3 eye_layer = env_local_eye * clamp(ubo.eye_cfg2.x, 0.0, 2.0)
                            + env_sky_eye * eye_f5 * clamp(ubo.eye_cfg3.x, 0.0, 2.0)
                            + sclera_warm * clamp(ubo.eye_cfg2.z, 0.0, 2.0)
                            + sclera_clean
-                           + iris_shift * iris_mask * (1.0 - pupil_w) * 0.12 * clamp(ubo.eye_cfg2.y, 0.0, 2.0);
+                           + iris_shift * iris_mask * (1.0 - pupil_w) * 0.12 * clamp(ubo.eye_cfg2.y, 0.0, 2.0) * eye_light_floor;
 
             float dist_fade = 1.0 - smoothstep(4.5, 8.0, center_z);
             const float eye_layer_w = clamp(ubo.eye_cfg3.y, 0.0, 2.0);
@@ -151,14 +152,14 @@
             // Preserve crisp eye brilliance even in night / forest shade, while attenuating additive boost under bright torches/sun
             float cur_eye_l = dot(max(out_rgb, vec3(0.0)), luma_w);
             float eye_light = m3_eye_boost
-                ? mix(0.55, 1.0, max(day_b, smoothstep(0.02, 0.16, cur_eye_l)))
+                ? mix(0.14, 1.0, max(day_b, smoothstep(0.015, 0.22, cur_eye_l)))
                 : mix(0.10, 1.0, max(day_b, smoothstep(0.0, 0.18, cur_eye_l)));
             float eye_hi_atten = mix(1.0, 0.18, smoothstep(0.35, 0.95, cur_eye_l));
             out_rgb += eye_add * eye_str * eye_light * eye_hi_atten;
             // HDR10 wet-glass sparkle on baked iris catchlight white dot (feeds 5-Mip Karis Soft Bloom cleanly)
             if (m3_eye_boost && baked_dot > 0.05) {
                 float dot_hi_atten = mix(1.0, 0.45, smoothstep(0.55, 1.20, cur_eye_l));
-                out_rgb += vec3(0.95, 0.98, 1.05) * baked_dot * dist_fade * clamp(eye_str, 0.0, 1.2) * mix(0.65, 1.0, day_b) * dot_hi_atten;
+                out_rgb += vec3(0.95, 0.98, 1.05) * baked_dot * dist_fade * clamp(eye_str, 0.0, 1.2) * mix(0.65, 1.0, day_b) * eye_light * eye_light_floor * dot_hi_atten;
             }
         }
 
