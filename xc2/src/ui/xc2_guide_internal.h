@@ -450,9 +450,11 @@ struct WorldPanel {
     mutable MaterialDirectory shop_directory;
     mutable MaterialDirectory quest_directory;
     int quest_live_state(const world::QuestEntry &q) const;
+    bool quest_anchor_visible(const world::QuestAnchor &a) const;
     const world::QuestAnchor *active_quest_anchor() const;
     bool quest_visible(const world::QuestEntry &q) const;
     bool community_visible(const world::CommunityMember &m) const;
+    std::string quest_cond_summary(const world::ShopCondition &c, bool en) const;
     uint32_t linked_quest() const;
     void open_quest(uint32_t uid);
     void open_community(uint32_t hflag);
@@ -461,6 +463,9 @@ struct WorldPanel {
     std::vector<TalkLine> quest_lines() const;
     bool input_quests(const Event &e, Rect r, float s);
     void draw_quests(const Canvas &c, Rect r, float alpha) const;
+    bool shop_npc_visible(const world::ShopNpc &n) const;
+    bool shop_source_visible(const world::ShopEntry &sh, bool is_add, uint32_t cond_id) const;
+    std::string shop_cond_brief(const world::ShopCondition &c, bool en) const;
     const world::ShopNpc *active_shop_npc(const world::ShopEntry &sh) const;
     bool shop_visible(const world::ShopEntry &sh) const;
     bool pouch_visible(const world::PouchItemEntry &p) const;

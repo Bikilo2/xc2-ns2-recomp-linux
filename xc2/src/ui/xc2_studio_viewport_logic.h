@@ -406,8 +406,9 @@ inline std::array<DockSpan, 7> compute_wardrobe_dock_p3_row2(float x0, float tot
         for (float& bw : w) bw *= k;
     }
     std::array<DockSpan, 7> out{};
+    static_assert(out.size() == w.size(), "P3 row2 span count must match fixed button count");
     float x = x0;
-    for (int i = 0; i < int(kCodexTabOrder.size()); ++i) {
+    for (int i = 0; i < static_cast<int>(out.size()); ++i) {
         out[static_cast<size_t>(i)] = {x, w[static_cast<size_t>(i)]};
         x += w[static_cast<size_t>(i)] + ((i == 4) ? group_gap : gap);
     }

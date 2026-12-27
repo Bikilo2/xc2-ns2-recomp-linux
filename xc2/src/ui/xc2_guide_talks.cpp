@@ -211,9 +211,14 @@ void WorldPanel::update_talk_route() {
                                             {site->point}, false, site->map);
     }
     std::vector<nav::LandmarkEstimate> routes;
-    if (!plan.ticket || !nav::poll_landmarks(plan.ticket, routes))
+    bool stale = false;
+    if (!plan.ticket || !nav::poll_landmarks(plan.ticket, routes, &stale))
         return;
     plan.ticket = 0;
+    if (stale) {
+        plan = {};
+        return;
+    }
     auto discovered = [&](uint32_t row) { return live_prog.discovered(row); };
     if (auto route = world::talk_approach(routes, plan.rows, discovered)) {
         plan.landing = plan.rows[route->index];

@@ -293,15 +293,18 @@ void WorldPanel::update_material_routes() {
     if (!map || !live_prog.in_game) return;
     if (r.ticket) {
         std::vector<nav::LandmarkEstimate> choices;
-        if (!nav::poll_landmarks(r.ticket, choices)) return;
+        bool stale = false;
+        if (!nav::poll_landmarks(r.ticket, choices, &stale)) return;
         r.ticket = 0;
-        auto &a = r.approaches[r.pending];
-        a.checked = true;
-        if (auto pick = world::talk_approach(choices, r.starts, [&](auto row) { return live_prog.discovered(row); })) {
-            a.landing = r.starts[pick->index];
-            a.kind = pick->kind;
-            a.length = pick->walk_len;
-            a.action = pick->action_key;
+        if (!stale) {
+            auto &a = r.approaches[r.pending];
+            a.checked = true;
+            if (auto pick = world::talk_approach(choices, r.starts, [&](auto row) { return live_prog.discovered(row); })) {
+                a.landing = r.starts[pick->index];
+                a.kind = pick->kind;
+                a.length = pick->walk_len;
+                a.action = pick->action_key;
+            }
         }
     }
     // One outstanding job. Give the opened site priority and pause the scan on its detail page.

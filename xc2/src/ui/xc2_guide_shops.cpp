@@ -109,34 +109,6 @@ int eval_shop_condition(const world::ShopCondition &c, const codex::LiveProgress
     return all_yes ? 1 : -1;
 }
 
-std::string cond_brief(const world::ShopCondition &c, bool en) {
-    std::string out;
-    auto add = [&](const std::string &s) {
-        if (s.empty()) return;
-        if (!out.empty()) out += c.any_of ? " / " : " · ";
-        out += s;
-    };
-    for (const auto &ci : c.items) {
-        if (ci.count == 0u) add((en ? "Without " : "未持有") + ci.name.get(en));
-        else add(ci.name.get(en));
-    }
-    if (c.merc_rank_min)
-        add((en ? "Merc Lv." : "佣兵团 Lv.") + std::to_string(c.merc_rank_min));
-    if (c.scen_min) {
-        if (c.scen_min >= 11000u) add(en ? "Torna story" : "伊拉主线");
-        else add((en ? "Ch." : "第 ") + std::to_string(std::max(1u, c.scen_min / 1000u)) + (en ? "+" : " 章起"));
-    }
-    if (c.talk_id)
-        add(!c.talk_name.get(en).empty() ? c.talk_name.get(en) : (en ? "Heart-to-Heart" : "牵绊对话"));
-    for (const auto &q : c.quests)
-        add(!q.title.get(en).empty() ? q.title.get(en) : (en ? "Quest" : "指定任务"));
-    if (c.has_party) add(en ? "Party" : "队伍编成");
-    if (c.ach_set) add(en ? "Affinity" : "牵绊环");
-    if (c.env_time || c.env_weather || c.env_tide) add(en ? "Time/Env" : "环境时段");
-    if (c.has_flag || c.has_other) add(en ? "Progress" : "进度条件");
-    return out;
-}
-
 const char *status_tag(int v, bool en) {
     if (v == 1) return en ? "Met" : "已满足";
     if (v == 0) return en ? "Unmet" : "未满足";
@@ -145,16 +117,82 @@ const char *status_tag(int v, bool en) {
 
 } // namespace
 
+bool WorldPanel::shop_npc_visible(const world::ShopNpc &n) const {
+    if (free_view) return true;
+    if (!map || n.torna != field.torna()) return false;
+    const uint32_t sc = live_prog.valid ? live_prog.scenario_flag : 0u;
+    if (n.scen_min && sc && (sc >= 11000u) == (n.scen_min >= 11000u) && sc < n.scen_min) return false;
+    return n.map && (n.map == map || map_has_discovered_landmark(index, live_prog, n.map));
+}
+
+bool WorldPanel::shop_source_visible(const world::ShopEntry &sh, bool is_add, uint32_t cond_id) const {
+    if (!shop_visible(sh)) return false;
+    if (!free_view && is_add && cond_id) {
+        if (auto cit = index.shops.conditions.find(cond_id); cit != index.shops.conditions.end()) {
+            if (eval_shop_condition(cit->second, live_prog, &index.quests) == 0) return false;
+        }
+    }
+    return true;
+}
+
+std::string WorldPanel::shop_cond_brief(const world::ShopCondition &c, bool en) const {
+    const bool merc_open =
+        free_view || (live_prog.valid && !live_prog.is_torna &&
+                      (live_prog.chapter >= 4u || live_prog.merc_group_rank() >= 1));
+    std::string out;
+    auto add = [&](const std::string &s) {
+        if (s.empty()) return;
+        if (!out.empty()) out += c.any_of ? " / " : " · ";
+        out += s;
+    };
+    for (const auto &ci : c.items) {
+        const int ok = eval_cond_item(ci, live_prog);
+        if (!free_view && ci.is_contract && ok == 0 && !merc_open) {
+            add(en ? "Shop Contract" : "商铺契约书");
+        } else if (ci.count == 0u) {
+            add((en ? "Without " : "未持有") + ci.name.get(en));
+        } else {
+            add(ci.name.get(en));
+        }
+    }
+    if (c.merc_rank_min)
+        add((en ? "Merc Lv." : "佣兵团 Lv.") + std::to_string(c.merc_rank_min));
+    if (c.scen_min) {
+        if (c.scen_min >= 11000u) add(en ? "Torna story" : "伊拉主线");
+        else add((en ? "Ch." : "第 ") + std::to_string(std::max(1u, c.scen_min / 1000u)) + (en ? "+" : " 章起"));
+    }
+    if (c.talk_id) {
+        bool vis = free_view;
+        if (!vis) {
+            for (const auto &t : index.talks)
+                if (t.id == c.talk_id && talk_visible(t)) { vis = true; break; }
+        }
+        add(vis && !c.talk_name.get(en).empty() ? c.talk_name.get(en) : (en ? "Heart-to-Heart" : "指定牵绊对话"));
+    }
+    for (const auto &q : c.quests) {
+        const auto *qe = index.quests.find(q.quest_id, q.is_torna);
+        const bool vis = free_view || (qe && quest_visible(*qe));
+        add(vis && !q.title.get(en).empty() ? q.title.get(en) : (en ? "Quest" : "指定任务"));
+    }
+    if (c.has_party) add(en ? "Party" : "队伍编成");
+    if (c.ach_set) add(en ? "Affinity" : "牵绊环");
+    if (c.env_time || c.env_weather || c.env_tide) add(en ? "Time/Env" : "环境时段");
+    if (c.has_flag || c.has_other) add(en ? "Progress" : "进度条件");
+    return out;
+}
+
 const world::ShopNpc *WorldPanel::active_shop_npc(const world::ShopEntry &sh) const {
     if (sh.npcs.empty()) return nullptr;
     if (shop_page.shop_id == sh.id && shop_page.npc_idx < sh.npcs.size() && sh.npcs.size() > 1) {
-        // Explicit user-selected clerk index takes precedence when >1 clerks exist.
-        if (shop_page.npc_manual) return &sh.npcs[shop_page.npc_idx];
+        // Explicit user-selected clerk index takes precedence when visible.
+        if (shop_page.npc_manual && shop_npc_visible(sh.npcs[shop_page.npc_idx]))
+            return &sh.npcs[shop_page.npc_idx];
     }
     const uint32_t sc = live_prog.valid ? live_prog.scenario_flag : 0u;
     const world::ShopNpc *best = nullptr;
     int best_score = -1000;
     for (const auto &n : sh.npcs) {
+        if (!shop_npc_visible(n)) continue;
         int score = 0;
         if (n.torna == field.torna()) score += 40;
         if (n.has_point) score += 20;
@@ -179,10 +217,10 @@ bool WorldPanel::shop_visible(const world::ShopEntry &sh) const {
     if (!map || sh.torna != field.torna()) return false;
     if (sh.shop_type == 1u) {
         // Torna camp crafting is available in Torna campaign; main-game craft stations
-        // without NPCs stay hidden unless the player already holds a crafted output.
+        // stay hidden unless a visible clerk post is reached or a crafted output is held.
         if (sh.torna) return true;
         for (const auto &n : sh.npcs) {
-            if (n.map == map || map_has_discovered_landmark(index, live_prog, n.map)) return true;
+            if (shop_npc_visible(n)) return true;
         }
         for (const auto &cr : sh.crafts) {
             if (cr.kind == world::ShopItemKind::Pouch && live_prog.pouch_owned_count(cr.item_id) > 0) return true;
@@ -190,11 +228,8 @@ bool WorldPanel::shop_visible(const world::ShopEntry &sh) const {
         return false;
     }
     if (sh.npcs.empty() || sh.is_special) return false;
-    const uint32_t sc = live_prog.valid ? live_prog.scenario_flag : 0u;
     for (const auto &n : sh.npcs) {
-        if (n.torna != field.torna()) continue;
-        if (n.scen_min && sc && (sc >= 11000u) == (n.scen_min >= 11000u) && sc < n.scen_min) continue;
-        if (n.map == map || map_has_discovered_landmark(index, live_prog, n.map)) return true;
+        if (shop_npc_visible(n)) return true;
     }
     return false;
 }
@@ -203,7 +238,8 @@ bool WorldPanel::pouch_visible(const world::PouchItemEntry &p) const {
     if (free_view) return true;
     if (live_prog.pouch_owned_count(p.id) > 0) return true;
     for (const auto &src : p.sources) {
-        if (auto it = index.shops.shops.find(src.shop_id); it != index.shops.shops.end() && shop_visible(it->second))
+        if (auto it = index.shops.shops.find(src.shop_id);
+            it != index.shops.shops.end() && shop_source_visible(it->second, src.is_add, src.condition_id))
             return true;
     }
     return false;
@@ -213,7 +249,8 @@ bool WorldPanel::chip_visible(const world::ChipItemEntry &c) const {
     if (free_view) return true;
     if (live_prog.chip_owned_count(c.id) > 0) return true;
     for (const auto &ref : c.shops) {
-        if (auto it = index.shops.shops.find(ref.shop_id); it != index.shops.shops.end() && shop_visible(it->second))
+        if (auto it = index.shops.shops.find(ref.shop_id);
+            it != index.shops.shops.end() && shop_source_visible(it->second, ref.is_add, ref.condition_id))
             return true;
     }
     if (c.drop_idx < index.drops.size()) {
@@ -316,8 +353,13 @@ void WorldPanel::update_shop_route() {
     }
     if (!r.ticket) return;
     std::vector<nav::LandmarkEstimate> choices;
-    if (!nav::poll_landmarks(r.ticket, choices)) return;
+    bool stale = false;
+    if (!nav::poll_landmarks(r.ticket, choices, &stale)) return;
     r.ticket = 0;
+    if (stale) {
+        r = {};
+        return;
+    }
     r.checked = true;
     if (auto pick = world::talk_approach(choices, r.starts, [&](auto row) { return live_prog.discovered(row); })) {
         r.landing = r.starts[pick->index];
@@ -462,6 +504,8 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
                                     : tr("未找到已发现且可步行的地标落点", "No verified walk from a discovered landmark."),
                     A::Info, 0, kAmber);
             }
+        } else if (!free_view && !sh.npcs.empty()) {
+            add(tr("定位  ·  对应驻点尚未抵达", "Location  ·  Craft post not yet reached"), A::Info, 0, kDim);
         } else {
             // Honest fallback to area/region when clerk coordinates are unavailable.
             std::string fb = tr("定位  ·  ", "Location  ·  ") +
@@ -472,12 +516,17 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
             add(std::move(fb), A::Info, 0, kAmber);
         }
 
-        if (sh.npcs.size() > 1) {
+        std::vector<size_t> vis_npcs;
+        for (size_t i = 0; i < sh.npcs.size(); ++i) {
+            if (shop_npc_visible(sh.npcs[i])) vis_npcs.push_back(i);
+        }
+        if (vis_npcs.size() > 1) {
             std::string switcher = tr("多处驻点  ·  ", "Multiple posts  ·  ");
-            for (size_t i = 0; i < sh.npcs.size(); ++i) {
-                if (i) switcher += " / ";
-                switcher += sh.npcs[i].area.get(en);
-                if (sh.npcs[i].scen_min || (sh.npcs[i].scen_max && sh.npcs[i].scen_max < 10048u)) {
+            for (size_t vi = 0; vi < vis_npcs.size(); ++vi) {
+                const auto &vn = sh.npcs[vis_npcs[vi]];
+                if (vi) switcher += " / ";
+                switcher += vn.area.get(en);
+                if (vn.scen_min || (vn.scen_max && vn.scen_max < 10048u)) {
                     switcher += en ? " (story)" : "（分剧情阶段）";
                 }
             }
@@ -574,10 +623,21 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
                                  : tr("── 默认库存（开店即售） ──", "── Default Stock (available immediately) ──"),
                         A::Info, 0, kCyan);
                 }
+                int cond_state = -1;
+                if (want_add && sl.condition_id) {
+                    if (auto cit = index.shops.conditions.find(sl.condition_id); cit != index.shops.conditions.end())
+                        cond_state = eval_shop_condition(cit->second, live_prog, &index.quests);
+                }
+                const int bag_cnt = sl.kind == world::ShopItemKind::Pouch ? live_prog.pouch_owned_count(sl.item_id)
+                                  : sl.kind == world::ShopItemKind::Chip  ? live_prog.chip_owned_count(sl.item_id)
+                                                                          : -1;
+                const bool mask_stock = !free_view && want_add && cond_state == 0 && bag_cnt <= 0;
                 const uint32_t eff_price = world::shop_discounted_price(sl.price, sh.discounts, dev_lv);
-                std::string row = (want_add ? tr("追加  ", "Add  ") : tr("默认  ", "Def  ")) + sl.name.get(en) +
+                std::string row = (want_add ? tr("追加  ", "Add  ") : tr("默认  ", "Def  ")) +
+                                  (mask_stock ? std::string(tr("未解锁追加商品", "Locked additional item"))
+                                              : sl.name.get(en)) +
                                   "  ·  " + world::shop_item_kind_label(sl.kind, en);
-                if (sl.price) {
+                if (!mask_stock && sl.price) {
                     row += "  ·  " + price_str(eff_price);
                     if (eff_price != sl.price) row += " (" + price_str(sl.price) + ")";
                 }
@@ -586,30 +646,23 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
                     const bool bought = ((bought_mask >> sl.slot_bit) & 1) != 0;
                     row += bought ? tr("  ·  已购", "  ·  Bought") : tr("  ·  未购", "  ·  Unbought");
                 }
-                if (sl.kind == world::ShopItemKind::Pouch) {
-                    const int cnt = live_prog.pouch_owned_count(sl.item_id);
-                    if (cnt >= 0) row += tr("  ·  背包 ", "  ·  Bag ") + std::to_string(cnt);
-                } else if (sl.kind == world::ShopItemKind::Chip) {
-                    const int cnt = live_prog.chip_owned_count(sl.item_id);
-                    if (cnt >= 0) row += tr("  ·  背包 ", "  ·  Bag ") + std::to_string(cnt);
+                if (!mask_stock && bag_cnt >= 0) {
+                    row += tr("  ·  背包 ", "  ·  Bag ") + std::to_string(bag_cnt);
                 }
                 A act = A::Info;
                 size_t key = 0;
-                if (sl.kind == world::ShopItemKind::Pouch && index.shops.pouch_items.contains(sl.item_id) &&
+                if (!mask_stock && sl.kind == world::ShopItemKind::Pouch &&
+                    index.shops.pouch_items.contains(sl.item_id) &&
                     pouch_visible(index.shops.pouch_items.at(sl.item_id))) {
                     act = A::Pouch;
                     key = sl.item_id;
-                } else if (sl.kind == world::ShopItemKind::Chip && index.shops.chips.contains(sl.item_id) &&
+                } else if (!mask_stock && sl.kind == world::ShopItemKind::Chip &&
+                           index.shops.chips.contains(sl.item_id) &&
                            chip_visible(index.shops.chips.at(sl.item_id))) {
                     act = A::Chip;
                     key = sl.item_id;
                 }
-                int cond_state = -1;
-                if (want_add && sl.condition_id) {
-                    if (auto cit = index.shops.conditions.find(sl.condition_id); cit != index.shops.conditions.end())
-                        cond_state = eval_shop_condition(cit->second, live_prog, &index.quests);
-                }
-                const uint32_t col = !want_add ? (act != A::Info ? kWhite : kWhite)
+                const uint32_t col = !want_add ? kWhite
                                                : (cond_state == 1 ? kMint : cond_state == 0 ? kAmber : kWhite);
                 add(std::move(row), act, key, col);
 
@@ -617,31 +670,54 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
                 if (want_add && sl.condition_id) {
                     if (auto cit = index.shops.conditions.find(sl.condition_id); cit != index.shops.conditions.end()) {
                         const auto &c = cit->second;
+                        const bool merc_open =
+                            free_view || (live_prog.valid && !live_prog.is_torna &&
+                                          (live_prog.chapter >= 4u || live_prog.merc_group_rank() >= 1));
                         for (const auto &ci : c.items) {
                             const int ok = eval_cond_item(ci, live_prog);
+                            const bool hide_contract = !free_view && ci.is_contract && ok == 0 && !merc_open;
                             std::string cl = ci.is_contract ? tr("   ↳ 契约条件 · 需要 ", "   ↳ Contract · Need ")
                                                             : tr("   ↳ 道具条件 · ", "   ↳ Item · ");
-                            if (ci.count == 0u) cl += tr("未持有 ", "Without ");
-                            else if (!ci.is_contract) cl += tr("持有 ", "Hold ");
-                            cl += ci.name.get(en);
-                            if (!ci.merc_missions.empty()) {
-                                cl += tr("（佣兵团：", " (Merc: ");
-                                for (size_t mi = 0; mi < ci.merc_missions.size(); ++mi) {
-                                    if (mi) cl += " / ";
-                                    cl += ci.merc_missions[mi].get(en);
-                                }
-                                cl += en ? ")" : "）";
-                            } else if (!ci.quests.empty()) {
-                                cl += tr("（任务：", " (Quest: ") + ci.quests.front().get(en) + (en ? ")" : "）");
+                            if (hide_contract) {
+                                cl += tr("商铺契约书（第 4 章佣兵团解锁）", "Shop Contract (Ch.4+ Merc)");
+                            } else {
+                                if (ci.count == 0u) cl += tr("未持有 ", "Without ");
+                                else if (!ci.is_contract) cl += tr("持有 ", "Hold ");
+                                cl += ci.name.get(en);
                             }
-                            cl += "    " + std::string(status_tag(ok, en));
                             uint32_t link_uid = 0;
+                            std::vector<const world::QuestEntry *> vis_quests;
                             for (uint32_t uid : ci.quest_uids) {
                                 if (const auto *qe = index.quests.find_uid(uid); qe && quest_visible(*qe)) {
-                                    link_uid = uid;
-                                    break;
+                                    if (!link_uid) link_uid = uid;
+                                    vis_quests.push_back(qe);
                                 }
                             }
+                            if (free_view) {
+                                if (!ci.merc_missions.empty()) {
+                                    cl += tr("（佣兵团：", " (Merc: ");
+                                    for (size_t mi = 0; mi < ci.merc_missions.size(); ++mi) {
+                                        if (mi) cl += " / ";
+                                        cl += ci.merc_missions[mi].get(en);
+                                    }
+                                    cl += en ? ")" : "）";
+                                } else if (!ci.quests.empty()) {
+                                    cl += tr("（任务：", " (Quest: ") + ci.quests.front().get(en) + (en ? ")" : "）");
+                                }
+                            } else if (!vis_quests.empty()) {
+                                const bool is_m = vis_quests.front()->kind == world::QuestKind::Merc;
+                                cl += is_m ? tr("（佣兵团：", " (Merc: ") : tr("（任务：", " (Quest: ");
+                                for (size_t vi = 0; vi < vis_quests.size(); ++vi) {
+                                    if (vi) cl += " / ";
+                                    cl += vis_quests[vi]->title.get(en);
+                                }
+                                cl += en ? ")" : "）";
+                            } else if (!ci.merc_missions.empty()) {
+                                if (!hide_contract) cl += tr("（需推进佣兵团任务）", " (via Merc Mission)");
+                            } else if (!ci.quests.empty()) {
+                                cl += tr("（需推进指定任务）", " (via quest)");
+                            }
+                            cl += "    " + std::string(status_tag(ok, en));
                             add(std::move(cl), link_uid ? A::Quest : A::Info, link_uid,
                                 ok == 1 ? kMint : ok == 0 ? kAmber : (link_uid ? kCyan : kDim));
                         }
@@ -666,12 +742,15 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
                         }
                         if (c.talk_id) {
                             const int ok = eval_cond_talk(c, live_prog);
-                            std::string tl = tr("   ↳ 牵绊对话 · 需要完成 ", "   ↳ Heart-to-Heart · Need ") +
-                                             (!c.talk_name.get(en).empty() ? c.talk_name.get(en) : tr("指定牵绊对话", "Heart-to-Heart")) +
-                                             "    " + status_tag(ok, en);
                             uint32_t link_talk = 0;
                             for (const auto &t : index.talks)
                                 if (t.id == c.talk_id && talk_visible(t)) { link_talk = t.id; break; }
+                            const bool show_talk = free_view || link_talk != 0u;
+                            std::string tl = tr("   ↳ 牵绊对话 · 需要完成 ", "   ↳ Heart-to-Heart · Need ") +
+                                             (show_talk && !c.talk_name.get(en).empty()
+                                                  ? c.talk_name.get(en)
+                                                  : tr("未解锁牵绊对话", "Locked Heart-to-Heart")) +
+                                             "    " + status_tag(ok, en);
                             add(std::move(tl), link_talk ? A::Open : A::Info, link_talk,
                                 ok == 1 ? kMint : ok == 0 ? kAmber : (link_talk ? kCyan : kDim));
                         }
@@ -679,8 +758,11 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
                             const int ok = eval_cond_quest_shop(q, index.quests, live_prog);
                             const auto *qe = index.quests.find(q.quest_id, q.is_torna);
                             const uint32_t link_uid = (qe && quest_visible(*qe)) ? qe->uid : 0u;
+                            const bool show_q = free_view || link_uid != 0u;
                             std::string ql = tr("   ↳ 任务条件 · 需要 ", "   ↳ Quest · Need ") +
-                                             (!q.title.get(en).empty() ? q.title.get(en) : tr("指定任务进度", "Specific quest stage")) +
+                                             (show_q && !q.title.get(en).empty()
+                                                  ? q.title.get(en)
+                                                  : tr("未解锁任务", "Locked Quest")) +
                                              "    " + status_tag(ok, en);
                             add(std::move(ql), link_uid ? A::Quest : A::Info, link_uid,
                                 ok == 1 ? kMint : ok == 0 ? kAmber : (link_uid ? kCyan : kDim));
@@ -770,19 +852,21 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
         int shown_shops = 0;
         for (const auto &src : p.sources) {
             const auto sit = index.shops.shops.find(src.shop_id);
-            if (sit == index.shops.shops.end() || !shop_visible(sit->second)) continue;
+            if (sit == index.shops.shops.end() || !shop_source_visible(sit->second, src.is_add, src.condition_id)) continue;
             const auto &sh = sit->second;
             ++shown_shops;
             std::string row = (src.is_craft ? tr("手艺/交换  ›  ", "Craft/Exchange  ›  ")
                                             : tr("商铺  ›  ", "Shop  ›  ")) + sh.name.get(en);
-            if (!sh.area.get(en).empty()) row += "  ·  " + sh.area.get(en);
+            const auto *snpc = active_shop_npc(sh);
+            const world::Text &sarea = (snpc && !snpc->area.cn.empty()) ? snpc->area : sh.area;
+            if ((snpc || free_view || sh.npcs.empty()) && !sarea.get(en).empty()) row += "  ·  " + sarea.get(en);
             if (!src.is_craft) {
                 row += src.is_add ? tr("  ·  追加库存", "  ·  Additional") : tr("  ·  默认库存", "  ·  Default");
                 if (src.is_add && src.condition_id) {
                     if (auto cit = index.shops.conditions.find(src.condition_id); cit != index.shops.conditions.end()) {
-                        const auto brief = cond_brief(cit->second, en);
+                        const auto brief = shop_cond_brief(cit->second, en);
                         if (!brief.empty()) row += " (" + brief + ")";
-                        const int ok = eval_shop_condition(cit->second, live_prog);
+                        const int ok = eval_shop_condition(cit->second, live_prog, &index.quests);
                         row += " · " + std::string(status_tag(ok, en));
                     }
                 }
@@ -826,17 +910,19 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
         int shown_shops = 0;
         for (const auto &ref : ch.shops) {
             const auto sit = index.shops.shops.find(ref.shop_id);
-            if (sit == index.shops.shops.end() || !shop_visible(sit->second)) continue;
+            if (sit == index.shops.shops.end() || !shop_source_visible(sit->second, ref.is_add, ref.condition_id)) continue;
             const auto &sh = sit->second;
             ++shown_shops;
             std::string row = tr("商铺  ›  ", "Shop  ›  ") + sh.name.get(en);
-            if (!sh.area.get(en).empty()) row += "  ·  " + sh.area.get(en);
+            const auto *snpc = active_shop_npc(sh);
+            const world::Text &sarea = (snpc && !snpc->area.cn.empty()) ? snpc->area : sh.area;
+            if ((snpc || free_view || sh.npcs.empty()) && !sarea.get(en).empty()) row += "  ·  " + sarea.get(en);
             row += ref.is_add ? tr("  ·  追加库存", "  ·  Additional") : tr("  ·  默认库存", "  ·  Default");
             if (ref.is_add && ref.condition_id) {
                 if (auto cit = index.shops.conditions.find(ref.condition_id); cit != index.shops.conditions.end()) {
-                    const auto brief = cond_brief(cit->second, en);
+                    const auto brief = shop_cond_brief(cit->second, en);
                     if (!brief.empty()) row += " (" + brief + ")";
-                    const int ok = eval_shop_condition(cit->second, live_prog);
+                    const int ok = eval_shop_condition(cit->second, live_prog, &index.quests);
                     row += " · " + std::string(status_tag(ok, en));
                 }
             }
@@ -886,7 +972,7 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
             if (shop_page.filter == 3 && !is_local) continue;
             std::string row = sh.name.get(en) + "  ·  " + sh.category.get(en);
             const world::Text &area = (npc && !npc->area.cn.empty()) ? npc->area : sh.area;
-            if (!area.get(en).empty()) row += "  ·  " + area.get(en);
+            if ((npc || free_view || sh.npcs.empty()) && !area.get(en).empty()) row += "  ·  " + area.get(en);
             if (sh.shop_type == 0u) {
                 size_t defs = 0, adds = 0;
                 for (const auto &sl : sh.stock) (sl.is_add ? adds : defs) += 1;
@@ -917,7 +1003,7 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
             int shop_cnt = 0, craft_cnt = 0;
             for (const auto &src : p.sources) {
                 auto sit = index.shops.shops.find(src.shop_id);
-                if (sit == index.shops.shops.end() || !shop_visible(sit->second)) continue;
+                if (sit == index.shops.shops.end() || !shop_source_visible(sit->second, src.is_add, src.condition_id)) continue;
                 if (src.is_craft) ++craft_cnt; else ++shop_cnt;
             }
             std::string row = p.name.get(en);
@@ -936,7 +1022,7 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
             int shop_cnt = 0, drop_cnt = 0;
             for (const auto &ref : ch.shops) {
                 auto sit = index.shops.shops.find(ref.shop_id);
-                if (sit != index.shops.shops.end() && shop_visible(sit->second)) ++shop_cnt;
+                if (sit != index.shops.shops.end() && shop_source_visible(sit->second, ref.is_add, ref.condition_id)) ++shop_cnt;
             }
             if (ch.drop_idx < index.drops.size()) {
                 for (const auto &src : index.drops[ch.drop_idx].sources)
@@ -1015,9 +1101,16 @@ bool WorldPanel::input_shops(const Event &e, Rect r, float s) {
     else if (line.action == A::ShopNpcCycle) {
         if (auto it = index.shops.shops.find(shop_page.shop_id);
             it != index.shops.shops.end() && it->second.npcs.size() > 1) {
-            shop_page.npc_idx = (shop_page.npc_idx + 1) % it->second.npcs.size();
-            shop_page.npc_manual = true;
-            shop_route = {};
+            const auto &npcs = it->second.npcs;
+            for (size_t step = 1; step <= npcs.size(); ++step) {
+                const size_t cand = (shop_page.npc_idx + step) % npcs.size();
+                if (shop_npc_visible(npcs[cand])) {
+                    shop_page.npc_idx = cand;
+                    shop_page.npc_manual = true;
+                    shop_route = {};
+                    break;
+                }
+            }
         }
     }
     return false;

@@ -127,33 +127,6 @@ uint32_t quest_state_color(int st) {
     return kDim;
 }
 
-std::string qcond_summary(const world::ShopCondition &c, bool en) {
-    std::string out;
-    auto add = [&](const std::string &s) {
-        if (s.empty()) return;
-        if (!out.empty()) out += c.any_of ? " / " : " · ";
-        out += s;
-    };
-    if (c.community_lv_min)
-        add((en ? "Community Lv." : "人和之力 Lv.") + std::to_string(c.community_lv_min) + (en ? "+" : " 起"));
-    if (c.merc_rank_min)
-        add((en ? "Merc Lv." : "佣兵团 Lv.") + std::to_string(c.merc_rank_min) + (en ? "+" : " 起"));
-    if (c.scen_min) {
-        if (c.scen_min >= 11000u) add(en ? "Torna story" : "伊拉主线进度");
-        else add((en ? "Ch." : "第 ") + std::to_string(std::max(1u, c.scen_min / 1000u)) + (en ? "+" : " 章起"));
-    }
-    for (const auto &sq : c.quests)
-        add(!sq.title.get(en).empty() ? sq.title.get(en) : (en ? "Quest" : "指定任务"));
-    for (const auto &ci : c.items)
-        add((ci.count == 0u ? (en ? "Without " : "未持有") : "") + ci.name.get(en));
-    if (c.talk_id) add(!c.talk_name.get(en).empty() ? c.talk_name.get(en) : (en ? "Heart-to-Heart" : "牵绊对话"));
-    if (c.has_party) add(en ? "Party" : "队伍编成");
-    if (c.ach_set) add(en ? "Affinity" : "牵绊环");
-    if (c.env_time || c.env_weather || c.env_tide) add(en ? "Time/Env" : "环境时段");
-    if (c.has_flag || c.has_other) add(en ? "Progress" : "进度条件");
-    return out;
-}
-
 std::string format_time_mask(const world::EnvironmentIndex &env, uint32_t mask, bool en) {
     if (!mask || mask >= 255u) return {};
     std::string out;
@@ -169,6 +142,67 @@ std::string format_time_mask(const world::EnvironmentIndex &env, uint32_t mask, 
 
 } // namespace
 
+std::string WorldPanel::quest_cond_summary(const world::ShopCondition &c, bool en) const {
+    const bool merc_open =
+        free_view || (live_prog.valid && !live_prog.is_torna &&
+                      (live_prog.chapter >= 4u || live_prog.merc_group_rank() >= 1));
+    std::string out;
+    auto add = [&](const std::string &s) {
+        if (s.empty()) return;
+        if (!out.empty()) out += c.any_of ? " / " : " · ";
+        out += s;
+    };
+    if (c.community_lv_min)
+        add((en ? "Community Lv." : "人和之力 Lv.") + std::to_string(c.community_lv_min) + (en ? "+" : " 起"));
+    if (c.merc_rank_min)
+        add((en ? "Merc Lv." : "佣兵团 Lv.") + std::to_string(c.merc_rank_min) + (en ? "+" : " 起"));
+    if (c.scen_min) {
+        if (c.scen_min >= 11000u) add(en ? "Torna story" : "伊拉主线进度");
+        else add((en ? "Ch." : "第 ") + std::to_string(std::max(1u, c.scen_min / 1000u)) + (en ? "+" : " 章起"));
+    }
+    for (const auto &sq : c.quests) {
+        const auto *qe = index.quests.find(sq.quest_id, sq.is_torna);
+        const bool vis = free_view || (qe && quest_visible(*qe));
+        add(vis && !sq.title.get(en).empty() ? sq.title.get(en) : (en ? "Locked quest" : "未解锁任务"));
+    }
+    for (const auto &ci : c.items) {
+        const bool held = live_prog.precious_owned(ci.item_id) == 1 || live_prog.pouch_owned_count(ci.item_id) > 0;
+        if (!free_view && ci.is_contract && !held && !merc_open) {
+            add(en ? "Shop contract" : "商铺契约书");
+        } else {
+            add((ci.count == 0u ? (en ? "Without " : "未持有") : "") + ci.name.get(en));
+        }
+    }
+    if (c.talk_id) {
+        bool vis = free_view;
+        if (!vis) {
+            for (const auto &t : index.talks)
+                if (t.id == c.talk_id && talk_visible(t)) { vis = true; break; }
+        }
+        add(vis && !c.talk_name.get(en).empty() ? c.talk_name.get(en) : (en ? "Locked Heart-to-Heart" : "未解锁牵绊对话"));
+    }
+    if (c.has_party) add(en ? "Party" : "队伍编成");
+    if (c.ach_set) add(en ? "Affinity" : "牵绊环");
+    if (c.env_time || c.env_weather || c.env_tide) add(en ? "Time/Env" : "环境时段");
+    if (c.has_flag || c.has_other) add(en ? "Progress" : "进度条件");
+    return out;
+}
+
+bool WorldPanel::quest_anchor_visible(const world::QuestAnchor &a) const {
+    if (free_view) return true;
+    if (!a.map) return false;
+    if (live_prog.valid && live_prog.in_game) {
+        if (a.torna != field.torna()) return false;
+    } else if (live_prog.valid) {
+        if (a.torna != live_prog.is_torna) return false;
+    } else {
+        return false;
+    }
+    const uint32_t sc = live_prog.scenario_flag;
+    if (a.scen_min && sc && (sc >= 11000u) == a.torna && sc < a.scen_min) return false;
+    return (map && a.map == map) || map_discovered_any(index, live_prog, a.map);
+}
+
 int WorldPanel::quest_live_state(const world::QuestEntry &q) const {
     if (!live_prog.valid || !q.flag_prt) return -1;
     if (live_prog.is_torna != q.torna) return -1;
@@ -179,12 +213,14 @@ const world::QuestAnchor *WorldPanel::active_quest_anchor() const {
     if (quest_page.community_flag) {
         const auto *m = index.quests.find_community(quest_page.community_flag);
         if (!m || m->anchors.empty()) return nullptr;
-        if (quest_page.anchor_manual && quest_page.anchor_idx < m->anchors.size())
+        if (quest_page.anchor_manual && quest_page.anchor_idx < m->anchors.size() &&
+            quest_anchor_visible(m->anchors[quest_page.anchor_idx]))
             return &m->anchors[quest_page.anchor_idx];
         const uint32_t sc = live_prog.valid ? live_prog.scenario_flag : 0u;
         const world::QuestAnchor *best = nullptr;
         int best_score = -1000;
         for (const auto &a : m->anchors) {
+            if (!quest_anchor_visible(a)) continue;
             int score = 0;
             if (a.has_point) score += 30;
             if (map && a.map == map) score += 15;
@@ -205,18 +241,20 @@ const world::QuestAnchor *WorldPanel::active_quest_anchor() const {
     if (st == 1 && !quest_page.anchor_manual) {
         for (const auto &stage : q->stages) {
             if (stage.flag_cld && live_prog.quest_flag_state(stage.flag_cld, false) == 1 &&
-                stage.anchor && stage.anchor->has_point) {
+                stage.anchor && stage.anchor->has_point && quest_anchor_visible(*stage.anchor)) {
                 return &*stage.anchor;
             }
         }
     }
     if (q->anchors.empty()) return nullptr;
-    if (quest_page.anchor_manual && quest_page.anchor_idx < q->anchors.size())
+    if (quest_page.anchor_manual && quest_page.anchor_idx < q->anchors.size() &&
+        quest_anchor_visible(q->anchors[quest_page.anchor_idx]))
         return &q->anchors[quest_page.anchor_idx];
     const uint32_t sc = live_prog.valid ? live_prog.scenario_flag : 0u;
     const world::QuestAnchor *best = nullptr;
     int best_score = -1000;
     for (const auto &a : q->anchors) {
+        if (!quest_anchor_visible(a)) continue;
         int score = 0;
         if (a.has_point) score += 30;
         if (map && a.map == map) score += 15;
@@ -260,7 +298,7 @@ bool WorldPanel::quest_visible(const world::QuestEntry &q) const {
     if (q.accept_scen_min && sc && (sc >= 11000u) == q.torna && sc < q.accept_scen_min) return false;
     if (q.zone_map && (q.zone_map == map || map_discovered_any(index, live_prog, q.zone_map))) return true;
     for (const auto &a : q.anchors) {
-        if (a.map == map || map_discovered_any(index, live_prog, a.map)) return true;
+        if (a.map && (a.map == map || map_discovered_any(index, live_prog, a.map))) return true;
     }
     return false;
 }
@@ -273,7 +311,7 @@ bool WorldPanel::community_visible(const world::CommunityMember &m) const {
     if (live_prog.npc_met_state(m.meet_flag) == 1) return true;
     // Allow Torna players to discover recruitable NPCs in already-reached areas (ma40a/ma41a).
     for (const auto &a : m.anchors) {
-        if (a.map == map || map_discovered_any(index, live_prog, a.map)) return true;
+        if (a.map && (a.map == map || map_discovered_any(index, live_prog, a.map))) return true;
     }
     return false;
 }
@@ -371,8 +409,13 @@ void WorldPanel::update_quest_route() {
     }
     if (!r.ticket) return;
     std::vector<nav::LandmarkEstimate> choices;
-    if (!nav::poll_landmarks(r.ticket, choices)) return;
+    bool stale = false;
+    if (!nav::poll_landmarks(r.ticket, choices, &stale)) return;
     r.ticket = 0;
+    if (stale) {
+        r = {};
+        return;
+    }
     r.checked = true;
     if (auto pick = world::talk_approach(choices, r.starts, [&](auto row) { return live_prog.discovered(row); })) {
         r.landing = r.starts[pick->index];
@@ -547,22 +590,40 @@ std::vector<WorldPanel::TalkLine> WorldPanel::quest_lines() const {
         if (!m->job.get(en).empty()) status += "    ·    " + m->job.get(en);
         add(std::move(status), A::Info, 0, scol);
 
-        append_anchor_nav(active_quest_anchor(), m->anchors.size(), true);
+        size_t vis_anchors = 0;
+        for (const auto &a : m->anchors)
+            if (quest_anchor_visible(a)) ++vis_anchors;
+        append_anchor_nav(active_quest_anchor(), vis_anchors, true);
 
         // Location progression (AreaNumber1..3 + MSGID1..3 + Condition1/2).
+        bool hid_future_move = false;
         for (size_t i = 0; i < m->locations.size(); ++i) {
             const auto &loc = m->locations[i];
+            int ok = -1;
+            const world::ShopCondition *cond_ptr = nullptr;
+            if (loc.cond_id) {
+                if (auto cit = index.quests.conditions.find(loc.cond_id); cit != index.quests.conditions.end()) {
+                    cond_ptr = &cit->second;
+                    ok = eval_qcond(*cond_ptr, index.quests, live_prog);
+                }
+            }
+            if (!free_view && i > 0 && ok != 1) {
+                if (!hid_future_move) {
+                    hid_future_move = true;
+                    add(tr("阶段迁移  ·  后续剧情或支线推进后可能迁移（开启自由鉴赏可预览）",
+                           "Moves to  ·  May relocate as story/quests progress (toggle Free View to preview)"),
+                        A::Info, 0, kDim);
+                }
+                continue;
+            }
             std::string row = (i == 0 ? tr("常驻地点  ·  ", "Primary location  ·  ")
                                       : tr("阶段迁移  ·  ", "Moves to  ·  ")) +
                               loc.area_name.get(en);
             if (!loc.landmark_name.get(en).empty()) row += " › " + loc.landmark_name.get(en);
-            if (loc.cond_id) {
-                if (auto cit = index.quests.conditions.find(loc.cond_id); cit != index.quests.conditions.end()) {
-                    const auto brief = qcond_summary(cit->second, en);
-                    const int ok = eval_qcond(cit->second, index.quests, live_prog);
-                    if (!brief.empty()) row += " (" + brief + ")";
-                    row += " · " + std::string(qstatus_tag(ok, en));
-                }
+            if (cond_ptr) {
+                const auto brief = quest_cond_summary(*cond_ptr, en);
+                if (!brief.empty()) row += " (" + brief + ")";
+                row += " · " + std::string(qstatus_tag(ok, en));
             }
             add(std::move(row), A::Info, 0, kWhite);
         }
@@ -615,7 +676,10 @@ std::vector<WorldPanel::TalkLine> WorldPanel::quest_lines() const {
 
         // Navigation / Anchor for non-Merc quests (Merc missions are dispatched via Merc Menu).
         if (!is_merc) {
-            append_anchor_nav(active_quest_anchor(), q->anchors.size(), false);
+            size_t vis_anchors = 0;
+            for (const auto &a : q->anchors)
+                if (quest_anchor_visible(a)) ++vis_anchors;
+            append_anchor_nav(active_quest_anchor(), vis_anchors, false);
         } else {
             std::string mmeta = tr("派遣方式  ·  佣兵团菜单派遣", "Dispatch  ·  Via Merc Group menu");
             if (q->duration_min) mmeta += tr("  ·  基础耗时 ", "  ·  Base time ") + std::to_string(q->duration_min) + tr(" 分钟", " min");
@@ -623,7 +687,7 @@ std::vector<WorldPanel::TalkLine> WorldPanel::quest_lines() const {
             if (q->unlock_cond) {
                 if (auto cit = index.quests.conditions.find(q->unlock_cond); cit != index.quests.conditions.end()) {
                     const int ok = eval_qcond(cit->second, index.quests, live_prog);
-                    const auto brief = qcond_summary(cit->second, en);
+                    const auto brief = quest_cond_summary(cit->second, en);
                     if (!brief.empty()) {
                         add(tr("解锁条件  ·  ", "Unlock  ·  ") + brief + "    " + qstatus_tag(ok, en),
                             A::Info, 0, ok == 1 ? kMint : ok == 0 ? kAmber : kDim);
@@ -656,7 +720,7 @@ std::vector<WorldPanel::TalkLine> WorldPanel::quest_lines() const {
             }
             if (q->accept_cond) {
                 if (auto cit = index.quests.conditions.find(q->accept_cond); cit != index.quests.conditions.end()) {
-                    const auto brief = qcond_summary(cit->second, en);
+                    const auto brief = quest_cond_summary(cit->second, en);
                     if (!brief.empty()) {
                         if (any) ac += " · ";
                         ac += brief + " (" + qstatus_tag(eval_qcond(cit->second, index.quests, live_prog), en) + ")";
@@ -689,9 +753,8 @@ std::vector<WorldPanel::TalkLine> WorldPanel::quest_lines() const {
                 const int cst = (stage.flag_cld && live_prog.valid && live_prog.is_torna == q->torna)
                                     ? live_prog.quest_flag_state(stage.flag_cld, false) : -1;
                 if (!free_view) {
-                    if (st == 0) continue; // Not started: don't leak stage logs.
-                    if (st == 1 && cst == 0) continue; // Active: hide future unreached stages.
-                    if ((st == 2 || st == 3) && cst == 0) continue; // Completed: skip untaken branch.
+                    if (st <= 0) continue;  // Not started or unverified: don't leak stage logs.
+                    if (cst <= 0) continue; // Unreached, untaken branch, or unverified stage: hide.
                 }
                 ++shown_stages;
                 std::string prefix = tr("阶段 ", "Step ") + std::to_string(i + 1);
@@ -911,8 +974,17 @@ std::vector<WorldPanel::TalkLine> WorldPanel::quest_lines() const {
             std::string row = q.title.get(en);
             if (!q.zone_name.get(en).empty()) row += "  ·  " + q.zone_name.get(en);
             if (want == world::QuestKind::Blade && !q.blade_ids.empty()) {
-                for (const auto &b : index.showcase.blades) {
-                    if (b.id == q.blade_ids.front()) { row += "  ·  " + b.name.get(en); break; }
+                for (uint32_t bid : q.blade_ids) {
+                    if (!free_view && !live_prog.owns_blade(bid)) continue;
+                    bool matched = false;
+                    for (const auto &b : index.showcase.blades) {
+                        if (b.id == bid && (free_view || blade_unlock(b).unlocked)) {
+                            row += "  ·  " + b.name.get(en);
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (matched) break;
                 }
             } else if (want == world::QuestKind::Merc) {
                 if (q.duration_min) row += "  ·  " + std::to_string(q.duration_min) + tr("分", "m");
@@ -1006,16 +1078,22 @@ bool WorldPanel::input_quests(const Event &e, Rect r, float s) {
     } else if (line.action == A::QuestPin) {
         route_quest();
     } else if (line.action == A::QuestAnchorCycle) {
-        size_t total = 0;
+        const std::vector<world::QuestAnchor> *ancs = nullptr;
         if (quest_page.community_flag) {
-            if (auto *m = index.quests.find_community(quest_page.community_flag)) total = m->anchors.size();
+            if (auto *m = index.quests.find_community(quest_page.community_flag)) ancs = &m->anchors;
         } else if (quest_page.quest_uid) {
-            if (auto *q = index.quests.find_uid(quest_page.quest_uid)) total = q->anchors.size();
+            if (auto *q = index.quests.find_uid(quest_page.quest_uid)) ancs = &q->anchors;
         }
-        if (total > 1) {
-            quest_page.anchor_idx = (quest_page.anchor_idx + 1) % total;
-            quest_page.anchor_manual = true;
-            quest_route = {};
+        if (ancs && ancs->size() > 1) {
+            for (size_t step = 1; step <= ancs->size(); ++step) {
+                const size_t cand = (quest_page.anchor_idx + step) % ancs->size();
+                if (quest_anchor_visible((*ancs)[cand])) {
+                    quest_page.anchor_idx = cand;
+                    quest_page.anchor_manual = true;
+                    quest_route = {};
+                    break;
+                }
+            }
         }
     }
     return false;

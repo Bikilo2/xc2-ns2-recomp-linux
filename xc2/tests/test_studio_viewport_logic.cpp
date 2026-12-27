@@ -232,7 +232,9 @@ void test_p3_wardrobe_layouts_and_roster_tiers() {
             const float x0 = 120.f * s;
             check_spans(compute_wardrobe_dock_p3_row1(x0, dw, s), x0, dw);
             check_spans(compute_wardrobe_dock_v2_row2(x0, dw, s), x0, dw);
-            check_spans(compute_wardrobe_dock_p3_row2(x0, dw, s), x0, dw);
+            const auto row2 = compute_wardrobe_dock_p3_row2(x0, dw, s);
+            static_assert(std::tuple_size_v<decltype(row2)> == 7, "P3 row2 must have 7 spans");
+            check_spans(row2, x0, dw);
             check_spans(compute_wardrobe_dock_p3_row3(x0, dw, s), x0, dw);
         }
     }

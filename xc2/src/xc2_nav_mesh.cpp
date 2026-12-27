@@ -1847,12 +1847,15 @@ bool poll_patrol(uint64_t ticket, int& choice, std::optional<NavVec3>* observati
     return true;
 }
 
-bool poll_landmarks(uint64_t ticket, std::vector<LandmarkEstimate>& out) {
+bool poll_landmarks(uint64_t ticket, std::vector<LandmarkEstimate>& out, bool* stale) {
     out.clear();
+    if (stale) *stale = false;
     std::lock_guard<std::mutex> lk(ws().mu);
     if (ticket && ws().running && ticket == ws().landmark_ticket && ticket != ws().landmark_done) return false;
     if (ticket && ticket == ws().landmark_done && ticket == ws().landmark_ticket) {
         out = ws().landmark_estimates;
+    } else if (stale && ticket && ws().running && ticket != ws().landmark_ticket) {
+        *stale = true;
     }
     return true;
 }

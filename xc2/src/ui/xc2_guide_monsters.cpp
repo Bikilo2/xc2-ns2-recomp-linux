@@ -781,7 +781,7 @@ void WorldPanel::draw_monsters(const Canvas &c, const WorldLayout &w, const Layo
             const std::string ltitle = row.isUnique ? (en ? "[U] ???" : "[冠] ???") : "???";
             ui::sdf::label(c, tx, a.y + 5 * s, 14, i == selected ? kGold : kDim, ltitle, a.w - (tx - a.x) - 8 * s);
             ui::sdf::label(c, tx, a.y + 25 * s, 12, kDim,
-                           std::string(tr("进度未解锁", "Locked")) + " · " + row.area.get(en),
+                           tr("剧情未解锁", "Locked · Progress"),
                            a.w - (tx - a.x) - 8 * s);
         } else {
             const studio::PortraitTex ptex =

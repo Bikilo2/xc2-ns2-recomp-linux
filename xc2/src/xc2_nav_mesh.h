@@ -76,7 +76,7 @@ uint64_t request_patrol(const std::string& map, NavVec3 player, std::vector<NavV
 bool poll_patrol(uint64_t ticket, int& choice, std::optional<NavVec3>* observation = nullptr);
 uint64_t request_landmark(const std::string& map, std::vector<NavVec3> starts,
                           std::vector<NavVec3> goals, bool patrol, uint32_t map_id = 0);
-bool poll_landmarks(uint64_t ticket, std::vector<LandmarkEstimate>& out);
+bool poll_landmarks(uint64_t ticket, std::vector<LandmarkEstimate>& out, bool* stale = nullptr);
 
 // Cached lightweight lookup of /gmk/<map_res>_landmark.lvb from bf2.arh/bf2.ard.
 bool mesh_get_map_landmarks(const std::string& map_res, std::vector<LvbLandmark>& out);

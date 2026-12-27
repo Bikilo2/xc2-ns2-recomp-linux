@@ -383,6 +383,8 @@ void WorldPanel::resume_travel(saves::CodexField live, float dt) {
     if (nav::pin_world(live.token, e.resource, pos->x, pos->y, pos->z, cn, en, j.reservation)) {
         ui::push_toast(tr("已续接图鉴导航", "Codex navigation resumed"), ui::hub_english() ? en : cn);
         journey = {};
+    } else {
+        cancel();
     }
 }
 } // namespace xc2::guide::detail

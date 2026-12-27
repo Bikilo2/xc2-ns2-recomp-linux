@@ -4,19 +4,48 @@
 namespace xc2::guide::detail {
 namespace {
 struct LinkLayout {
-    Rect back, list, action, details;
+    Rect back, list, action, secondary, details;
     float pitch;
     int capacity;
     LinkLayout(Rect r, float s) {
         back = {r.x, r.y, 114*s, 34*s};
         list = {r.x, r.y + 54*s, r.w, r.h - 112*s};
         action = {r.x + r.w - 196*s, r.y + r.h - 38*s, 196*s, 36*s};
+        secondary = {action.x - 166*s, action.y, 156*s, 36*s};
         details = {r.x + r.w - 156*s, r.y, 156*s, 34*s};
         pitch = 82*s;
         capacity = std::max(1, int(list.h / pitch));
     }
     Rect row(int j) const { return {list.x, list.y + j*pitch, list.w, pitch*.93f}; }
 };
+
+enum class LinkAct { None, Dest, Material, Pouch, Talk, Quest };
+
+struct LinkActionPlan {
+    LinkAct primary = LinkAct::None;
+    uint32_t primary_id = 0;
+    LinkAct secondary = LinkAct::None;
+    uint32_t secondary_id = 0;
+};
+
+LinkActionPlan plan_link_actions(size_t dest, uint32_t mat, uint32_t pouch, uint32_t talk, uint32_t quest) {
+    LinkActionPlan p{};
+    auto push = [&](LinkAct a, uint32_t id) {
+        if (p.primary == LinkAct::None) {
+            p.primary = a;
+            p.primary_id = id;
+        } else if (p.secondary == LinkAct::None) {
+            p.secondary = a;
+            p.secondary_id = id;
+        }
+    };
+    if (dest != world::AffinityLink::none) push(LinkAct::Dest, 0);
+    if (mat) push(LinkAct::Material, mat);
+    if (pouch) push(LinkAct::Pouch, pouch);
+    if (talk) push(LinkAct::Talk, talk);
+    if (quest) push(LinkAct::Quest, quest);
+    return p;
+}
 
 } // namespace
 std::string node_label(const world::AffinityNode &a) {
@@ -291,21 +320,46 @@ bool WorldPanel::input_links(const Event &e, Rect r, float s) {
         open_talk(0, person);
         return false;
     }
+    auto run_action = [&](LinkAct act, uint32_t id) -> bool {
+        if (act == LinkAct::Material) { open_material(id); return true; }
+        if (act == LinkAct::Pouch) { open_pouch(id); return true; }
+        if (act == LinkAct::Talk) { open_talk(id); return true; }
+        if (act == LinkAct::Quest) { open_quest(id); return true; }
+        if (act == LinkAct::Dest && affinity_cursor >= 0 && size_t(affinity_cursor) < links.size()) {
+            const size_t dest = links[affinity_cursor].destination;
+            if (dest == world::AffinityLink::none) return false;
+            if (mode == 4 && links[affinity_cursor].partner) {
+                save_page();
+                mode = 3;
+                driver_scope = 0;
+                filter_drivers();
+                driver_selected = int(dest);
+                sync_studio_selection();
+            } else if (mode == 4) {
+                jump_to_monster_entry(dest);
+            } else {
+                save_page();
+                mode = 4;
+                blade_role_filter = 0;
+                blade_group_filter = -1;
+                filter_blades();
+                blade_selected = int(dest); // unfiltered gallery is in index order
+                sync_studio_selection();
+            }
+            return true;
+        }
+        return false;
+    };
     if (affinity_detail) {
-        if ((e.confirm || clicked(l.action)) && linked_material()) {
-            open_material(linked_material());
+        const size_t dest = (affinity_cursor >= 0 && size_t(affinity_cursor) < links.size())
+                                ? links[affinity_cursor].destination : world::AffinityLink::none;
+        const auto plan = plan_link_actions(dest, linked_material(), linked_pouch(), linked_talk(), linked_quest());
+        if ((e.action_y || clicked(l.secondary)) && plan.secondary != LinkAct::None) {
+            run_action(plan.secondary, plan.secondary_id);
             return false;
         }
-        if ((e.confirm || clicked(l.action)) && linked_pouch()) {
-            open_pouch(linked_pouch());
-            return false;
-        }
-        if ((e.confirm || clicked(l.action)) && linked_talk()) {
-            open_talk(linked_talk());
-            return false;
-        }
-        if ((e.confirm || clicked(l.action)) && linked_quest()) {
-            open_quest(linked_quest());
+        if ((e.confirm || clicked(l.action)) && plan.primary != LinkAct::None) {
+            run_action(plan.primary, plan.primary_id);
             return false;
         }
         if (e.cancel || e.action_x || clicked(l.back) || clicked(l.details) || clicked(l.action) || e.confirm)
@@ -328,33 +382,10 @@ bool WorldPanel::input_links(const Event &e, Rect r, float s) {
         if (clicked(l.row(j))) { affinity_cursor = first + j; open = true; }
     }
     if (!open) return false;
-    if (const auto id = linked_material()) { open_material(id); return false; }
-    if (const auto id = linked_pouch()) { open_pouch(id); return false; }
-    if (const auto id = linked_talk()) { open_talk(id); return false; }
-    if (const auto uid = linked_quest()) { open_quest(uid); return false; }
-    const size_t dest = links[affinity_cursor].destination;
-    if (dest == world::AffinityLink::none) {
-        affinity_detail = true;
-        return false;
-    }
-    if (mode == 4 && links[affinity_cursor].partner) {
-        save_page();
-        mode = 3;
-        driver_scope = 0;
-        filter_drivers();
-        driver_selected = int(dest);
-        sync_studio_selection();
-    } else if (mode == 4) {
-        jump_to_monster_entry(dest);
-    } else {
-        save_page();
-        mode = 4;
-        blade_role_filter = 0;
-        blade_group_filter = -1;
-        filter_blades();
-        blade_selected = int(dest); // unfiltered gallery is in index order
-        sync_studio_selection();
-    }
+    const auto plan = plan_link_actions(links[affinity_cursor].destination,
+                                        linked_material(), linked_pouch(), linked_talk(), linked_quest());
+    if (run_action(plan.primary, plan.primary_id)) return false;
+    affinity_detail = true;
     return false;
 }
 
@@ -390,6 +421,23 @@ void WorldPanel::draw_links(const Canvas &c, Rect r, float alpha) const {
         ui::sdf::button(c, l.details, affinity_detail ? tr("列表  X", "List  X") : tr("条件详情  X", "Details  X"),
                         affinity_detail, alpha, 14);
     }
+    auto action_label = [&](LinkAct act, bool is_detail, const char *key_suffix) -> std::string {
+        switch (act) {
+        case LinkAct::Material: return std::string(tr("素材来源  ", "Sources  ")) + key_suffix;
+        case LinkAct::Pouch:    return std::string(tr("商铺来源  ", "Shop info  ")) + key_suffix;
+        case LinkAct::Talk:     return std::string(tr("查看对话  ", "View talk  ")) + key_suffix;
+        case LinkAct::Quest:    return std::string(tr("查看任务  ", "View quest  ")) + key_suffix;
+        case LinkAct::Dest:
+            if (!forward) return std::string(tr("查看异刃  ", "View Blade  ")) + key_suffix;
+            return std::string(selected_link.partner ? tr("查看御刃者  ", "View Driver  ")
+                                                     : tr("查看怪物  ", "View monster  ")) + key_suffix;
+        default:
+            return std::string(is_detail ? tr("返回列表  ", "Back to list  ")
+                                         : tr("条件详情  ", "Details  ")) + key_suffix;
+        }
+    };
+    const auto plan = plan_link_actions(selected_link.destination,
+                                        linked_material(), linked_pouch(), linked_talk(), linked_quest());
     if (affinity_detail && !selected_link.partner) {
         const auto &node = index.affinity.rows[selected_link.row];
         const auto *state = live_prog.affinity(node);
@@ -434,7 +482,9 @@ void WorldPanel::draw_links(const Canvas &c, Rect r, float alpha) const {
             line(tr("防剧透已隐藏任务原文", "Spoiler protection hides the original task text"), kDim, 14);
         if (!info.met.empty()) line(tr("已满足  ", "Met  ") + info.met, kDim, 14);
         if (info.unresolved) line(tr("另有附加条件，具体要求尚未确认", "An additional condition is not yet identified"), kDim, 14);
-        ui::sdf::button(c, l.action, linked_material() ? tr("素材来源  A", "Sources  A") : linked_pouch() ? tr("商铺来源  A", "Shop info  A") : linked_talk() ? tr("查看对话  A", "View talk  A") : linked_quest() ? tr("查看任务  A", "View quest  A") : tr("返回列表  A", "Back to list  A"), true, alpha, 14);
+        if (plan.secondary != LinkAct::None)
+            ui::sdf::button(c, l.secondary, action_label(plan.secondary, true, "Y"), false, alpha, 14);
+        ui::sdf::button(c, l.action, action_label(plan.primary, true, "A"), true, alpha, 14);
         return;
     }
     const int n = int(links.size());
@@ -507,11 +557,6 @@ void WorldPanel::draw_links(const Canvas &c, Rect r, float alpha) const {
         else footer += tr("    暂无节点进度", "    Node progress unavailable");
     }
     ui::sdf::label(c, r.x, l.action.y + 8*s, 14, kDim, footer, r.w - 208*s);
-    if (selected_link.destination == world::AffinityLink::none)
-        ui::sdf::button(c, l.action, linked_material() ? tr("素材来源  A", "Sources  A") : linked_pouch() ? tr("商铺来源  A", "Shop info  A") : linked_talk() ? tr("查看对话  A", "View talk  A") : linked_quest() ? tr("查看任务  A", "View quest  A") : tr("条件详情  A", "Details  A"), true, alpha, 14);
-    else
-        ui::sdf::button(c, l.action, !forward ? tr("查看异刃  A", "View Blade  A") :
-            selected_link.partner ? tr("查看御刃者  A", "View Driver  A") :
-                                    tr("查看怪物  A", "View monster  A"), true, alpha, 14);
+    ui::sdf::button(c, l.action, action_label(plan.primary, false, "A"), true, alpha, 14);
 }
 } // namespace xc2::guide::detail
