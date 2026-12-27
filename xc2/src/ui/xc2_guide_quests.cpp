@@ -456,7 +456,6 @@ void WorldPanel::route_quest() {
         ui::push_toast(tr("正在核对路线，请稍候", "Checking route. Try again shortly."), "");
         return;
     }
-    quest_session = session;
     if (!r.landing) {
         if (map != anc->map || !nav::pin_world(field.token, index.resources.at(map),
                                                anc->point.x, anc->point.y, anc->point.z,
@@ -502,6 +501,13 @@ void WorldPanel::route_quest() {
         if (!saves::request_travel_target(req)) {
             nav::cancel_world_reservation(journey.reservation);
             journey = {};
+        } else {
+            quest_session = session;
+            quest_session_uid = quest_page.quest_uid;
+            quest_session_comm = quest_page.community_flag;
+            talk_session = 0; talk_session_id = 0;
+            material_session = 0; material_session_id = 0;
+            shop_session = 0; shop_session_id = 0;
         }
         return;
     }
@@ -533,14 +539,19 @@ std::vector<WorldPanel::TalkLine> WorldPanel::quest_lines() const {
                                  r.quest_uid == quest_page.quest_uid &&
                                  r.community_flag == quest_page.community_flag &&
                                  r.pop_row == anc->pop_row;
+            bool can_pin = false;
+            uint32_t rcol = kDim;
             if (!live_prog.in_game || !map) {
                 route_txt += tr("（进入游戏后可导航）", " (available in-game)");
             } else if (anc->torna != field.torna()) {
                 route_txt += tr("（当前篇章不同）", " (different campaign)");
+                rcol = kAmber;
             } else if (valid_r && r.checked) {
                 if (r.walk) {
                     route_txt += tr(" · 本图直达", " · Walk on current map");
                     if (r.length > 0.f) route_txt += " " + std::to_string(int(std::round(r.length))) + "m";
+                    can_pin = true;
+                    rcol = kCyan;
                 } else if (r.landing && index.landmarks.contains(anc->map)) {
                     for (const auto &lm : index.landmarks.at(anc->map)) {
                         if (lm.row == r.landing) {
@@ -549,13 +560,16 @@ std::vector<WorldPanel::TalkLine> WorldPanel::quest_lines() const {
                             break;
                         }
                     }
+                    can_pin = true;
+                    rcol = kCyan;
                 } else {
                     route_txt += tr(" · 需在目标区域发现地标", " · Discover a landmark in target area");
+                    rcol = kAmber;
                 }
             } else {
                 route_txt += tr(" · 核对路线中…", " · Checking route…");
             }
-            add(std::move(route_txt), A::QuestPin, 0, kCyan);
+            add(std::move(route_txt), can_pin ? A::QuestPin : A::Info, 0, rcol);
             if (anchor_count > 1) {
                 add(tr("切换位置点位（共 ", "Cycle placement (") + std::to_string(anchor_count) +
                         tr(" 处）", " locations)"),
@@ -586,7 +600,7 @@ std::vector<WorldPanel::TalkLine> WorldPanel::quest_lines() const {
         else if (hs == 2) { status += tr("暂时离开（人和之力 LOST）", "Temporarily left (Community LOST)"); scol = kAmber; }
         else if (hs == 0 && met == 1) { status += tr("已相遇 · 尚未结缘加入", "Met · Not yet joined"); scol = kCyan; }
         else if (hs == 0) { status += tr("未相遇", "Not yet met"); scol = kWhite; }
-        else { status += tr("待确认（仅伊拉实机/存档可读）", "Unverified (Torna live only)"); }
+        else { status += tr("待确认（仅伊拉实机/存档可读）", "Unverified (Torna live/save only)"); }
         if (!m->job.get(en).empty()) status += "    ·    " + m->job.get(en);
         add(std::move(status), A::Info, 0, scol);
 
@@ -847,13 +861,13 @@ std::vector<WorldPanel::TalkLine> WorldPanel::quest_lines() const {
                 }
             }
         }
-        for (const auto &[bid, desc] : q->affinity_blades) {
+        for (const auto &aref : q->affinity_blades) {
             bool vis = free_view;
             if (!vis) {
                 for (const auto &b : index.showcase.blades)
-                    if (b.id == bid && blade_unlock(b).unlocked) vis = true;
+                    if (b.id == aref.blade_id && blade_unlock(b).unlocked) vis = true;
             }
-            if (vis) add(tr("牵绊环节点  ·  ", "Affinity node  ·  ") + desc.get(en), A::Blade, bid, kDim);
+            if (vis) add(tr("牵绊环节点  ›  ", "Affinity node  ›  ") + aref.desc.get(en), A::Node, aref.row, kCyan);
         }
 
         // Linked Torna Community members.
@@ -946,9 +960,11 @@ std::vector<WorldPanel::TalkLine> WorldPanel::quest_lines() const {
             else if (it.hs == 2) row += tr("    暂时离开", "    Lost");
             else if (it.hs == 0 && it.met == 1) row += tr("    已相遇·待结缘", "    Met · Pending");
             else if (it.hs == 0) row += tr("    未相遇", "    Unmet");
+            else row += tr("    待确认", "    Unverified");
             const uint32_t col = (it.hs == 1 || it.hs == 3) ? kMint
                                : (it.hs == 0 && it.met == 1) ? kCyan
-                               : it.hs == 2 ? kAmber : kWhite;
+                               : it.hs == 2 ? kAmber
+                               : it.hs == 0 ? kWhite : kDim;
             add(std::move(row), A::Community, it.hf, col);
         }
     } else {
@@ -1075,6 +1091,37 @@ bool WorldPanel::input_quests(const Event &e, Rect r, float s) {
                 break;
             }
         }
+    } else if (line.action == A::Node) {
+        if (line.key < index.affinity.rows.size()) {
+            const uint32_t bid = index.affinity.rows[line.key].blade;
+            const uint32_t canon = weapon_transmog::canonical_blade_id(bid);
+            for (size_t bi = 0; bi < index.showcase.blades.size(); ++bi) {
+                const auto &b = index.showcase.blades[bi];
+                if ((b.id == bid || b.id == canon) && (free_view || blade_unlock(b).unlocked)) {
+                    save_page();
+                    mode = 4;
+                    blade_role_filter = 0;
+                    blade_group_filter = -1;
+                    filter_blades();
+                    const auto vit = std::find(visible_blades.begin(), visible_blades.end(), bi);
+                    if (vit != visible_blades.end()) {
+                        blade_selected = int(vit - visible_blades.begin());
+                        affinity_cursor = 0;
+                        build_links();
+                        auto lit = std::find_if(links.begin(), links.end(),
+                                                [&](const auto &lk) { return !lk.partner && lk.row == line.key; });
+                        if (lit != links.end()) {
+                            affinity_cursor = int(lit - links.begin());
+                        } else {
+                            affinity_cursor = -1;
+                            links.clear();
+                        }
+                    }
+                    sync_studio_selection();
+                    break;
+                }
+            }
+        }
     } else if (line.action == A::QuestPin) {
         route_quest();
     } else if (line.action == A::QuestAnchorCycle) {
@@ -1085,8 +1132,15 @@ bool WorldPanel::input_quests(const Event &e, Rect r, float s) {
             if (auto *q = index.quests.find_uid(quest_page.quest_uid)) ancs = &q->anchors;
         }
         if (ancs && ancs->size() > 1) {
+            size_t base_idx = quest_page.anchor_idx;
+            if (!quest_page.anchor_manual) {
+                if (const auto *cur = active_quest_anchor()) {
+                    for (size_t i = 0; i < ancs->size(); ++i)
+                        if (&(*ancs)[i] == cur) { base_idx = i; break; }
+                }
+            }
             for (size_t step = 1; step <= ancs->size(); ++step) {
-                const size_t cand = (quest_page.anchor_idx + step) % ancs->size();
+                const size_t cand = (base_idx + step) % ancs->size();
                 if (quest_anchor_visible((*ancs)[cand])) {
                     quest_page.anchor_idx = cand;
                     quest_page.anchor_manual = true;

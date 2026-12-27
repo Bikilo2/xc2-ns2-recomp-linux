@@ -388,7 +388,6 @@ void WorldPanel::route_shop() {
         ui::push_toast(tr("正在核对路线，请稍候", "Checking route. Try again shortly."), "");
         return;
     }
-    shop_session = session;
     if (!r.landing) {
         if (map != npc->map || !nav::pin_world(field.token, index.resources.at(map),
                                                npc->point.x, npc->point.y, npc->point.z,
@@ -431,6 +430,12 @@ void WorldPanel::route_shop() {
         if (!saves::request_travel_target(req)) {
             nav::cancel_world_reservation(journey.reservation);
             journey = {};
+        } else {
+            shop_session = session;
+            shop_session_id = sh.id;
+            talk_session = 0; talk_session_id = 0;
+            material_session = 0; material_session_id = 0;
+            quest_session = 0; quest_session_uid = 0; quest_session_comm = 0;
         }
         return;
     }
@@ -881,7 +886,16 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
         }
         if (!shown_shops)
             add(tr("商铺  ·  暂无可见商铺或手艺来源", "Shops  ·  No visible shop or craft source"), A::Info, 0, kDim);
-        if (free_view) {
+        int reward_links = 0;
+        if (auto qit = index.quests.item_to_quests.find(p.id); qit != index.quests.item_to_quests.end()) {
+            for (uint32_t uid : qit->second) {
+                const auto *qe = index.quests.find_uid(uid);
+                if (!qe || !quest_visible(*qe)) continue;
+                add(tr("任务报酬  ›  ", "Quest reward  ›  ") + qe->title.get(en), A::Quest, uid, kGold);
+                ++reward_links;
+            }
+        }
+        if (free_view && !reward_links) {
             for (const auto &rw : p.rewards)
                 add(tr("任务奖励配置  ·  ", "Listed quest reward  ·  ") + rw.get(en), A::Info, 0, kGold);
         }
@@ -950,7 +964,16 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
         }
         if (!shown_drops)
             add(tr("怪物掉落  ·  暂无可见掉落来源", "Monster drops  ·  No visible drop sources"), A::Info, 0, kDim);
-        if (free_view) {
+        int reward_links = 0;
+        if (auto qit = index.quests.item_to_quests.find(ch.id); qit != index.quests.item_to_quests.end()) {
+            for (uint32_t uid : qit->second) {
+                const auto *qe = index.quests.find_uid(uid);
+                if (!qe || !quest_visible(*qe)) continue;
+                add(tr("任务报酬  ›  ", "Quest reward  ›  ") + qe->title.get(en), A::Quest, uid, kGold);
+                ++reward_links;
+            }
+        }
+        if (free_view && !reward_links) {
             for (const auto &rw : ch.rewards)
                 add(tr("任务奖励配置  ·  ", "Listed quest reward  ·  ") + rw.get(en), A::Info, 0, kGold);
         }
@@ -1057,7 +1080,9 @@ bool WorldPanel::input_shops(const Event &e, Rect r, float s) {
             return true;
         }
         if (in_detail) {
-            shop_page = {0, 0, 0, shop_page.filter, 0, 0, false};
+            const int next_filter =
+                (shop_page.shop_id && (shop_page.filter == 1 || shop_page.filter == 2)) ? 0 : shop_page.filter;
+            shop_page = {0, 0, 0, next_filter, 0, 0, false};
             shop_route = {};
             return true;
         }
@@ -1102,8 +1127,15 @@ bool WorldPanel::input_shops(const Event &e, Rect r, float s) {
         if (auto it = index.shops.shops.find(shop_page.shop_id);
             it != index.shops.shops.end() && it->second.npcs.size() > 1) {
             const auto &npcs = it->second.npcs;
+            size_t base_idx = shop_page.npc_idx;
+            if (!shop_page.npc_manual) {
+                if (const auto *cur = active_shop_npc(it->second)) {
+                    for (size_t i = 0; i < npcs.size(); ++i)
+                        if (&npcs[i] == cur) { base_idx = i; break; }
+                }
+            }
             for (size_t step = 1; step <= npcs.size(); ++step) {
-                const size_t cand = (shop_page.npc_idx + step) % npcs.size();
+                const size_t cand = (base_idx + step) % npcs.size();
                 if (shop_npc_visible(npcs[cand])) {
                     shop_page.npc_idx = cand;
                     shop_page.npc_manual = true;

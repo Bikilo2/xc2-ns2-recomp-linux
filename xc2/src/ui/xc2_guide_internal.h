@@ -357,6 +357,7 @@ struct WorldPanel {
         int cursor{};
     } talk_page;
     uint64_t talk_session{};
+    uint32_t talk_session_id{};
     struct TalkRoute {
         uint64_t visit{}, ticket{}, revision{};
         uint32_t id{}, landing{};
@@ -397,6 +398,7 @@ struct WorldPanel {
         size_t next{};
     } material_routes;
     uint64_t material_session{};
+    uint32_t material_session_id{};
     struct ShopPage {
         uint32_t shop_id{}, pouch_id{}, chip_id{};
         int filter{}, cursor{};
@@ -414,6 +416,7 @@ struct WorldPanel {
         std::string action;
     } shop_route;
     uint64_t shop_session{};
+    uint32_t shop_session_id{};
     struct QuestPage {
         uint32_t quest_uid{}, community_flag{};
         int filter{}, cursor{};
@@ -431,6 +434,7 @@ struct WorldPanel {
         std::string action;
     } quest_route;
     uint64_t quest_session{};
+    uint32_t quest_session_uid{}, quest_session_comm{};
     enum class TalkAction { Info, Open, Route, Blade, Driver, Node, Material, Site, Monster, Pin,
                             Shop, Pouch, Chip, ShopPin, ShopNpcCycle,
                             Quest, Community, QuestPin, QuestAnchorCycle };

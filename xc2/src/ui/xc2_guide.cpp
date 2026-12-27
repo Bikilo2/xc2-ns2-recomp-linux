@@ -199,25 +199,47 @@ void WorldPanel::opened(bool value) {
     detail_tab = 0;
     const auto live = saves::codex_field();
     if (live.token != field.token) {
-        const auto previous = talk_page.id;
-        const auto material = material_page.id;
+        const auto kept_talk = talk_page;
+        const auto kept_talk_sess = talk_session;
+        const auto kept_talk_id = talk_session_id;
+        const auto kept_material = material_page;
+        const auto kept_mat_sess = material_session;
+        const auto kept_mat_id = material_session_id;
         const auto kept_shop = shop_page;
+        const auto kept_shop_sess = shop_session;
+        const auto kept_shop_id = shop_session_id;
         const auto kept_quest = quest_page;
+        const auto kept_quest_sess = quest_session;
+        const auto kept_quest_uid = quest_session_uid;
+        const auto kept_quest_comm = quest_session_comm;
+        const auto cur_sess = saves::travel_session();
         reset_pages();
-        if (mode == 7 && previous && talk_session && talk_session == saves::travel_session())
-            talk_page.id = previous;
-        else talk_session = 0;
-        if (mode == 2 && material && material_session && material_session == saves::travel_session())
-            material_page.id = material;
-        else material_session = 0;
-        if (mode == 8 && (kept_shop.shop_id || kept_shop.pouch_id || kept_shop.chip_id) &&
-            shop_session && shop_session == saves::travel_session())
+        if (mode == 7 && kept_talk.id && kept_talk_sess && kept_talk_sess == cur_sess &&
+            kept_talk.id == kept_talk_id) {
+            talk_page = kept_talk;
+            talk_session = kept_talk_sess;
+            talk_session_id = kept_talk_id;
+        }
+        if (mode == 2 && kept_material.id && kept_mat_sess && kept_mat_sess == cur_sess &&
+            kept_material.id == kept_mat_id) {
+            material_page = kept_material;
+            material_session = kept_mat_sess;
+            material_session_id = kept_mat_id;
+        }
+        if (mode == 8 && kept_shop.shop_id && kept_shop_sess && kept_shop_sess == cur_sess &&
+            kept_shop.shop_id == kept_shop_id) {
             shop_page = kept_shop;
-        else shop_session = 0;
+            shop_session = kept_shop_sess;
+            shop_session_id = kept_shop_id;
+        }
         if (mode == 9 && (kept_quest.quest_uid || kept_quest.community_flag) &&
-            quest_session && quest_session == saves::travel_session())
+            kept_quest_sess && kept_quest_sess == cur_sess &&
+            kept_quest.quest_uid == kept_quest_uid && kept_quest.community_flag == kept_quest_comm) {
             quest_page = kept_quest;
-        else quest_session = 0;
+            quest_session = kept_quest_sess;
+            quest_session_uid = kept_quest_uid;
+            quest_session_comm = kept_quest_comm;
+        }
         scope = 0;
     }
     field = live;

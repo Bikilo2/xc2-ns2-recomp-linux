@@ -681,7 +681,13 @@ inline void load_quests(Index &index, const Bytes &common, const Bytes &gmk, con
                     }
                 }
             }
-            cat.quests.emplace(q.uid, std::move(q));
+            const uint32_t q_uid = q.uid;
+            if (auto cit = children_by_root.find(id); cit != children_by_root.end()) {
+                for (uint32_t cid : cit->second) {
+                    cat.child_to_parent[quest_uid(cid, is_torna)] = q_uid;
+                }
+            }
+            cat.quests.emplace(q_uid, std::move(q));
         }
     };
 
@@ -784,24 +790,14 @@ inline void load_quests(Index &index, const Bytes &common, const Bytes &gmk, con
     // Bidirectional cross-link: 4B Blade Affinity Chart <-> Quests.
     std::map<uint32_t, Text> blade_names;
     for (const auto &b : index.showcase.blades) blade_names[b.id] = b.name;
-    for (const auto &node : index.affinity.rows) {
+    for (size_t row_idx = 0; row_idx < index.affinity.rows.size(); ++row_idx) {
+        const auto &node = index.affinity.rows[row_idx];
         const bool is_torna_blade = (node.blade >= 1127u && node.blade <= 1132u);
         for (const auto &g : node.gates) {
             if (!g.quest_id) continue;
-            // Resolve child quest ID to its root quest if needed.
-            uint32_t root_id = g.quest_id;
-            if (!cat.find(root_id, is_torna_blade)) {
-                if (is_torna_blade && has(q_ira, root_id)) {
-                    if (auto prt = num(q_ira, root_id, "PRTQuestID")) root_id = prt;
-                } else if (!is_torna_blade) {
-                    if (has(q_blade, root_id)) { if (auto prt = num(q_blade, root_id, "PRTQuestID")) root_id = prt; }
-                    else if (has(q_norm, root_id)) { if (auto prt = num(q_norm, root_id, "PRTQuestID")) root_id = prt; }
-                    else if (has(q_mini, root_id)) { if (auto prt = num(q_mini, root_id, "PRTQuestID")) root_id = prt; }
-                    else if (has(q_merc, root_id)) { if (auto prt = num(q_merc, root_id, "PRTQuestID")) root_id = prt; }
-                }
-            }
-            const uint32_t uid = quest_uid(root_id, is_torna_blade);
-            auto qit = cat.quests.find(uid);
+            const auto *found_q = cat.find(g.quest_id, is_torna_blade);
+            if (!found_q) continue;
+            auto qit = cat.quests.find(found_q->uid);
             if (qit == cat.quests.end()) continue;
             push_unique_u32(qit->second.blade_ids, node.blade);
             const auto bn = blade_names.contains(node.blade) ? blade_names.at(node.blade) : Text{};
@@ -810,8 +806,8 @@ inline void load_quests(Index &index, const Bytes &common, const Bytes &gmk, con
                           bn.en + " · " + (!node.ability.en.empty() ? node.ability.en : "Key Affinity") + " Lv." + std::to_string(node.level)};
                 bool dup = false;
                 for (const auto &ex : qit->second.affinity_blades)
-                    if (ex.first == node.blade && ex.second.cn == desc.cn) dup = true;
-                if (!dup) qit->second.affinity_blades.emplace_back(node.blade, std::move(desc));
+                    if (ex.blade_id == node.blade && ex.desc.cn == desc.cn) dup = true;
+                if (!dup) qit->second.affinity_blades.push_back({node.blade, row_idx, std::move(desc)});
             }
         }
     }

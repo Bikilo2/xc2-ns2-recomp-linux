@@ -562,9 +562,20 @@ std::vector<WorldPanel::TalkLine> WorldPanel::material_lines() const {
         const bool best = lines.empty() && std::get<0>(c.rank) < 2 && !std::get<1>(c.rank);
         add(best ? tr("推荐  ", "Suggested  ") + text : text, A::Site, c.site, best ? kMint : kWhite);
     }
+    int reward_links = 0;
+    if (auto qit = index.quests.item_to_quests.find(id); qit != index.quests.item_to_quests.end()) {
+        for (uint32_t uid : qit->second) {
+            const auto *qe = index.quests.find_uid(uid);
+            if (!qe || !quest_visible(*qe)) continue;
+            add(tr("任务报酬  ›  ", "Quest reward  ›  ") + qe->title.get(en), A::Quest, uid, kGold);
+            ++reward_links;
+        }
+    }
     if (free_view) {
-        for (const auto &name : item.rewards)
-            add(tr("任务奖励配置  ·  ", "Listed quest reward  ·  ") + name.get(en), A::Info, 0, kGold);
+        if (!reward_links) {
+            for (const auto &name : item.rewards)
+                add(tr("任务奖励配置  ·  ", "Listed quest reward  ·  ") + name.get(en), A::Info, 0, kGold);
+        }
         if (item.quest_drop && item.drop >= index.drops.size())
             add(tr("任务掉落  ·  暂无可定位怪物", "Quest drop  ·  No mapped enemy"), A::Info, 0, kAmber);
     }
@@ -579,9 +590,26 @@ std::vector<WorldPanel::TalkLine> WorldPanel::material_lines() const {
             ++drops;
         }
     if (!drops) add(tr("掉落  ·  暂无可见来源", "Drops  ·  No visible sources"), A::Info, 0, kDim);
-    add(item.shop ? tr("购买  ·  常规库存", "Buy  ·  Regular stock") : item.extra ?
-        tr("购买  ·  追加库存，条件待确认", "Buy  ·  Additional stock, conditions unknown") :
-        tr("购买  ·  普通商店库存未查到", "Buy  ·  No regular shop listing found"), A::Info, 0, kDim);
+    int shop_links = 0;
+    for (const auto &[sid, sh] : index.shops.shops) {
+        for (const auto &sl : sh.stock) {
+            if (sl.item_id != id) continue;
+            if (!shop_source_visible(sh, sl.is_add, sl.condition_id)) continue;
+            std::string srow = tr("商铺购买  ›  ", "Buy at shop  ›  ") + sh.name.get(en);
+            const auto *snpc = active_shop_npc(sh);
+            const world::Text &sarea = (snpc && !snpc->area.cn.empty()) ? snpc->area : sh.area;
+            if ((snpc || free_view || sh.npcs.empty()) && !sarea.get(en).empty()) srow += "  ·  " + sarea.get(en);
+            srow += sl.is_add ? tr("  ·  追加库存", "  ·  Additional") : tr("  ·  常规库存", "  ·  Regular");
+            add(std::move(srow), A::Shop, sid, kCyan);
+            ++shop_links;
+            break;
+        }
+    }
+    if (!shop_links) {
+        add(item.shop ? tr("购买  ·  常规库存", "Buy  ·  Regular stock") : item.extra ?
+            tr("购买  ·  追加库存，条件待确认", "Buy  ·  Additional stock, conditions unknown") :
+            tr("购买  ·  普通商店库存未查到", "Buy  ·  No regular shop listing found"), A::Info, 0, kDim);
+    }
     if (item.key) add(tr("贵重物品  ·  任务专用性待确认", "Key item  ·  Quest exclusivity unknown"), A::Info, 0, kAmber);
     return lines;
 }
@@ -642,12 +670,17 @@ void WorldPanel::route_material() {
         req.jump_id = lm.jump;
         req.msg_id = lm.msgId;
         req.auto_confirm = true;
-        material_session = session;
         ui::push_toast(tr("请在原生地图确认旅行", "Confirm travel on the game map"), lm.name.get(ui::hub_english()));
         ui::close_quick_hub();
         if (!saves::request_travel_target(req)) {
             nav::cancel_world_reservation(journey.reservation);
             journey = {};
+        } else {
+            material_session = session;
+            material_session_id = id;
+            talk_session = 0; talk_session_id = 0;
+            shop_session = 0; shop_session_id = 0;
+            quest_session = 0; quest_session_uid = 0; quest_session_comm = 0;
         }
         return;
     }

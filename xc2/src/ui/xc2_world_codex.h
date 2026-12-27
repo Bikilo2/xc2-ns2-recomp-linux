@@ -687,6 +687,11 @@ struct QuestRewardItem {
     Text name;
     bool is_pouch{}, is_chip{}, is_material{}, is_contract{};
 };
+struct QuestAffinityRef {
+    uint32_t blade_id{};
+    size_t row{};
+    Text desc;
+};
 struct QuestEntry {
     uint32_t uid{}, id{}, flag_prt{}, zone_map{}, client_npc{};
     QuestKind kind{};
@@ -698,7 +703,7 @@ struct QuestEntry {
     std::vector<QuestRewardItem> reward_items;
     std::vector<uint32_t> unlocked_shops;
     std::vector<uint32_t> community_flags;
-    std::vector<std::pair<uint32_t, Text>> affinity_blades;
+    std::vector<QuestAffinityRef> affinity_blades;
     // Mercenary Mission fields (kind == QuestKind::Merc)
     uint32_t merc_id{}, duration_min{}, merc_category{}, unlock_cond{};
     std::vector<Text> merc_reqs;
@@ -722,13 +727,19 @@ struct CommunityMember {
 };
 struct QuestCatalog {
     std::map<uint32_t, QuestEntry> quests;
+    std::unordered_map<uint32_t, uint32_t> child_to_parent; // child quest_uid -> root quest_uid
     std::map<uint32_t, CommunityMember> community;
     std::array<uint32_t, 6> community_thresholds{1u, 16u, 32u, 48u, 64u, 89u};
     std::map<uint32_t, ShopCondition> conditions;
     std::map<uint32_t, std::vector<uint32_t>> item_to_quests;
     const QuestEntry *find(uint32_t id, bool torna) const {
-        const auto it = quests.find(quest_uid(id, torna));
-        return it == quests.end() ? nullptr : &it->second;
+        const uint32_t u = quest_uid(id, torna);
+        if (const auto it = quests.find(u); it != quests.end()) return &it->second;
+        if (const auto cit = child_to_parent.find(u); cit != child_to_parent.end()) {
+            const auto pit = quests.find(cit->second);
+            return pit == quests.end() ? nullptr : &pit->second;
+        }
+        return nullptr;
     }
     const QuestEntry *find_uid(uint32_t uid) const {
         const auto it = quests.find(uid);

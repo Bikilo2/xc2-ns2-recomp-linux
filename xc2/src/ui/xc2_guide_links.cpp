@@ -169,12 +169,16 @@ void WorldPanel::reset_pages() {
     restore_landmark = 0;
     history.clear();
     talk_page = {};
+    talk_session = 0; talk_session_id = 0;
     material_page = {};
     material_routes = {};
+    material_session = 0; material_session_id = 0;
     shop_page = {};
     shop_route = {};
+    shop_session = 0; shop_session_id = 0;
     quest_page = {};
     quest_route = {};
+    quest_session = 0; quest_session_uid = 0; quest_session_comm = 0;
     links.clear();
     affinity_cursor = -1;
     affinity_detail = false;

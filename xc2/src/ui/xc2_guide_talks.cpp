@@ -514,6 +514,8 @@ bool WorldPanel::input_talks(const Event &e, Rect r, float s) {
     using A = TalkAction;
     if (line.action == A::Material) open_material(uint32_t(line.key));
     else if (line.action == A::Monster) jump_to_monster_entry(line.key);
+    else if (line.action == A::Quest) open_quest(uint32_t(line.key));
+    else if (line.action == A::Shop) open_shop(uint32_t(line.key));
     else if (line.action == A::Site) {
         save_page();
         material_page.site = line.key;
@@ -654,7 +656,6 @@ void WorldPanel::route_talk(const world::Talk &t) {
         ui::push_toast(tr("请稍候，正在核对路线", "Checking route. Try again shortly."), "");
         return;
     }
-    talk_session = session;
     if (map == site->map && !lm) {
         const auto p = site->point;
         if (nav::pin_world(field.token, index.resources.at(map), p.x, p.y, p.z, t.name.cn, t.name.en)) {
@@ -694,6 +695,12 @@ void WorldPanel::route_talk(const world::Talk &t) {
     if (!saves::request_travel_target(req)) {
         nav::cancel_world_reservation(journey.reservation);
         journey = {};
+    } else {
+        talk_session = session;
+        talk_session_id = t.id;
+        material_session = 0; material_session_id = 0;
+        shop_session = 0; shop_session_id = 0;
+        quest_session = 0; quest_session_uid = 0; quest_session_comm = 0;
     }
 }
 } // namespace xc2::guide::detail
