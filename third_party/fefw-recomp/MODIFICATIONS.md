@@ -694,3 +694,43 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 ## retain contact shadows behind character blockers
 
 - Use bounded character thickness for point-light contact shadows on scene surfaces. Regenerate the contact-shadow shader.
+
+## 2026-12-27 - AMD frame pacing with FSR 3 frame generation
+
+- `runtime/src/gfx/extras/framegen_ffx.{h,cpp}` and `lowlat.cpp` check whether this device installed the FFX presentation hooks. Suppress Anti-Lag 2 for that session to prevent recurring stalls (#269, #276). Keep the user's saved latency setting and normal frame pacing.
+- Explain the exception in `runtime/src/gfx/play/play_ui.cpp` and `runtime/docs/CONFIG.md`.
+
+## 2026-12-27 - AMD integrated GPU pool imports and device-loss reports
+
+- `runtime/src/gfx/nvn/nvn_gpu_pool.cpp` and `nvn_pool_policy.h` use the same aligned pool layout for prefetch and first use. On AMD integrated GPUs without mirror capture, default to lazy disjoint imports for direct host pools of 256 MiB or more. Keep the smaller movie pool contiguous. Direct non-NVIDIA chunks cannot overlap, including explicit opt-in.
+- `runtime/src/gfx/nvn/nvn_gpu.cpp`, `nvn_gpu_internal.h` and `nvn_gpu_pool.cpp` report live external host allocations, the latest accepted NVN batch and Vulkan heap budgets. Distinguish submit-time device memory exhaustion from confirmed device loss.
+- Update `runtime/docs/CONFIG.md` and extend `runtime/tests/gfx/test_nvn_pool_import.cpp` with policy checks, split NV12 copies and import accounting. This mitigates host import pressure in #245, #154 and #274. Confirmation on affected hardware is pending.
+
+## 2026-12-27 - NVIDIA device loss diagnostics (#278)
+
+- Add an opt-in exact fragment shader override in `runtime/src/gfx/nvn/nvn_replay.cpp` to test feedback copies independently of mirror capture and global feedback reuse. Document it in runtime/docs/CONFIG.md.
+- Label render passes opened by feedback draws with the opening fragment shader and feedback path. Mark both sides of the guest upscaler replay on devices supporting NVIDIA diagnostic checkpoints.
+
+## 2026-12-27 - Movie startup diagnostics (#281)
+
+- In runtime/src/media/video_codec.cpp, record the game movie basename, decoder start completion, stop and first input per decoder. Preserve the explicit movie skip path. The Python report collector can request process-specific thread dumps while the loading screen continues presenting.
+
+## 2026-12-27 - Fullscreen window bounds snap on Win32 (#277)
+
+- In runtime/include/nxrt/platform.h, runtime/src/gfx/platform.cpp and runtime/src/gfx/play/play.cpp, add `platform::ensure_fullscreen_bounds()` and run it after entering fullscreen and on play-mode startup so any Win32 decorated-to-borderless frame offset (e.g. `(-8,-31)` leaving the taskbar visible) is logged and snapped to `MONITORINFO::rcMonitor` with `SWP_FRAMECHANGED`. Covered in `runtime/tests/gfx/test_platform.cpp`.
+
+## 2026-12-27 - Skip PBR DoF replacement on auto-focus variant (#273)
+
+- In runtime/src/gfx/nvn/nvn_replay_pbr_hdr.cpp, stop intercepting `b05ab4239763ca67` (whose focus distance and inverse range come from dynamic vertex-shader outputs rather than `fp_c3[1].xy`) and do not `fabs()` non-positive `inv_range` values on `5902c268704f4372` / `793ac0c55f8945df`. Prevents cutscene-wide blur when M2 PBR DoF is enabled.
+
+## 2026-12-27 - Fix PBR glowing eyes and blocked point-light character shadows (#270)
+
+- In `runtime/scripts/pbr_shaders/deferred/char_crystal_anime.glsl` and `composite/character_m3.glsl`, scale `sclera_warm`, `iris_shift`, `env_sky_eye`, and M3 `baked_dot` sparkle by `eye_light_floor` / `eye_light` and lower the dark-room `eye_light` floor from `0.55` to `0.14` so eyes no longer glow in dark/indoor rooms.
+- In `runtime/scripts/pbr_shaders/stages/pbr_contact_shadows.comp`, expand the character blocker volume check in `cs_trace_local_light` when the character is physically adjacent to the receiver (`center_z - scene_dist < min(dist + 0.5, 2.0)`) so cast shadows remain intact when a character moves in front of a point light. Regenerated `pbr_shaders.inc` (22/22 `spirv-val` PASS).
+
+## 2026-12-27 - Fix froxel volumetric fog flicker, blocky pulsing lights, and invisible-light orbs (#272)
+
+- In `runtime/scripts/pbr_shaders/stages/pbr_froxel_inject.comp`:
+  - Reject zero/degenerate-radius lights (`pos_rad.w <= 0.05` or `inv_rad <= 1e-5`) and wide dim mid-air ambient-fill lights (`eff_rad > 18m && lmax < 0.40`, `lmax < 0.06` with smooth visibility ramp).
+  - Clamp `halo_rad` strictly within `eff_rad * 0.90`, multiply by native `att_params` falloff, and soften the near-center singularity (`core_r2 + d*d`) so point/spot light volumes never clip to rectangular cluster tiles or flicker during camera motion.
+  - Use luminance-adaptive temporal reprojection blend (`0.14..0.65`) so intensity-varying lights update cleanly without blocky history trails. Regenerated `pbr_shaders.inc` (22/22 `spirv-val` PASS).

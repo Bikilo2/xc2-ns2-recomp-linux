@@ -501,6 +501,10 @@ void ffx_fg_install(gfx::Device& dev, uint32_t extra_queues) {
     NXLOG_I(kTag, "FSR 3 frame generation: amd_fidelityfx_vk.dll loaded, swapchain calls go through it (3 extra queues in family %u)", fam);
 }
 
+bool ffx_fg_installed(const gfx::Device& dev) {
+    return g().dev == &dev && vkQueuePresentKHR == &hook_present;
+}
+
 bool ffx_fg_frame(VkCommandBuffer cb, const FfxFgFrame& fr) {
     Ffx& f = g();
     if (!f.sc_ctx) return false;

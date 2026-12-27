@@ -27,6 +27,9 @@ See [docs/BUILD.md](docs/BUILD.md). In short: a Windows toolchain (MSVC + LLVM c
 
 ## Before you open a pull request
 
+- For larger features or architectural changes, start a short design thread in
+  [GitHub Discussions (`Ideas & Architecture`)](https://github.com/weile10000/xc2-ns2-recomp/discussions) first so
+  we can align on scope before you invest heavy coding time.
 - Read [docs/INVARIANTS.md](docs/INVARIANTS.md) — the three rules above all else.
 - Keep the guest data out of the diff. Nothing under `xc2/game/` may be committed.
 - If you change a shader patch, run `tools\build\patch-shaders.ps1 -Check` and make sure it exits 0.
@@ -41,9 +44,19 @@ See [docs/BUILD.md](docs/BUILD.md). In short: a Windows toolchain (MSVC + LLVM c
 - Say which build you tested on, and what you measured. Numbers with a scene and a build are worth more than
   "it feels faster".
 
-## Optional gameplay enhancements & experimental features
+## Project scope & optional gameplay enhancements
 
-We separate optional enhancements by technical boundary rather than authorship:
+We draw a clear line between mainline runtime/QoL features and community cheats/balance mods:
+
+- **In scope (Mainline & Non-Invasive QoL)**: Faithful static recompilation, rendering/platform improvements, and
+  read-only or infrastructure enhancements that preserve stock gameplay rules, progression locks, and save compatibility
+  (e.g. 3D navigation, voice subtitles, photo mode, visual-only Wardrobe/Transmog, read-only overlays).
+- **Out of scope for mainline (Community Mods & Cheats)**: Built-in trainers, drop/gacha rate overrides, bypassing
+  NG+ unlock conditions, or walking/battle speedhacks. Please author these as standalone community mods or DMNT cheats
+  (see [docs/MODS.md](docs/MODS.md)) and share them in
+  [GitHub Discussions (`Mods & Cheats`)](https://github.com/weile10000/xc2-ns2-recomp/discussions).
+
+For optional enhancements that **are** in scope, we separate them by technical boundary rather than authorship:
 
 - **Read-only UX / accessibility overlays** (e.g. 3D navigation, voice subtitles, button prompts — read-only memory
   inspection that never alters gameplay rules, gamepad chords, or saves) may default to ON and be exposed in the

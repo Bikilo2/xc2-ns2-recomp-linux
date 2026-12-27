@@ -18,6 +18,7 @@ bool ffx_fg_wanted();   // [dlss] frame_gen = fsr3 and amd_fidelityfx_vk.dll fou
 // install once the device and its first queue exist (before any swapchain).
 uint32_t ffx_fg_extra_queues(uint32_t family_queue_count);
 void ffx_fg_install(gfx::Device& dev, uint32_t extra_queues);
+bool ffx_fg_installed(const gfx::Device& dev);
 
 struct FfxFgFrame {
     VkImage depth = VK_NULL_HANDLE, motion = VK_NULL_HANDLE;   // render size, GENERAL, oriented as the backbuffer (framegen.cpp)

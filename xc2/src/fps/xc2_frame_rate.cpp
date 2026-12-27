@@ -46,6 +46,27 @@ static std::atomic<float> g_fps_limiter_step{1.0f / 60.0f};
 static std::atomic<float> g_fps_game_step{1.0f / 60.0f};
 static uint64_t g_fps_main_base = 0;
 
+// renderSyncSys polls until elapsed (s8) exceeds step * 0.997. Sleep only the
+// coarse part and leave the final comparison and time sampling to the guest.
+static void wait_render_sync_301(float elapsed, float step) {
+    constexpr float tail = 0.0005f;
+    const float seconds = step * 0.997f - elapsed - tail;
+    if (!(elapsed >= 0.0f && seconds > 0.0f && seconds <= 0.034f)) return;
+
+    struct Timer {
+        HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                              TIMER_MODIFY_STATE | SYNCHRONIZE);
+        ~Timer() { if (handle) CloseHandle(handle); }
+    };
+    static thread_local Timer timer;
+    if (!timer.handle) return;
+    LARGE_INTEGER due{};
+    due.QuadPart = -static_cast<LONGLONG>(seconds * 10000000.0f);
+    if (!due.QuadPart || !SetWaitableTimerEx(timer.handle, &due, 0, nullptr, nullptr, nullptr, 0)) return;
+    // Bound the wait even if the timer fails to signal. The guest will poll again.
+    WaitForSingleObject(timer.handle, static_cast<DWORD>(seconds * 1000.0f) + 2);
+}
+
 // Retail 3.0.1 vsync-period virtual override (main+0xba1320, vtable slot +0xc8 at main+0xe62780; zero direct BL callers).
 // Separates NS1-style dual words without binary patching:
 //   - renderSyncSys limiter (lr = main+0xb8eb4c / 0xb8ebd0) receives exact target step (1/90 gameplay, 1/60 cutscene), never self-locking;
@@ -78,6 +99,7 @@ static void host_vsync_period_301(::Ctx *c) {
     }
     const float step = is_limiter ? g_fps_limiter_step.load(std::memory_order_relaxed)
                                   : g_fps_game_step.load(std::memory_order_relaxed);
+    if (is_limiter) wait_render_sync_301(c->v[8].f[0], step);
     c->v[0].u64[0] = 0;
     c->v[0].u64[1] = 0;
     c->v[0].f[0] = step / static_cast<float>(iv);
@@ -313,8 +335,21 @@ void arm_frame_rate(uint64_t main_base, nxrt::FrameLimiter* limiter) {
                 g_fps_limiter_step.store(static_cast<float>(target), std::memory_order_relaxed);
                 double step = target;
                 if (follow) {
-                    const double recent_ms = limiter->recent_mean_ms(5, 250.0);
-                    if (recent_ms > 0.0) step = (std::max)(target, recent_ms / 1000.0);
+                    // Measure actual game-present intervals via lock-free frame_times_recent (1:1 with real game
+                    // presents) rather than FrameLimiter::recent_mean_ms. When DLSS-G / FSR 3 FG disables the runtime
+                    // low-latency backend, pace_boundary_due() can coalesce presents with present_ahead=1 and inflate
+                    // limiter intervals to 25-33 ms while the game still runs at 60 fps, speeding up the clock (#268).
+                    float recent[5];
+                    const size_t n = nxrt::frame_times_recent(recent, 5);
+                    double sum = 0.0;
+                    size_t cnt = 0;
+                    for (size_t i = 0; i < n; ++i) {
+                        if (recent[i] > 0.0f && recent[i] < 250.0f) {
+                            sum += static_cast<double>(recent[i]);
+                            ++cnt;
+                        }
+                    }
+                    if (cnt >= 2) step = (std::max)(target, (sum / static_cast<double>(cnt)) / 1000.0);
                     step = (std::min)(step, 1.0 / 15.0);
                 }
                 g_fps_game_step.store(static_cast<float>(step), std::memory_order_relaxed);

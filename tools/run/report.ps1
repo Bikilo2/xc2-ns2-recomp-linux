@@ -77,7 +77,12 @@ foreach ($v in $vuids) {
         $seen[$id]++
     }
 }
-$summary = @('count  id')
+$ready = $lines | Where-Object { $_ -match 'gfx: device ready:' } | Select-Object -Last 1
+$validation = if ($ready -match 'validation on,') { 'Vulkan validation active.' }
+elseif ($lines -match 'VK_LAYER_KHRONOS_validation is not installed') { 'Vulkan validation inactive (requested but layer missing). An empty list is inconclusive.' }
+elseif ($ready -match 'validation off,') { 'Vulkan validation inactive. An empty list is inconclusive.' }
+else { 'Vulkan validation status unknown (no confirmed device status).' }
+$summary = @($validation, '', 'count  id')
 foreach ($k in ($seen.Keys | Sort-Object { -$seen[$_] })) { $summary += ('{0,-6} {1}' -f $seen[$k], $k) }
 Save-Section 'vuids.txt' ($summary + @('') + @('--- first ' + $VuidLimit + ' full messages ---') + @($vuids | Select-Object -First $VuidLimit))
 
@@ -124,9 +129,10 @@ if (Test-Path $csv) {
 
 # 6. tell the reader what they are looking at
 $readme = @(
-    'Rendering report, ' + (Get-Date -Format 'yyyy-MM-dd HH:mm'),
+    ('Rendering report, ' + (Get-Date -Format 'yyyy-MM-dd HH:mm')),
     '',
-    'run.log           the whole log of one run, validation layer on',
+    $validation,
+    'run.log           the whole log of one run',
     'vuids.txt         every VUID by count, then the first ' + $VuidLimit + ' in full',
     'features.txt      the capability lines the driver reported',
     'device-lost.txt   anything that says the device went away (empty is good)',

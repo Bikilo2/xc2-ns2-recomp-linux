@@ -1,0 +1,23 @@
+title: ""
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### General & Q&A / 使用答疑与日常交流
+        - Please check [QUICKSTART.md](https://github.com/weile10000/xc2-ns2-recomp/blob/main/docs/QUICKSTART.md) and [TROUBLESHOOTING.md](https://github.com/weile10000/xc2-ns2-recomp/blob/main/docs/TROUBLESHOOTING.md) first.
+        - **Zero Game Data / 版权红线：** Do **NOT** ask for or share game files, dumps, keys, DLC, or external copyrighted packs.
+        - **Security / 防骗提醒：** Never run remote `irm | iex` / `powershell -enc` commands posted by random users.
+  - type: checkboxes
+    id: legal-ack
+    attributes:
+      label: Rules Confirmation / 版规确认
+      options:
+        - label: "My post does not request or share copyrighted game files, keys, or dumps. / 本帖不索要也不分享任何游戏本体、密钥或版权资源。"
+          required: true
+  - type: textarea
+    id: content
+    attributes:
+      label: Question or Discussion / 提问或讨论内容
+      description: "Include your release version, GPU, and relevant settings if asking for setup/tuning help. / 如咨询安装或画质调优，请附带版本号、显卡型号与相关设置。"
+    validations:
+      required: true

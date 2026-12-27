@@ -1459,11 +1459,13 @@ bool replay_pbr_dof_replace_draw(const ProgLayout& pl) {
         return false;
     }
 
-    // Intercept all 3 native full-res DoF composite FS variants writing into the main HDR scene target:
-    //   5902c268704f4372 (title/standard), 793ac0c55f8945df (field/cutscene), b05ab4239763ca67 (auto-focus/cutscene).
+    // Intercept the native full-res DoF composite FS variants that read focus/range directly from fp_c3[1]:
+    //   5902c268704f4372 (title/standard), 793ac0c55f8945df (field/cutscene).
+    // Do NOT intercept b05ab4239763ca67 (cutscene auto-focus): its focus_dist and inv_range are computed dynamically
+    // in the vertex shader and passed via interpolated attributes rather than fp_c3[1].xy, so replacing it with
+    // fp_c3[1] / vp_c3[1] focuses at the wrong depth and blurs the entire shot (#273).
     const bool is_dof_comp = (fs->hash == "5902c268704f4372" ||
-                              fs->hash == "793ac0c55f8945df" ||
-                              fs->hash == "b05ab4239763ca67");
+                              fs->hash == "793ac0c55f8945df");
     if (!is_dof_comp) return false;
     if (replay_host_ncolor() != 1) return false;
     Texture* target = replay_host_color_tex(0);
@@ -1475,22 +1477,8 @@ bool replay_pbr_dof_replace_draw(const ProgLayout& pl) {
     if (!hp) return false;
     float coc[4] = {};
     std::memcpy(coc, static_cast<const uint8_t*>(hp) + 16u, sizeof coc);
-    // For b05ab4239763ca67 (VS-forwarded focus/range), fall back to vp_c3[1].xy if fp_c3[1].xy is zero.
-    if (fs->hash == "b05ab4239763ca67" && std::fabs(coc[1]) <= 1e-6f) {
-        const ReplayUboBind vu = replay_host_ubo(kVertex, 0);
-        if (vu.addr && (vu.size == 0 || vu.size >= 32u)) {
-            if (const void* vhp = host_ptr(vu.addr)) {
-                float vc3_1[4] = {};
-                std::memcpy(vc3_1, static_cast<const uint8_t*>(vhp) + 16u, sizeof vc3_1);
-                if (std::isfinite(vc3_1[0]) && std::isfinite(vc3_1[1]) && std::fabs(vc3_1[1]) > 1e-6f) {
-                    coc[0] = vc3_1[0];
-                    coc[1] = vc3_1[1];
-                }
-            }
-        }
-    }
     if (!std::isfinite(coc[0]) || !std::isfinite(coc[1]) || !std::isfinite(coc[2]) || !std::isfinite(coc[3])) return false;
-    coc[1] = std::fabs(coc[1]);
+    // Match native FClamp(abs(z - focus) * inv_range, 0, 1): non-positive inv_range produces zero CoC.
     if (coc[1] <= 1e-6f || coc[2] <= 0.0005f) return false;
 
     // Native Pass 1 step_uv * 6 taps reproduces 720p-equivalent bokeh disc diameter; fallback 0.011 UV (~14 px @ 720p).

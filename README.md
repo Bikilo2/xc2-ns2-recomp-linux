@@ -10,7 +10,7 @@
 [![Platform: Linux x64](https://img.shields.io/badge/Platform-Linux%20x64-FCC624?style=flat-square&logo=linux&logoColor=black)](#build-from-source-on-linux)
 [![Graphics: Vulkan 1.3](https://img.shields.io/badge/Graphics-Vulkan%201.3-AC162C?style=flat-square)](docs/COMPATIBILITY.md)
 
-**English** · [Deutsch](README.de.md) · [中文](README.zh.md) · [Releases](https://github.com/weile10000/xc2-ns2-recomp/releases) · [Changelog](CHANGELOG.md) · [Compatibility](docs/COMPATIBILITY.md) · [Mods](docs/MODS.md) · [Texture Authoring](docs/PBR_AUTHORING_GUIDE.md) · [Voice Subtitles](docs/VOICE-SUBTITLES.md) · [Issues](https://github.com/weile10000/xc2-ns2-recomp/issues)
+**English** · [Deutsch](README.de.md) · [中文](README.zh.md) · [Releases](https://github.com/weile10000/xc2-ns2-recomp/releases) · [Discussions](https://github.com/weile10000/xc2-ns2-recomp/discussions) · [Changelog](CHANGELOG.md) · [Compatibility](docs/COMPATIBILITY.md) · [Mods](docs/MODS.md) · [Texture Authoring](docs/PBR_AUTHORING_GUIDE.md) · [Voice Subtitles](docs/VOICE-SUBTITLES.md) · [Issues](https://github.com/weile10000/xc2-ns2-recomp/issues)
 
 </div>
 
@@ -46,13 +46,23 @@ An ahead-of-time ("static") recompilation of the **Nintendo Switch 2 program of 
 | Subsystem | Implementation |
 |---|---|
 | **Recompilation & Link** | `nxrecomp` lifts all 7 Switch 2 NSO modules (`main`, `sdk`, `subsdk0..3`, `rtld`) to C++ and links natively with bundled Zig/Clang or MSVC/clang-cl |
-| **Graphics & Upscaling** | NVN / NVN2 → Vulkan 1.3 replay; Maxwell & Ampere SASS translated offline to SPIR-V; built-in **TAAU**, configurable render-quality & output presets (`1080p`/`1440p`/`4K`), plus optional official downloaders in the launcher for **AMD FSR 3/4** and **NVIDIA DLSS** (Windows); on Linux **FSR 3.1** is built in |
+| **Graphics & Upscaling** | NVN / NVN2 → Vulkan 1.3 replay; Maxwell & Ampere SASS translated offline to SPIR-V; built-in **TAAU**, native 30–240 FPS & live resolution/ultrawide scaling, optional official downloaders for **AMD FSR 3/4** and **NVIDIA DLSS** (Windows; on Linux **FSR 3.1** is built in), plus deferred **PBR lighting**, 3D froxel volumetrics, and Hi-Z SSGI |
 | **Movies & Cutscenes** | 4K AV1 (`3840×2160`) hardware decoding via FFmpeg Vulkan Video / D3D11VA / NVDEC (Vulkan Video / NVDEC on Linux) with `dav1d` software fallback and live cutscene hand-back |
-| **Audio** | Software Opus + `nn::audio` routed to Windows XAudio2 (SDL3 audio on Linux) |
+| **Audio** | Software Opus + `nn::audio` routed to Windows XAudio2 (stereo + opt-in 5.1 surround; SDL3 audio on Linux) |
 | **Languages** | All 11 retail text languages selectable in the launcher (`zh-Hans`, `zh-Hant`, `ja`, `en-GB`, `fr`, `de`, `it`, `es`, `ko`, etc.); Japanese & English voices |
-| **Input & UI** | Keyboard/mouse and gamepad remapping; live **F1** in-game overlay (display, upscaling, audio, pad, keybindings; Chinese, English and German menus); launcher handles pre-boot options and one-click diagnostic reports |
+| **Input, Camera & UI** | Keyboard/mouse and gamepad remapping; live **F1** in-game overlay (display, upscaling, audio, pad, keybindings, extras; Chinese, English and German menus); **6DoF Free Camera & Hide HUD**, 3D navigation, voice subtitles; launcher handles setup and one-click diagnostic reports |
 | **Linux** | Native ELF build (no Wine/Proton): self-contained AppImage with bundled Zig, Python and shader translator, desktop menu entry, `XC2_PLAY=1` to skip the launcher |
-| **Mod Support (WIP)** | RomFS & archive record layering scaffold under `tools/mods/` (see [docs/MODS.md](docs/MODS.md)) |
+| **Mods, Cheats & Wardrobe** | MO2-style launcher Mod Manager with drag-and-drop intake, RomFS/`bf2.ard` runtime overrides, `.ips`/`.pchtxt` code patches, Atmosphère DMNT Cheats VM, live **Wardrobe** & **Weapon Transmog** (with automatic Switch 1 `.wismt` shader repair), and custom Texture Packs (see [docs/MODS.md](docs/MODS.md), [docs/TEXTURE_PACKS.md](docs/TEXTURE_PACKS.md)) |
+
+---
+
+## Project Scope & Non-Goals
+
+To keep the codebase maintainable and faithful to the original game, we draw a clear boundary between mainline features and community mods/cheats:
+
+1. **Mainline Core (In Scope):** Faithful static recompilation, stability, performance, and native PC platform/graphics features (Vulkan replay, PBR/volumetrics, upscaling, high refresh rate, ultrawide, audio, input, and diagnostics).
+2. **Non-Invasive QoL (Carefully Considered):** Enhancements that improve accessibility or platform convenience **without altering stock gameplay rules, progression locks, drop/gacha math, or logic time-step** — e.g. read-only overlays, photo mode, visual-only Wardrobe/Transmog, or multi-slot save management. Disabling them leaves saves 100% stock-compatible.
+3. **Gameplay Cheats & Balance Tweaks (Out of Scope for Mainline):** Built-in trainers, gacha/drop rate edits, unlocking NG+ content in a fresh playthrough, or walking/battle speedhacks (which couple deeply with cutscenes, timers, and state machines). These belong in **community mods or DMNT cheats** ([docs/MODS.md](docs/MODS.md)) and can be shared in **[GitHub Discussions](https://github.com/weile10000/xc2-ns2-recomp/discussions)** (`Mods & Cheats`). Issues occurring with third-party mods or cheats enabled are not accepted as official bug reports.
 
 ---
 
@@ -172,8 +182,8 @@ The launcher (`launcher/`, Tauri) does the same Set up and Play from its window:
 | Category | Documents |
 |---|---|
 | **Getting Started** | [QUICKSTART.md](docs/QUICKSTART.md) · [COMPATIBILITY.md](docs/COMPATIBILITY.md) · [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) · [SETTINGS.md](docs/SETTINGS.md) |
-| **Building & Internals** | [BUILD.md](docs/BUILD.md) · [ENVIRONMENT.md](docs/ENVIRONMENT.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [MEDIA.md](docs/MEDIA.md) · [MODS.md](docs/MODS.md) · [VOICE-SUBTITLES.md](docs/VOICE-SUBTITLES.md) |
-| **Governance & History** | [INVARIANTS.md](docs/INVARIANTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) · [STATUS.md](STATUS.md) · [SECURITY.md](SECURITY.md) |
+| **Building & Internals** | [BUILD.md](docs/BUILD.md) · [ENVIRONMENT.md](docs/ENVIRONMENT.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [MEDIA.md](docs/MEDIA.md) · [MODS.md](docs/MODS.md) · [TEXTURE_PACKS.md](docs/TEXTURE_PACKS.md) · [PBR_AUTHORING_GUIDE.md](docs/PBR_AUTHORING_GUIDE.md) · [VOICE-SUBTITLES.md](docs/VOICE-SUBTITLES.md) |
+| **Governance & Community** | [INVARIANTS.md](docs/INVARIANTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) · [STATUS.md](STATUS.md) · [SECURITY.md](SECURITY.md) · [Discussions](https://github.com/weile10000/xc2-ns2-recomp/discussions) |
 
 ---
 

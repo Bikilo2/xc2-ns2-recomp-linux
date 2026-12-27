@@ -1,5 +1,5 @@
 name: Feature request
-description: Something the emulator or the toolchain should do
+description: Something the recompiled runtime, renderer, launcher, or toolchain should do
 labels: [enhancement]
 body:
   - type: markdown
@@ -7,6 +7,11 @@ body:
       value: |
         **Please check the [latest release](https://github.com/weile10000/xc2-ns2-recomp/releases/latest) first** — your idea may already be in recent builds. Do **not** upload or link to game files, keys, or external voice/subtitle packs.
         **提交前请先确认最新版是否已包含该功能；严禁上传或分享游戏文件、密钥及任何外部语音/字幕包或其下载链接。**
+
+        > **Project Scope / 功能边界提醒：**
+        > Mainline focuses on faithful static recompilation, stability, rendering/platform features, and non-invasive QoL that preserves stock gameplay rules. **Built-in cheats, drop/gacha rate edits, NG+ unlock bypasses, and walking/battle speedhacks are out of scope** — please use community mods/cheats ([`docs/MODS.md`](https://github.com/weile10000/xc2-ns2-recomp/blob/main/docs/MODS.md)) and share/discuss them in **[GitHub Discussions](https://github.com/weile10000/xc2-ns2-recomp/discussions)** (`Mods & Cheats`).
+        > 主线聚焦忠实重编译、稳定性、渲染/平台体验及不破坏原版规则的便利增强；**金手指、修改抽卡/掉率、绕过二周目限制、移速/战斗倍速等玩法魔改不纳入主线内置范围**，请通过社区 Mod/金手指实现并前往 **[Discussions](https://github.com/weile10000/xc2-ns2-recomp/discussions)** 交流。
+
         **⚠️ Security / 防骗提醒：** Never run `irm | iex` / `powershell -enc` "cache-clear fix" commands posted by random commenters. 维护者绝不会在评论区让你运行远程下载执行命令，请仅信任 **Owner / Collaborator** 徽章回复。
   - type: textarea
     id: what

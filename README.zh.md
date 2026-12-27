@@ -10,7 +10,7 @@
 [![运行平台: Linux x64](https://img.shields.io/badge/Platform-Linux%20x64-FCC624?style=flat-square&logo=linux&logoColor=black)](#在-linux-上从源码构建)
 [![图形接口: Vulkan 1.3](https://img.shields.io/badge/Graphics-Vulkan%201.3-AC162C?style=flat-square)](docs/COMPATIBILITY.md)
 
-[English](README.md) · [Deutsch](README.de.md) · **中文** · [发布页面 (Releases)](https://github.com/weile10000/xc2-ns2-recomp/releases) · [更新日志](CHANGELOG.md) · [兼容性说明](docs/COMPATIBILITY.md) · [模组指南](docs/MODS.md#中文) · [材质创作指南](docs/PBR_AUTHORING_GUIDE.md#中文) · [语音字幕](docs/VOICE-SUBTITLES.md#中文) · [问题反馈 (Issues)](https://github.com/weile10000/xc2-ns2-recomp/issues)
+[English](README.md) · [Deutsch](README.de.md) · **中文** · [发布页面 (Releases)](https://github.com/weile10000/xc2-ns2-recomp/releases) · [社区讨论 (Discussions)](https://github.com/weile10000/xc2-ns2-recomp/discussions) · [更新日志](CHANGELOG.md) · [兼容性说明](docs/COMPATIBILITY.md) · [模组指南](docs/MODS.md#中文) · [材质创作指南](docs/PBR_AUTHORING_GUIDE.md#中文) · [语音字幕](docs/VOICE-SUBTITLES.md#中文) · [问题反馈 (Issues)](https://github.com/weile10000/xc2-ns2-recomp/issues)
 
 </div>
 
@@ -46,13 +46,23 @@
 | 子系统 | 实现能力 |
 |---|---|
 | **静态重编译与链接** | 通过 `nxrecomp` 举升全套 7 个 Switch 2 NSO 模块（`main`、`sdk`、`subsdk0..3`、`rtld`），并用自带 Zig/Clang 或 MSVC/clang-cl 链接为原生程序 |
-| **图形渲染与超分** | NVN / NVN2 → Vulkan 1.3 重放；Maxwell / Ampere 着色器离线转译为 SPIR-V；内建 **TAAU**，支持多档渲染质量与输出分辨率预设（`1080p` / `1440p` / `4K`），启动器内置 **AMD FSR 3/4** 与 **NVIDIA DLSS** 官方直链可选下载（Windows）；Linux 版内建 **FSR 3.1** |
+| **图形渲染与超分** | NVN / NVN2 → Vulkan 1.3 重放；Maxwell / Ampere 着色器离线转译为 SPIR-V；内建 **TAAU**，原生 30–240 FPS 与实时分辨率/超宽屏缩放，启动器内置 **AMD FSR 3/4** 与 **NVIDIA DLSS** 官方直链下载（Windows；Linux 版内建 **FSR 3.1**），支持延迟渲染 **PBR 光照**、3D 体积雾与 Hi-Z SSGI |
 | **4K 影片与过场** | FFmpeg Vulkan Video / D3D11VA / NVDEC 硬件解码 4K AV1 影片（Linux 为 Vulkan Video / NVDEC；`dav1d` 软解兜底），叠加实时过场可无缝交还场景 |
-| **音频** | 软件 Opus 解码 + `nn::audio` 路由至 Windows XAudio2（Linux 使用 SDL3 音频） |
+| **音频** | 软件 Opus 解码 + `nn::audio` 路由至 Windows XAudio2（立体声 + 可选 5.1 环绕声；Linux 使用 SDL3 音频） |
 | **多语言支持** | 启动器直接切换零售 3.0.1 自带的全部 11 种文本语言（含简繁中文、日、英、法、德、意、西、韩等）；支持日/英双语语音 |
-| **操作与交互** | 键鼠与手柄自定义重映射；游戏内按 **F1** 呼出实时设置浮层（显示、画质、音频、手柄、按键绑定；菜单支持中、英、德文）；启动器负责前置配置与一键诊断打包 |
+| **操作、镜头与交互** | 键鼠与手柄自定义重映射；游戏内按 **F1** 呼出实时设置浮层（菜单支持中、英、德文）；支持 **6DoF 自由镜头与隐藏 HUD**、3D 导航、语音字幕；启动器负责前置配置与一键诊断打包 |
 | **Linux** | 原生 ELF 构建（无需 Wine / Proton）：自包含 AppImage（内置 Zig、Python 与着色器翻译器）、自动添加应用菜单入口、`XC2_PLAY=1` 可跳过启动器直接游玩 |
-| **MOD 架构（开发中）** | `tools/mods/` 已奠定 RomFS 与归档记录覆盖基础能力（设计规范见 [docs/MODS.md](docs/MODS.md)） |
+| **MOD、金手指与衣橱** | MO2 风格启动器模组管理（拖拽导入、RomFS/`bf2.ard` 运行时覆写、`.ips`/`.pchtxt` 代码补丁、Atmosphère DMNT 金手指虚拟机）、实时 **衣橱换装（Wardrobe）** 与 **武器幻化**（自动修复 Switch 1 `.wismt` 着色器）以及高清材质包（详见 [docs/MODS.md](docs/MODS.md#中文)、[docs/TEXTURE_PACKS.md](docs/TEXTURE_PACKS.md)） |
+
+---
+
+## 项目定位与功能边界
+
+为保证代码库长期可维护并尊重原作设计，本项目在主线功能与社区 Mod/金手指之间划定明确边界：
+
+1. **核心使命（主线必做）**：忠实静态重编译、稳定性、性能优化与 PC 原生平台/图形体验（Vulkan 重放、PBR/体积雾、超分、高帧率、超宽屏、音频、输入与诊断工具）。
+2. **审慎 QoL（游戏内现代化增强）**：**不篡改原版核心规则、进度解锁条件、抽卡/掉率数值或逻辑时间步进**的体验补强（如只读信息浮层、拍照模式、纯视觉衣橱/幻化、多槽位存档管理等）；关闭后存档与游戏状态仍保持 100% 原版兼容。
+3. **金手指与玩法魔改（不纳入主线内置）**：内置修改器、修改抽卡/掉落概率、一周目强开二周目（NG+）限定内容、移速或战斗倍速（与过场、定时器和状态机强耦合）等需求均归属 **社区 Mod 或 DMNT 金手指**（参见 [docs/MODS.md](docs/MODS.md#中文)），欢迎前往 **[GitHub Discussions](https://github.com/weile10000/xc2-ns2-recomp/discussions)** 的 `Mods & Cheats` 板块自由交流。开启第三方 Mod/金手指后出现的崩溃或存档异常不在官方 Issue 受理范围内。
 
 ---
 
@@ -172,8 +182,8 @@ tools/release/build-appimage.sh --container            # 自包含 AppImage（�
 | 分类 | 文档列表 |
 |---|---|
 | **使用与排查** | [QUICKSTART.md](docs/QUICKSTART.md) · [COMPATIBILITY.md](docs/COMPATIBILITY.md) · [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) · [SETTINGS.md](docs/SETTINGS.md) |
-| **构建与架构** | [BUILD.md](docs/BUILD.md) · [ENVIRONMENT.md](docs/ENVIRONMENT.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [MEDIA.md](docs/MEDIA.md) · [MODS.md](docs/MODS.md) · [VOICE-SUBTITLES.md](docs/VOICE-SUBTITLES.md#中文) |
-| **规范与里程碑** | [INVARIANTS.md](docs/INVARIANTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) · [STATUS.md](STATUS.md) · [SECURITY.md](SECURITY.md) |
+| **构建与架构** | [BUILD.md](docs/BUILD.md) · [ENVIRONMENT.md](docs/ENVIRONMENT.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [MEDIA.md](docs/MEDIA.md) · [MODS.md](docs/MODS.md#中文) · [TEXTURE_PACKS.md](docs/TEXTURE_PACKS.md) · [PBR_AUTHORING_GUIDE.md](docs/PBR_AUTHORING_GUIDE.md#中文) · [VOICE-SUBTITLES.md](docs/VOICE-SUBTITLES.md#中文) |
+| **规范与社区** | [INVARIANTS.md](docs/INVARIANTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) · [STATUS.md](STATUS.md) · [SECURITY.md](SECURITY.md) · [Discussions](https://github.com/weile10000/xc2-ns2-recomp/discussions) |
 
 ---
 

@@ -15,8 +15,15 @@ constexpr uint32_t kVendorNvidia = 0x10DE;
 // with 12 MiB mirror overlap (covering 4K NV12 0xBDD800 SSBOs with 0 escapes) and cross-chunk transfer/SSBO handling,
 // this eliminates the RX 6800 XT 4K DLC film flicker (verified 2026-12-02: 60.0 fps, 0 escapes, 0 errors) while fixing
 // #162/#163 by default without whole-pool VAMM pinning.
-inline bool pool_chunk_unviewed_auto(uint32_t vendor_id, bool mirror_capture) {
-    return vendor_id == kVendorNvidia || mirror_capture;
+// AMD integrated GPUs normally have no mirror budget. Avoid eagerly pinning the
+// 500-1024 MiB resource pools, but keep the 178 MiB movie pool contiguous.
+inline bool pool_chunk_unviewed_auto(uint32_t vendor_id, bool mirror_capture, bool integrated, uint64_t bytes) {
+    return vendor_id == kVendorNvidia || mirror_capture ||
+           (vendor_id == 0x1002 && integrated && bytes >= (256ull << 20));
+}
+
+inline bool pool_disjoint_imports(bool viewed, uint32_t vendor_id, bool mirror_capture) {
+    return !viewed && (mirror_capture || vendor_id != kVendorNvidia);
 }
 
 // True when a non-NVIDIA disjoint unviewed span [s0, s1) would overlap at least one already-imported chunk.

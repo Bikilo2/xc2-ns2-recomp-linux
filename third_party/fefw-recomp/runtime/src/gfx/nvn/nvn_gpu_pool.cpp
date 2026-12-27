@@ -83,6 +83,7 @@ std::mutex g_log_mu;
 std::unordered_set<uint64_t> g_logged;
 std::mutex g_live_mu;
 std::unordered_set<PoolGpu*> g_live;
+std::atomic<uint64_t> g_import_bytes{0};  // live external allocations, including deferred frees
 nxrt::GaugeCounter g_gauge_pools_live("nvn.pools_live");   // pools imported and not yet destroyed (g_live)
 
 // [nvn] pool_import_granule_mb (default 32, 4..256): the granularity of a pool import and of a device-local mirror chunk. Import strides
@@ -100,20 +101,19 @@ uint64_t granule_bytes() {
 // in chunks of that many MiB plus a quarter of it overlapping the next chunk, each on the render thread the first time a draw, copy or texture
 // touches it. vkAllocateMemory of an import pins every page of it (about a quarter of a millisecond per MiB) and a vkQueueSubmit2 running beside
 // it waits: Pokopia's 3500 MiB graphics heap took ~0.9 s as one import, while draws read only a few MiB of it.
-// [nvn] pool_chunk_unviewed (default auto -> on for NVIDIA, and non-NVIDIA under mirror_capture): pools imported at their own address (not in the heap's primary
+// [nvn] pool_chunk_unviewed (defaults in nvn_pool_policy.h): pools imported at their own address (not in the heap's primary
 // view: XC2 NS2's MapPhysicalMemory pools of 500 MiB - 2.5 GiB) are imported in chunks too. Overlapping chunks import the same host
 // pages twice, which AMD's driver refused (VK_ERROR_INVALID_EXTERNAL_HANDLE on RX 9060 XT with [memory] heap_section = 0); under
 // mirror_capture_on() unviewed chunks stay strictly disjoint (0 overlap), which lets an AMD card lazily import only the touched
 // 32 MiB slices instead of pinning ~5.6 GiB of whole VAMM pools (fixes #162/#163). Combined with kMirrorCaptureOverlap = 12 MiB
 // (covering 4K NV12 0xBDD800 SSBOs inside one mirror chunk) and cross-chunk transfer/SSBO handling, the 4K DLC film played cleanly
 // on RX 6800 XT on 2026-12-02 (0 escapes, 60.0 fps); set [nvn] pool_chunk_unviewed = false to force whole-pool imports.
-bool chunk_unviewed() {
-    static const bool on = [] {
-        if (nxrt::config_has("nvn", "pool_chunk_unviewed"))
-            return config_get_bool("nvn", "pool_chunk_unviewed", false);
-        return pool_chunk_unviewed_auto(device().properties().vendorID, mirror_capture_on());
-    }();
-    return on;
+bool chunk_unviewed(uint64_t size, bool capture) {
+    static const bool specified = config_has("nvn", "pool_chunk_unviewed");
+    static const bool enabled = specified && config_get_bool("nvn", "pool_chunk_unviewed", false);
+    const auto& props = device().properties();
+    return specified ? enabled : pool_chunk_unviewed_auto(props.vendorID, capture,
+        props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, size);
 }
 
 uint64_t import_stride() {
@@ -196,6 +196,7 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     }
     vk_gauge_memory_allocs().add(1);
     vk_gauge_memory_bytes().add(static_cast<int64_t>(size));
+    g_import_bytes.fetch_add(size, std::memory_order_relaxed);
     VkExternalMemoryBufferCreateInfo ebi = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
     ebi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &ebi};
@@ -236,6 +237,7 @@ void destroy_chunk(PoolChunk& c) {
     if (c.buffer) { vkDestroyBuffer(dev.device(), c.buffer, nullptr); vk_gauge_buffers().sub(1); }
     if (c.mem) {
         vkFreeMemory(dev.device(), c.mem, nullptr);
+        g_import_bytes.fetch_sub(c.size, std::memory_order_relaxed);
         vk_gauge_memory_allocs().sub(1);
         vk_gauge_memory_bytes().sub(static_cast<int64_t>(c.size));   // the size the allocation was made with
     }
@@ -243,18 +245,14 @@ void destroy_chunk(PoolChunk& c) {
     c = PoolChunk{};
 }
 
-// The Vulkan side of a pool. A pool no larger than one chunk (every pool, with [nvn] pool_import_chunk_mb = 0) is imported here, whole; a
-// larger one only gets its chunk table here, and its chunks are imported as they are touched (pool_chunk).
-PoolGpu* import_pool(MemoryPool* p) {
-    auto* g = new PoolGpu();
-    g->flags = p->flags;
-    gfx::Device& dev = device();
-    if (!dev.features().external_memory_host || !p->base || !p->size) {
-        g->failed = true;
-        NXLOG_E(kTag, "pool at %p size 0x%llx cannot be imported (%s)", static_cast<void*>(p->base), static_cast<unsigned long long>(p->size),
-                !dev.features().external_memory_host ? "VK_EXT_external_memory_host is missing" : "no storage");
-        return g;
-    }
+// Both the background worker and first use must agree on the aligned import range.
+struct PoolLayout {
+    uint64_t start, size, stride, overlap;
+    bool viewed, chunked;
+};
+
+PoolLayout pool_layout(const MemoryPool* p) {
+    const auto& dev = device();
     const uint64_t align = std::max<uint64_t>(dev.limits_ext().min_imported_host_alignment, 4096);
     const uint64_t start = reinterpret_cast<uint64_t>(p->base) & ~(align - 1);
     const uint64_t end = (reinterpret_cast<uint64_t>(p->base) + p->size + align - 1) & ~(align - 1);
@@ -267,15 +265,32 @@ PoolGpu* import_pool(MemoryPool* p) {
     const bool oversized = limit && size > limit;
     uint64_t stride = import_stride();
     if (oversized && (!stride || stride > limit)) stride = limit & ~(align - 1);
-    if (oversized && !stride) {
+    if (oversized && !stride) return {};
+    // Preserve overlap on private views and NVIDIA where it already supports cross-boundary binds.
+    const bool capture = !viewed && mirror_capture_on();
+    const bool disjoint = pool_disjoint_imports(viewed, dev.properties().vendorID, capture);
+    const uint64_t ov = disjoint || (oversized && import_overlap() > limit - stride) ? 0 : import_overlap();
+    const bool chunked = oversized || ((viewed || chunk_unviewed(size, capture)) && stride && size > stride + ov);
+    return {start, size, stride, ov, viewed, chunked};
+}
+
+// Chunked pools get only a table here. pool_chunk imports their pages on first use.
+PoolGpu* import_pool(MemoryPool* p) {
+    auto* g = new PoolGpu();
+    g->flags = p->flags;
+    gfx::Device& dev = device();
+    if (!dev.features().external_memory_host || !p->base || !p->size) {
+        g->failed = true;
+        NXLOG_E(kTag, "pool at %p size 0x%llx cannot be imported (%s)", static_cast<void*>(p->base), static_cast<unsigned long long>(p->size),
+                !dev.features().external_memory_host ? "VK_EXT_external_memory_host is missing" : "no storage");
+        return g;
+    }
+    const auto [start, size, stride, ov, viewed, chunked] = pool_layout(p);
+    if (!size) {
         NXLOG_E(kTag, "maxBufferSize is below the required host import alignment");
         g->failed = true;
         return g;
     }
-    // Preserve overlap on private views and NVIDIA where it already supports cross-boundary binds.
-    const bool disjoint = !viewed && (mirror_capture_on() || (oversized && dev.properties().vendorID != kVendorNvidia));
-    const uint64_t ov = disjoint || (oversized && import_overlap() > limit - stride) ? 0 : import_overlap();
-    const bool chunked = oversized || ((viewed || chunk_unviewed()) && stride && size > stride + ov);
     g->base = reinterpret_cast<uint8_t*>(start);
     g->size = size;
     g->viewed = viewed;
@@ -411,18 +426,8 @@ void make_dummy() {
 void prefetch_pool(MemoryPool* p) {
     static const bool enabled = config_get_bool("nvn", "pool_prefetch", true);   // [nvn] pool_prefetch = false: import on first use only
     if (!enabled || !p || p->is_virtual || !p->base || !p->size || !active()) return;
-    // A pool larger than one chunk is imported chunk by chunk as the render thread touches it (pool_chunk), never whole - but only a pool in
-    // the heap's primary view is chunked (import_pool: unviewed pools are imported whole). XC2 NS2's 500 MiB - 2.5 GiB pools are MapPhysicalMemory
-    // pages at their own address: skipped here, each was imported whole on the render thread at its first draw (65-390 ms load-in stalls).
-    {
-        static const bool use_view = config_get_bool("nvn", "pool_view", true);
-        const uint64_t b = reinterpret_cast<uint64_t>(p->base);
-        const bool viewed = use_view && mem::heap_has_section() && b >= mem::kHeapBase && b + p->size <= mem::kHeapBase + mem::heap_reserved();
-        const uint64_t ov = (!viewed && mirror_capture_on()) ? 0 : import_overlap();
-        const uint64_t limit = device().limits_ext().max_buffer_size;
-        if (limit && p->size > limit) return;
-        if ((viewed || chunk_unviewed()) && import_stride() && p->size > import_stride() + ov) return;
-    }
+    const auto layout = pool_layout(p);
+    if (!layout.size || layout.chunked) return;
     std::lock_guard<std::mutex> lk(g_pf_mu);
     if (g_pf_stop) return;
     int expect = 0;
@@ -2877,6 +2882,8 @@ VramLiveInfo vram_live_info_impl() {
     return out;
 }
 
+uint64_t pool_import_bytes() { return g_import_bytes.load(std::memory_order_relaxed); }
+
 void vram_log_periodic() {
     if (!counters_if()) return;
     static std::atomic<int64_t> next_log_ns{0};
@@ -2893,6 +2900,7 @@ void vram_log_periodic() {
     if (now_ns < due) return;
     if (!next_log_ns.compare_exchange_strong(due, now_ns + 60'000'000'000LL, std::memory_order_relaxed)) return;
     const VramLiveInfo vi = vram_live_info_impl();
+    NXLOG_I(kTag, "live host imports: %llu MiB", static_cast<unsigned long long>(pool_import_bytes() >> 20));
     NXLOG_I(kTag, "vram: %s%llu / %llu MiB (pool copies %llu / %llu MiB, capture %s)",
             vi.budget_live ? "" : "heap ",
             static_cast<unsigned long long>(vi.vram_used_mb),

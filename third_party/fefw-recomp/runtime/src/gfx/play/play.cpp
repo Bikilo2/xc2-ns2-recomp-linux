@@ -790,7 +790,10 @@ void set_window_mode(const std::string& mode) {
     const platform::FullscreenMode want = mode == "borderless" ? platform::FullscreenMode::Borderless
                                          : mode == "exclusive" ? platform::FullscreenMode::Exclusive
                                                                : platform::FullscreenMode::Windowed;
-    if (platform::fullscreen_mode() == want) return;
+    if (platform::fullscreen_mode() == want) {
+        if (want != platform::FullscreenMode::Windowed) platform::ensure_fullscreen_bounds();
+        return;
+    }
     if (!platform::set_fullscreen(want)) {
         NXLOG_W(kTag, "window mode '%s' was refused", mode.c_str());
         // Exclusive fullscreen needs the display to accept a mode change (it does not on a remote or locked session, or with some drivers).

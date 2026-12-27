@@ -395,7 +395,7 @@
             float env_gate = smoothstep(0.18, 0.36, gcol_max) * mix(0.35, 1.0, iris_mask) * (1.0 - pupil_w);
             float eye_luma_alb = max(eye_alb_l, 0.03);
             env_local_eye *= min(1.0, (eye_luma_alb * 0.26) / max(dot(env_local_eye, kLumaW), 1e-4)) * env_gate;
-            vec3 env_sky_eye = env_eye_sky * (min(1.0, (eye_luma_alb * 0.52) / max(dot(env_eye_sky, kLumaW), 1e-4)) * eye_sky_vis) * env_gate;
+            vec3 env_sky_eye = env_eye_sky * (min(1.0, (eye_luma_alb * 0.52) / max(dot(env_eye_sky, kLumaW), 1e-4)) * eye_sky_vis) * env_gate * eye_light_floor;
             float eye_f5 = 0.10 + 0.90 * pow(1.0 - NdotV, 4.5);
 
             vec2 eye_off = N.xy * (1.0 - NdotV) * 2.5;
@@ -411,12 +411,12 @@
                 float sc_sh = (1.0 - smoothstep(0.08, 0.60, est_eye_lit)) * smoothstep(0.005, 0.04, est_eye_lit);
                 sclera_clean = mix(vec3(0.92, 0.96, 1.04), eye_kcol, 0.25) * albedo_lin * sc_sh * sclera_w * 0.26 * eye_light_floor;
             }
-            vec3 sclera_warm = vec3(0.18, 0.10, 0.08) * sclera_w * (1.0 - day_b);
+            vec3 sclera_warm = vec3(0.18, 0.10, 0.08) * sclera_w * (1.0 - day_b) * eye_light_floor;
             vec3 eye_layer = env_local_eye * clamp(ubo.eye_cfg2.x, 0.0, 2.0)
                            + env_sky_eye * eye_f5 * clamp(ubo.eye_cfg3.x, 0.0, 2.0)
                            + sclera_warm * clamp(ubo.eye_cfg2.z, 0.0, 2.0)
                            + sclera_clean
-                           + iris_shift * iris_mask * (1.0 - pupil_w) * 0.12 * clamp(ubo.eye_cfg2.y, 0.0, 2.0);
+                           + iris_shift * iris_mask * (1.0 - pupil_w) * 0.12 * clamp(ubo.eye_cfg2.y, 0.0, 2.0) * eye_light_floor;
 
             float dist_fade = 1.0 - smoothstep(4.5, 8.0, linear_z);
             float eye_layer_w = clamp(ubo.eye_cfg3.y, 0.0, 2.0);
@@ -434,13 +434,13 @@
                                : mix(0.18, 0.32, max(day_b, smoothstep(0.08, 0.35, cur_eye_l)));
             vec3 over = max(eye_add - vec3(knee), vec3(0.0));
             eye_add = min(eye_add, vec3(knee)) + over / (vec3(1.0) + over / max(head, 0.05));
-            float eye_light = m3_on ? mix(0.55, 1.0, max(day_b, smoothstep(0.02, 0.16, cur_eye_l)))
+            float eye_light = m3_on ? mix(0.14, 1.0, max(day_b, smoothstep(0.015, 0.22, cur_eye_l)))
                                     : mix(0.10, 1.0, max(day_b, smoothstep(0.0, 0.18, cur_eye_l)));
             float eye_hi_atten = mix(1.0, 0.18, smoothstep(0.35, 0.95, cur_eye_l));
             char_rgb += eye_add * eye_str * eye_light * eye_hi_atten;
             if (m3_on && baked_dot > 0.05) {
                 float dot_hi_atten = mix(1.0, 0.45, smoothstep(0.55, 1.20, cur_eye_l));
-                char_rgb += vec3(0.95, 0.98, 1.05) * baked_dot * dist_fade * clamp(eye_str, 0.0, 1.2) * mix(0.65, 1.0, day_b) * dot_hi_atten;
+                char_rgb += vec3(0.95, 0.98, 1.05) * baked_dot * dist_fade * clamp(eye_str, 0.0, 1.2) * mix(0.65, 1.0, day_b) * eye_light * eye_light_floor * dot_hi_atten;
             }
         }
 

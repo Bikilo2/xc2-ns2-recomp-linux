@@ -1,0 +1,32 @@
+title: "[Mod/Cheat] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Community Mods & Cheats / 社区模组与金手指交流区
+        - **Zero Game Data / 版权红线：** Do **NOT** upload or link to game dumps, updates, DLC, firmware, keys, or copyrighted stock assets (e.g., original `common.bdat`, models, textures, audio). Violations are deleted immediately without warning.
+        - **Community-Supported Only / 社区自理：** Mods and cheats shared here are third-party and unverified by maintainers. Crashes or save issues occurring with mods/cheats enabled are not accepted as official bug reports.
+        - **3.0.1 Reference:** `main` Build ID `8BEF68ED1EEBC24B`, `common.bdat` has **926** tables (NS1 844-table files will crash). See [`docs/MODS.md`](https://github.com/weile10000/xc2-ns2-recomp/blob/main/docs/MODS.md) for porting guides.
+  - type: checkboxes
+    id: legal-ack
+    attributes:
+      label: Copyright & Safety Confirmation / 版权与免责确认
+      options:
+        - label: "I confirm this post contains NO copyrighted game files, keys, ROM/NSP/XCI/NUP dumps, or stock extracted assets (only original patches, cheat text, scripts, or configuration). / 我确认本帖不包含任何受版权保护的游戏文件、密钥或原版提取资产。"
+          required: true
+        - label: "I understand third-party mods/cheats are used at one's own risk and may break across updates. / 我理解第三方 Mod/金手指自负风险，且官方不提供适配与售后。"
+          required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description & Compatibility / 说明与适用范围
+      description: "What does this mod/cheat do, what build was it tested on, and are there known caveats? / 功能说明、测试版本及注意事项。"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Link, Instructions, or Cheat Text / 链接、用法或文本码
+      description: "Paste original cheat text, repo link, or setup notes here. / 在此粘贴原创文本码、开源仓库链接或安装说明。"
+    validations:
+      required: true
