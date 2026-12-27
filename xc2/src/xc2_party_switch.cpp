@@ -588,7 +588,36 @@ int init_party_change_request(::Ctx* c, uint64_t req) {
     return active;
 }
 
+// Captures the live field positions of the party into req+288..567 (the 9 PartyChangeRequest position slots) and
+// overrides slot 0 (req+288, rot@304, valid@308) with the currently controlled actor's exact position. Without this,
+// switching back to Nia after dismounting Dromarch (or from a Blade leader whose Driver actor is absent) can leave
+// f_710031c420's slot 0 invalid so f_710063e2c0 falls back to f_71006452c0 (last quick-travel landmark, issue #271).
+bool capture_spawn_positions(::Ctx* c, uint64_t req, uint64_t scratch_handle) {
+    c->x[0] = req + 288ull;
+    nxrt::dispatch_call(c, g_main_base + 0x31c420ull);  // saveCurrentPartyPositions(req + 288)
+
+    nxrt::dispatch_call(c, g_main_base + 0x305d30ull);  // getControlActor()
+    const uint64_t ctrl_h = c->x[0];
+    if (ctrl_h == ~0ull) return false;
+
+    c->x[0] = scratch_handle;
+    c->x[1] = ctrl_h;
+    nxrt::dispatch_call(c, g_main_base + 0x600ec0ull);  // openActorHandle(scratch, ctrl_h)
+    c->x[0] = scratch_handle;
+    c->x[1] = req + 288ull;                             // out pos[3]
+    c->x[2] = req + 304ull;                             // out rot
+    nxrt::dispatch_call(c, g_main_base + 0x601160ull);  // getActorPosAndRot -> bool
+    if ((c->x[0] & 1ull) == 0) return false;
+
+    write_guest(req + 308ull, uint8_t{1});
+    return true;
+}
+
 uint32_t enqueue_party_change_leader(::Ctx* c, uint64_t req, uint32_t leader_type, uint32_t leader_id) {
+    uint8_t has_pos = 0;
+    if (!read_guest(req + 308ull, has_pos) || has_pos == 0u) {
+        capture_spawn_positions(c, req, req + 0x240ull);
+    }
     write_guest(req + 260ull, leader_type);
     write_guest(req + 264ull, leader_id);
     write_guest(req + 268ull, leader_type);
@@ -766,6 +795,15 @@ void cycle_field_blade(::Ctx* c, CycleMode mode, uint64_t req) {
         return;
     }
 
+    // Capture the controlled actor's live position BEFORE dismount_nia_dromarch or enqueuePartyChange can alter it (#271).
+    const bool captured_pos = capture_spawn_positions(c, req, req + 0x240ull);
+    float px = 0.f, py = 0.f, pz = 0.f;
+    if (captured_pos) {
+        read_guest(req + 288ull, px);
+        read_guest(req + 292ull, py);
+        read_guest(req + 296ull, pz);
+    }
+
     if (plan.update_active_blade_slot) {
         std::memcpy(slots + 4, &plan.next_active_blade_idx, sizeof(uint32_t));
     }
@@ -774,9 +812,10 @@ void cycle_field_blade(::Ctx* c, CycleMode mode, uint64_t req) {
     }
 
     const uint32_t task_id = enqueue_party_change_leader(c, req, plan.next_leader_type, plan.next_leader_id);
-    NXLOG_I("party", "blade cycle (%s, driver=%u, blades=[%u,%u,%u]): type %u(id=%u) -> type %u(id=%u) (task=%u)",
+    NXLOG_I("party", "blade cycle (%s, driver=%u, blades=[%u,%u,%u]): type %u(id=%u) -> type %u(id=%u) pos=(%.1f,%.1f,%.1f:%d) (task=%u)",
             in.next ? "next" : "prev", in.driver_id, in.raw_blades[0], in.raw_blades[1], in.raw_blades[2],
-            in.cur_leader_type, in.cur_leader_id, plan.next_leader_type, plan.next_leader_id, task_id);
+            in.cur_leader_type, in.cur_leader_id, plan.next_leader_type, plan.next_leader_id,
+            px, py, pz, captured_pos ? 1 : 0, task_id);
 }
 
 // ---- top-level dispatcher & hook registration -----------------------------------------------------------------------
