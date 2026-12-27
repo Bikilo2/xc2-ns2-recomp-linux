@@ -262,6 +262,7 @@ void translate(const SDL_Event& ev) {
             input::Event e = make_event(input::EventType::MouseWheel, ts);
             e.u.wheel.dx = ev.wheel.x;
             e.u.wheel.dy = ev.wheel.y;
+            input::mouse_wheel_add(ev.wheel.x, ev.wheel.y);
             input::queue_push(e);
             break;
         }

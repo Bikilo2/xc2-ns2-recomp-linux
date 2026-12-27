@@ -1,0 +1,21 @@
+[package]
+name = "conduit-ontos"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Cross-title Xenoblade (XC1DE / XC2 / XC3) native asset parser and pose evaluator for ConduitRT."
+
+[lib]
+name = "conduit_ontos"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+xc3_lib = "0.23.0"
+xc3_model = "0.23.0"
+glam = "0.33"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

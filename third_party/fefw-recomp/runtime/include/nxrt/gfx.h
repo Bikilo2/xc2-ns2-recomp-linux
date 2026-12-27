@@ -369,6 +369,9 @@ public:
     // (tightly packed RGBA8 rows) into *out, filled when end_frame of that frame returns.
     void request_screenshot(const std::string& png_path);
     void capture_next_frame(std::vector<uint8_t>* rgba, uint32_t* width, uint32_t* height);
+    // GPU-downscaled centered aspect-preserving capture (e.g. 320x180 UI thumbnails) avoiding full-resolution readback stalls.
+    void capture_next_frame_scaled(std::vector<uint8_t>* rgba, uint32_t target_w, uint32_t target_h,
+                                   uint32_t* out_width, uint32_t* out_height);
     // True while a screenshot or a frame capture is requested and has not been taken yet (safe from any thread).
     bool capture_pending() const;
 

@@ -64,6 +64,11 @@ void mouse_delta_add(double dx, double dy);      // called by the platform for e
 MouseDelta mouse_delta_take();                   // returns the sum since the last take and resets it
 MouseDelta mouse_delta_peek();
 
+// Scroll-wheel accumulator (in notches; positive dy = away from the user / scroll up).
+struct MouseWheelDelta { double dx = 0, dy = 0; uint64_t events = 0; };
+void mouse_wheel_add(double dx, double dy);      // called by the platform for every SDL_EVENT_MOUSE_WHEEL
+MouseWheelDelta mouse_wheel_take();              // returns the sum since the last take and resets it
+
 // ---- gamepads ---------------------------------------------------------------------------------------------------------
 // The platform opens a gamepad when it is plugged in (GamepadAdded) and closes it when it is unplugged (GamepadRemoved).
 // Controller family, as SDL reports it for the open pad: the button-prompt feature picks its icons by this.

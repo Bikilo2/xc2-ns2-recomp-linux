@@ -1003,6 +1003,21 @@ void register_fs() {
     NXLOG_I("fs", "fsp-srv: RomFS from '%s', save data in '%s'", romfs_dir().c_str(), save_dir().c_str());
 }
 
+bool mounted_romfs_file(const std::string& path, std::vector<uint8_t>* out) {
+    std::shared_ptr<fs::RomfsImage> image;
+    {
+        std::lock_guard lock(st().mu);
+        image = st().rom;
+    }
+    uint64_t offset = 0, size = 0;
+    if (!image || !image->file_extent(path, &offset, &size) || !size || size > (512ull << 20)) return false;
+    if (!out) return true;
+    out->resize(static_cast<size_t>(size));
+    if (image->read(offset, out->data(), size)) return true;
+    out->clear();
+    return false;
+}
+
 void fs_reset() {
     std::lock_guard<std::mutex> lk(st().mu);
     st().rom.reset();

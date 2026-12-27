@@ -2,6 +2,8 @@
 #include "env/xc2_world_env_debug.h"
 
 #include <algorithm>
+#include <chrono>
+#include <mutex>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -19,6 +21,9 @@ namespace {
 // ---- Transient World Time & Weather Debug Hook (3.0.1, memory-only) --------------------------------------------------------------
 // Chains onto GameApplet::update (main+0x149250) on the guest logic thread so native script functions (setWeatherSlot / setTime /
 // stopTime / getMapWeatherId) execute with zero thread races and zero re-lift.
+std::mutex sample_mutex;
+FieldEnvironment sample;
+std::chrono::steady_clock::time_point sampled_at;
 uint64_t g_env_dbg_main_base = 0;
 nxrt::GuestFn g_env_dbg_orig_applet_update = nullptr;
 
@@ -133,6 +138,7 @@ void wrap_world_env_debug_update(::Ctx* c) {
                 std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(out));
                 return true;
             };
+            FieldEnvironment field{};
             nxrt::extras::WorldEnvDebugSnapshot snap{};
             std::snprintf(snap.last_status, sizeof(snap.last_status), "%s", last_status);
 
@@ -145,6 +151,14 @@ void wrap_world_env_debug_update(::Ctx* c) {
                 if (read_t(time_mgr + 44ull, packed_hms)) {
                     snap.hour = static_cast<int>((packed_hms >> 12) & 0x1fu);
                     snap.minute = static_cast<int>((packed_hms >> 6) & 0x3fu);
+                    // Native 3.0.1 time mask (0x2d5e60) uses the manager's phase, not fixed day boundaries.
+                    uint32_t phase = 0;
+                    if (snap.hour < 24 && snap.minute < 60 && read_t(time_mgr + 64, phase) && phase < 5) {
+                        field.hour = snap.hour;
+                        field.minute = snap.minute;
+                        field.time_mask = (1u << phase) | (phase < 3 ? 64u : 128u);
+                        if (snap.hour >= 5 && snap.hour < 7) field.time_mask |= 32u;
+                    }
                 }
             }
             if (have_wm) {
@@ -158,6 +172,14 @@ void wrap_world_env_debug_update(::Ctx* c) {
                 snap.map_id = map_id;
                 if (map_id != 0) {
                     snap.valid = true;
+                    field.map = map_id;
+                    // CloudHeight comparison in 0x2ff6d0 uses the active field stack (0x302880).
+                    uint64_t stack = 0, count = 0, head = 0;
+                    uint32_t ebb = 0;
+                    if (read_t(mb + 0x1070f88, stack) && stack && read_t(stack + 0x230, count) &&
+                        count && count <= 16 && read_t(stack + 0x238, head) && head < 16 &&
+                        read_t(stack + 0x170 + head * 12, ebb) && ebb <= 1)
+                        field.tide = ebb + 1;
                     for (uint32_t s = 1; s <= 4; ++s) {
                         *c = saved;
                         c->x[0] = map_id;
@@ -184,6 +206,11 @@ void wrap_world_env_debug_update(::Ctx* c) {
                             uint32_t wid = 0;
                             if (read_t(node, entry) && entry && read_t(entry + 8ull, wid)) {
                                 snap.current_weather_id = wid;
+                                // A missing queue also returns slot 5. Only compare a real, stable entry.
+                                if (cnt == 1 && snap.current_slot >= 1 && snap.current_slot <= 5) {
+                                    field.weather_mask = 1u << (snap.current_slot - 1);
+                                    field.weather_id = wid;
+                                }
                             }
                         }
                     }
@@ -202,6 +229,11 @@ void wrap_world_env_debug_update(::Ctx* c) {
                 std::snprintf(snap.map_name, sizeof snap.map_name, "%s", s_cached_map_name);
                 std::snprintf(snap.map_res, sizeof snap.map_res, "%s", s_cached_map_res);
             }
+            {
+                std::lock_guard lock(sample_mutex);
+                sample = field;
+                sampled_at = std::chrono::steady_clock::now();
+            }
             nxrt::extras::world_env_debug_set_snapshot(snap);
         }
     }
@@ -209,6 +241,12 @@ void wrap_world_env_debug_update(::Ctx* c) {
 }
 
 }  // namespace
+
+FieldEnvironment field_environment() {
+    std::lock_guard lock(sample_mutex);
+    if (std::chrono::steady_clock::now() - sampled_at > std::chrono::seconds(2)) return {};
+    return sample;
+}
 
 void arm_301(uint64_t main_base) {
     g_env_dbg_main_base = main_base;

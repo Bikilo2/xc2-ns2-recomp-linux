@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "xc2_nav_overlay.h"
+#include "xc2_game_state.h"
 #include "xc2_nav_mesh.h"
+#include "saves/xc2_save_slots.h"
+#include "ui/xc2_hub_language.h"
 
 #include <algorithm>
 #include <atomic>
@@ -31,15 +34,13 @@ constexpr uint64_t kGfInfoViewMat        = 0x11a9a60;  // float[16]
 constexpr uint64_t kGfInfoViewProj       = 0x11a9ae0;  // float[16], row-vector (v * M)
 constexpr uint64_t kGfInfoCamPos         = 0x11a9b20;  // float[3]
 constexpr uint64_t kGfInfoCamTgt         = 0x11a9b40;  // float[3]
-constexpr uint64_t kMapIdSingleton       = 0x1070f88;  // ptr -> +0x0C uint32_t currentMapBdatId
-constexpr uint64_t kFormationSingleton   = 0x1070c48;  // ptr -> +0x1A8 uint64_t controlMoverHandle
-constexpr uint64_t kObjManagerSingleton  = 0x11b3f70;  // ptr -> +0x420228 bitmap, +0x420230 node[4096] (stride 0x420)
 constexpr uint64_t kMenuLocationSingleton = 0x11ac248; // ptr -> cat 4 (+0x18..+0x2C), cat 0..3 (+0x48 + cat*0x430)
 constexpr uint64_t kGmkManagerSingleton   = 0x1070978; // ptr -> +0xF358/+0xF360 GmkSet* vector -> +0x1B8 GmkList*[] ('LDMK')
-constexpr uint64_t kBattleSingleton       = 0x10708e8; // ptr -> +0x148 u8 bit 1 = GfGameBattle::isBattle()
-constexpr uint64_t kEventSingleton        = 0x11a8db8; // ptr -> +0x78  u32 bit 1 = GfGameEvent::isEvent() (cutscenes/events)
+
 constexpr uint64_t kDataBdatSingleton     = 0x0f2d290; // ptr -> +0x10 + idx*8 decrypted BDAT table pointers (526 entries)
 constexpr uint32_t kBdatIdxFldMapList     = 93u;       // [93]  (0x05d) FLD_maplist ("resource" -> "ma05a", etc.)
+constexpr uint32_t kBdatIdxSysMapJumpList = 189u;      // [189] (0x0bd) SYS_MapJumpList ("MapList" -> FLD_maplist row ID)
+constexpr uint32_t kBdatIdxSysMapJumpEv   = 190u;      // [190] (0x0be) SYS_MapJumpEvList ("MapList" -> FLD_maplist row ID)
 constexpr uint32_t kBdatIdxFldLandmarkMsg = 443u;      // [443] (0x1bb) fld_landmark (active language landmark names)
 constexpr uint32_t kBdatIdxFldMapInfoMsg  = 444u;      // [444] (0x1bc) fld_mapinfo  (active language map/Titan names)
 constexpr uint32_t kBdatIdxFldNpcNameMsg  = 445u;      // [445] (0x1bd) fld_npcname  (active language NPC names)
@@ -299,13 +300,25 @@ std::atomic<bool> g_debug{false};
 std::atomic<int64_t> g_toast_until_ms{0};
 std::atomic<int64_t> g_reveal_start_ms{0};
 
+constexpr uint8_t kCollectionGroup = 3;
+constexpr uint8_t kWorldGroup = 4;
 struct CustomPinState {
     std::mutex mu;
     bool active = false;
+    uint64_t serial = 0, reserved = 0;
+    std::string pending_cn, pending_en;
+    const std::string& picker_label() const {
+        return reserved ? (ui::hub_english() ? pending_en : pending_cn) : label();
+    }
     uint32_t map_id = 0;
     Vec3 pos{};
-    std::string name;
+    uint64_t visit = 0;
+    std::string name, english_name;
     uint8_t group = 0;
+    bool from_codex() const { return group == kWorldGroup || group == kCollectionGroup; }
+    const std::string& label() const {
+        return group == kWorldGroup && ui::hub_english() ? english_name : name;
+    }
     // Cached entries from latest picker query (indexed by PickerItem::id)
     struct Entry {
         Vec3 pos;
@@ -353,56 +366,15 @@ struct NavMarker {
 };
 
 bool read_player_pos(uint64_t mb, const Vec3& cam_tgt, Vec3& out) {
-    // 1. Try GfGamePlayerFormation::s_instance -> +0x1A8 handle -> GfObjManager -> GfObj -> GfComTransform -> pos
-    uint64_t form = 0;
-    uint64_t handle = ~0ull;
-    if (safe_read(mb + off301::kFormationSingleton, form) && form &&
-        safe_read(form + 0x1a8, handle) && handle != ~0ull) {
-        uint64_t mgr = 0;
-        if (safe_read(mb + off301::kObjManagerSingleton, mgr) && mgr) {
-            const uint64_t tbl = mgr + 0x420000ull;
-            uint64_t bitmap_ptr = 0, nodes_ptr = 0;
-            if (safe_read(tbl + 0x228, bitmap_ptr) && safe_read(tbl + 0x230, nodes_ptr) &&
-                bitmap_ptr && nodes_ptr) {
-                const uint32_t slot = static_cast<uint32_t>(handle & 0xFFFull);
-                const uint32_t word_idx = static_cast<uint32_t>((handle >> 5) & 0x7Full);
-                uint32_t bits = 0;
-                if (safe_read(bitmap_ptr + static_cast<uint64_t>(word_idx) * 4ull, bits) &&
-                    ((bits >> (handle & 31u)) & 1u) != 0u) {
-                    const uint64_t node = nodes_ptr + static_cast<uint64_t>(slot) * 0x420ull;
-                    uint64_t node_handle = 0;
-                    uint64_t obj = 0;
-                    if (safe_read(node + 0x08, node_handle) && node_handle == handle &&
-                        safe_read(node + 0x18, obj) && obj) {
-                        uint64_t com_tf = 0, tf_data = 0;
-                        Vec3 p{};
-                        if (safe_read(obj + 0x38, com_tf) && com_tf &&
-                            safe_read(com_tf + 0x10, tf_data) && tf_data &&
-                            safe_read(tf_data + 0x40, p) && is_finite3(p)) {
-                            out = p;
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // 2. Fallback: camera target is always anchored near the player's chest during field exploration.
-    if (is_finite3(cam_tgt) && (std::fabs(cam_tgt.x) + std::fabs(cam_tgt.y) + std::fabs(cam_tgt.z) > 1e-3f)) {
-        out = cam_tgt;
-        return true;
-    }
-    return false;
+    game::Position pos{};
+    const bool found = game::control_position(mb, pos);
+    const auto sample = game::navigation_position(found, pos, {cam_tgt.x, cam_tgt.y, cam_tgt.z});
+    if (sample.source == game::PositionSource::Unknown) return false;
+    out = {sample.value.x, sample.value.y, sample.value.z};
+    return true;
 }
 
-bool read_current_map_id(uint64_t mb, uint32_t& out_map_id) {
-    uint64_t mgr = 0;
-    if (!safe_read(mb + off301::kMapIdSingleton, mgr) || !mgr) return false;
-    uint32_t id = 0;
-    if (!safe_read(mgr + 0x0C, id)) return false;
-    out_map_id = id;
-    return id != 0;
-}
+using game::read_current_map_id;
 
 void push_unique_marker(std::vector<NavMarker>& out, const Vec3& pos, MarkerKind kind, uint32_t cat, uint32_t icon_id) {
     if (!is_finite3(pos)) return;
@@ -429,22 +401,6 @@ struct OffMapTarget {
     uint64_t vt_rva = 0;
     uint32_t target_id = 0;  // e.g. NpcID at impl+0x18 for kVtTalkNpcId
 };
-
-bool read_in_battle(uint64_t mb) {
-    uint64_t ptr = 0;
-    uint8_t flags = 0;
-    if (!safe_read(mb + off301::kBattleSingleton, ptr) || !ptr) return false;
-    if (!safe_read(ptr + 0x148ull, flags)) return false;
-    return ((flags >> 1) & 1u) != 0u;
-}
-
-bool read_in_event(uint64_t mb) {
-    uint64_t ptr = 0;
-    uint32_t flags = 0;
-    if (!safe_read(mb + off301::kEventSingleton, ptr) || !ptr) return false;
-    if (!safe_read(ptr + 0x78ull, flags)) return false;
-    return (flags & 2u) != 0u;
-}
 
 void collect_locators(uint64_t mb, uint32_t current_map_id, std::vector<NavMarker>& out, OffMapTarget& out_offmap) {
     out_offmap = OffMapTarget{};
@@ -784,7 +740,7 @@ bool read_landmark_localized_name(uint64_t mb, const LandmarkInfo& lm, char* out
     return out[0] != '\0';
 }
 
-bool read_map_resource_name(uint64_t mb, uint32_t map_id, char* out, size_t out_n) {
+bool read_map_resource_name(uint64_t mb, uint32_t map_id, char* out, size_t out_n, const char* column = "resource") {
     if (!out || out_n < 2 || map_id == 0) return false;
     out[0] = '\0';
     uint64_t bdat_mgr = 0, map_tbl = 0;
@@ -799,7 +755,7 @@ bool read_map_resource_name(uint64_t mb, uint32_t map_id, char* out, size_t out_
     if (!safe_read(map_tbl + 0x18, str_tbl_off) || !safe_read(map_tbl + 0x1C, str_tbl_sz)) return false;
     const uint64_t tbl_end = static_cast<uint64_t>(str_tbl_off) + static_cast<uint64_t>(str_tbl_sz);
     if (tbl_end < 0x20ull || tbl_end > 64ull * 1024ull * 1024ull) return false;
-    if (!bdat_find_column(map_tbl, "resource", voff, typ) || !bdat_row_addr(map_tbl, map_id, row)) return false;
+    if (!bdat_find_column(map_tbl, column, voff, typ) || !bdat_row_addr(map_tbl, map_id, row)) return false;
     if (!safe_read(row + voff, str_off) || str_off == 0 || str_off >= tbl_end) return false;
     const size_t max_read = static_cast<size_t>(std::min<uint64_t>(out_n - 1, tbl_end - str_off));
     if (max_read == 0 || !safe_read_bytes(map_tbl + str_off, out, max_read)) return false;
@@ -2010,7 +1966,8 @@ void draw_cross_map_banner(const nxrt::gfx::HudCanvas& c, float scale, float vis
     const float bw = pad_x + dia_w + tag_w + gap + body_w + (has_hint ? (gap + hint_w + 12.f * scale) : 0.f) + pad_x;
     const float bh = std::max(body_h, tag_h) + 2.f * pad_y;
     const float x0 = (static_cast<float>(c.width) - bw) * 0.5f;
-    const float y0 = 92.f * scale;  // integrated directly below XC2's native top compass strip
+    // Reserve the native lock-on plate (bottom at ~146 / 1080), even before battle.
+    const float y0 = static_cast<float>(c.height) * (158.f / 1080.f);
 
     const uint32_t bg_a   = static_cast<uint32_t>(vis_alpha * 205.f) & 0xFFu;
     const uint32_t ln_a   = static_cast<uint32_t>(vis_alpha * 232.f) & 0xFFu;
@@ -2084,7 +2041,7 @@ void toggle() {
     const int next = (cur == 2) ? 1 : (cur == 1) ? 0 : 2;
     g_mode.store(next, std::memory_order_relaxed);
     g_toast_is_color.store(false, std::memory_order_relaxed);
-    if (next == 2) g_reveal_start_ms.store(now_ms(), std::memory_order_relaxed);
+    if (next) g_reveal_start_ms.store(now_ms(), std::memory_order_relaxed);
     g_toast_until_ms.store(now_ms() + 2400, std::memory_order_relaxed);
     NXLOG_I(kTag, "3D nav overlay mode=%d (F3)", next);
 }
@@ -2160,8 +2117,8 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     uint32_t map_id = 0;
     if (!read_current_map_id(mb, map_id)) return;
 
-    const bool in_battle = read_in_battle(mb);
-    const bool in_event = read_in_event(mb);
+    const bool in_battle = game::battle_scene_active(mb);
+    const bool in_event = game::is_event_active();
     const bool hide_now = in_battle || in_event;
     static float s_vis_alpha = 1.0f;
     static int64_t s_last_vis_ms = 0;
@@ -2183,11 +2140,13 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     OffMapTarget offmap;
     bool using_custom_pin = false;
     bool is_custom_chest = false;
+    bool codex_pin = false;
     std::string custom_pin_name;
     {
         std::lock_guard<std::mutex> lk(custom_pin().mu);
         if (custom_pin().active) {
-            if (custom_pin().map_id != map_id) {
+            if (custom_pin().map_id != map_id ||
+                (custom_pin().from_codex() && custom_pin().visit != saves::codex_field().token)) {
                 custom_pin().active = false;  // auto-clear on map change
             } else {
                 const float dx = custom_pin().pos.x - player.x;
@@ -2206,7 +2165,8 @@ void draw(const nxrt::gfx::HudCanvas& c) {
                     markers.push_back(nm);
                     using_custom_pin = true;
                     is_custom_chest = (custom_pin().group == 2);
-                    custom_pin_name = custom_pin().name;
+                    codex_pin = custom_pin().from_codex();
+                    custom_pin_name = custom_pin().label();
                 }
             }
         }
@@ -2273,10 +2233,13 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     PathResult nav_path;
     char map_res[32] = {};
     if (mode >= 2 && s_vis_alpha > 0.01f && !markers.empty() && read_map_resource_name(mb, map_id, map_res, sizeof map_res)) {
+        char selected[64]{};
+        const bool bound = read_map_resource_name(mb, map_id, selected, sizeof selected, "select") &&
+                           std::strcmp(selected, map_res) == 0;
         mesh_update_and_get(map_res,
                             {player.x, player.y, player.z},
                             {markers[0].pos.x, markers[0].pos.y, markers[0].pos.z},
-                            nav_path);
+                            nav_path, bound ? map_id : 0, saves::codex_field().token, codex_pin);
         if (nav_path.reachable && nav_path.map_res == map_res && nav_path.points.size() >= 2) {
             const uint32_t col = resolve_ribbon_color(markers[0].kind, is_custom_chest);
             submit_ground_ribbon(c, vp, nav_path.points, player, col, s_vis_alpha);
@@ -2291,16 +2254,52 @@ void draw(const nxrt::gfx::HudCanvas& c) {
         s_hint_start_ms = cur_ms;
     }
     const NavStrings& S = nav_strings();
-    const char* nav_key_hint = S.key_hint;
+    const auto reveal = g_reveal_start_ms.load(std::memory_order_relaxed);
+    const char* nav_key_hint = (cur_ms - s_hint_start_ms < 5000 ||
+                                (reveal && cur_ms - reveal < 5000)) ? S.key_hint : "";
     const char* lbl_custom = S.custom;
     const char* lbl_skip = S.skip;
     const char* lbl_nav = S.nav;
     char cross_map_name[96] = {};
     char cross_sub_name[96] = {};
     char cross_lm_name[96] = {};
+    const char* action = nullptr;
+    switch (nav_path.stage) {
+    case Stage::Shortcut: action = ui::tr("前往捷径，过桥后自动续线", "Check the shortcut. Cross to resume."); break;
+    case Stage::Climb: action = ui::tr("前往攀爬点，攀爬后自动续线", "Check the climb. Climb to resume."); break;
+    case Stage::Jump: action = ui::tr("前往跳跃点，落地后自动续线", "Check the jump. Land to resume."); break;
+    case Stage::Warp: action = ui::tr("前往潜水点，出水后自动续线", "Follow the route to the dive point. Surface to resume."); break;
+    default: break;
+    }
+    if (action && !markers.empty()) {
+        // Only redirect the displayed beacon. The pin and worker goal stay intact.
+        const auto& e = nav_path.entry;
+        auto& marker = markers.front();
+        marker.pos = {e.x, e.y, e.z};
+        marker.dy = e.y - player.y;
+        marker.dist = std::hypot(e.x-player.x, marker.dy, e.z-player.z);
+        lm_hint[0] = 0;
+        best_lm = nullptr;
+    }
     if (using_custom_pin && s_vis_alpha > 0.02f) {
+        const char* hint = action ? action : nav_key_hint;
+        if (codex_pin && nav_path.loaded && !nav_path.reachable) {
+            switch (nav_path.issue) {
+            case RouteIssue::StartOff:
+            case RouteIssue::StartAmbiguous:
+                hint = ui::tr("正在定位，请移至平地", "Locating you. Move onto level ground."); break;
+            case RouteIssue::GoalOff:
+            case RouteIssue::GoalAmbiguous:
+                hint = ui::tr("目标附近无明确落脚点，试选其他点位", "No clear footing at target. Try another site."); break;
+            case RouteIssue::Disconnected:
+                hint = ui::tr("当前区域无已知通路，请检查楼层或地标", "No known link. Check floor or landmark."); break;
+            default: hint = ui::tr("路线未确认，保留目标方向", "Route unconfirmed. Showing direction.");
+            }
+        }
         draw_cross_map_banner(c, scale, s_vis_alpha, lbl_custom,
-                              custom_pin_name.c_str(), "", "", nav_key_hint, 0x56C8FA00u);
+                              custom_pin_name.c_str(), "", "", hint, 0x56C8FA00u);
+    } else if (action && s_vis_alpha > 0.02f) {
+        draw_cross_map_banner(c, scale, s_vis_alpha, lbl_nav, action, "", "", nav_key_hint, 0x56C8FA00u);
     } else if (markers.empty() && offmap.valid && s_vis_alpha > 0.02f) {
         resolve_cross_map_hint(mb, offmap,
                                cross_map_name, sizeof cross_map_name,
@@ -2381,6 +2380,116 @@ void draw(const nxrt::gfx::HudCanvas& c) {
         c.rect_filled(x0 - 6.f, y0 - 3.f, x0 + tw + 6.f, y0 + th + 3.f, 0x000000B8u, 4.f);
         c.text(x0, y0, sz, 0xA5D6A7FFu, dbg);
     }
+}
+
+bool field_position(uint32_t expected_map, float& x, float& y, float& z) {
+    const uint64_t mb = g_main_base.load();
+    uint32_t map = 0;
+    Vec3 p{}, cam_tgt{};
+    if (!mb || !read_current_map_id(mb, map) || map != expected_map) return false;
+    safe_read(mb + off301::kGfInfoCamTgt, cam_tgt);
+    if (!read_player_pos(mb, cam_tgt, p)) return false;
+    x = p.x; y = p.y; z = p.z;
+    return true;
+}
+
+bool pin_collection(uint64_t visit, float x, float y, float z, const std::string& name) {
+    const auto field = saves::CodexField{visit};
+    const auto expected_map = field.map();
+    if (!expected_map || field.torna()) return false;
+    // A pin needs a live matching map and a destination, not a player transform.
+    // The HUD resolves the origin independently each frame, as for F4.
+    const uint64_t mb = g_main_base.load();
+    uint32_t map = 0;
+    if (name.empty() || !is_finite3({x,y,z}) || !mb ||
+        !read_current_map_id(mb, map) || map != expected_map) return false;
+    auto& p = custom_pin();
+    std::lock_guard<std::mutex> lk(p.mu);
+    if (saves::codex_field().token != visit) return false;
+    p.reserved = 0;
+    p.visit = visit;
+    p.active = true;
+    p.map_id = expected_map;
+    p.pos = {x, y, z};
+    p.name = name;
+    p.group = kCollectionGroup;
+    if (!g_mode.load()) g_mode.store(2);
+    g_reveal_start_ms.store(now_ms());
+    return true;
+}
+
+uint64_t reserve_world_pin(const std::string& cn, const std::string& en) {
+    auto& p = custom_pin();
+    std::lock_guard lock(p.mu);
+    // Keep the active pin intact until a matching arrival commits its replacement.
+    p.pending_cn = cn;
+    p.pending_en = en;
+    return p.reserved = ++p.serial;
+}
+
+bool world_pin_pending(uint64_t reservation) {
+    auto& p = custom_pin();
+    std::lock_guard lock(p.mu);
+    return reservation && p.reserved == reservation;
+}
+
+void cancel_world_reservation(uint64_t reservation) {
+    auto& p = custom_pin();
+    std::lock_guard lock(p.mu);
+    if (p.reserved == reservation) p.reserved = 0;
+}
+
+bool pin_world(uint64_t visit, const std::string& resource, float x, float y, float z,
+               const std::string& cn, const std::string& en, uint64_t reservation) {
+    const auto mb = g_main_base.load();
+    uint32_t map = 0;
+    const uint32_t expected_map = saves::CodexField{visit}.map();
+    char actual[64]{}, selected[64]{};
+    if (!mb || !expected_map || resource.empty() || cn.empty() || en.empty() || !is_finite3({x,y,z}) ||
+        !read_current_map_id(mb, map) || map != expected_map ||
+        !read_map_resource_name(mb, map, actual, sizeof actual) || actual != resource ||
+        !read_map_resource_name(mb, map, selected, sizeof selected, "select") || selected != resource)
+        return false;
+    auto& p = custom_pin();
+    std::lock_guard<std::mutex> lk(p.mu);
+    if (!read_current_map_id(mb, map) || map != expected_map || saves::codex_field().token != visit) return false;
+    if (reservation && p.reserved != reservation) return false;
+    p.reserved = 0;
+    p.visit = visit;
+    p.map_id = map;
+    p.pos = {x, y, z};
+    p.name = cn;
+    p.english_name = en;
+    p.group = kWorldGroup;
+    p.active = true;
+    if (!g_mode.load()) g_mode.store(2);
+    g_reveal_start_ms.store(now_ms());
+    return true;
+}
+
+void expire_world_pin(uint64_t visit) {
+    auto& p = custom_pin();
+    std::lock_guard<std::mutex> lk(p.mu);
+    if (p.active && p.from_codex() && p.visit != visit) p.active = false;
+}
+
+bool clear_collection_pin() {
+    auto& p = custom_pin();
+    std::lock_guard<std::mutex> lk(p.mu);
+    if (p.reserved) {
+        p.reserved = 0;
+        return true;
+    }
+    if (!p.active || !p.from_codex()) return false;
+    p.active = false;
+    p.name.clear();
+    return true;
+}
+
+std::string collection_pin_name() {
+    auto& p = custom_pin();
+    std::lock_guard<std::mutex> lk(p.mu);
+    return (p.reserved || (p.active && p.from_codex())) ? p.picker_label() : std::string{};
 }
 
 nxrt::gfx::PickerCallbacks make_picker_callbacks() {
@@ -2498,14 +2607,15 @@ nxrt::gfx::PickerCallbacks make_picker_callbacks() {
 
         std::lock_guard<std::mutex> lk(custom_pin().mu);
         custom_pin().entries = std::move(new_entries);
-        out_has_pin = custom_pin().active && custom_pin().map_id == map_id;
-        out_pin_name = out_has_pin ? custom_pin().name : std::string();
+        out_has_pin = custom_pin().reserved || (custom_pin().active && custom_pin().map_id == map_id);
+        out_pin_name = out_has_pin ? custom_pin().picker_label() : std::string();
     };
 
     cb.select = [](uint64_t id) {
         std::lock_guard<std::mutex> lk(custom_pin().mu);
         if (id >= custom_pin().entries.size()) return;
         const auto& e = custom_pin().entries[id];
+        custom_pin().reserved = 0;
         custom_pin().active = true;
         custom_pin().map_id = e.map_id;
         custom_pin().pos = e.pos;
@@ -2518,6 +2628,10 @@ nxrt::gfx::PickerCallbacks make_picker_callbacks() {
 
     cb.clear = []() {
         std::lock_guard<std::mutex> lk(custom_pin().mu);
+        if (custom_pin().reserved) {
+            custom_pin().reserved = 0;
+            return;
+        }
         custom_pin().active = false;
         custom_pin().name.clear();
         NXLOG_I(kTag, "custom pin cleared (auto quest tracking restored)");
@@ -2550,6 +2664,25 @@ bool resolve_map_label(uint32_t map_id, char* out_name, size_t name_n, char* out
         }
     }
     return got;
+}
+
+bool resolve_mapjump_label(uint32_t mapjump_id, char* out_name, size_t name_n) {
+    if (out_name && name_n > 0) out_name[0] = '\0';
+    const uint64_t mb = g_main_base.load(std::memory_order_relaxed);
+    if (!mb || mapjump_id == 0 || !out_name || name_n <= 1) return false;
+    uint64_t bdat_mgr = 0;
+    if (!safe_read(mb + off301::kDataBdatSingleton, bdat_mgr) || !bdat_mgr) return false;
+
+    const uint32_t tbl_indices[2] = {off301::kBdatIdxSysMapJumpList, off301::kBdatIdxSysMapJumpEv};
+    for (uint32_t idx : tbl_indices) {
+        uint64_t tbl = 0;
+        if (!safe_read(bdat_mgr + 0x10ull + static_cast<uint64_t>(idx) * 8ull, tbl) || !tbl) continue;
+        uint32_t map_list_id = 0;
+        if (bdat_read_uint(tbl, mapjump_id, "MapList", map_list_id) && map_list_id > 0) {
+            return resolve_map_label(map_list_id, out_name, name_n, nullptr, 0);
+        }
+    }
+    return false;
 }
 
 }  // namespace xc2::nav

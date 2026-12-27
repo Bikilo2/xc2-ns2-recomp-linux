@@ -10,5 +10,7 @@ namespace xc2::aegis {
 void arm_301(uint64_t main_base);
 
 bool enabled();
+// Actual field companion, independent of the preference and the native party slot.
+uint16_t companion_blade_id();
 
 }  // namespace xc2::aegis
