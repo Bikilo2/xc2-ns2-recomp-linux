@@ -127,6 +127,61 @@ def finish_frame_csv(path):
     return "Timing CSV: no complete lines recorded."
 
 
+class MovieStartup:
+    """Watch the first input separately from frame progress. A loading screen still presents."""
+    event = re.compile(r"vcodec: decoder (\d+)( started| first input|: submit | stopped| finalized)")
+    timestamp = re.compile(r"^\[\s*(\d+(?:\.\d+)?) ")
+
+    def __init__(self):
+        self.offset = 0
+        self.pending = {}
+        self.finished = set()
+        self.seconds = 0.0
+        self.requests = 0
+        self.last_request = -10.0
+        self.created = None
+
+    def feed(self, line):
+        stamp = self.timestamp.match(line)
+        if not stamp:
+            return
+        self.seconds = float(stamp[1])
+        match = self.event.search(line)
+        if not match:
+            return
+        dec, action = match.groups()
+        if action == " started":
+            if dec not in self.finished:
+                self.pending.setdefault(dec, self.seconds)
+        else:
+            self.pending.pop(dec, None)
+            if action != " stopped":
+                self.finished.add(dec)
+
+    def overdue(self):
+        return [dec for dec, start in self.pending.items() if self.seconds - start >= 8]
+
+    def poll(self, log, request):
+        # Consume only complete records. Use the game clock so buffered output cannot
+        # turn a slow log flush into a false timeout. Never target a different PID.
+        try:
+            with open(log, "rb") as f:
+                f.seek(self.offset)
+                for raw in f:
+                    if not raw.endswith(b"\n"):
+                        break
+                    self.offset += len(raw)
+                    self.feed(raw.decode("utf-8", errors="replace"))
+            if self.requests < 2 and self.seconds - self.last_request >= 5 and self.overdue():
+                self.requests += 1
+                self.last_request = self.seconds
+                request.touch(exist_ok=False)
+                self.created = signature(request)
+                print("movie input delayed, requested thread dump for decoder", *self.overdue())
+        except OSError:
+            pass  # Missing/locked log or read-only installation: still package the run.
+
+
 def run_game(args, out_dir):
     exe = args.exe or os.path.join(ROOT, "xc2_boot.exe")
     if not os.path.isfile(exe):
@@ -158,6 +213,8 @@ def run_game(args, out_dir):
     # seconds (a frozen render thread writes nothing), or after --seconds when one is given.
     stall = max(10, args.stall)
     last_size, last_change = -1, time.time()
+    movie = MovieStartup()
+    request = Path(exe).absolute().parent / ("dump_threads.%s" % p.pid)
     try:
         while p.poll() is None:
             if args.seconds and time.time() - t0 >= args.seconds:
@@ -167,6 +224,8 @@ def run_game(args, out_dir):
                 size = os.path.getsize(log)
             except OSError:
                 size = -1
+            if size > movie.offset:
+                movie.poll(log, request)
             if size != last_size:
                 last_size, last_change = size, time.time()
             elif time.time() - last_change >= stall:
@@ -181,6 +240,11 @@ def run_game(args, out_dir):
             p.wait(timeout=10)
         except subprocess.TimeoutExpired:
             p.kill()
+    if movie.created and signature(request) == movie.created:
+        try:
+            request.unlink()
+        except OSError:
+            pass
     ended = time.time_ns()
     for path, previous in dumps.items():
         now = signature(path)
@@ -304,6 +368,13 @@ def main():
     # 3. did the device go away
     section(out_dir, "device-lost.txt",
             [l for l in lines if re.search(r"device lost|DEVICE_LOST|svcBreak|HOST EXCEPTION|vkQueueSubmit2 failed|vkWaitForFences", l)])
+
+    movie = MovieStartup()
+    for line in lines:
+        movie.feed(line)
+    for dec in movie.overdue():
+        env_lines.append("Movie decoder %s started at %.3fs. No first input logged through %.3fs."
+                         % (dec, movie.pending[dec], movie.seconds))
 
     # 4. what was running
     if not args.from_log:

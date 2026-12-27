@@ -89,6 +89,50 @@ class Reports(unittest.TestCase):
         self.assertTrue(report.finish_frame_csv(path))
         self.assertFalse(path.exists())
 
+    def test_movie_startup(self):
+        log = self.root / "movie.log"
+        request = self.root / "dump_threads.123"
+        watch = report.MovieStartup()
+        log.write_bytes(b"[ 68.609 I t1] vcodec: decoder 1 started\n[ 80.100 I t2] hitch: 60 fps")
+        watch.poll(log, request)
+        self.assertFalse(request.exists())
+        with log.open("ab") as f:
+            f.write(b"\n")
+        watch.poll(log, request)
+        self.assertTrue(request.exists())
+        request.unlink()
+        for sec in (81, 86, 100):
+            with log.open("ab") as f:
+                f.write(("[ %d.000 I t2] hitch: 60 fps\n" % sec).encode())
+            watch.poll(log, request)
+            self.assertEqual(request.exists(), sec == 86)
+            request.unlink(missing_ok=True)
+
+    def test_movie_requests_only_own_pid(self):
+        os.environ["XC2_REPORT_INPUTS"] = json.dumps(["chosen", {"NXRT_XC2_FPS":"60", "NXRT_NVN_PRESENT_INTERVAL_HZ":"60"}])
+        request = self.root / "dump_threads.123"
+        unrelated = self.root / "dump_threads.456"
+        unrelated.write_bytes(b"keep")
+        def launch(argv, cwd, env):
+            Path(env["NXRT_LOG"]).write_text("[ 68.610 I t1] vcodec: decoder 1 started\n[ 90.1 I t2] hitch: 60 fps\n")
+            proc = Mock(pid=123)
+            proc.poll.side_effect = [None, 0, 0]
+            return proc
+        self.intercept = launch
+        with patch.object(report.time, "sleep", side_effect=lambda _: self.assertTrue(request.exists())):
+            files = self.collect()
+        self.assertIn(b"No first input logged", files["environment.txt"])
+        self.assertFalse(request.exists())
+        self.assertEqual(unrelated.read_bytes(), b"keep")
+
+    def test_movie_no_false_alarm(self):
+        for event in ("first input", "stopped", "finalized", ": submit 400 bytes"):
+            watch = report.MovieStartup()
+            watch.feed("[ 1.2 I t1] vcodec: decoder 1 started")
+            watch.feed("[ 1.3 I t1] vcodec: decoder 1" + ("" if event.startswith(":") else " ") + event)
+            watch.feed("[ 55.0 I t2] hitch: 60 fps")
+            self.assertFalse(watch.overdue())
+
     def test_validation_status(self):
         log = self.root / "validation.log"
         for text, status in [

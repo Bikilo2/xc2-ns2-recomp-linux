@@ -28,6 +28,8 @@
 // Fences of a decoder complete in sequence order, so "done" is sequence <= the decoder's last completed sequence; any handle that is not
 // one of ours counts as reached (nxrt has no GPU syncpoints: NVN runs on the host).
 #include "nxrt/diag.h"
+#include "nxrt/memory.h"
+#include "nxrt/movie_vdec.h"
 #include <windows.h>
 #include <fstream>
 
@@ -1240,6 +1242,7 @@ void start_decoder(::Ctx* c) {
         }
         NXLOG_I("vcodec", "decoder %u started", d->id);
         after_change(c, *d, false);
+        NXLOG_I("vcodec", "decoder %u start returned", d->id);
     }
     RET(0);
 }
@@ -1247,6 +1250,7 @@ void stop_decoder(::Ctx* c) {
     if (auto d = dec_of(A(0))) {
         std::lock_guard<std::mutex> lk(d->mu);
         d->started = false;
+        NXLOG_I("vcodec", "decoder %u stopped", d->id);
     }
     RET(0);
 }
@@ -1457,7 +1461,10 @@ void submit_packet(::Ctx* c, uint64_t dec, const uint8_t* data, size_t size, int
     film_trace("submit", size, static_cast<unsigned long long>(pts), eos ? 1 : 0);
     auto d = dec_of(dec);
     if (!d) { RET(0); return; }
-    if (d->t_first_packet.time_since_epoch().count() == 0) d->t_first_packet = std::chrono::steady_clock::now();
+    if (d->t_first_packet.time_since_epoch().count() == 0) {
+        d->t_first_packet = std::chrono::steady_clock::now();
+        NXLOG_I("vcodec", "decoder %u first input (%zu bytes, eos %d)", d->id, size, eos ? 1 : 0);
+    }
     s_packets++;
     bool delivered = false;
     {
@@ -1760,6 +1767,7 @@ struct Traced {
     std::atomic<uint64_t> orig{0};
     std::atomic<uint32_t> calls{0};
 };
+Traced t_uri{"_ZN2nn5movie14MediaExtractor11SetUriMediaEPKci"};
 Traced t_init{"_ZN2nn5movie14MediaExtractor10InitializeEPvmm"};
 Traced t_msm{"_ZN2nn5movie14MediaExtractor20SetUpMediaSourceModeEv"};
 Traced t_size{"_ZN2nn5movie6detail18ExtractorUnwrapper19StreamSourceSetSizeEl"};
@@ -1780,6 +1788,24 @@ uint64_t traced(::Ctx* c, Traced& t, uint32_t* n) {
     *n = t.calls.fetch_add(1) + 1;
     if (!fn) { RET(0); return 0; }
     return call_original(c, fn);
+}
+void tr_uri(::Ctx* c) {
+    // The SDK can open a film without going through the traced filesystem service.
+    // Only record the game asset basename, never an arbitrary URI.
+    char film[80] = {};
+    constexpr char dir[] = "rom:/stream/movie/";
+    if (A(1) && mem::is_mapped(A(1), sizeof dir - 1 + sizeof film)) {
+        const auto* uri = reinterpret_cast<const char*>(A(1));
+        if (std::strncmp(uri, dir, sizeof dir - 1) == 0) {
+            const auto* name = uri + sizeof dir - 1;
+            for (size_t i = 0; i + 1 < sizeof film && name[i] && std::strchr(
+                     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-", name[i]); ++i)
+                film[i] = name[i];
+        }
+    }
+    uint32_t n;
+    const uint32_t r = static_cast<uint32_t>(traced(c, t_uri, &n));
+    if (film[0]) NXLOG_I("movie.trace", "SetUriMedia(%s) -> 0x%x", film, r);
 }
 void tr_init(::Ctx* c) {
     const uint64_t cache = A(3);
@@ -1843,7 +1869,7 @@ struct TraceImport {
     HleFn fn;
 };
 const TraceImport kTraceImports[] = {
-    {&t_init, tr_init}, {&t_msm, tr_msm}, {&t_size, tr_size}, {&t_append, tr_append},
+    {&t_uri, tr_uri}, {&t_init, tr_init}, {&t_msm, tr_msm}, {&t_size, tr_size}, {&t_append, tr_append},
     {&t_seekpos, tr_seekpos}, {&t_count, tr_count}, {&t_props, tr_props}, {&t_getstr, tr_getstr},
 };
 
@@ -2001,6 +2027,7 @@ bool install_video_codec_hle() {
                 (int)NXRT_HAVE_VORBIS);
         if (config_get_bool("media", "movie_trace", true)) {
             for (const TraceImport& ti : kTraceImports) {
+                if (ti.t == &t_uri && movies_skip_requested()) continue;
                 hle_register(ti.t->name, ti.fn);
                 module_override_symbol(ti.t->name);
             }

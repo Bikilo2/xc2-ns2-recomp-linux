@@ -682,3 +682,7 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 
 - Add an opt-in exact fragment shader override in `runtime/src/gfx/nvn/nvn_replay.cpp` to test feedback copies independently of mirror capture and global feedback reuse. Document it in runtime/docs/CONFIG.md.
 - Label render passes opened by feedback draws with the opening fragment shader and feedback path. Mark both sides of the guest upscaler replay on devices supporting NVIDIA diagnostic checkpoints.
+
+## 2026-12-27 - Movie startup diagnostics (#281)
+
+- In runtime/src/media/video_codec.cpp, record the game movie basename, decoder start completion, stop and first input per decoder. Preserve the explicit movie skip path. The Python report collector can request process-specific thread dumps while the loading screen continues presenting.
