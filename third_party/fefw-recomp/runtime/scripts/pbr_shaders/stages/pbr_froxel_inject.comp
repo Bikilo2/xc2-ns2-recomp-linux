@@ -198,12 +198,19 @@ void main() {
         for (uint i = 0u; i < pt_cnt; ++i) {
             uint lid = fr_unpack_s2(list_off + i);
             FrPointLight pl = cl.pt[lid];
-            float pt_rad = max(pl.pos_rad.w, 0.5);
+            // Reject disabled/zero-radius lights and wide dim ambient-fill lights floating in mid-air (#272).
+            if (pl.pos_rad.w <= 0.05 || pl.att_params.x <= 1e-5) continue;
+            float eff_rad = min(pl.pos_rad.w, 1.0 / max(pl.att_params.x, 1e-5));
             vec3 raw_lcol = max(pl.col_inner.rgb, vec3(0.0));
             float lmax = max(raw_lcol.r, max(raw_lcol.g, raw_lcol.b));
-            if (lmax < 1e-4 || (pt_rad > 45.0 && lmax < 0.15)) continue;
-            float halo_rad = clamp(pt_rad * 0.38, 1.2, 5.5);
-            vec3 pt_col = raw_lcol / (1.0 + lmax * 0.25);
+            if (lmax < 0.06 || (eff_rad > 18.0 && lmax < 0.40) || (eff_rad > 45.0 && lmax < 0.85)) continue;
+            // Keep halo strictly inside the light's cluster radius so froxels never clip to rectangular cluster tiles (#272).
+            float halo_rad = min(eff_rad * 0.90, clamp(eff_rad * 0.38, 0.35, 5.5));
+            float core_r2 = max(halo_rad * 0.30, 0.45);
+            core_r2 = core_r2 * core_r2;
+            float vis_ramp = smoothstep(0.06, 0.28, lmax);
+            vec3 pt_col = (raw_lcol / (1.0 + lmax * 0.25)) * vis_ramp;
+            float att_exp = clamp(pl.att_params.w, 0.5, 4.0);
             float e_sum = 0.0;
             for (int s = 0; s < 2; ++s) {
                 vec3 vp_s = (s == 0) ? vp_a : vp_b;
@@ -212,7 +219,8 @@ void main() {
                 if (d < halo_rad) {
                     float u = d / halo_rad;
                     float win = clamp(1.0 - u * u, 0.0, 1.0);
-                    float att = (win * win * win) / (1.0 + 1.25 * d * d);
+                    float native_att = pow(clamp(1.0 - d * pl.att_params.x, 0.0, 1.0), att_exp);
+                    float att = (win * win * win) * native_att / (core_r2 + d * d);
                     float pt_cos = dot(ray_vs, dvec / max(d, 1e-4));
                     float pt_phase = mix(0.45, 0.95, clamp(pt_cos * 0.5 + 0.5, 0.0, 1.0));
                     e_sum += att * pt_phase;
@@ -223,12 +231,17 @@ void main() {
         for (uint i = 0u; i < spt_cnt; ++i) {
             uint lid = fr_unpack_s2(list_off + pt_cnt + i);
             FrSpotLight sl = cl.spt[lid];
-            float pt_rad = max(sl.pos_rad.w, 0.5);
+            if (sl.pos_rad.w <= 0.05 || sl.dir_invrad.w <= 1e-5) continue;
+            float eff_rad = min(sl.pos_rad.w, 1.0 / max(sl.dir_invrad.w, 1e-5));
             vec3 raw_lcol = max(sl.col_inner.rgb, vec3(0.0));
             float lmax = max(raw_lcol.r, max(raw_lcol.g, raw_lcol.b));
-            if (lmax < 1e-4) continue;
-            float halo_rad = clamp(pt_rad * 0.55, 1.5, 8.0);
-            vec3 pt_col = raw_lcol / (1.0 + lmax * 0.25);
+            if (lmax < 0.06 || (eff_rad > 22.0 && lmax < 0.40)) continue;
+            float halo_rad = min(eff_rad * 0.90, clamp(eff_rad * 0.55, 0.45, 8.0));
+            float core_r2 = max(halo_rad * 0.28, 0.45);
+            core_r2 = core_r2 * core_r2;
+            float vis_ramp = smoothstep(0.06, 0.28, lmax);
+            vec3 pt_col = (raw_lcol / (1.0 + lmax * 0.25)) * vis_ramp;
+            float att_exp = clamp(sl.cone_params.w, 0.5, 4.0);
             float e_sum = 0.0;
             for (int s = 0; s < 2; ++s) {
                 vec3 vp_s = (s == 0) ? vp_a : vp_b;
@@ -240,7 +253,8 @@ void main() {
                     if (cone > 0.01) {
                         float u = d / halo_rad;
                         float win = clamp(1.0 - u * u, 0.0, 1.0);
-                        float att = (win * win * win) / (1.0 + 1.15 * d * d) * cone;
+                        float native_att = pow(clamp(1.0 - d * sl.dir_invrad.w, 0.0, 1.0), att_exp);
+                        float att = (win * win * win) * native_att / (core_r2 + d * d) * cone;
                         float pt_cos = dot(ray_vs, L_vs);
                         float pt_phase = mix(0.45, 0.95, clamp(pt_cos * 0.5 + 0.5, 0.0, 1.0));
                         e_sum += att * pt_phase;
@@ -260,13 +274,16 @@ void main() {
         vec3 pt_in = vec3(0.0);
         for (int i = 0; i < n_pts; ++i) {
             vec3 pt_pos = ubo.pt_pos_rad[i].xyz;
-            float pt_rad = max(ubo.pt_pos_rad[i].w, 0.5);
-            if (pt_rad > 45.0 && ubo.pt_col_int[i].w < 0.15) continue;
-            float halo_rad = clamp(pt_rad * 0.38, 1.2, 5.5);
+            float pt_rad = ubo.pt_pos_rad[i].w;
+            if (pt_rad <= 0.05) continue;
             vec3 raw_lcol = max(ubo.pt_col_int[i].rgb, vec3(0.0));
             float lmax = max(raw_lcol.r, max(raw_lcol.g, raw_lcol.b));
-            if (lmax < 1e-4) continue;
-            vec3 pt_col = raw_lcol / (1.0 + lmax * 0.25);
+            if (lmax < 0.06 || (pt_rad > 18.0 && lmax < 0.40) || (pt_rad > 45.0 && lmax < 0.85)) continue;
+            float halo_rad = min(pt_rad * 0.90, clamp(pt_rad * 0.38, 0.35, 5.5));
+            float core_r2 = max(halo_rad * 0.30, 0.45);
+            core_r2 = core_r2 * core_r2;
+            float vis_ramp = smoothstep(0.06, 0.28, lmax);
+            vec3 pt_col = (raw_lcol / (1.0 + lmax * 0.25)) * vis_ramp;
             float e_sum = 0.0;
             for (int s = 0; s < 2; ++s) {
                 vec3 wp_s = (s == 0) ? wp_a : wp_b;
@@ -275,7 +292,7 @@ void main() {
                 if (d < halo_rad) {
                     float u = d / halo_rad;
                     float win = clamp(1.0 - u * u, 0.0, 1.0);
-                    float att = (win * win * win) / (1.0 + 1.25 * d * d);
+                    float att = (win * win * win) / (core_r2 + d * d);
                     float pt_cos = dot(ray_ws, dvec / max(d, 1e-4));
                     float pt_phase = mix(0.45, 0.95, clamp(pt_cos * 0.5 + 0.5, 0.0, 1.0));
                     e_sum += att * pt_phase;
@@ -303,7 +320,12 @@ void main() {
             float pt = log(clamp(prev_dist, z_near, z_far) / z_near) / log_ratio;
             if (all(greaterThanEqual(puv, vec2(0.0))) && all(lessThanEqual(puv, vec2(1.0))) && pt >= 0.0 && pt <= 1.0) {
                 vec4 prev_val = textureLod(u_froxel_prev, vec3(puv, pt), 0.0);
-                cur_val = mix(prev_val, cur_val, 0.14);
+                // Adaptive temporal blend: keep 0.14 stability on static shafts, respond quickly on pulsing lights (#272).
+                float prev_l = dot(prev_val.rgb, vec3(0.2126, 0.7152, 0.0722));
+                float cur_l  = dot(cur_val.rgb,  vec3(0.2126, 0.7152, 0.0722));
+                float rel_diff = abs(cur_l - prev_l) / max(max(cur_l, prev_l), 0.002);
+                float alpha = mix(0.14, 0.65, smoothstep(0.15, 0.85, rel_diff));
+                cur_val = mix(prev_val, cur_val, alpha);
             }
         }
     }

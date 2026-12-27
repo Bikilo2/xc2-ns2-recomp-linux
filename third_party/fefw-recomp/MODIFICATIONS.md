@@ -699,3 +699,10 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 
 - In `runtime/scripts/pbr_shaders/deferred/char_crystal_anime.glsl` and `composite/character_m3.glsl`, scale `sclera_warm`, `iris_shift`, `env_sky_eye`, and M3 `baked_dot` sparkle by `eye_light_floor` / `eye_light` and lower the dark-room `eye_light` floor from `0.55` to `0.14` so eyes no longer glow in dark/indoor rooms.
 - In `runtime/scripts/pbr_shaders/stages/pbr_contact_shadows.comp`, expand the character blocker volume check in `cs_trace_local_light` when the character is physically adjacent to the receiver (`center_z - scene_dist < min(dist + 0.5, 2.0)`) so cast shadows remain intact when a character moves in front of a point light. Regenerated `pbr_shaders.inc` (22/22 `spirv-val` PASS).
+
+## 2026-12-27 - Fix froxel volumetric fog flicker, blocky pulsing lights, and invisible-light orbs (#272)
+
+- In `runtime/scripts/pbr_shaders/stages/pbr_froxel_inject.comp`:
+  - Reject zero/degenerate-radius lights (`pos_rad.w <= 0.05` or `inv_rad <= 1e-5`) and wide dim mid-air ambient-fill lights (`eff_rad > 18m && lmax < 0.40`, `lmax < 0.06` with smooth visibility ramp).
+  - Clamp `halo_rad` strictly within `eff_rad * 0.90`, multiply by native `att_params` falloff, and soften the near-center singularity (`core_r2 + d*d`) so point/spot light volumes never clip to rectangular cluster tiles or flicker during camera motion.
+  - Use luminance-adaptive temporal reprojection blend (`0.14..0.65`) so intensity-varying lights update cleanly without blocky history trails. Regenerated `pbr_shaders.inc` (22/22 `spirv-val` PASS).
