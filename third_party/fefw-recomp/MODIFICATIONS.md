@@ -671,3 +671,9 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 
 - `runtime/src/gfx/extras/framegen_ffx.{h,cpp}` and `lowlat.cpp` check whether this device installed the FFX presentation hooks. Suppress Anti-Lag 2 for that session to prevent recurring stalls (#269, #276). Keep the user's saved latency setting and normal frame pacing.
 - Explain the exception in `runtime/src/gfx/play/play_ui.cpp` and `runtime/docs/CONFIG.md`.
+
+## 2026-12-27 - AMD integrated GPU pool imports and device-loss reports
+
+- `runtime/src/gfx/nvn/nvn_gpu_pool.cpp` and `nvn_pool_policy.h` use the same aligned pool layout for prefetch and first use. On AMD integrated GPUs without mirror capture, default to lazy disjoint imports for direct host pools of 256 MiB or more. Keep the smaller movie pool contiguous. Direct non-NVIDIA chunks cannot overlap, including explicit opt-in.
+- `runtime/src/gfx/nvn/nvn_gpu.cpp`, `nvn_gpu_internal.h` and `nvn_gpu_pool.cpp` report live external host allocations, the latest accepted NVN batch and Vulkan heap budgets. Distinguish submit-time device memory exhaustion from confirmed device loss.
+- Update `runtime/docs/CONFIG.md` and extend `runtime/tests/gfx/test_nvn_pool_import.cpp` with policy checks, split NV12 copies and import accounting. This mitigates host import pressure in #245, #154 and #274. Confirmation on affected hardware is pending.

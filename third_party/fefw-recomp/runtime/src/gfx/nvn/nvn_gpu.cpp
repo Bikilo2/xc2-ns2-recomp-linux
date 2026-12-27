@@ -110,6 +110,7 @@ struct Gpu {
     std::atomic<uint64_t> flush_want_serial{0};    // the highest serial a thread asked to be flushed (want_flush): a flush that does not reach it keeps flush_wanted
     uint64_t recording = 0;               // render thread: serial of the submission being recorded (0 outside)
     std::atomic<uint64_t> last_submitted{0};
+    std::atomic<uint64_t> last_batch_accepted{0};  // queue accepted the batch, GPU completion is separate
     // Serials are handed out when a submission is queued (the game thread gets its serial at once and goes on while the render thread
     // records), in queue order, so the timeline is signalled in increasing order. Under qmu.
     std::atomic<uint64_t> reserved{0};
@@ -385,7 +386,7 @@ void flush_batch() {
     si.pWaitSemaphoreInfos = need_wait_p ? &wait_p : nullptr;
     si.signalSemaphoreInfoCount = 1;
     si.pSignalSemaphoreInfos = &sig;
-    VkResult r = g->dev->device_lost() ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+    VkResult r = VK_ERROR_DEVICE_LOST;
     if (!g->dev->device_lost()) {
         nxrt::HitchTimer ht(nxrt::kHpRenderSubmit);
         const uint64_t tl = nxrt::hitch_ticks();
@@ -393,19 +394,26 @@ void flush_batch() {
         nxrt::hitch_phase_add(nxrt::kHpRenderLockWait, nxrt::hitch_ticks() - tl);
         r = vkQueueSubmit2(g->dev->queue(), 1, &si, VK_NULL_HANDLE);
     }
-    if (r != VK_SUCCESS) {
+    if (r == VK_SUCCESS) {
+        g->last_batch_accepted.store(serial, std::memory_order_relaxed);
+    } else {
         g->dev->note_device_lost(r, "nvn flush_batch(vkQueueSubmit2)");
         // ONCE, not once per frame. A lost device makes every submit fail identically, and the retail log of one
         // session with a lost device held 21,872 copies of this line over 556 seconds - which buries the frames that
         // came BEFORE the loss, the ones that would say why it happened.
         static std::atomic<bool> told{false};
         if (!told.exchange(true)) {
-            NXLOG_E(kTag, "vkQueueSubmit2 failed (%d): the device is lost or out of memory", static_cast<int>(r));
-            if (const std::string why = device_fault_text(g->dev); !why.empty())
-                NXLOG_E(kTag, "device fault: %s", why.c_str());
-            NXLOG_E(kTag, "the GPU timeline can no longer be signalled: the device is gone. Restart the game.");
-            NXLOG_E(kTag, "nothing will be drawn again; the game keeps running (sound and logic are unaffected), so "
-                          "this is not a hang. Further submit failures are not logged.");
+            NXLOG_E(kTag, "vkQueueSubmit2 failed (%d): batch serial %llu, last accepted batch %llu, live host imports %llu MiB",
+                    static_cast<int>(r), static_cast<unsigned long long>(serial),
+                    static_cast<unsigned long long>(g->last_batch_accepted.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(pool_import_bytes() >> 20));
+            if (r == VK_ERROR_DEVICE_LOST) {
+                if (const std::string why = device_fault_text(g->dev); !why.empty())
+                    NXLOG_E(kTag, "device fault: %s", why.c_str());
+            } else if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+                NXLOG_E(kTag, "queue rejected this batch with VK_ERROR_OUT_OF_DEVICE_MEMORY");
+            }
+            NXLOG_E(kTag, "this batch cannot signal its GPU timeline value. Restart the game. Further submit failures are not logged.");
         }
     }
     g->flushed = serial;
@@ -1282,7 +1290,22 @@ std::string gpu_report() {
                   static_cast<unsigned long long>(vi.vram_total_mb), static_cast<unsigned long long>(vi.pool_copy_mb),
                   static_cast<unsigned long long>(vi.pool_cap_mb), vi.capture_on ? "on" : "off",
                   static_cast<double>(render_scale_live()), static_cast<double>(output_scale_live()));
-    return std::string(b) + vb;
+    std::string report = std::string(b) + vb;
+    report += "NVN last accepted batch serial " + std::to_string(g->last_batch_accepted.load(std::memory_order_relaxed)) +
+              ", live host imports " + std::to_string(pool_import_bytes() >> 20) + " MiB\n";
+    if (g->dev->features().memory_budget && g->dev->physical()) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+        props.pNext = &budget;
+        vkGetPhysicalDeviceMemoryProperties2(g->dev->physical(), &props);
+        for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; ++i) {
+            const auto& heap = props.memoryProperties.memoryHeaps[i];
+            report += "Heap " + std::to_string(i) + ((heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ? " local" : " nonlocal") +
+                      " usage/budget/size MiB " + std::to_string(budget.heapUsage[i] >> 20) + "/" +
+                      std::to_string(budget.heapBudget[i] >> 20) + "/" + std::to_string(heap.size >> 20) + "\n";
+        }
+    }
+    return report;
 }
 }  // namespace
 

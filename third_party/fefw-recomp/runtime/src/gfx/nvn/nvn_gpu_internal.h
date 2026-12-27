@@ -189,6 +189,7 @@ std::shared_ptr<void> mirror_capture_take();          // game thread, in the sub
 void mirror_capture_set(std::shared_ptr<void> cap);   // render thread: the capture of the submission about to start
 void mirror_capture_end(VkCommandBuffer cb);
 uint64_t mirror_capture_no_chunk_escapes();           // render thread: cumulative kEscNoChunk escape counter
+uint64_t pool_import_bytes();                         // live Vulkan host imports, separate from VRAM usage
 void vram_log_periodic();                             // thread-safe: periodic VRAM + pool copy usage log line
 uint64_t staging_overflow_count();                    // render thread: upload overflow allocations since start
 

@@ -102,14 +102,24 @@ void free_page_aligned(void* p) {
 
 NXTEST(chunk_unviewed_auto_enables_for_nvidia_and_mirror_capture) {
     // NVIDIA always allows unviewed chunking (even without mirror_capture).
-    CHECK(gpu::pool_chunk_unviewed_auto(0x10DE, false));
-    CHECK(gpu::pool_chunk_unviewed_auto(0x10DE, true));
-    // Non-NVIDIA (AMD 0x1002, Intel 0x8086) enables disjoint unviewed chunking when mirror_capture is active,
-    // staying whole-pool when mirror_capture is off.
-    CHECK(!gpu::pool_chunk_unviewed_auto(0x1002, false));
-    CHECK(gpu::pool_chunk_unviewed_auto(0x1002, true));
-    CHECK(!gpu::pool_chunk_unviewed_auto(0x8086, false));
-    CHECK(gpu::pool_chunk_unviewed_auto(0x8086, true));
+    CHECK(gpu::pool_chunk_unviewed_auto(0x10DE, false, false, 128 * MiB));
+    CHECK(gpu::pool_chunk_unviewed_auto(0x10DE, true, false, 128 * MiB));
+    CHECK(!gpu::pool_chunk_unviewed_auto(0x1002, false, false, 1024 * MiB));
+    CHECK(gpu::pool_chunk_unviewed_auto(0x1002, true, false, 128 * MiB));
+    CHECK(!gpu::pool_chunk_unviewed_auto(0x8086, false, true, 1024 * MiB));
+    CHECK(gpu::pool_chunk_unviewed_auto(0x8086, true, true, 128 * MiB));
+}
+
+NXTEST(amd_integrated_lazy_import_without_capture) {
+    CHECK(!gpu::pool_chunk_unviewed_auto(0x1002, false, true, 178 * MiB));
+    CHECK(!gpu::pool_chunk_unviewed_auto(0x1002, false, true, 256 * MiB - 1));
+    for (auto mb : {256, 500, 564, 590, 640, 1024})
+        CHECK(gpu::pool_chunk_unviewed_auto(0x1002, false, true, mb * MiB));
+    CHECK(gpu::pool_disjoint_imports(false, 0x1002, false));
+    CHECK(gpu::pool_disjoint_imports(false, 0x1002, true));
+    CHECK(!gpu::pool_disjoint_imports(true, 0x1002, false));
+    CHECK(!gpu::pool_disjoint_imports(false, 0x10DE, false));
+    CHECK(gpu::pool_disjoint_imports(false, 0x10DE, true));
 }
 
 NXTEST(span_overlap_guard_blocks_amd_when_chunk_imported) {
@@ -243,23 +253,24 @@ NXTEST(same_host_va_pool_reimport_succeeds_without_dummy_fallback) {
 }
 
 #ifdef _WIN32
-NXTEST(oversized_pool_copies_split_nv12_frame_to_tail) {
+static void copy_nv12_frame_to_tail(bool oversized) {
     Rig r;
     if (!bring_up(r)) {
         CHECK(false);
         return;
     }
-    constexpr size_t bytes = 0xa031c000ull;
+    const size_t bytes = oversized ? 0xa031c000ull : 256 * MiB;
     constexpr size_t frame = 0xbdd800;
     constexpr size_t start = 0x1f68100;
-    constexpr size_t tail = 0x80000000ull;
+    const size_t tail = oversized ? 0x80000000ull : 224 * MiB;
     const auto limit = r.dev->limits_ext().max_buffer_size;
     std::printf("    GPU %s, maxBufferSize %llu\n", r.dev->properties().deviceName, static_cast<unsigned long long>(limit));
-    if (!r.dev->features().external_memory_host || !limit || limit >= bytes) {
+    if (!r.dev->features().external_memory_host || (oversized && (!limit || limit >= bytes))) {
         teardown(r);
-        nxtest::skip("requires host imports and a buffer limit below the reported pool size");
+        nxtest::skip("requires host imports and, for the oversized case, a buffer limit below the pool size");
         return;
     }
+    const auto baseline = gpu::pool_import_bytes();
     auto* mem = static_cast<uint8_t*>(alloc_page_aligned(bytes));
     CHECK(mem != nullptr);
     if (!mem) {
@@ -279,6 +290,8 @@ NXTEST(oversized_pool_copies_split_nv12_frame_to_tail) {
         const auto first = gpu::resolve_buffer(addr, 4);
         const auto dst = gpu::resolve_buffer(p->gpu_base + tail, frame);
         const auto last = gpu::resolve_buffer(p->gpu_base + bytes - 4, 4);
+        std::printf("    live imports after first and tail binds: %llu MiB\n",
+                    static_cast<unsigned long long>((gpu::pool_import_bytes() - baseline) >> 20));
         CHECK(first.ok && dst.ok && last.ok);
         if (!first.ok || !dst.ok || !last.ok) return;
         const auto copies = gpu::plan_pool_copy(addr, frame, first, false, gpu::resolve_buffer);
@@ -292,6 +305,10 @@ NXTEST(oversized_pool_copies_split_nv12_frame_to_tail) {
             CHECK_EQ(reverse[i].region.dstOffset, copies[i].region.srcOffset);
         }
         if (first.avail < frame) {
+            // With disjoint 32 MiB imports the widely separated binds must
+            // leave the intervening resource pool pages unpinned.
+            if (first.avail == 32 * MiB - start)
+                CHECK(gpu::pool_import_bytes() - baseline < bytes);
             CHECK(copies.size() >= 2);
             CHECK(gpu::plan_pool_copy(addr, frame, first, false,
                                       [](uint64_t, uint64_t) { return gpu::BufRef{}; }).empty());
@@ -311,11 +328,16 @@ NXTEST(oversized_pool_copies_split_nv12_frame_to_tail) {
         });
     });
     CHECK(submitted);
+    CHECK(gpu::pool_import_bytes() > baseline);
     CHECK(std::memcmp(mem + start, mem + tail, frame) == 0);
     pool_unregister(p.get());
     p->dead.store(true);
     p = Ref<MemoryPool>();
     teardown(r);
+    CHECK_EQ(gpu::pool_import_bytes(), baseline);
     free_page_aligned(mem);
 }
+
+NXTEST(oversized_pool_copies_split_nv12_frame_to_tail) { copy_nv12_frame_to_tail(true); }
+NXTEST(resource_pool_copies_nv12_frame_to_tail) { copy_nv12_frame_to_tail(false); }
 #endif
