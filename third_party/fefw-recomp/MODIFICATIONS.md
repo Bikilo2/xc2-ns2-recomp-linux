@@ -686,3 +686,7 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 ## 2026-12-27 - Movie startup diagnostics (#281)
 
 - In runtime/src/media/video_codec.cpp, record the game movie basename, decoder start completion, stop and first input per decoder. Preserve the explicit movie skip path. The Python report collector can request process-specific thread dumps while the loading screen continues presenting.
+
+## 2026-12-27 - Fullscreen window bounds snap on Win32 (#277)
+
+- In runtime/include/nxrt/platform.h, runtime/src/gfx/platform.cpp and runtime/src/gfx/play/play.cpp, add `platform::ensure_fullscreen_bounds()` and run it after entering fullscreen and on play-mode startup so any Win32 decorated-to-borderless frame offset (e.g. `(-8,-31)` leaving the taskbar visible) is logged and snapped to `MONITORINFO::rcMonitor` with `SWP_FRAMECHANGED`. Covered in `runtime/tests/gfx/test_platform.cpp`.

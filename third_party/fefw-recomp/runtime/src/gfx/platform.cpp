@@ -6,6 +6,16 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -495,7 +505,37 @@ bool set_fullscreen(FullscreenMode mode, int w, int h, float hz) {
     const bool reached = fullscreen_mode() == mode;
     if (!reached) NXLOG_W(kTag, "set_fullscreen(%d): SDL did not report the new state within %llu ms",
                           static_cast<int>(mode), static_cast<unsigned long long>(kFullscreenWaitMs));
+    else if (mode != FullscreenMode::Windowed) ensure_fullscreen_bounds();
     return reached;
+}
+
+void ensure_fullscreen_bounds() {
+#ifdef _WIN32
+    if (!g_window || !visible() || fullscreen_mode() == FullscreenMode::Windowed) return;
+    HWND hwnd = static_cast<HWND>(native_hwnd());
+    if (!hwnd) return;
+    HMONITOR mon = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT wr{};
+    if (!mon || !::GetMonitorInfoW(mon, &mi) || !::GetWindowRect(hwnd, &wr)) return;
+    const RECT& mr = mi.rcMonitor;
+    if (wr.left != mr.left || wr.top != mr.top || wr.right != mr.right || wr.bottom != mr.bottom) {
+        NXLOG_W(kTag,
+                "fullscreen window rect (%ld,%ld)-(%ld,%ld) != monitor (%ld,%ld)-(%ld,%ld); snapping",
+                wr.left, wr.top, wr.right, wr.bottom, mr.left, mr.top, mr.right, mr.bottom);
+        ::SetWindowPos(hwnd, nullptr, mr.left, mr.top, mr.right - mr.left, mr.bottom - mr.top,
+                       SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        SDL_SyncWindow(g_window);
+        if (::GetWindowRect(hwnd, &wr)) {
+            NXLOG_I(kTag, "fullscreen window rect after snap: (%ld,%ld)-(%ld,%ld)",
+                    wr.left, wr.top, wr.right, wr.bottom);
+        }
+    } else {
+        NXLOG_I(kTag, "fullscreen window rect (%ld,%ld)-(%ld,%ld) matches monitor",
+                wr.left, wr.top, wr.right, wr.bottom);
+    }
+#endif
 }
 
 FullscreenMode fullscreen_mode() {

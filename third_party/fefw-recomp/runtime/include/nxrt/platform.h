@@ -41,6 +41,9 @@ enum class FullscreenMode { Windowed, Borderless, Exclusive };
 // reports the new state or ~2 s.
 bool set_fullscreen(FullscreenMode mode, int w = 0, int h = 0, float hz = 0.f);
 FullscreenMode fullscreen_mode();
+// Verifies that a visible fullscreen window covers its monitor's exact bounds on Win32, snapping it with
+// SWP_FRAMECHANGED if a decorated-to-borderless transition left a titlebar/frame offset (issue #277).
+void ensure_fullscreen_bounds();
 float display_refresh_hz();                   // refresh rate of the display the window is on (desktop mode), 0 if unknown
 
 // Displays (monitors), numbered 1.. in the system's order. display_name is "Name (1920x1080 @ 144 Hz)"-style text for menus, empty for a bad number.
