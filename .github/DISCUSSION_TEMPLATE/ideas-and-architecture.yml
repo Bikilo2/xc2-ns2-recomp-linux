@@ -1,0 +1,21 @@
+title: "[Idea] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Ideas & Architecture / 功能构思与架构探讨
+        Great place to discuss enhancements, rendering/performance ideas, or design approaches before opening a Pull Request!
+        - **Scope Note:** Mainline welcomes faithful recompilation improvements, renderer/platform features, and non-invasive QoL (see `README.md` & `CONTRIBUTING.md`). Built-in cheats, rate edits, and speedhacks belong in **Mods & Cheats** instead.
+        - **Zero Game Data:** Never attach or link copyrighted game dumps, keys, or stock assets.
+  - type: textarea
+    id: idea
+    attributes:
+      label: Proposal / 想法或方案概述
+      description: "What problem does this solve, and how does it fit the project? / 解决什么问题，希望做成什么样？"
+    validations:
+      required: true
+  - type: textarea
+    id: approach
+    attributes:
+      label: Technical Notes or PR Plan (optional) / 技术思路或 PR 计划（可选）
+      description: "Are you interested in prototyping or submitting a PR? Pointers to code or references are welcome. / 是否有意向尝试实现或提 PR？欢迎附代码切入点或参考资料。"

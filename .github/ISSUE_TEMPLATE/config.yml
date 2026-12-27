@@ -1,1 +1,11 @@
 blank_issues_enabled: false
+contact_links:
+  - name: "💬 General Q&A & Setup Help / 使用答疑与配置交流"
+    url: https://github.com/weile10000/xc2-ns2-recomp/discussions
+    about: "Ask usage, setup, graphics tuning, or general questions in Discussions (General & Q&A) instead of opening an issue. / 使用、安装、画质调优及日常交流请前往 Discussions。"
+  - name: "🧩 Mods, Cheats & Gameplay Tweaks / 模组、金手指与玩法魔改"
+    url: https://github.com/weile10000/xc2-ns2-recomp/discussions
+    about: "Share or discuss community mods, DMNT cheats, drop rates, speedhacks, or NG+ unlocks in Discussions (Mods & Cheats). Official builds do not ship built-in cheats. / 金手指分享、改概率、倍速、解锁二周目限制等玩法魔改请前往 Discussions（Mods & Cheats），官方主线不内置作弊功能。"
+  - name: "💡 Ideas & Architecture / 功能探讨与 PR 构思"
+    url: https://github.com/weile10000/xc2-ns2-recomp/discussions
+    about: "Discuss larger feature ideas, technical designs, or potential PRs before coding in Discussions (Ideas & Architecture). / 大型功能构思、架构讨论或 PR 方案预沟通请前往 Discussions。"

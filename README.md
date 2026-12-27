@@ -11,7 +11,7 @@
 [![Platform: Windows 11 x64](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D6?style=flat-square)](#build-from-source)
 [![Graphics: Vulkan 1.3](https://img.shields.io/badge/Graphics-Vulkan%201.3-AC162C?style=flat-square)](docs/COMPATIBILITY.md)
 
-**English** · [中文](#中文) · [Releases](https://github.com/weile10000/xc2-ns2-recomp/releases) · [Changelog](CHANGELOG.md) · [Compatibility](docs/COMPATIBILITY.md) · [Mods](docs/MODS.md) · [Texture Authoring](docs/PBR_AUTHORING_GUIDE.md) · [Voice Subtitles](docs/VOICE-SUBTITLES.md) · [Issues](https://github.com/weile10000/xc2-ns2-recomp/issues)
+**English** · [中文](#中文) · [Releases](https://github.com/weile10000/xc2-ns2-recomp/releases) · [Discussions](https://github.com/weile10000/xc2-ns2-recomp/discussions) · [Changelog](CHANGELOG.md) · [Compatibility](docs/COMPATIBILITY.md) · [Mods](docs/MODS.md) · [Texture Authoring](docs/PBR_AUTHORING_GUIDE.md) · [Voice Subtitles](docs/VOICE-SUBTITLES.md) · [Issues](https://github.com/weile10000/xc2-ns2-recomp/issues)
 
 </div>
 
@@ -47,12 +47,22 @@ An ahead-of-time ("static") recompilation of the **Nintendo Switch 2 program of 
 | Subsystem | Implementation |
 |---|---|
 | **Recompilation & Link** | `nxrecomp` lifts all 7 Switch 2 NSO modules (`main`, `sdk`, `subsdk0..3`, `rtld`) to C++ and links natively with bundled Zig/Clang or MSVC/clang-cl |
-| **Graphics & Upscaling** | NVN / NVN2 → Vulkan 1.3 replay; Maxwell & Ampere SASS translated offline to SPIR-V; built-in **TAAU**, configurable render-quality & output presets (`1080p`/`1440p`/`4K`), plus optional official downloaders in the launcher for **AMD FSR 3/4** and **NVIDIA DLSS** |
+| **Graphics & Upscaling** | NVN / NVN2 → Vulkan 1.3 replay; Maxwell & Ampere SASS translated offline to SPIR-V; built-in **TAAU**, native 30–240 FPS & live resolution/ultrawide scaling, optional official downloaders for **AMD FSR 3/4** and **NVIDIA DLSS**, plus deferred **PBR lighting**, 3D froxel volumetrics, and Hi-Z SSGI |
 | **Movies & Cutscenes** | 4K AV1 (`3840×2160`) hardware decoding via FFmpeg Vulkan Video / D3D11VA / NVDEC with `dav1d` software fallback and live cutscene hand-back |
-| **Audio** | Software Opus + `nn::audio` routed to Windows XAudio2 |
+| **Audio** | Software Opus + `nn::audio` routed to Windows XAudio2 (stereo + opt-in 5.1 surround) |
 | **Languages** | All 11 retail text languages selectable in the launcher (`zh-Hans`, `zh-Hant`, `ja`, `en-GB`, `fr`, `de`, `it`, `es`, `ko`, etc.); Japanese & English voices |
-| **Input & UI** | Keyboard/mouse and gamepad remapping; live **F1** in-game overlay (display, upscaling, audio, pad, keybindings); launcher handles pre-boot options and one-click diagnostic reports |
-| **Mod Support (WIP)** | RomFS & archive record layering scaffold under `tools/mods/` (see [docs/MODS.md](docs/MODS.md)) |
+| **Input, Camera & UI** | Keyboard/mouse and gamepad remapping; live **F1** in-game overlay (display, upscaling, audio, pad, keybindings, extras); **6DoF Free Camera & Hide HUD**, 3D navigation, voice subtitles; launcher handles setup and one-click diagnostic reports |
+| **Mods, Cheats & Wardrobe** | MO2-style launcher Mod Manager with drag-and-drop intake, RomFS/`bf2.ard` runtime overrides, `.ips`/`.pchtxt` code patches, Atmosphère DMNT Cheats VM, live **Wardrobe** & **Weapon Transmog** (with automatic Switch 1 `.wismt` shader repair), and custom Texture Packs (see [docs/MODS.md](docs/MODS.md), [docs/TEXTURE_PACKS.md](docs/TEXTURE_PACKS.md)) |
+
+---
+
+## Project Scope & Non-Goals
+
+To keep the codebase maintainable and faithful to the original game, we draw a clear boundary between mainline features and community mods/cheats:
+
+1. **Mainline Core (In Scope):** Faithful static recompilation, stability, performance, and native PC platform/graphics features (Vulkan replay, PBR/volumetrics, upscaling, high refresh rate, ultrawide, audio, input, and diagnostics).
+2. **Non-Invasive QoL (Carefully Considered):** Enhancements that improve accessibility or platform convenience **without altering stock gameplay rules, progression locks, drop/gacha math, or logic time-step** — e.g. read-only overlays, photo mode, visual-only Wardrobe/Transmog, or multi-slot save management. Disabling them leaves saves 100% stock-compatible.
+3. **Gameplay Cheats & Balance Tweaks (Out of Scope for Mainline):** Built-in trainers, gacha/drop rate edits, unlocking NG+ content in a fresh playthrough, or walking/battle speedhacks (which couple deeply with cutscenes, timers, and state machines). These belong in **community mods or DMNT cheats** ([docs/MODS.md](docs/MODS.md)) and can be shared in **[GitHub Discussions](https://github.com/weile10000/xc2-ns2-recomp/discussions)** (`Mods & Cheats`). Issues occurring with third-party mods or cheats enabled are not accepted as official bug reports.
 
 ---
 
@@ -124,8 +134,8 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
 | Category | Documents |
 |---|---|
 | **Getting Started** | [QUICKSTART.md](docs/QUICKSTART.md) · [COMPATIBILITY.md](docs/COMPATIBILITY.md) · [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) · [SETTINGS.md](docs/SETTINGS.md) |
-| **Building & Internals** | [BUILD.md](docs/BUILD.md) · [ENVIRONMENT.md](docs/ENVIRONMENT.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [MEDIA.md](docs/MEDIA.md) · [MODS.md](docs/MODS.md) · [VOICE-SUBTITLES.md](docs/VOICE-SUBTITLES.md) |
-| **Governance & History** | [INVARIANTS.md](docs/INVARIANTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) · [STATUS.md](STATUS.md) · [SECURITY.md](SECURITY.md) |
+| **Building & Internals** | [BUILD.md](docs/BUILD.md) · [ENVIRONMENT.md](docs/ENVIRONMENT.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [MEDIA.md](docs/MEDIA.md) · [MODS.md](docs/MODS.md) · [TEXTURE_PACKS.md](docs/TEXTURE_PACKS.md) · [PBR_AUTHORING_GUIDE.md](docs/PBR_AUTHORING_GUIDE.md) · [VOICE-SUBTITLES.md](docs/VOICE-SUBTITLES.md) |
+| **Governance & Community** | [INVARIANTS.md](docs/INVARIANTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) · [STATUS.md](STATUS.md) · [SECURITY.md](SECURITY.md) · [Discussions](https://github.com/weile10000/xc2-ns2-recomp/discussions) |
 
 ---
 
@@ -160,7 +170,7 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
 [![运行平台: Windows x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square)](#从源码构建)
 [![图形接口: Vulkan 1.3](https://img.shields.io/badge/Graphics-Vulkan%201.3-AC162C?style=flat-square)](docs/COMPATIBILITY.md)
 
-[English](#english) · **中文** · [发布页面 (Releases)](https://github.com/weile10000/xc2-ns2-recomp/releases) · [更新日志](CHANGELOG.md) · [兼容性说明](docs/COMPATIBILITY.md) · [模组指南](docs/MODS.md#中文) · [材质创作指南](docs/PBR_AUTHORING_GUIDE.md#中文) · [语音字幕](docs/VOICE-SUBTITLES.md#中文) · [问题反馈 (Issues)](https://github.com/weile10000/xc2-ns2-recomp/issues)
+[English](#english) · **中文** · [发布页面 (Releases)](https://github.com/weile10000/xc2-ns2-recomp/releases) · [社区讨论 (Discussions)](https://github.com/weile10000/xc2-ns2-recomp/discussions) · [更新日志](CHANGELOG.md) · [兼容性说明](docs/COMPATIBILITY.md) · [模组指南](docs/MODS.md#中文) · [材质创作指南](docs/PBR_AUTHORING_GUIDE.md#中文) · [语音字幕](docs/VOICE-SUBTITLES.md#中文) · [问题反馈 (Issues)](https://github.com/weile10000/xc2-ns2-recomp/issues)
 
 </div>
 
@@ -196,12 +206,22 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
 | 子系统 | 实现能力 |
 |---|---|
 | **静态重编译与链接** | 通过 `nxrecomp` 举升全套 7 个 Switch 2 NSO 模块（`main`、`sdk`、`subsdk0..3`、`rtld`），并用自带 Zig/Clang 或 MSVC/clang-cl 链接为原生程序 |
-| **图形渲染与超分** | NVN / NVN2 → Vulkan 1.3 重放；Maxwell / Ampere 着色器离线转译为 SPIR-V；内建 **TAAU**，支持多档渲染质量与输出分辨率预设（`1080p` / `1440p` / `4K`），启动器内置 **AMD FSR 3/4** 与 **NVIDIA DLSS** 官方直链可选下载 |
+| **图形渲染与超分** | NVN / NVN2 → Vulkan 1.3 重放；Maxwell / Ampere 着色器离线转译为 SPIR-V；内建 **TAAU**，原生 30–240 FPS 与实时分辨率/超宽屏缩放，启动器内置 **AMD FSR 3/4** 与 **NVIDIA DLSS** 官方直链下载，支持延迟渲染 **PBR 光照**、3D 体积雾与 Hi-Z SSGI |
 | **4K 影片与过场** | FFmpeg Vulkan Video / D3D11VA / NVDEC 硬件解码 4K AV1 影片（`dav1d` 软解兜底），叠加实时过场可无缝交还场景 |
-| **音频** | 软件 Opus 解码 + `nn::audio` 路由至 Windows XAudio2 |
+| **音频** | 软件 Opus 解码 + `nn::audio` 路由至 Windows XAudio2（立体声 + 可选 5.1 环绕声） |
 | **多语言支持** | 启动器直接切换零售 3.0.1 自带的全部 11 种文本语言（含简繁中文、日、英、法、德、意、西、韩等）；支持日/英双语语音 |
-| **操作与交互** | 键鼠与手柄自定义重映射；游戏内按 **F1** 呼出实时设置浮层（显示、画质、音频、手柄、按键绑定）；启动器负责前置配置与一键诊断打包 |
-| **MOD 架构（开发中）** | `tools/mods/` 已奠定 RomFS 与归档记录覆盖基础能力（设计规范见 [docs/MODS.md](docs/MODS.md)） |
+| **操作、镜头与交互** | 键鼠与手柄自定义重映射；游戏内按 **F1** 呼出实时设置浮层；支持 **6DoF 自由镜头与隐藏 HUD**、3D 导航、语音字幕；启动器负责前置配置与一键诊断打包 |
+| **MOD、金手指与衣橱** | MO2 风格启动器模组管理（拖拽导入、RomFS/`bf2.ard` 运行时覆写、`.ips`/`.pchtxt` 代码补丁、Atmosphère DMNT 金手指虚拟机）、实时 **衣橱换装（Wardrobe）** 与 **武器幻化**（自动修复 Switch 1 `.wismt` 着色器）以及高清材质包（详见 [docs/MODS.md](docs/MODS.md#中文)、[docs/TEXTURE_PACKS.md](docs/TEXTURE_PACKS.md)） |
+
+---
+
+## 项目定位与功能边界
+
+为保证代码库长期可维护并尊重原作设计，本项目在主线功能与社区 Mod/金手指之间划定明确边界：
+
+1. **核心使命（主线必做）**：忠实静态重编译、稳定性、性能优化与 PC 原生平台/图形体验（Vulkan 重放、PBR/体积雾、超分、高帧率、超宽屏、音频、输入与诊断工具）。
+2. **审慎 QoL（游戏内现代化增强）**：**不篡改原版核心规则、进度解锁条件、抽卡/掉率数值或逻辑时间步进**的体验补强（如只读信息浮层、拍照模式、纯视觉衣橱/幻化、多槽位存档管理等）；关闭后存档与游戏状态仍保持 100% 原版兼容。
+3. **金手指与玩法魔改（不纳入主线内置）**：内置修改器、修改抽卡/掉落概率、一周目强开二周目（NG+）限定内容、移速或战斗倍速（与过场、定时器和状态机强耦合）等需求均归属 **社区 Mod 或 DMNT 金手指**（参见 [docs/MODS.md](docs/MODS.md#中文)），欢迎前往 **[GitHub Discussions](https://github.com/weile10000/xc2-ns2-recomp/discussions)** 的 `Mods & Cheats` 板块自由交流。开启第三方 Mod/金手指后出现的崩溃或存档异常不在官方 Issue 受理范围内。
 
 ---
 
@@ -273,8 +293,8 @@ ExeFS (NSO) ──nxrecomp 举升──▶ C++ ──Zig / clang-cl──▶ 模
 | 分类 | 文档列表 |
 |---|---|
 | **使用与排查** | [QUICKSTART.md](docs/QUICKSTART.md) · [COMPATIBILITY.md](docs/COMPATIBILITY.md) · [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) · [SETTINGS.md](docs/SETTINGS.md) |
-| **构建与架构** | [BUILD.md](docs/BUILD.md) · [ENVIRONMENT.md](docs/ENVIRONMENT.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [MEDIA.md](docs/MEDIA.md) · [MODS.md](docs/MODS.md) · [VOICE-SUBTITLES.md](docs/VOICE-SUBTITLES.md#中文) |
-| **规范与里程碑** | [INVARIANTS.md](docs/INVARIANTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) · [STATUS.md](STATUS.md) · [SECURITY.md](SECURITY.md) |
+| **构建与架构** | [BUILD.md](docs/BUILD.md) · [ENVIRONMENT.md](docs/ENVIRONMENT.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [MEDIA.md](docs/MEDIA.md) · [MODS.md](docs/MODS.md#中文) · [TEXTURE_PACKS.md](docs/TEXTURE_PACKS.md) · [PBR_AUTHORING_GUIDE.md](docs/PBR_AUTHORING_GUIDE.md#中文) · [VOICE-SUBTITLES.md](docs/VOICE-SUBTITLES.md#中文) |
+| **规范与社区** | [INVARIANTS.md](docs/INVARIANTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) · [STATUS.md](STATUS.md) · [SECURITY.md](SECURITY.md) · [Discussions](https://github.com/weile10000/xc2-ns2-recomp/discussions) |
 
 ---
 
