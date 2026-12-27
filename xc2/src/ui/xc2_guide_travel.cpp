@@ -272,6 +272,22 @@ void WorldPanel::resume_travel(saves::CodexField live, float dt) {
         return;
     }
     if ((j.stable += dt) < .2f) return;
+    if (j.material) {
+        const auto item = index.materials.find(j.material);
+        if (item == index.materials.end() || !index.resources.contains(j.map)) { cancel(); return; }
+        for (const auto &site : item->second.sites) {
+            if (site.salvage != j.salvage || site.row != j.pop || site.map != j.map || site.torna != j.torna) continue;
+            const auto &name = item->second.name;
+            const auto p = site.point;
+            if (!nav::pin_world(live.token, index.resources.at(j.map), p.x, p.y, p.z,
+                                name.cn, name.en, j.reservation)) { cancel(); return; }
+            ui::push_toast(tr("已续接采集导航", "Gathering route resumed"), name.get(ui::hub_english()));
+            journey = {};
+            return;
+        }
+        cancel();
+        return;
+    }
     if (j.talk) {
         const auto current = saves::codex_progress_snapshot();
         if (!current.valid || !current.in_game) return;

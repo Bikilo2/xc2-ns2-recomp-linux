@@ -1080,7 +1080,35 @@ static void test_p3_team_draft_and_active_party() {
     assert(!is_cross_type_weapon(0u, 10u));
 }
 
+static void test_gathering_rank() {
+    using namespace world;
+    using K = xc2::nav::RouteKind;
+    GatheringSite s{};
+    s.time = 256;
+    s.weather = 255;
+    s.weight = 20;
+    auto rank = [&](K kind, float distance, Match m = Match::Unknown, bool travel = false) {
+        return gathering_rank(s, m, true, travel, kind, true, distance);
+    };
+    const auto local = rank(K::Complete, 25);
+    assert(local < rank(K::Complete, 1, Match::Yes, true));
+    assert(local < rank(K::Partial, 1));
+    assert(rank(K::Partial, 30) == rank(K::Partial, 1));
+    assert(rank(K::Partial, 30) < rank(K::Complete, 1, Match::No));
+    assert(rank(K::Unknown, 0) < gathering_rank(s, Match::Yes, false, false, K::Complete, true, 1));
+    s.weight = 60;
+    assert(rank(K::Complete, 25) < local);
+    assert(local < rank(K::Complete, 26));
+    s.condition = 9;
+    assert(local < rank(K::Complete, 1));
+    s.condition = 0;
+    s.weather = 4;
+    assert(local < rank(K::Complete, 1));
+    assert(rank(K::Complete, 1, Match::Yes) < local);
+}
+
 int main() {
+    test_gathering_rank();
     test_travel_sequence();
     test_talk_progress();
     test_affinity_progress();

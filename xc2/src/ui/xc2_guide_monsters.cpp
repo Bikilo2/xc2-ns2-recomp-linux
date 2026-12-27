@@ -426,6 +426,14 @@ bool WorldPanel::input_monsters_and_drops(const Event &e, const WorldLayout &w, 
 
     // Mode 1: Reverse Drop Lookup -> Monster Codex / Map Navigation closure
     if (mode == 1) {
+        if (!visible_drops.empty()) {
+            const auto id = index.drops[visible_drops[drop_selected]].itemId;
+            if (index.materials.contains(id) && material_visible(index.materials.at(id)) &&
+                (e.toggle_hud_hide || (e.zoom_out && e.confirm) || clicked({l.detail.x + l.detail.w - 136*s, l.detail.y + 26*s, 120*s, 32*s}))) {
+                open_material(id);
+                return false;
+            }
+        }
         if (clicked(w.cat_prev) || clicked(w.cat_next) || clicked(w.cat_box)) {
             const int dir = clicked(w.cat_prev) ? -1 : 1;
             drop_kind_filter = ((drop_kind_filter + 1 + dir + 7) % 7) - 1;
@@ -646,7 +654,10 @@ void WorldPanel::draw_drops(const Canvas &c, const WorldLayout &w, const Layout 
                        "   ·   " + std::to_string(visible_sources.size()) +
                        tr(" 条来源（已审计，不含挑战模式）", " sources (audited, non-MP)"),
                    l.detail.w - 36 * s);
-    ui::sdf::label(c, l.detail.x + 18 * s, l.detail.y + 32 * s, 21, kGold, de.name.get(en), l.detail.w - 36 * s);
+    ui::sdf::label(c, l.detail.x + 18 * s, l.detail.y + 32 * s, 21, kGold, de.name.get(en), l.detail.w - 156 * s);
+    if (index.materials.contains(de.itemId) && material_visible(index.materials.at(de.itemId)))
+        ui::sdf::button(c, {l.detail.x + l.detail.w - 136*s, l.detail.y + 26*s, 120*s, 32*s},
+                        tr("来源 ZL+A", "Sources ZL+A"), false, alpha, 13);
 
     const int sbase = source_first(w.source_visible);
     for (int j = 0; j < w.source_visible && sbase + j < static_cast<int>(visible_sources.size()); ++j) {

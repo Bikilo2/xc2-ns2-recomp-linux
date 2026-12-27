@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Battle Lessons and Gathering Spots panel (FieldGuidePanel).
+// Battle lessons and the shared World Codex material browser.
 #include "ui/xc2_guide_internal.h"
 #include "xc2_nav_overlay.h"
 #include "nxrt/log.h"
@@ -48,10 +48,7 @@ void FieldGuidePanel::opened(bool value) {
     active = value;
     if (!count())
         key.clear();
-    reveal = collection;
-    ready = false;
-    map = 0;
-    located = false;
+    reveal = ready = false;
     selected = page = 0;
 }
 
@@ -60,37 +57,8 @@ void FieldGuidePanel::tick(float) {
     if (!active)
         return;
     ready = false;
-    if (collection) {
-        tracking = nav::collection_pin_name();
-        const auto field = saves::codex_field();
-        const auto id = field.torna() ? 0u : field.map();
-        if (field.token != visit) {
-            visit = field.token;
-            map = 0;
-        }
-        if (!id) {
-            map = 0;
-            located = false;
-            return;
-        }
-        const bool was_located = located;
-        located = nav::field_position(id, player.x, player.y, player.z);
-        if (located != was_located && id == map)
-            NXLOG_I("guide", "map=%u position=%d", id, int(located));
-        if (id != map) {
-            char name[256]{}, resource[64]{};
-            nav::resolve_map_label(id, name, sizeof name, resource, sizeof resource);
-            map = id;
-            NXLOG_I("guide", "browse map=%u resource=%s position=%d", id, resource[0] ? resource : "archive",
-                    int(located));
-            map_name = name[0] ? name : "地图 " + std::to_string(id);
-            res = resource;
-            selected = page = 0;
-            resort = true;
-        }
-    }
     const auto lang = language();
-    const auto wanted = collection ? res + "/" + std::to_string(map) : std::string("lessons");
+    const std::string wanted = "lessons";
     if (job.valid()) {
         if (job.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
             return;
@@ -106,17 +74,16 @@ void FieldGuidePanel::tick(float) {
             book = {};
             key = pending;
             selected = page = 0;
-            resort = collection;
         }
     }
     if (key != wanted) {
         pending = wanted;
         try {
-            job = std::async(std::launch::async, [lang, resource = res, id = map] {
+            job = std::async(std::launch::async, [lang] {
                 Editions result;
                 for (const auto &code : {lang, std::string("cn"), std::string("gb")})
                     if (!result.contains(code))
-                        result.emplace(code, load(code, resource, id));
+                        result.emplace(code, load_lessons(code));
                 return result;
             });
         } catch (const std::exception &error) {
@@ -129,54 +96,13 @@ void FieldGuidePanel::tick(float) {
         return;
     }
     if (edition != lang) {
-        // Keep the same collection point even if a locale is missing an item.
-        uint32_t item_id = 0, spot_row = 0;
-        if (collection && count()) {
-            item_id = book.items[selected].id;
-            spot_row = book.items[selected].spots[page].row;
-        }
         if (!edition.empty())
             editions[edition] = std::move(book);
         book = std::move(editions[lang]);
-        if (item_id) {
-            const auto it = std::find_if(book.items.begin(), book.items.end(),
-                                         [&](const Item &item) { return item.id == item_id; });
-            if (it != book.items.end()) {
-                selected = static_cast<int>(it - book.items.begin());
-                const auto spot = std::find_if(it->spots.begin(), it->spots.end(),
-                                               [&](const Spot &entry) { return entry.row == spot_row; });
-                page = spot == it->spots.end() ? 0 : static_cast<int>(spot - it->spots.begin());
-            }
-        }
         edition = lang;
         selected = std::clamp(selected, 0, std::max(0, count() - 1));
         page = count() ? std::clamp(page, 0, pages() - 1) : 0;
         NXLOG_I("guide", "show %s/%s (%d entries)", lang.c_str(), key.c_str(), count());
-    }
-    if (resort) {
-        const auto sort_spots = [&](Book &b) {
-            for (auto &item : b.items)
-                std::stable_sort(item.spots.begin(), item.spots.end(), [&](const Spot &a, const Spot &b) {
-                    return located ? distance(player, a.pos) < distance(player, b.pos) : a.row < b.row;
-                });
-        };
-        sort_spots(book);
-        for (auto &entry : editions)
-            sort_spots(entry.second);
-        resort = false;
-    }
-    if (collection && !tracking.empty()) {
-        for (const auto &[code, other] : editions) {
-            auto old = std::find_if(other.items.begin(), other.items.end(),
-                                    [&](const Item &item) { return item.name == tracking; });
-            if (old == other.items.end())
-                continue;
-            auto translated = std::find_if(book.items.begin(), book.items.end(),
-                                           [&](const Item &item) { return item.id == old->id; });
-            if (translated != book.items.end())
-                tracking = translated->name;
-            break;
-        }
     }
     ready = true;
 }
@@ -189,13 +115,6 @@ bool FieldGuidePanel::input(const Event &e, Rect r, float s) {
     auto clicked = [&](Rect a) {
         return e.mouse_click && e.mouse_in_safe && ui::sdf::rect_contains(e.mouse_x, e.mouse_y, a);
     };
-    if (collection && (e.action_x || (!tracking.empty() && clicked(l.clear)))) {
-        if (nav::clear_collection_pin())
-            ui::push_toast(ui::tr("已取消图鉴导航", "Codex pin cleared"),
-                           ui::tr("已恢复任务追踪", "Quest tracking restored"));
-        tracking.clear();
-        return false;
-    }
     if (!ready || !count())
         return false;
     if (!reveal) {
@@ -203,7 +122,7 @@ bool FieldGuidePanel::input(const Event &e, Rect r, float s) {
             reveal = true;
         return false;
     }
-    if (e.cancel && !collection) {
+    if (e.cancel) {
         reveal = false;
         return true;
     }
@@ -223,23 +142,7 @@ bool FieldGuidePanel::input(const Event &e, Rect r, float s) {
         int(e.right || clicked(l.next)) - int(e.left || clicked(l.prev)) + (detail_wheel ? wheel : 0);
     page = std::clamp(page + delta, 0, pages() - 1);
     if (e.confirm || clicked(l.action)) {
-        if (!collection) {
-            page = (page + 1) % pages();
-            return false;
-        }
-        auto &item = book.items[selected];
-        const auto p = item.spots[page].pos;
-        char resource[64]{};
-        nav::resolve_map_label(map, nullptr, 0, resource, sizeof resource);
-        if (map && saves::guide_field_map() == map && !book.resource.empty() &&
-            (!resource[0] || book.resource == resource) &&
-            nav::pin_collection(visit, p.x, p.y, p.z, item.name)) {
-            ui::push_toast(ui::tr("已设为采集目标", "Collection pin set"),
-                           item.name + ui::tr("   ·   F4 可取消追踪", "   ·   F4 to clear"));
-            ui::close_quick_hub();
-        } else
-            ui::push_toast(ui::tr("暂时无法导航", "Cannot pin here"),
-                           ui::tr("请回到当前地图的探索状态", "Return to the current field map."));
+        page = (page + 1) % pages();
     }
     return false;
 }
@@ -259,18 +162,11 @@ void FieldGuidePanel::draw(const Canvas &c, Rect r, float alpha) const {
         ui::sdf::label(c, r.x + 32 * s, r.y + 110 * s, 17, kWhite, hint, r.w - 64 * s);
     };
     if (!ready || !count() || !reveal) {
-        if (collection && !map)
-            message(
-                xc2::ui::tr("当前地图不可用", "Waiting for a map"),
-                xc2::ui::tr(
-                    "正在等待本篇地图编号。标题、读档期间及伊拉模式不可用。",
-                    "Open the main story to browse gathering spots. Unavailable while loading or in Torna."));
-        else if (!ready)
+        if (!ready)
             message(xc2::ui::tr("正在整理资料…", "Loading…"),
                     xc2::ui::tr("从本机游戏资源读取，请稍候。", "Reading local game data."));
         else if (!count())
-            message(collection ? xc2::ui::tr("当前区域没有可定位的采集点", "No gathering spots in this area")
-                               : xc2::ui::tr("未找到本篇教学", "No battle lessons found"),
+            message(xc2::ui::tr("未找到本篇教学", "No battle lessons found"),
                     xc2::ui::tr("请检查游戏数据或切换区域后重试。",
                                 "Check your game files or try a different area."));
         else {
@@ -279,15 +175,12 @@ void FieldGuidePanel::draw(const Canvas &c, Rect r, float alpha) const {
                                 "All lessons will be shown, including spoilers for later chapters."));
             button(l.action, xc2::ui::tr("查看全部课程  ›", "All lessons  ›"), true);
         }
-        if (collection && !tracking.empty())
-            button(l.clear, xc2::ui::tr("取消追踪", "Clear pin"));
         return;
     }
     const float x = l.detail.x + 24 * s, y = r.y, w = l.detail.w - 48 * s;
     ui::sdf::box(c, l.detail, false, alpha);
     ui::sdf::label(c, r.x, y + 6 * s, 17, kCyan,
-                   (collection ? xc2::ui::tr("本区采集物   ", "Collectibles   ")
-                               : xc2::ui::tr("战斗教学   ", "Lessons   ")) +
+                   (xc2::ui::tr("战斗教学   ", "Lessons   ")) +
                        std::to_string(selected + 1) + " / " + std::to_string(count()),
                    l.list.w);
     for (int j = 0; j < l.visible && first(l) + j < count(); ++j) {
@@ -295,43 +188,10 @@ void FieldGuidePanel::draw(const Canvas &c, Rect r, float alpha) const {
         const auto a = l.row(j);
         ui::sdf::box(c, a, i == selected, alpha);
         ui::sdf::label(c, a.x + 14 * s, a.y + 8 * s, 16, i == selected ? kGold : kWhite,
-                       collection ? book.items[i].name : book.lessons[i].title, a.w - 28 * s);
+                       book.lessons[i].title, a.w - 28 * s);
     }
     const auto counter = std::to_string(page + 1) + " / " + std::to_string(pages());
-    if (collection) {
-        const auto &item = book.items[selected];
-        const auto &spot = item.spots[page];
-        ui::sdf::label(c, x, y + 20 * s, 16, kCyan,
-                       (book.area.empty() ? map_name : book.area) + xc2::ui::tr("   /   采集点 ", "   /   Spot ") +
-                           counter,
-                       w - 142 * s);
-        if (!tracking.empty())
-            button(l.clear, xc2::ui::tr("取消追踪", "Clear pin"));
-        ui::sdf::label(c, x, y + 72 * s, 26, kGold, item.name, w);
-        char buf[180];
-        std::snprintf(
-            buf, sizeof buf,
-            xc2::ui::tr("直线距离  %.1f m      高差  %+.1f m", "Distance  %.1f m     Height  %+.1f m"),
-            distance(player, spot.pos), spot.pos.y - player.y);
-        ui::sdf::label(c, x, y + 138 * s, 21, kWhite,
-                       located ? buf : xc2::ui::tr("定位中 · 可先钉选目标", "Locating… You can still pin a spot."), w);
-        std::snprintf(buf, sizeof buf, "#%u     X %.1f     Y %.1f     Z %.1f", spot.row, spot.pos.x,
-                      spot.pos.y, spot.pos.z);
-        ui::sdf::label(c, x, y + 181 * s, 16, kDim, buf, w);
-        ui::sdf::label(c, x, y + 241 * s, 16, kCyan,
-                       spot.conditional ? xc2::ui::tr("此点有出现条件，可能受时间、天气或进度限制。",
-                                                      "May depend on time, weather or story progress.")
-                                        : xc2::ui::tr("此处可能采集到该物品，实际产出随机。",
-                                                      "You may find this item here. Drops vary."),
-                       w);
-        ui::sdf::label(c, x, y + 277 * s, 15, kDim,
-                       xc2::ui::tr("距离和高差为估算值，实际路线可能更远。",
-                                   "Distances are estimates. The route may be longer."),
-                       w);
-        if (!tracking.empty())
-            ui::sdf::label(c, x, y + 327 * s, 16, kGold, xc2::ui::tr("正在追踪   ", "Tracking   ") + tracking, w);
-        button(l.action, xc2::ui::tr("钉选并导航  ›", "Pin and navigate  ›"), true);
-    } else {
+    {
         const auto &lesson = book.lessons[selected];
         ui::sdf::label(c, x, y + 22 * s, 16, kCyan,
                        xc2::ui::tr("本篇战斗教学     /     第 ", "Battle lessons     /     Page ") + counter +
@@ -348,4 +208,352 @@ void FieldGuidePanel::draw(const Canvas &c, Rect r, float alpha) const {
     button(l.next, xc2::ui::tr("下一  ›", "Next ›"));
 }
 
+bool WorldPanel::site_visible(const world::GatheringSite &site) const {
+    if (free_view) return true;
+    if (!map || site.torna != field.torna() || site.condition) return false;
+    if (map == site.map) return true;
+    auto it = index.landmarks.find(site.map);
+    return live_prog.in_game && it != index.landmarks.end() &&
+        std::any_of(it->second.begin(), it->second.end(), [&](const auto &lm) {
+            return live_prog.discovered(lm.row);
+        });
+}
+
+bool WorldPanel::drop_visible(const world::DropSource &source) const {
+    const auto &e = index.entries[source.entryIndex];
+    return free_view || (e.torna == field.torna() && !source.isQuest && monster_unlock(e).unlocked);
+}
+
+bool WorldPanel::material_visible(const world::Material &item) const {
+    if (free_view) return true;
+    if (item.key) return false;
+    for (const auto &s : item.sites)
+        if (site_visible(s)) return true;
+    if (item.drop < index.drops.size())
+        for (const auto &source : index.drops[item.drop].sources)
+            if (drop_visible(source)) return true;
+    return false;
+}
+
+uint32_t WorldPanel::linked_material() const {
+    if (mode != 4 || affinity_cursor < 0 || size_t(affinity_cursor) >= links.size()) return 0;
+    const auto &link = links[affinity_cursor];
+    if (link.partner || link.row >= index.affinity.rows.size()) return 0;
+    const auto &node = index.affinity.rows[link.row];
+    if (!node.material || !index.materials.contains(node.material)) return 0;
+    if (!node.can_route(free_view, live_prog.in_game ? live_prog.scenario_flag : 0, [&](auto &n, auto &g) {
+        const auto *need = index.affinity.prerequisite(n, g);
+        const auto *state = need ? live_prog.affinity(*need) : nullptr;
+        return live_prog.in_game && state && state->unlocked;
+    })) return 0;
+    return material_visible(index.materials.at(node.material)) ? node.material : 0;
+}
+
+void WorldPanel::open_material(uint32_t id) {
+    if (!index.materials.contains(id) || !material_visible(index.materials.at(id))) return;
+    save_page();
+    mode = 2;
+    material_page = {id};
+    material_routes = {};
+    sync_studio_selection();
+}
+
+static world::SpawnNote gathering_note(const world::Index &index, const world::GatheringSite &site,
+                                       uint32_t map, bool en, const env_debug::FieldEnvironment &now) {
+    // The native collection predicate skips a zero mask (unlike an empty allowed set).
+    return world::spawn_note(index.environment, site.map, site.time ? site.time : 256,
+        site.weather ? site.weather : 255, site.condition, false, false, en,
+        map == site.map ? now : env_debug::FieldEnvironment{});
+}
+
+void WorldPanel::update_material_routes() {
+    auto &r = material_routes;
+    const auto id = material_page.id;
+    if (!loaded || !id || !index.materials.contains(id)) {
+        r = {};
+        return;
+    }
+    const auto &item = index.materials.at(id);
+    Point p{};
+    const bool here = map && nav::field_position(map, p.x, p.y, p.z) && world::valid(p);
+    if (r.visit != field.token || r.revision != seen_state_rev || r.item != id ||
+        (here && (!r.origin || distance(p, *r.origin) > 4.f))) {
+        r = {};
+        r.visit = field.token;
+        r.revision = seen_state_rev;
+        r.item = id;
+        if (here) r.origin = p;
+        r.approaches.resize(item.sites.size());
+        if (!material_visible(item)) return;
+        for (size_t i = 0; i < item.sites.size(); ++i)
+            if (site_visible(item.sites[i])) r.order.push_back(i);
+        // Group by map to keep the navigation worker on the same mesh.
+        std::stable_partition(r.order.begin(), r.order.end(), [&](size_t i) { return item.sites[i].map == map; });
+    }
+    if (!map || !live_prog.in_game) return;
+    if (r.ticket) {
+        std::vector<nav::LandmarkEstimate> choices;
+        if (!nav::poll_landmarks(r.ticket, choices)) return;
+        r.ticket = 0;
+        auto &a = r.approaches[r.pending];
+        a.checked = true;
+        if (auto pick = world::talk_approach(choices, r.starts, [&](auto row) { return live_prog.discovered(row); })) {
+            a.landing = r.starts[pick->index];
+            a.kind = pick->kind;
+            a.length = pick->walk_len;
+            a.action = pick->action_key;
+        }
+    }
+    // One outstanding job. Give the opened site priority and pause the scan on its detail page.
+    auto i = material_page.site;
+    if (i == size_t(-1)) {
+        while (r.next < r.order.size() && r.approaches[r.order[r.next]].checked) ++r.next;
+        if (r.next == r.order.size()) return;
+        i = r.order[r.next];
+    }
+    if (i >= item.sites.size() || r.approaches[i].checked) return;
+    const auto &site = item.sites[i];
+    if (!site_visible(site) || site.torna != field.torna()) {
+        r.approaches[i].checked = true;
+        return;
+    }
+    std::vector<Point> starts;
+    r.starts.clear();
+    if (site.map == map && r.origin) {
+        r.starts.push_back(0);
+        starts.push_back(*r.origin);
+    }
+    if (auto it = index.landmarks.find(site.map); it != index.landmarks.end())
+        for (const auto &lm : it->second)
+            if (lm.row && lm.jump && lm.landing && live_prog.discovered(lm.row)) {
+                r.starts.push_back(lm.row);
+                starts.push_back(*lm.landing);
+            }
+    r.pending = i;
+    if (!starts.empty())
+        r.ticket = nav::request_landmark(index.resources.at(site.map), std::move(starts), {site.point}, false, site.map);
+    if (!r.ticket) r.approaches[i].checked = true;
+}
+
+std::vector<WorldPanel::TalkLine> WorldPanel::material_lines() const {
+    const bool en = ui::hub_english();
+    using A = TalkAction;
+    std::vector<TalkLine> lines;
+    auto add = [&](std::string text, A action = A::Info, size_t key = 0, uint32_t color = kWhite) {
+        lines.push_back({std::move(text), action, key, color});
+    };
+    if (!loaded) {
+        add(failed ? tr("读取失败", "Load failed") : tr("加载中…", "Loading…"));
+        return lines;
+    }
+    const auto id = material_page.id;
+    if (!id) {
+        if (directory.visit == field.token && directory.revision == seen_state_rev &&
+            directory.data == seen_data_rev && directory.filter == material_page.filter &&
+            directory.english == en && directory.free == free_view)
+            return directory.rows;
+        for (const auto &[key, item] : index.materials) {
+            if (!material_visible(item)) continue;
+            int count = 0, local = 0, drops = 0, salvage = 0;
+            for (const auto &site : item.sites) {
+                if (!site_visible(site)) continue;
+                if (site.salvage) ++salvage; else ++count;
+                if (site.map == map) ++local;
+            }
+            if (item.drop < index.drops.size())
+                for (const auto &src : index.drops[item.drop].sources)
+                    if (drop_visible(src)) ++drops;
+            if ((material_page.filter == 1 && !local) || (material_page.filter == 2 && !drops) ||
+                (material_page.filter == 3 && !salvage)) continue;
+            std::string text = item.name.get(en);
+            if (free_view && !count && !salvage && !drops) text += "   #" + std::to_string(key);
+            if (!item.category.get(en).empty()) text += "   ·   " + item.category.get(en);
+            if (salvage) text += tr("     打捞 ", "     Salvage ") + std::to_string(salvage);
+            if (local) text += tr("     本区 ", "     Here ") + std::to_string(local);
+            if (count) text += tr("     采集点 ", "     Sites ") + std::to_string(count);
+            if (drops) text += tr("     掉落 ", "     Drops ") + std::to_string(drops);
+            if (item.key) text += tr("     贵重物品", "     Key item");
+            if (free_view && !item.rewards.empty()) text += tr("     任务奖励", "     Quest reward");
+            else if (free_view && item.quest_drop) text += tr("     任务掉落", "     Quest drop");
+            else if (!count && !salvage && !drops) text += tr("     来源待确认", "     Source unknown");
+            add(text, A::Material, key, local ? kMint : kWhite);
+        }
+        if (lines.empty()) add(tr("暂无可见来源，可切换筛选或自由鉴赏", "No visible sources. Change filter or viewing mode."));
+        directory = {field.token, seen_state_rev, seen_data_rev, material_page.filter, en, free_view, lines};
+        return lines;
+    }
+    const auto it = index.materials.find(id);
+    if (it == index.materials.end() || !material_visible(it->second)) {
+        add(tr("防剧透已隐藏此页", "Hidden by spoiler protection"));
+        return lines;
+    }
+    const auto &item = it->second;
+    const auto &r = material_routes;
+    const bool ready = r.item == id && r.visit == field.token && r.revision == seen_state_rev;
+    const auto now = env_debug::field_environment();
+    auto approach = [&](size_t i) { return ready && i < r.approaches.size() ? r.approaches[i] : Approach{}; };
+    auto route = [&](size_t i) -> std::string {
+        const auto a = approach(i);
+        if (item.sites[i].torna != field.torna()) return tr("请先切换篇章", "Switch campaign");
+        if (!map || !live_prog.in_game) return tr("请先进入地图", "Enter a field first");
+        if (!a.checked) return tr("正在核对路线", "Checking route");
+        if (a.kind == nav::RouteKind::Unknown) return tr("通路未确认", "Route unknown");
+        std::string s = a.landing ? tr("旅行后", "After travel · ") : tr("当前位置 · ", "From here · ");
+        if (a.kind == nav::RouteKind::Partial) return s + tr("分段通行", "Staged route");
+        return s + tr("步行 ", "Walk ") + std::to_string(int(a.length + .5f)) + " m";
+    };
+    const auto k = material_page.site;
+    if (k < item.sites.size()) {
+        const auto &s = item.sites[k];
+        if (!site_visible(s)) {
+            add(tr("地点已隐藏", "Site hidden"));
+            return lines;
+        }
+        const auto a = approach(k);
+        const bool can_pin = map && live_prog.in_game && s.torna == field.torna() && a.checked &&
+            (a.landing || map == s.map);
+        add(route(k), can_pin ? A::Pin : A::Info, k, can_pin ? kCyan : kAmber);
+        const world::Landmark *lm = nullptr;
+        if (auto group = index.landmarks.find(s.map); group != index.landmarks.end())
+            for (const auto &v : group->second) {
+                if (a.landing && v.row == a.landing) { lm = &v; break; }
+                if (!a.landing && (free_view || live_prog.discovered(v.row)) &&
+                    (!lm || distance(v.pos, s.point) < distance(lm->pos, s.point))) lm = &v;
+            }
+        add(lm ? (a.landing ? tr("出发  ", "Start  ") : tr("附近  ", "Near  ")) +
+            world::format_landmark_path(s.area, *lm, en) : s.area.get(en), A::Info, 0, kGold);
+        if (!a.action.empty() && index.talk_actions.contains(a.action))
+            add(tr("途经  ·  ", "Via  ·  ") + index.talk_actions.at(a.action).get(en), A::Info, 0, kGold);
+        if (s.salvage)
+            add(tr("打捞  ·  ", "Salvage  ·  ") + s.type.get(en) + "    #" + std::to_string(s.row));
+        else add(s.type.get(en) + "    #" + std::to_string(s.row) + tr("    物品权重 ", "    Item weight ") +
+            std::to_string(s.weight) + tr("    点位总抽取配置 ", "    Site draw range ") +
+            std::to_string(s.minimum) + "–" + std::to_string(s.maximum));
+        const auto note = gathering_note(index, s, map, en, now);
+        add(note.text.empty() ? tr("未见额外环境限制", "No listed environmental restriction") : note.text,
+            A::Info, 0, note.match == world::Match::No ? kAmber : kWhite);
+        if (s.condition) add(tr("另有出现条件，当前是否满足待确认", "Additional appearance conditions are unverified."), A::Info, 0, kAmber);
+        if (s.salvage)
+            add(tr("部分打捞分支可能产出，气瓶与挑战条件待确认。", "Possible in some branches. Cylinder and challenge requirements unknown."), A::Info, 0, kDim);
+        else add(tr("权重不是掉率，点位抽取次数包含其他物品。", "Weights are not rates. Draws include other items."), A::Info, 0, kDim);
+        if (a.checked && a.kind == nav::RouteKind::Unknown)
+            add(s.map == map ? tr("仅提供目标方向，未确认可步行抵达", "Direction only. No verified walk.") :
+                tr("未找到已发现且有通路的落点", "No verified approach from a discovered landmark."), A::Info, 0, kAmber);
+        return lines;
+    }
+    struct Choice {
+        size_t site;
+        world::GatheringRank rank;
+        world::Match match;
+    };
+    std::vector<Choice> choices;
+    for (size_t i = 0; i < item.sites.size(); ++i) {
+        const auto &s = item.sites[i];
+        if (!site_visible(s)) continue;
+        const auto a = approach(i);
+        const auto match = gathering_note(index, s, map, en, now).match;
+        choices.push_back({i, world::gathering_rank(s, match, s.torna == field.torna(), s.map != map || a.landing,
+                                                     a.kind, a.checked, a.length), match});
+    }
+    std::stable_sort(choices.begin(), choices.end(), [](const Choice &a, const Choice &b) { return a.rank < b.rank; });
+    for (const auto &c : choices) {
+        const auto &s = item.sites[c.site];
+        std::string text = (s.salvage ? tr("打捞  ", "Salvage  ") : "") + s.area.get(en) + "  ·  " + s.type.get(en) + "  #" + std::to_string(s.row);
+        if (c.match == world::Match::No) text += tr("   环境不符", "   Mismatch");
+        else if (std::get<1>(c.rank)) text += tr("   有条件", "   Conditional");
+        text += "    " + route(c.site);
+        if (!s.salvage) text += tr("    权重 ", "    Weight ") + std::to_string(s.weight);
+        const bool best = lines.empty() && std::get<0>(c.rank) < 2 && !std::get<1>(c.rank);
+        add(best ? tr("推荐  ", "Suggested  ") + text : text, A::Site, c.site, best ? kMint : kWhite);
+    }
+    if (free_view) {
+        for (const auto &name : item.rewards)
+            add(tr("任务奖励配置  ·  ", "Listed quest reward  ·  ") + name.get(en), A::Info, 0, kGold);
+        if (item.quest_drop && item.drop >= index.drops.size())
+            add(tr("任务掉落  ·  暂无可定位怪物", "Quest drop  ·  No mapped enemy"), A::Info, 0, kAmber);
+    }
+    if (choices.empty()) add(tr("采集  ·  暂无可见点位", "Gather  ·  No visible sites"), A::Info, 0, kDim);
+    int drops = 0;
+    if (item.drop < index.drops.size())
+        for (const auto &src : index.drops[item.drop].sources) {
+            if (!drop_visible(src)) continue;
+            const auto &m = index.entries[src.entryIndex];
+            add((src.isQuest ? tr("任务掉落  ›  ", "Quest drop  ›  ") : tr("掉落  ›  ", "Drop  ›  ")) +
+                m.name.get(en) + "    " + m.area.get(en), A::Monster, src.entryIndex, kCyan);
+            ++drops;
+        }
+    if (!drops) add(tr("掉落  ·  暂无可见来源", "Drops  ·  No visible sources"), A::Info, 0, kDim);
+    add(item.shop ? tr("购买  ·  常规库存", "Buy  ·  Regular stock") : item.extra ?
+        tr("购买  ·  追加库存，条件待确认", "Buy  ·  Additional stock, conditions unknown") :
+        tr("购买  ·  普通商店库存未查到", "Buy  ·  No regular shop listing found"), A::Info, 0, kDim);
+    if (item.key) add(tr("贵重物品  ·  任务专用性待确认", "Key item  ·  Quest exclusivity unknown"), A::Info, 0, kAmber);
+    return lines;
+}
+
+int WorldPanel::material_cursor(const std::vector<TalkLine> &lines) const {
+    if (material_page.site == size_t(-1) && material_page.focus != size_t(-1))
+        for (size_t i = 0; i < lines.size(); ++i)
+            if (lines[i].action == TalkAction::Site && lines[i].key == material_page.focus) return int(i);
+    return material_page.cursor;
+}
+
+void WorldPanel::route_material() {
+    auto &r = material_routes;
+    const auto id = material_page.id;
+    const auto k = material_page.site;
+    const auto session = saves::travel_session();
+    if (!session || !map || r.visit != field.token || r.revision != seen_state_rev ||
+        r.item != id || !index.materials.contains(id) || k >= r.approaches.size() ||
+        !r.approaches[k].checked || saves::codex_field().token != field.token) return;
+    const auto &item = index.materials.at(id);
+    if (k >= item.sites.size() || !material_visible(item)) return;
+    const auto &s = item.sites[k];
+    if (!site_visible(s) || s.torna != field.torna()) return;
+    const auto a = r.approaches[k];
+    if (!a.landing) {
+        if (map != s.map || !nav::pin_world(field.token, index.resources.at(map), s.point.x, s.point.y,
+                                             s.point.z, item.name.cn, item.name.en)) {
+            ui::push_toast(tr("暂时无法钉选", "Cannot pin this site"), "");
+            return;
+        }
+        if (journey.reservation) nav::cancel_world_reservation(journey.reservation);
+        journey = {};
+        ui::push_toast(tr("已钉选采集点", "Gathering site pinned"), item.name.get(ui::hub_english()));
+        ui::close_quick_hub();
+        return;
+    }
+    const auto latest = saves::codex_progress_snapshot();
+    if (!latest.in_game || !latest.discovered(a.landing) || !index.landmarks.contains(s.map)) return;
+    for (const auto &lm : index.landmarks.at(s.map)) {
+        if (lm.row != a.landing || !lm.jump || !lm.landing) continue;
+        if (journey.reservation) nav::cancel_world_reservation(journey.reservation);
+        journey = {};
+        journey.serial = ++travel_serial_seq;
+        journey.session = session;
+        journey.visit = field.token;
+        journey.map = s.map;
+        journey.torna = s.torna;
+        journey.material = id;
+        journey.salvage = s.salvage;
+        journey.pop = s.row;
+        journey.reservation = nav::reserve_world_pin("待抵达 · " + item.name.cn, "Pending · " + item.name.en);
+        saves::TravelRequest req{};
+        req.visit = field.token;
+        req.serial = journey.serial;
+        req.target_map = s.map;
+        req.landmark_row = lm.row;
+        req.menu_group = lm.menuGroup;
+        req.jump_id = lm.jump;
+        req.msg_id = lm.msgId;
+        req.auto_confirm = true;
+        material_session = session;
+        ui::push_toast(tr("请在原生地图确认旅行", "Confirm travel on the game map"), lm.name.get(ui::hub_english()));
+        ui::close_quick_hub();
+        if (!saves::request_travel_target(req)) {
+            nav::cancel_world_reservation(journey.reservation);
+            journey = {};
+        }
+        return;
+    }
+}
 }  // namespace xc2::guide::detail

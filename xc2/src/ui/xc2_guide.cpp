@@ -190,7 +190,6 @@ void WorldPanel::opened(bool value) {
     if (!value) {
         // Pinning closes the hub. Keep the trail for the same field session.
         if (!history.empty()) save_page();
-        if (mode == 2) gathering.opened(false);
         if (mode == 6) lessons.opened(false);
         vp.release(ui::studio_logic::ViewportOwner::WorldCodex);
         return;
@@ -201,10 +200,14 @@ void WorldPanel::opened(bool value) {
     const auto live = saves::codex_field();
     if (live.token != field.token) {
         const auto previous = talk_page.id;
+        const auto material = material_page.id;
         reset_pages();
         if (mode == 7 && previous && talk_session && talk_session == saves::travel_session())
             talk_page.id = previous;
         else talk_session = 0;
+        if (mode == 2 && material && material_session && material_session == saves::travel_session())
+            material_page.id = material;
+        else material_session = 0;
         scope = 0;
     }
     field = live;
@@ -219,7 +222,6 @@ void WorldPanel::opened(bool value) {
         if (visible_weapons.empty()) filter_weapons();
         filter(scope);
     }
-    if (mode == 2) gathering.opened(true);
     if (mode == 6) lessons.opened(true);
     if (mode == 1 && loaded) filter_drops();
     if (loaded && !history.empty()) restore_page();
@@ -251,7 +253,7 @@ void WorldPanel::tick(float dt_sec) {
     }
     if (affinity_cursor >= 0) return;
     if (mode == 2) {
-        gathering.tick(dt_sec);
+        update_material_routes();
         return;
     }
     if (mode == 6) {
@@ -289,10 +291,8 @@ bool WorldPanel::input(const Event &e, Rect r, float s) {
         vp.reset_pointer_drag();
         vp.close_drawers();
         vp.set_pure_view(false);
-        if (mode == 2) gathering.opened(false);
         if (mode == 6) lessons.opened(false);
         mode = next_mode;
-        if (mode == 2) gathering.opened(true);
         if (mode == 6) lessons.opened(true);
         if (mode == 1) filter_drops();
         sync_studio_selection();
@@ -330,7 +330,7 @@ bool WorldPanel::input(const Event &e, Rect r, float s) {
             switch_mode(ui::studio_logic::next_codex_mode(mode, 1));
             return false;
         }
-        if (mode != 2 && mode != 6 && clicked(w.free_view_btn)) {
+        if (mode != 6 && clicked(w.free_view_btn)) {
             set_free_view(!free_view);
             return false;
         }
@@ -346,7 +346,7 @@ bool WorldPanel::input(const Event &e, Rect r, float s) {
 
     if (mode == 2) {
         if (saves::codex_field().token != field.token) return false;
-        return gathering.input(e, w.body, s);
+        return input_talks(e, w.body, s);
     }
     if (mode == 7) {
         if (saves::codex_field().token != field.token) return e.cancel;
@@ -435,15 +435,9 @@ void WorldPanel::draw(const Canvas &c, Rect r, float alpha) const {
         lessons.draw(c, w.body, alpha);
         return;
     }
-    if (mode == 2 && field.torna()) {
-        ui::sdf::box(c, w.body, false, alpha);
-        ui::sdf::label(c, r.x + 32 * s, w.body.y + 56 * s, 20, kWhite,
-                       tr("采集物图鉴目前支持本篇地图。", "Collectibles are available on main story maps."),
-                       r.w - 64 * s);
-        return;
-    }
     if (mode == 2) {
-        gathering.draw(c, w.body, alpha);
+        draw_free_view_toggle(c, w, s, alpha);
+        draw_talks(c, w.body, alpha);
         return;
     }
 

@@ -394,7 +394,7 @@ struct AffinityNode {
     uint32_t set_id{}, quest{};
 
     std::vector<uint32_t> alternatives;
-    uint32_t enemy_group{};
+    uint32_t enemy_group{}, material{};
     bool group_normal{}, group_unique{};
 
     // A scenario comparison is evidence for this range alone, never a node unlock.
@@ -538,7 +538,23 @@ struct Talk {
         return site.map ? &site : nullptr;
     }
 };
+struct GatheringSite {
+    uint32_t map{}, row{}, time{}, weather{}, condition{}, weight{}, minimum{}, maximum{};
+    Point point{};
+    Text area, type;
+    bool torna{}, salvage{};
+};
+struct Material {
+    Text name;
+    std::vector<GatheringSite> sites;
+    size_t drop = size_t(-1);
+    bool key{}, shop{}, extra{};
+    Text category;
+    std::vector<Text> rewards;
+    bool quest_drop{};
+};
 struct Index {
+    std::map<uint32_t, Material> materials;
     std::vector<Talk> talks;
     std::map<std::string, Text> talk_actions;
     EnvironmentIndex environment;
@@ -1104,7 +1120,11 @@ inline AffinityIndex load_affinity(const Table &blades, const Table &configs, co
                             row.group_unique = unique && !row.alternatives.empty();
                         }
                         break;
-                    case 3: row.kind = Requirement::Collect; row.required = num(collect, id, "Count"); break;
+                    case 3:
+                        row.kind = Requirement::Collect;
+                        row.required = num(collect, id, "Count");
+                        row.material = num(collect, id, "ItemID");
+                        break;
                     case 4: row.kind = Requirement::Use; row.required = num(use, id, "ItemNumber"); break;
                     case 5: row.kind = Requirement::Reach; break;
                     case 10: expand(row, num(objectives, id, "ConditionID"), true); break;
@@ -1178,6 +1198,7 @@ inline std::map<uint32_t, Point> formation_points(const Bytes &b) {
 
 } // namespace xc2::guide::world
 #include "xc2_codex_talks.h"
+#include "xc2_codex_materials.h"
 namespace xc2::guide::world {
 inline Index load_index() {
     Index index;
@@ -1216,12 +1237,12 @@ inline Index load_index() {
             index.categories[i].en = plain(cat_en.text(i, "name"));
     }
 
-    // 7 audited item tables covering 100% of BTL_EnDropItem & BTL_EnDropQuest IDs (handover 330).
+    // The original seven drop tables plus the separate Torna key item range.
     struct ItemLookup {
         Table data, msg_cn, msg_gb;
         ItemKind kind{};
     };
-    std::array<ItemLookup, 7> item_tables{};
+    std::array<ItemLookup, 8> item_tables{};
     auto init_item = [&](size_t idx, const char *dt, const char *mt, ItemKind kind) {
         item_tables[idx].kind = kind;
         item_tables[idx].data.load(common, dt);
@@ -1236,6 +1257,7 @@ inline Index load_index() {
     init_item(5, "ITM_CollectionList", "itm_collection",   ItemKind::Collectible);
     init_item(6, "ITM_PreciousList",   "itm_precious",     ItemKind::KeyItem);
 
+    init_item(7, "ITM_PreciousListIra", "itm_precious", ItemKind::KeyItem);
     auto resolve_item = [&](uint32_t iid, ItemKind &out_kind, Text &out_name) -> bool {
         if (!iid)
             return false;
@@ -1729,6 +1751,7 @@ inline Index load_index() {
         return a.config < b.config;
     });
     build_drop_index(index);
+    load_materials(index, common, gmk, ms_cn, ms_gb, item_tables[5].data, configs, drop_quest, map_areas, torna_maps, resolve_item, read_condition);
 
     // Phase 3: Populate Drivers, Full Blades, and Full Weapons showcase catalog from the already-read BDATs.
     {

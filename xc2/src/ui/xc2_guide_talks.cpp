@@ -457,7 +457,13 @@ bool WorldPanel::input_talks(const Event &e, Rect r, float s) {
     auto click = [&](Rect a) {
         return e.mouse_click && e.mouse_in_safe && ui::sdf::rect_contains(e.mouse_x, e.mouse_y, a);
     };
-    if (e.cancel || click(l.back)) {
+    const bool materials = mode == 2;
+    if (e.cancel || ((!materials || material_page.id) && click(l.back))) {
+        if (materials && history.empty()) {
+            if (!material_page.id) return false;
+            material_page = {};
+            return true;
+        }
         if (history.empty()) {
             if (talk_page.id || talk_page.person) {
                 talk_page = {};
@@ -473,11 +479,18 @@ bool WorldPanel::input_talks(const Event &e, Rect r, float s) {
             ui::push_toast(tr("已取消导航", "Pin cleared"), "");
         return false;
     }
-    const auto lines = talk_lines();
+    if (materials && !material_page.id &&
+        (e.action_y || click({r.x, r.y, 110 * s, 34 * s}))) {
+        material_page.filter = (material_page.filter + 1) % 4;
+        material_page.cursor = 0;
+        return false;
+    }
+    const auto lines = materials ? material_lines() : talk_lines();
     const int n = int(lines.size());
     if (!n)
         return false;
-    auto &cursor = talk_page.cursor;
+    auto &cursor = materials ? material_page.cursor : talk_page.cursor;
+    if (materials) cursor = material_cursor(lines);
     const int first = list_first(cursor, n, l.capacity);
     cursor = std::clamp(cursor + int(e.down) - int(e.up) + (e.mouse_wheel_y < 0) - (e.mouse_wheel_y > 0) +
                             (int(e.right) - int(e.left)) * l.capacity,
@@ -488,11 +501,20 @@ bool WorldPanel::input_talks(const Event &e, Rect r, float s) {
             cursor = first + i;
             open = true;
         }
+    if (materials && (open || e.up || e.down || e.left || e.right || e.mouse_wheel_y))
+        material_page.focus = lines[cursor].action == TalkAction::Site ? lines[cursor].key : size_t(-1);
     if (!open)
         return false;
     const auto &line = lines[cursor];
     using A = TalkAction;
-    if (line.action == A::Open)
+    if (line.action == A::Material) open_material(uint32_t(line.key));
+    else if (line.action == A::Monster) jump_to_monster_entry(line.key);
+    else if (line.action == A::Site) {
+        save_page();
+        material_page.site = line.key;
+        material_page.cursor = 0;
+    } else if (line.action == A::Pin) route_material();
+    else if (line.action == A::Open)
         open_talk(uint32_t(line.key));
     else if (line.action == A::Route) {
         if (auto t = find_talk(index, uint32_t(line.key)))
@@ -538,8 +560,9 @@ bool WorldPanel::input_talks(const Event &e, Rect r, float s) {
 void WorldPanel::draw_talks(const Canvas &c, Rect r, float alpha) const {
     const float s = c.scale;
     TalkLayout l(r, s);
-    const auto lines = talk_lines();
-    const int n = int(lines.size()), cursor = std::clamp(talk_page.cursor, 0, std::max(0, n - 1));
+    const bool materials = mode == 2;
+    const auto lines = materials ? material_lines() : talk_lines();
+    const int n = int(lines.size()), cursor = std::clamp(materials ? material_cursor(lines) : talk_page.cursor, 0, std::max(0, n - 1));
     std::string heading = tr("牵绊对话", "Heart-to-Hearts");
     const auto *t = find_talk(index, talk_page.id);
     if (t && talk_visible(*t)) {
@@ -556,7 +579,20 @@ void WorldPanel::draw_talks(const Canvas &c, Rect r, float alpha) const {
         heading += tr("     已完成 ", "     Complete ") + std::to_string(done) + " / " +
                    std::to_string(index.talks.size());
     }
-    if (!history.empty() || talk_page.id || talk_page.person)
+    if (materials) {
+        heading = tr("全局素材", "Materials");
+        const auto it = index.materials.find(material_page.id);
+        if (it != index.materials.end() && material_visible(it->second))
+            heading += "    /    " + it->second.name.get(ui::hub_english()) + "   #" + std::to_string(it->first);
+        if (material_page.id && material_page.site == size_t(-1) && material_routes.ticket)
+            heading += tr("   ·   路线核对中", "   ·   Checking routes");
+        if (!material_page.id)
+            ui::sdf::button(c, {r.x, r.y, 110 * s, 34 * s},
+                material_page.filter == 1 ? tr("本区  Y", "Local  Y") :
+                material_page.filter == 2 ? tr("掉落  Y", "Drops  Y") :
+                material_page.filter == 3 ? tr("打捞  Y", "Salvage  Y") : tr("全部  Y", "All  Y"), false, alpha, 14);
+    }
+    if (!history.empty() || (materials ? material_page.id : talk_page.id || talk_page.person))
         ui::sdf::button(c, l.back, tr("返回  B", "Back  B"), false, alpha, 14);
     ui::sdf::button(c, l.clear, tr("取消导航  X", "Clear pin  X"), false, alpha, 13);
     ui::sdf::label(c, r.x + 112 * s, r.y + 5 * s, 18, kGold, heading, r.w - 250 * s);
@@ -565,9 +601,9 @@ void WorldPanel::draw_talks(const Canvas &c, Rect r, float alpha) const {
         const auto &line = lines[first + j];
         const auto box = l.row(j);
         const bool focus = first + j == cursor;
-        if (line.action == TalkAction::Route) {
+        if (line.action == TalkAction::Route || line.action == TalkAction::Pin) {
             const float width = std::min(box.w, (ui::hub_english() ? 252.f : 172.f) * s);
-            const std::string label = tr("导航至当前步骤", "Navigate to current step");
+            const std::string label = materials ? tr("导航至此处", "Navigate to site") : tr("导航至当前步骤", "Navigate to current step");
             ui::sdf::button(c, {box.x, box.y, width, box.h}, focus ? "A   " + label : label, focus, alpha, 15);
             if (box.w > width + 24 * s)
                 ui::sdf::label(c, box.x + width + 12 * s, box.y + 8 * s, 15, kCyan, line.text,
@@ -583,10 +619,17 @@ void WorldPanel::draw_talks(const Canvas &c, Rect r, float alpha) const {
     const std::string footer =
         std::to_string(cursor + 1) + " / " + std::to_string(n) +
         tr("    ↑↓ 选择    ←→ 翻页", "    Up/Down Select    Left/Right Page") +
-        (n && lines[cursor].action == TalkAction::Route
+        (materials && n && lines[cursor].action == TalkAction::Pin ? tr("    A 导航", "    A Navigate") : n && lines[cursor].action == TalkAction::Route
              ? tr("    A 导航至当前步骤", "    A Navigate to current step")
              : tr("    A 打开", "    A Open"));
-    ui::sdf::label(c, r.x, r.y + r.h - 26 * s, 14, kDim, footer, r.w);
+    if (materials && material_page.id && material_page.site == size_t(-1) &&
+        index.materials.contains(material_page.id) && material_visible(index.materials.at(material_page.id))) {
+        const auto hint = std::to_string(cursor + 1) + " / " + std::to_string(n) +
+            tr("    A 查看    ←→ 翻页    优先通路与环境，再看是否需旅行、步行距离和权重",
+               "    A Open    ←→ Page    By route, conditions, travel, walk length, then weight");
+        ui::sdf::label(c, r.x, r.y + r.h - 26 * s, 14, kDim, hint, r.w);
+    } else
+        ui::sdf::label(c, r.x, r.y + r.h - 26 * s, 14, kDim, footer, r.w);
 }
 
 void WorldPanel::route_talk(const world::Talk &t) {

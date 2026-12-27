@@ -68,18 +68,11 @@ struct Layout {
     Rect row(int index) const { return {list.x, list.y + pitch * index, list.w, pitch * .9f}; }
 };
 
-// Battle Lessons & Gathering Spots panel (implemented in xc2_guide_field.cpp).
+// Battle lessons have their own spoiler prompt and language archive.
 struct FieldGuidePanel {
-    explicit FieldGuidePanel(bool collect) : collection(collect) {}
-
-    const bool collection;
     std::mutex mu;
-    uint64_t visit = 0;
-    bool active = false, reveal = false, ready = false, resort = false;
-    std::string key, pending, map_name, res, tracking;
-    uint32_t map = 0;
-    Point player{};
-    bool located = false;
+    bool active = false, reveal = false, ready = false;
+    std::string key, pending;
     using Editions = std::map<std::string, Book>;
     std::future<Editions> job;
     Editions editions;
@@ -87,11 +80,8 @@ struct FieldGuidePanel {
     Book book;
     int selected = 0, page = 0;
 
-    int count() const { return static_cast<int>(collection ? book.items.size() : book.lessons.size()); }
-    int pages() const {
-        return static_cast<int>(collection ? book.items[selected].spots.size()
-                                           : book.lessons[selected].pages.size());
-    }
+    int count() const { return static_cast<int>(book.lessons.size()); }
+    int pages() const { return static_cast<int>(book.lessons[selected].pages.size()); }
     int first(const Layout &l) const {
         return std::clamp(selected - l.visible / 2, 0, std::max(0, count() - l.visible));
     }
@@ -238,8 +228,7 @@ struct WorldLayout {
 std::string node_label(const world::AffinityNode &a);
 struct WorldPanel {
     std::mutex mu;
-    FieldGuidePanel gathering{true};
-    FieldGuidePanel lessons{false};
+    FieldGuidePanel lessons;
 
     // Single shared CodexStore (zero duplicate world::Index, progress snapshots, or free_view state)
     CodexStore &store = shared_codex_store();
@@ -337,7 +326,8 @@ struct WorldPanel {
     uint32_t restore_landmark = 0;
     struct Journey {
         uint64_t reservation{}, session{}, visit{}, arrival{}, ticket{}, serial{};
-        uint32_t map{}, config{}, pop{}, talk{};
+        uint32_t map{}, config{}, pop{}, talk{}, material{};
+        bool salvage{};
         int talk_state{};
         bool torna{};
         Target target{};
@@ -381,13 +371,53 @@ struct WorldPanel {
     } talk_route;
     void update_talk_route();
     const world::Landmark *talk_landing(const world::TalkSite &site) const;
-    enum class TalkAction { Info, Open, Route, Blade, Driver, Node };
+    struct MaterialPage {
+        uint32_t id{};
+        size_t site = size_t(-1);
+        int cursor{}, filter{};
+        size_t focus = size_t(-1);
+    } material_page;
+    struct Approach {
+        uint32_t landing{};
+        nav::RouteKind kind = nav::RouteKind::Unknown;
+        float length{};
+        bool checked{};
+        std::string action;
+    };
+    struct MaterialRoutes {
+        uint64_t visit{}, revision{}, ticket{};
+        uint32_t item{};
+        size_t pending{};
+        std::optional<Point> origin;
+        std::vector<uint32_t> starts;
+        std::vector<Approach> approaches;
+        std::vector<size_t> order;
+        size_t next{};
+    } material_routes;
+    uint64_t material_session{};
+    enum class TalkAction { Info, Open, Route, Blade, Driver, Node, Material, Site, Monster, Pin };
     struct TalkLine {
         std::string text;
         TalkAction action{};
         size_t key{};
         uint32_t color = kWhite;
     };
+    struct MaterialDirectory {
+        uint64_t visit{}, revision{}, data{};
+        int filter = -1;
+        bool english{}, free{};
+        std::vector<TalkLine> rows;
+    };
+    mutable MaterialDirectory directory;
+    int material_cursor(const std::vector<TalkLine> &lines) const;
+    bool drop_visible(const world::DropSource &source) const;
+    bool site_visible(const world::GatheringSite &site) const;
+    bool material_visible(const world::Material &item) const;
+    void update_material_routes();
+    void open_material(uint32_t id);
+    uint32_t linked_material() const;
+    std::vector<TalkLine> material_lines() const;
+    void route_material();
     int talk_gate(const world::TalkGate &g) const;
     bool talk_visible(const world::Talk &t) const;
     uint32_t linked_talk() const;
@@ -410,6 +440,7 @@ struct WorldPanel {
         studio::WeaponStance driver_stance;
         TalkPage talk;
         bool detail;
+        MaterialPage material;
     };
     std::vector<Page> history;
     int affinity_cursor = -1;
