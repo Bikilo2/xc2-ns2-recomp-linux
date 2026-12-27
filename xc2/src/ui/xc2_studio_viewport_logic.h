@@ -33,10 +33,10 @@ enum class OverlayDrawer : uint8_t {
     FittingTools = 5,    // Standalone Fitting Room Quick Tools popover
 };
 
-// Canonical World Codex 8-tab visual order:
+// Canonical World Codex 9-tab visual order:
 //   Group 1 (3D Showcase): Blades (4), Drivers (3), Weapons (5)
-//   Group 2 (World & Reference): Monsters (0), Drops (1), Gather (2), Lessons (6), Heart-to-Hearts (7)
-inline constexpr std::array<int, 8> kCodexTabOrder = {4, 3, 5, 0, 1, 2, 6, 7};
+//   Group 2 (World & Reference): Monsters (0), Drops (1), Gather (2), Shops (8), Lessons (6), Heart-to-Hearts (7)
+inline constexpr std::array<int, 9> kCodexTabOrder = {4, 3, 5, 0, 1, 2, 8, 6, 7};
 inline constexpr int kCodexDefaultMode = 4;  // Blades first on initial open
 
 inline int codex_tab_position(int mode) {

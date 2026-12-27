@@ -1142,8 +1142,65 @@ static void test_gathering_rank() {
            sn.text.find("旗标") != std::string::npos && sn.text.find("其他条件") == std::string::npos);
 }
 
+static void test_shop_economy_progress() {
+    using namespace xc2::codex;
+    Bytes base(kBaseOffNgPlus + 1);
+    // Merc Group Rank = 4 (4-bit flag id=2)
+    {
+        const size_t off = kBaseOffFlags4Bit + (2u >> 3u) * 4u;
+        uint32_t w = 4u << ((2u & 7u) * 4u);
+        std::memcpy(base.data() + off, &w, 4);
+    }
+    // Town 1 (Argentum) Dev Lv = 5, Town 2 (Gormott) Dev Lv = 3 (4-bit flags 0x27c, 0x27d)
+    for (auto [town, lv] : std::array<std::pair<uint32_t, uint32_t>, 2>{{{1u, 5u}, {2u, 3u}}}) {
+        const uint32_t fid = 0x27bu + town;
+        const size_t off = kBaseOffFlags4Bit + (fid >> 3u) * 4u;
+        uint32_t w = 0;
+        std::memcpy(&w, base.data() + off, 4);
+        w |= (lv & 0xFu) << ((fid & 7u) * 4u);
+        std::memcpy(base.data() + off, &w, 4);
+    }
+    // Shop PrivilegeFlag 3 (32-bit flag bank): bought Def1..3 + Add1..2 (0x0c07)
+    set(base, kBaseOffBookKills + 3u * 4u, 0x0c07u);
+    // ItemBox slots: Chip #10015 x3 (cat 1, lid 15), Deed #25249 x1 (cat 6, lid 249), Pouch #40013 x7 (cat 10, lid 13)
+    auto pack_slot = [](uint32_t cat, uint32_t lid, uint32_t cnt) -> uint32_t {
+        return (lid & 0x1FFFu) | ((cat & 0x3Fu) << 13u) | ((cnt & 0x3FFu) << 19u);
+    };
+    set(base, kBaseOffItemBox + 0u * kItemSlotStride, pack_slot(1u, 15u, 3u));
+    set(base, kBaseOffItemBox + 1u * kItemSlotStride, pack_slot(6u, 249u, 1u));
+    set(base, kBaseOffItemBox + 2u * kItemSlotStride, pack_slot(10u, 13u, 7u));
+
+    LiveProgressSnapshot p;
+    assert(parse_base_progress(base.data(), base.size(), p, ProgressSource::Live, false));
+    assert(p.merc_group_rank() == 4);
+    assert(p.town_dev_level(1) == 5 && p.town_dev_level(2) == 3 && p.town_dev_level(3) == 0 && p.town_dev_level(8) == -1);
+    assert(p.shop_bought_mask(3) == 0x0c07 && p.shop_bought_mask(0) == -1);
+    assert(p.shop_slot_bought(3, 0) == 1 && p.shop_slot_bought(3, 3) == 0 && p.shop_slot_bought(3, 10) == 1);
+    assert(p.precious_owned(25249) == 1 && p.precious_owned(25250) == 0);
+    assert(p.pouch_owned_count(40013) == 7 && p.pouch_owned_count(40001) == 0);
+    assert(p.chip_owned_count(10015) == 3 && p.chip_owned_count(10001) == 0);
+
+    // Torna mode must never guess Main ItemBox/DevLv/Deed flags.
+    LiveProgressSnapshot tp;
+    assert(parse_base_progress(base.data(), base.size(), tp, ProgressSource::Live, true));
+    assert(tp.merc_group_rank() == -1 && tp.town_dev_level(1) == -1);
+    assert(tp.shop_bought_mask(3) == -1 && tp.precious_owned(25249) == -1);
+    assert(tp.pouch_owned_count(40013) == -1 && tp.chip_owned_count(10015) == -1);
+
+    // Native discount & deed helpers
+    const std::array<uint8_t, 5> disc = {10, 20, 30, 40, 50};
+    assert(world::shop_discounted_price(600, disc, 0) == 600);
+    assert(world::shop_discounted_price(600, disc, 1) == 540);
+    assert(world::shop_discounted_price(600, disc, 5) == 300);
+    assert(world::shop_discounted_price(1, disc, 5) == 1);
+    assert(world::shop_mask_popcount(0x0c07u) == 5u);
+    assert(world::format_pouch_buff_line("武技填充回复\n每秒[ML:PouchParam ]", 0.3f) == "武技填充回复 每秒0.3");
+    assert(world::format_pouch_buff_line("伤害障壁\n最大HP[ML:PouchParam ]%", 15.0f) == "伤害障壁 最大HP15%");
+}
+
 int main() {
     test_gathering_rank();
+    test_shop_economy_progress();
     test_travel_sequence();
     test_talk_progress();
     test_affinity_progress();

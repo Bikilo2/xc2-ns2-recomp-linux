@@ -53,10 +53,14 @@ constexpr size_t   kBladeSlotStride     = 0x0008a4u;
 constexpr size_t   kBladeSlotCount      = 422u;
 constexpr size_t   kBaseOffPartyVanguard = 0x0e9884u; // 3 active party slots, stride 6 (u16 driver_id / Torna vanguard)
 constexpr size_t   kPartySlotStride     = 6u;
+constexpr size_t   kBaseOffItemBox      = 0x0e98d8u; // Main ItemBox (0x122ec bytes, 12-byte slots up to +0x122a4)
+constexpr size_t   kItemBoxSlotsBytes   = 0x122a4u;
+constexpr size_t   kItemSlotStride      = 12u;
 constexpr size_t   kBaseOffBookSeenBits = 0x0fbbc4u;  // 1-bit flag at bit index (0xbdce + book_id)
 constexpr uint32_t kBookSeenBitBase     = 0x00bdceu;
+constexpr size_t   kBaseOffFlags4Bit    = 0x101bc4u;  // 4-bit flag bank (0x2a5a10 type 4: id=2 MercRank, 0x27b+t DevLv)
 constexpr size_t   kBaseOffScenarioFlag = 0x104bc6u;  // u16 ScenarioFlag
-constexpr size_t   kBaseOffBookKills    = 0x1063c4u;  // u32 kills at + (book_id + 322) * 4
+constexpr size_t   kBaseOffBookKills    = 0x1063c4u;  // 32-bit flag bank (0x2a5a10 type 0x20: shop PrivilegeFlag & kills)
 constexpr uint32_t kBookKillIndexBias   = 322u;
 constexpr size_t   kBaseOffNgPlus       = 0x10ae81u;  // u8 NG+ flag (!= 0)
 constexpr uint32_t kMaxBookId           = 1000u;
@@ -199,6 +203,47 @@ struct LiveProgressSnapshot {
     // Native travel menu checks flag type 1, index 0xc7d9 + LandmarkPop row.
     // This is discovery evidence only. The menu still owns travel permission.
     std::array<uint32_t, 129> landmark_flags{};
+    // Verified main-campaign read-only shop/economy state (0x299ad0, 0x29e880, 0x2a20f0, 0x35d8a0).
+    // Torna uses separate economy/bag layouts and leaves these unknown (-1).
+    std::array<uint8_t, 8> dev_levels{};
+    uint8_t merc_rank = 0;
+    std::array<uint32_t, 64> shop_purchase_masks{};
+    std::unordered_set<uint32_t> owned_precious;
+    std::unordered_map<uint32_t, uint16_t> owned_pouch;
+    std::unordered_map<uint32_t, uint16_t> owned_chips;
+
+    int town_dev_level(uint32_t town) const {
+        if (!valid || is_torna || town < 1u || town > 7u) return -1;
+        return static_cast<int>(dev_levels[town]);
+    }
+    int merc_group_rank() const {
+        if (!valid || is_torna) return -1;
+        return static_cast<int>(merc_rank);
+    }
+    int shop_bought_mask(uint32_t priv_flag) const {
+        if (!valid || is_torna || !priv_flag || priv_flag >= shop_purchase_masks.size()) return -1;
+        return static_cast<int>(shop_purchase_masks[priv_flag] & 0x7FFFu);
+    }
+    int shop_slot_bought(uint32_t priv_flag, uint8_t bit) const {
+        const int mask = shop_bought_mask(priv_flag);
+        if (mask < 0 || bit >= 15u) return -1;
+        return (mask >> bit) & 1;
+    }
+    int precious_owned(uint32_t item_id) const {
+        if (!valid || is_torna || item_id < 25001u || item_id > 25543u) return -1;
+        return owned_precious.contains(item_id) ? 1 : 0;
+    }
+    int pouch_owned_count(uint32_t item_id) const {
+        if (!valid || is_torna || item_id < 40001u || item_id > 40500u) return -1;
+        const auto it = owned_pouch.find(item_id);
+        return it == owned_pouch.end() ? 0 : static_cast<int>(it->second);
+    }
+    int chip_owned_count(uint32_t item_id) const {
+        if (!valid || is_torna || item_id < 10001u || item_id > 10100u) return -1;
+        const auto it = owned_chips.find(item_id);
+        return it == owned_chips.end() ? 0 : static_cast<int>(it->second);
+    }
+
     bool discovered(uint32_t row) const {
         if (!valid || !in_game || !row || row > 4096) return false;
         const auto bit = (0xc7d9u & 31u) + row;
@@ -270,7 +315,11 @@ struct LiveProgressSnapshot {
                native_book_kills == o.native_book_kills &&
                native_book_seen == o.native_book_seen &&
                landmark_flags == o.landmark_flags && talk_flags == o.talk_flags &&
-               quest_words == o.quest_words && talk_owners == o.talk_owners && talk_bonds == o.talk_bonds && talk_acquired == o.talk_acquired;
+               quest_words == o.quest_words && talk_owners == o.talk_owners && talk_bonds == o.talk_bonds && talk_acquired == o.talk_acquired &&
+               dev_levels == o.dev_levels && merc_rank == o.merc_rank &&
+               shop_purchase_masks == o.shop_purchase_masks &&
+               owned_precious == o.owned_precious && owned_pouch == o.owned_pouch &&
+               owned_chips == o.owned_chips;
     }
     bool operator!=(const LiveProgressSnapshot& o) const { return !(*this == o); }
 };
@@ -303,6 +352,38 @@ inline bool parse_base_progress(const uint8_t* base, size_t base_sz, LiveProgres
             std::memcpy(&out.talk_acquired[i],p,2);
             std::memcpy(&out.talk_bonds[i],p+2,2);
             std::memcpy(&out.talk_owners[i],p+4,2);
+        }
+        auto flag4 = [&](uint32_t id) -> uint8_t {
+            const size_t off = kBaseOffFlags4Bit + static_cast<size_t>(id >> 3u) * 4u;
+            if (off + 4u > base_sz) return 0u;
+            uint32_t w = 0;
+            std::memcpy(&w, base + off, 4);
+            return static_cast<uint8_t>((w >> ((id & 7u) * 4u)) & 0xFu);
+        };
+        out.merc_rank = flag4(2u);
+        for (uint32_t t = 1u; t <= 7u; ++t) out.dev_levels[t] = flag4(0x27bu + t);
+        if (kBaseOffBookKills + out.shop_purchase_masks.size() * 4u <= base_sz) {
+            std::memcpy(out.shop_purchase_masks.data(), base + kBaseOffBookKills,
+                        out.shop_purchase_masks.size() * 4u);
+        }
+        if (kBaseOffItemBox + kItemBoxSlotsBytes <= base_sz) {
+            for (size_t off = 0; off + kItemSlotStride <= kItemBoxSlotsBytes; off += kItemSlotStride) {
+                uint32_t w = 0;
+                std::memcpy(&w, base + kBaseOffItemBox + off, 4);
+                const uint32_t lid = w & 0x1FFFu;
+                const uint32_t cat = (w >> 13u) & 0x3Fu;
+                const uint32_t cnt = (w >> 19u) & 0x3FFu;
+                if (!lid || !cnt) continue;
+                if (cat == 1u && lid <= 100u) {
+                    const uint32_t id = 10000u + lid;
+                    out.owned_chips[id] = static_cast<uint16_t>((std::min)(999u, out.owned_chips[id] + cnt));
+                } else if (cat == 6u && lid <= 600u) {
+                    out.owned_precious.insert(25000u + lid);
+                } else if (cat == 10u && lid <= 500u) {
+                    const uint32_t id = 40000u + lid;
+                    out.owned_pouch[id] = static_cast<uint16_t>((std::min)(999u, out.owned_pouch[id] + cnt));
+                }
+            }
         }
     }
     out.in_game = source == ProgressSource::Live;

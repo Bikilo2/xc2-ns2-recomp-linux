@@ -411,7 +411,7 @@ struct AffinityNode {
     uint32_t set_id{}, quest{};
 
     std::vector<uint32_t> alternatives;
-    uint32_t enemy_group{}, material{};
+    uint32_t enemy_group{}, material{}, pouch_item{};
     bool group_normal{}, group_unique{};
 
     // A scenario comparison is evidence for this range alone, never a node unlock.
@@ -570,8 +570,100 @@ struct Material {
     std::vector<Text> rewards;
     bool quest_drop{};
 };
+enum class ShopItemKind : uint8_t { Unknown, Pouch, Chip, Accessory, Cylinder, Info, Treasure, KeyItem, Crystal, AuxCore };
+struct ShopNpc {
+    uint32_t map{}, pop_row{}, scen_min{}, scen_max{}, quest_flag{}, condition{};
+    uint8_t dev_town{};
+    Point point{};
+    Text area, npc_name;
+    bool torna{}, has_point{};
+};
+struct ShopCondItem {
+    uint32_t item_id{}, count{};
+    Text name;
+    bool is_contract{};
+    std::vector<Text> merc_missions, quests;
+};
+struct ShopCondQuest {
+    uint32_t quest_id{}, min_stage{}, max_stage{};
+    Text title;
+    bool is_blade{}, is_mini{}, is_torna{};
+};
+struct ShopCondition {
+    bool any_of{};
+    uint32_t scen_min{}, scen_max{}, not_scen_min{}, not_scen_max{};
+    uint32_t merc_rank_min{}, merc_rank_max{};
+    uint32_t talk_id{};
+    Text talk_name;
+    std::vector<ShopCondItem> items;
+    std::vector<ShopCondQuest> quests;
+    std::vector<Text> party_names;
+    uint32_t ach_set{}, ach_val{};
+    uint32_t env_time{}, env_weather{}, env_tide{};
+    bool has_party{}, has_flag{}, has_other{};
+};
+struct ShopStockSlot {
+    uint32_t item_id{}, price{}, condition_id{};
+    ShopItemKind kind{};
+    Text name;
+    bool is_add{}, deed_excluded{};
+    uint8_t slot_bit{};
+};
+struct ShopCraftOutput {
+    uint32_t item_id{}, condition_id{};
+    ShopItemKind kind{};
+    Text name;
+    bool is_add{};
+};
+struct ShopDeed {
+    uint32_t item_id{}, priv_flag{}, required_mask{}, price{};
+    Text name, effect;
+};
+struct ShopEntry {
+    uint32_t id{}, icon_id{}, map{};
+    uint8_t shop_type{}, dev_town{};
+    bool torna{}, is_special{};
+    Text name, category, area, dev_town_name;
+    std::array<uint8_t, 5> discounts{};
+    std::vector<ShopStockSlot> stock;
+    std::vector<ShopCraftOutput> crafts;
+    ShopDeed deed;
+    std::vector<ShopNpc> npcs;
+};
+struct PouchSource {
+    uint32_t shop_id{}, condition_id{};
+    size_t slot_idx{};
+    bool is_add{}, is_craft{};
+};
+struct PouchItemEntry {
+    uint32_t id{}, price{}, duration_min{}, max_hold{}, trust{};
+    uint8_t cat_idx{};
+    Text name, category, effects;
+    std::vector<PouchSource> sources;
+    std::vector<Text> rewards;
+};
+struct ChipShopRef {
+    uint32_t shop_id{}, condition_id{};
+    size_t slot_idx{};
+    bool is_add{};
+};
+struct ChipItemEntry {
+    uint32_t id{}, price{}, price_ira{};
+    uint8_t rank{};
+    Text name;
+    std::vector<ChipShopRef> shops;
+    size_t drop_idx = size_t(-1);
+    std::vector<Text> rewards;
+};
+struct ShopCatalog {
+    std::map<uint32_t, ShopEntry> shops;
+    std::map<uint32_t, PouchItemEntry> pouch_items;
+    std::map<uint32_t, ChipItemEntry> chips;
+    std::map<uint32_t, ShopCondition> conditions;
+};
 struct Index {
     std::map<uint32_t, Material> materials;
+    ShopCatalog shops;
     std::vector<Talk> talks;
     std::map<std::string, Text> talk_actions;
     EnvironmentIndex environment;
@@ -1142,7 +1234,11 @@ inline AffinityIndex load_affinity(const Table &blades, const Table &configs, co
                         row.required = num(collect, id, "Count");
                         row.material = num(collect, id, "ItemID");
                         break;
-                    case 4: row.kind = Requirement::Use; row.required = num(use, id, "ItemNumber"); break;
+                    case 4:
+                        row.kind = Requirement::Use;
+                        row.required = num(use, id, "ItemNumber");
+                        row.pouch_item = num(use, id, "ItemID");
+                        break;
                     case 5: row.kind = Requirement::Reach; break;
                     case 10: expand(row, num(objectives, id, "ConditionID"), true); break;
                     case 11: row.kind = Requirement::FieldSkill; break;
@@ -1216,6 +1312,7 @@ inline std::map<uint32_t, Point> formation_points(const Bytes &b) {
 } // namespace xc2::guide::world
 #include "xc2_codex_talks.h"
 #include "xc2_codex_materials.h"
+#include "xc2_codex_shops.h"
 namespace xc2::guide::world {
 inline Index load_index() {
     Index index;
@@ -2601,6 +2698,7 @@ inline Index load_index() {
     }
     index.affinity.bind(index.entries, index.showcase.blades);
     load_talks(index, common, gmk, ms_cn, ms_gb, map_areas);
+    load_shops(index, common, gmk, ms_cn, ms_gb, maps, map_areas, torna_maps, lookup_quest);
     return index;
 }
 } // namespace xc2::guide::world

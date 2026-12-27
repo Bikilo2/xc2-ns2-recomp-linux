@@ -428,9 +428,12 @@ bool WorldPanel::input_monsters_and_drops(const Event &e, const WorldLayout &w, 
     if (mode == 1) {
         if (!visible_drops.empty()) {
             const auto id = index.drops[visible_drops[drop_selected]].itemId;
-            if (index.materials.contains(id) && material_visible(index.materials.at(id)) &&
+            const bool can_mat = index.materials.contains(id) && material_visible(index.materials.at(id));
+            const bool can_chip = !can_mat && index.shops.chips.contains(id) && chip_visible(index.shops.chips.at(id));
+            if ((can_mat || can_chip) &&
                 (e.toggle_hud_hide || (e.zoom_out && e.confirm) || clicked({l.detail.x + l.detail.w - 136*s, l.detail.y + 26*s, 120*s, 32*s}))) {
-                open_material(id);
+                if (can_mat) open_material(id);
+                else open_chip(id);
                 return false;
             }
         }
@@ -655,7 +658,8 @@ void WorldPanel::draw_drops(const Canvas &c, const WorldLayout &w, const Layout 
                        tr(" 条来源（已审计，不含挑战模式）", " sources (audited, non-MP)"),
                    l.detail.w - 36 * s);
     ui::sdf::label(c, l.detail.x + 18 * s, l.detail.y + 32 * s, 21, kGold, de.name.get(en), l.detail.w - 156 * s);
-    if (index.materials.contains(de.itemId) && material_visible(index.materials.at(de.itemId)))
+    if ((index.materials.contains(de.itemId) && material_visible(index.materials.at(de.itemId))) ||
+        (index.shops.chips.contains(de.itemId) && chip_visible(index.shops.chips.at(de.itemId))))
         ui::sdf::button(c, {l.detail.x + l.detail.w - 136*s, l.detail.y + 26*s, 120*s, 32*s},
                         tr("来源 ZL+A", "Sources ZL+A"), false, alpha, 13);
 

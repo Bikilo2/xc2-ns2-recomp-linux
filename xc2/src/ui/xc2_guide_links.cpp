@@ -142,6 +142,8 @@ void WorldPanel::reset_pages() {
     talk_page = {};
     material_page = {};
     material_routes = {};
+    shop_page = {};
+    shop_route = {};
     links.clear();
     affinity_cursor = -1;
     affinity_detail = false;
@@ -156,7 +158,7 @@ void WorldPanel::save_page() {
         scope, roster_filter, cat_filter, detail_tab, monster_drop_sel, segment, target,
         drop_kind_filter, drop_selected, source_selected, lm ? lm->row : 0u,
         driver_scope, driver_outfit, visible_drivers.empty() ? size_t(-1) : visible_drivers[driver_selected],
-        driver_stance, talk_page, affinity_detail, material_page});
+        driver_stance, talk_page, affinity_detail, material_page, shop_page});
     affinity_cursor = -1;
     affinity_detail = false;
     links.clear();
@@ -175,6 +177,8 @@ void WorldPanel::restore_page() {
     mode = p.mode;
     talk_page = p.talk;
     material_page = p.material;
+    shop_page = p.shop;
+    shop_route = {};
     affinity_detail = p.detail;
     affinity_cursor = p.affinity_cursor;
     driver_scope = p.driver_scope;
@@ -288,6 +292,10 @@ bool WorldPanel::input_links(const Event &e, Rect r, float s) {
             open_material(linked_material());
             return false;
         }
+        if ((e.confirm || clicked(l.action)) && linked_pouch()) {
+            open_pouch(linked_pouch());
+            return false;
+        }
         if ((e.confirm || clicked(l.action)) && linked_talk()) {
             open_talk(linked_talk());
             return false;
@@ -313,6 +321,7 @@ bool WorldPanel::input_links(const Event &e, Rect r, float s) {
     }
     if (!open) return false;
     if (const auto id = linked_material()) { open_material(id); return false; }
+    if (const auto id = linked_pouch()) { open_pouch(id); return false; }
     if (const auto id = linked_talk()) { open_talk(id); return false; }
     const size_t dest = links[affinity_cursor].destination;
     if (dest == world::AffinityLink::none) {
@@ -416,7 +425,7 @@ void WorldPanel::draw_links(const Canvas &c, Rect r, float alpha) const {
             line(tr("防剧透已隐藏任务原文", "Spoiler protection hides the original task text"), kDim, 14);
         if (!info.met.empty()) line(tr("已满足  ", "Met  ") + info.met, kDim, 14);
         if (info.unresolved) line(tr("另有附加条件，具体要求尚未确认", "An additional condition is not yet identified"), kDim, 14);
-        ui::sdf::button(c, l.action, linked_material() ? tr("素材来源  A", "Sources  A") : linked_talk() ? tr("查看对话  A", "View talk  A") : tr("返回列表  A", "Back to list  A"), true, alpha, 14);
+        ui::sdf::button(c, l.action, linked_material() ? tr("素材来源  A", "Sources  A") : linked_pouch() ? tr("商铺来源  A", "Shop info  A") : linked_talk() ? tr("查看对话  A", "View talk  A") : tr("返回列表  A", "Back to list  A"), true, alpha, 14);
         return;
     }
     const int n = int(links.size());
@@ -490,7 +499,7 @@ void WorldPanel::draw_links(const Canvas &c, Rect r, float alpha) const {
     }
     ui::sdf::label(c, r.x, l.action.y + 8*s, 14, kDim, footer, r.w - 208*s);
     if (selected_link.destination == world::AffinityLink::none)
-        ui::sdf::button(c, l.action, linked_material() ? tr("素材来源  A", "Sources  A") : linked_talk() ? tr("查看对话  A", "View talk  A") : tr("条件详情  A", "Details  A"), true, alpha, 14);
+        ui::sdf::button(c, l.action, linked_material() ? tr("素材来源  A", "Sources  A") : linked_pouch() ? tr("商铺来源  A", "Shop info  A") : linked_talk() ? tr("查看对话  A", "View talk  A") : tr("条件详情  A", "Details  A"), true, alpha, 14);
     else
         ui::sdf::button(c, l.action, !forward ? tr("查看异刃  A", "View Blade  A") :
             selected_link.partner ? tr("查看御刃者  A", "View Driver  A") :

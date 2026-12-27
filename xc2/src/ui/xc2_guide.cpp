@@ -92,7 +92,7 @@ bool WorldPanel::selected_entry_unlocked() const {
 void WorldPanel::sync_studio_selection() {
     auto &vp = ui::shared_studio_viewport();
     vp.sync_voice(current_voice_meta(), active);
-    if (!active || affinity_cursor >= 0 || mode == 1 || mode == 2 || mode == 6 || mode == 7) {
+    if (!active || affinity_cursor >= 0 || mode == 1 || mode == 2 || mode == 6 || mode == 7 || mode == 8) {
         vp.set_pure_view(false);
         studio::set_active(false);
         return;
@@ -201,6 +201,7 @@ void WorldPanel::opened(bool value) {
     if (live.token != field.token) {
         const auto previous = talk_page.id;
         const auto material = material_page.id;
+        const auto kept_shop = shop_page;
         reset_pages();
         if (mode == 7 && previous && talk_session && talk_session == saves::travel_session())
             talk_page.id = previous;
@@ -208,6 +209,10 @@ void WorldPanel::opened(bool value) {
         if (mode == 2 && material && material_session && material_session == saves::travel_session())
             material_page.id = material;
         else material_session = 0;
+        if (mode == 8 && (kept_shop.shop_id || kept_shop.pouch_id || kept_shop.chip_id) &&
+            shop_session && shop_session == saves::travel_session())
+            shop_page = kept_shop;
+        else shop_session = 0;
         scope = 0;
     }
     field = live;
@@ -252,6 +257,10 @@ void WorldPanel::tick(float dt_sec) {
         return;
     }
     if (affinity_cursor >= 0) return;
+    if (mode == 8) {
+        update_shop_route();
+        return;
+    }
     if (mode == 2) {
         update_material_routes();
         return;
@@ -340,10 +349,15 @@ bool WorldPanel::input(const Event &e, Rect r, float s) {
         if (clicked(w.monsters))  { switch_mode(0); return false; }
         if (clicked(w.drops))     { switch_mode(1); return false; }
         if (clicked(w.gathering)) { switch_mode(2); return false; }
+        if (clicked(w.shops))     { switch_mode(8); return false; }
         if (clicked(w.talks))     { switch_mode(7); return false; }
         if (clicked(w.lessons))   { switch_mode(6); return false; }
     }
 
+    if (mode == 8) {
+        if (saves::codex_field().token != field.token) return false;
+        return input_shops(e, w.body, s);
+    }
     if (mode == 2) {
         if (saves::codex_field().token != field.token) return false;
         return input_talks(e, w.body, s);
@@ -412,20 +426,26 @@ void WorldPanel::draw(const Canvas &c, Rect r, float alpha) const {
         return;
     }
 
-    // 3 + 5 grouped Codex tabs: [Blades, Drivers, Weapons] | [Monsters, Drops, Gather, Lessons, Talks]
-    ui::sdf::button(c, w.blades,    tr("异刃",   "Blades"),   mode == 4, alpha, 13.f);
-    ui::sdf::button(c, w.drivers,   tr("御刃者", "Drivers"),  mode == 3, alpha, 13.f);
-    ui::sdf::button(c, w.weapons,   tr("武器",   "Weapons"),  mode == 5, alpha, 13.f);
+    // 3 + 6 grouped Codex tabs: [Blades, Drivers, Weapons] | [Monsters, Drops, Gather, Shops, Lessons, Talks]
+    ui::sdf::button(c, w.blades,    tr("异刃",   "Blades"),   mode == 4, alpha, 12.5f);
+    ui::sdf::button(c, w.drivers,   tr("御刃者", "Drivers"),  mode == 3, alpha, 12.5f);
+    ui::sdf::button(c, w.weapons,   tr("武器",   "Weapons"),  mode == 5, alpha, 12.5f);
     ui::sdf::fill_bar(c, w.tab_divider.x, w.tab_divider.y, w.tab_divider.w, w.tab_divider.h, 0x5C8DA488u, alpha);
-    ui::sdf::button(c, w.monsters,  tr("怪物",   "Monsters"), mode == 0, alpha, 13.f);
-    ui::sdf::button(c, w.drops,     tr("掉落",   "Drops"),    mode == 1, alpha, 13.f);
-    ui::sdf::button(c, w.gathering, tr("采集",   "Gather"),   mode == 2, alpha, 13.f);
-    ui::sdf::button(c, w.lessons,   tr("教学",   "Lessons"),  mode == 6, alpha, 13.f);
+    ui::sdf::button(c, w.monsters,  tr("怪物",   "Monsters"), mode == 0, alpha, 12.5f);
+    ui::sdf::button(c, w.drops,     tr("掉落",   "Drops"),    mode == 1, alpha, 12.5f);
+    ui::sdf::button(c, w.gathering, tr("采集",   "Gather"),   mode == 2, alpha, 12.5f);
+    ui::sdf::button(c, w.shops,     tr("商铺",   "Shops"),    mode == 8, alpha, 12.5f);
+    ui::sdf::button(c, w.lessons,   tr("教学",   "Lessons"),  mode == 6, alpha, 12.5f);
 
     if ((mode == 3 || mode == 4 || mode == 0) && !fit_open && vp.active_drawer() == ui::studio_logic::OverlayDrawer::None && selected_entry_unlocked())
         ui::sdf::button(c, w.affinity, tr("牵绊", "Links"), false, alpha, 12.f);
 
     ui::sdf::button(c, w.talks, tr("对话", "Talks"), mode == 7, alpha, 12.f);
+    if (mode == 8) {
+        draw_free_view_toggle(c, w, s, alpha);
+        draw_shops(c, w.body, alpha);
+        return;
+    }
     if (mode == 7) {
         draw_free_view_toggle(c, w, s, alpha);
         draw_talks(c, w.body, alpha);
@@ -501,10 +521,10 @@ void init() {
         ui::HubModuleDesc d{};
         d.id = "world_codex";
         d.title = "世界图鉴";
-        d.subtitle = "异刃 / 御刃者 / 武器 3D 展柜 · 怪物、掉落、采集与战斗教学";
+        d.subtitle = "异刃 / 御刃者 / 武器 3D 展柜 · 怪物、掉落、采集、商铺与战斗教学";
         d.footer_hint = "[-/L] 分类  [ZL+A/U] 牵绊  [B] 返回  [左键/右摇杆] 旋转  [右中键/L3+左摇杆] 平移  [滚轮/ZL·ZR] 缩放  [R/RS] 复位  [V] 语音  [H] 纯享  [P] 无UI截图";
         d.title_en = "World Codex";
-        d.subtitle_en = "Blades / Drivers / Weapons 3D Studio · Monsters, Drops, Gather & Lessons";
+        d.subtitle_en = "Blades / Drivers / Weapons 3D Studio · Monsters, Drops, Gather, Shops & Lessons";
         d.footer_en =
             "[-/L] Mode  [ZL+A/U] Links  [B] Back  [LMB/R-Stick] Orbit  [RMB/L3+L-Stick] Pan  [Wheel/ZL·ZR] Zoom  [R/RS] Reset  [V] Voice  [H] Pure  [P] Clean PNG";
         d.order = 20;
