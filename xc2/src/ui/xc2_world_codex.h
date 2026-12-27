@@ -75,9 +75,22 @@ struct Drop {
     bool isQuest{};
     bool isBonus{};
 };
+struct ConditionItem {
+    Text name;
+    uint32_t count{}; // 0 = must not hold, >=1 = must hold at least count
+};
+struct ConditionGimmick {
+    Text target;
+    Text skills;
+    bool cleared{};
+};
 struct SpawnConditions {
-    bool party{}, story{}, quest{}, exclusion{}, other{};
-    uint32_t tide{};
+    bool party{}, story{}, quest{}, flag{}, exclusion{}, other{}, any_of{};
+    uint32_t tide{}, env_time{}, env_weather{}, env_tide{};
+    std::vector<ConditionItem> items;
+    std::vector<ConditionGimmick> gimmicks;
+    std::vector<Text> field_skills;
+    std::vector<Text> quests_main, quests_torna;
 };
 struct MapClimate {
     std::array<Text, 5> weather;
@@ -172,6 +185,10 @@ inline SpawnNote spawn_note(const EnvironmentIndex &env, uint32_t map, uint32_t 
     if (story || gates.story) add(en ? "Story" : "主线");
     if (quest || gates.quest) add(en ? "Quest" : "任务");
     if (gates.party) add(en ? "Party" : "队伍");
+    if (!gates.gimmicks.empty()) add(en ? "Gimmick" : "机关");
+    if (!gates.field_skills.empty()) add(en ? "Field skill" : "场景技能");
+    if (!gates.items.empty()) add(en ? "Item" : "道具");
+    if (gates.flag) add(en ? "Flag" : "旗标");
     if (gates.exclusion) add(en ? "Exclusions" : "排除条件");
     if (gates.other) add(en ? "Other" : "其他条件");
     if (!out.text.empty()) out.text = (en ? "Spawn  " : "出现  ") + out.text;
@@ -541,11 +558,11 @@ struct Talk {
 struct GatheringSite {
     uint32_t map{}, row{}, time{}, weather{}, condition{}, weight{}, minimum{}, maximum{};
     Point point{};
-    Text area, type;
+    Text area, type, skill;
     bool torna{}, salvage{};
 };
 struct Material {
-    Text name;
+    Text name, tag;
     std::vector<GatheringSite> sites;
     size_t drop = size_t(-1);
     bool key{}, shop{}, extra{};
@@ -1403,6 +1420,10 @@ inline Index load_index() {
         index.affinity = load_affinity(chr_bl, configs, common, gmk, ms_cn, ms_gb);
     auto &env = index.environment;
     Table times, weather, conditions, scenarios, quests, party, environment;
+    Table cond_items, cond_gmk, cond_fs, map_gmk, fs_setting, fs_list;
+    Table q_norm, q_norm_ira, q_mini, q_mini_ira, q_blade, q_main, q_main_ira;
+    Table gmk_cn, gmk_en, fsk_cn, fsk_en;
+    Table qn_cn, qn_en, qm_cn, qm_en, qb_cn, qb_en, qs_cn, qs_en;
     times.load(common, "FLD_TimeInfo");
     weather.load(common, "FLD_WeatherInfo");
     conditions.load(common, "FLD_ConditionList");
@@ -1410,20 +1431,76 @@ inline Index load_index() {
     quests.load(common, "FLD_ConditionQuest");
     party.load(common, "FLD_ConditionPT");
     environment.load(common, "FLD_ConditionEnv");
+    cond_items.load(common, "FLD_ConditionItem");
+    cond_gmk.load(common, "FLD_ConditionMapGimmick");
+    cond_fs.load(common, "FLD_ConditionFieldSkiiLevel");
+    map_gmk.load(gmk, "FLD_MapGimmick");
+    fs_setting.load(common, "FLD_FieldSkillSetting");
+    fs_list.load(common, "FLD_FieldSkillList");
+    q_norm.load(common, "FLD_QuestListNormal");
+    q_norm_ira.load(common, "FLD_QuestListNormalIra");
+    q_mini.load(common, "FLD_QuestListMini");
+    q_mini_ira.load(common, "FLD_QuestListMiniIra");
+    q_blade.load(common, "FLD_QuestListBlade");
+    q_main.load(common, "FLD_QuestList");
+    q_main_ira.load(common, "FLD_QuestListIra");
+    gmk_cn.load(ms_cn, "fld_gmkname");
+    gmk_en.load(ms_gb, "fld_gmkname");
+    fsk_cn.load(ms_cn, "fld_fieldskilltxt");
+    fsk_en.load(ms_gb, "fld_fieldskilltxt");
+    qn_cn.load(ms_cn, "fld_quest_normal");
+    qn_en.load(ms_gb, "fld_quest_normal");
+    qm_cn.load(ms_cn, "fld_quest_mini");
+    qm_en.load(ms_gb, "fld_quest_mini");
+    qb_cn.load(ms_cn, "fld_quest_blade");
+    qb_en.load(ms_gb, "fld_quest_blade");
+    qs_cn.load(ms_cn, "fld_quest_main");
+    qs_en.load(ms_gb, "fld_quest_main");
     auto value = [](const Table &table, uint32_t id, const char *key) {
-        return id >= table.first && id - table.first < table.count ? table.number(id - table.first, key) : 0u;
+        return id && id >= table.first && id - table.first < table.count ? table.number(id - table.first, key) : 0u;
     };
-    auto label = [&](uint32_t msg) {
+    auto msg_pair = [](const Table &tcn, const Table &ten, uint32_t msg) {
         auto get = [&](const Table &t) {
-            return msg && msg >= t.first && msg - t.first < t.count ?
-                plain(t.text(msg - t.first, "name")) : std::string{};
+            return msg && msg >= t.first && msg - t.first < t.count ? clean_msg_line(t.text(msg - t.first, "name")) : std::string{};
         };
-        return Text{get(areas_cn), get(areas_en)};
+        Text out{get(tcn), get(ten)};
+        if (out.cn.empty()) out.cn = out.en;
+        if (out.en.empty()) out.en = out.cn;
+        return out;
+    };
+    auto label = [&](uint32_t msg) { return msg_pair(areas_cn, areas_en, msg); };
+    auto lookup_quest = [&](uint32_t qid, bool torna) -> Text {
+        if (!qid) return {};
+        auto from = [&](const Table &qt, const Table &tcn, const Table &ten) -> Text {
+            if (!qt.count || qid < qt.first || qid - qt.first >= qt.count) return {};
+            auto title = value(qt, qid, "QuestTitle");
+            if (!title) {
+                const auto prt = value(qt, qid, "PRTQuestID");
+                if (prt) title = value(qt, prt, "QuestTitle");
+            }
+            return msg_pair(tcn, ten, title);
+        };
+        if (torna) {
+            if (auto t = from(q_norm_ira, qn_cn, qn_en); !t.cn.empty()) return t;
+            if (auto t = from(q_mini_ira, qm_cn, qm_en); !t.cn.empty()) return t;
+            return from(q_main_ira, qs_cn, qs_en);
+        }
+        if (auto t = from(q_norm, qn_cn, qn_en); !t.cn.empty()) return t;
+        if (auto t = from(q_mini, qm_cn, qm_en); !t.cn.empty()) return t;
+        if (auto t = from(q_blade, qb_cn, qb_en); !t.cn.empty()) return t;
+        return from(q_main, qs_cn, qs_en);
+    };
+    auto push_unique_text = [](std::vector<Text> &dst, Text t) {
+        if (t.cn.empty() && t.en.empty()) return;
+        for (const auto &v : dst)
+            if (v.cn == t.cn && v.en == t.en) return;
+        dst.push_back(std::move(t));
     };
     for (uint32_t i = 0; i < env.times.size(); ++i) env.times[i] = label(value(times, i, "msg"));
     auto read_condition = [&](uint32_t list) {
         if (!list || env.conditions.contains(list)) return;
         auto &g = env.conditions[list];
+        g.any_of = value(conditions, list, "Premise") != 0;
         unsigned used = 0;
         for (int k = 1; k <= 8; ++k) {
             const auto slot = std::to_string(k);
@@ -1437,17 +1514,67 @@ inline Index load_index() {
             } else if (type == 2 && ref) {
                 g.quest = true;
                 g.exclusion |= value(quests, ref, "NotQuestFlag1") || value(quests, ref, "NotQuestFlag2");
-            } else if (type == 6 && value(party, ref, "PCID1")) g.party = true;
-            else if (type == 3 && ref && !value(environment, ref, "TimeRange") && !value(environment, ref, "Weather")) {
-                g.tide = value(environment, ref, "CloudHeight");
-                if (!g.tide || g.tide > 2) { g.tide = 0; g.other = true; }
-            } else g.other = true;
+                for (const char *col : {"QuestFlag1", "QuestFlag2"}) {
+                    const auto qid = value(quests, ref, col);
+                    if (!qid) continue;
+                    push_unique_text(g.quests_main, lookup_quest(qid, false));
+                    push_unique_text(g.quests_torna, lookup_quest(qid, true));
+                }
+            } else if (type == 3 && ref) {
+                const auto tr = value(environment, ref, "TimeRange");
+                const auto wt = value(environment, ref, "Weather");
+                const auto ch = value(environment, ref, "CloudHeight");
+                if (tr) g.env_time |= tr;
+                if (wt) g.env_weather |= wt;
+                if (ch >= 1 && ch <= 2) g.env_tide = ch;
+                if (!tr && !wt && ch >= 1 && ch <= 2) g.tide = ch;
+                else if (!tr && !wt && !ch) g.other = true;
+            } else if (type == 4 && ref) {
+                g.flag = true;
+            } else if (type == 5 && ref) {
+                const auto iid = value(cond_items, ref, "ItemID");
+                const auto num = value(cond_items, ref, "Number");
+                ItemKind kind{};
+                Text nm;
+                if (iid && resolve_item(iid, kind, nm)) g.items.push_back({std::move(nm), num});
+                else g.other = true;
+            } else if (type == 6 && value(party, ref, "PCID1")) {
+                g.party = true;
+            } else if (type == 10 && ref) {
+                const auto fid = value(cond_fs, ref, "FieldSkillID");
+                const auto lv = value(cond_fs, ref, "Level");
+                const auto nm = msg_pair(fsk_cn, fsk_en, value(fs_list, fid, "Name"));
+                if (!nm.cn.empty() && lv) {
+                    const auto suffix = " Lv." + std::to_string(lv);
+                    push_unique_text(g.field_skills, {nm.cn + suffix, nm.en + suffix});
+                } else g.other = true;
+            } else if (type == 12 && ref) {
+                const auto mgid = value(cond_gmk, ref, "MapGimmickID");
+                const bool cleared = value(cond_gmk, ref, "EndCheck") != 0;
+                const auto tgt = msg_pair(gmk_cn, gmk_en, value(map_gmk, mgid, "tgtMSG_ID"));
+                const auto fsid = value(map_gmk, mgid, "FSID");
+                Text skills;
+                if (fsid) {
+                    for (const char *sfx : {"1", "2"}) {
+                        const auto sid = value(fs_setting, fsid, (std::string("FieldSkillID") + sfx).c_str());
+                        const auto slv = value(fs_setting, fsid, (std::string("FieldSkillLevel") + sfx).c_str());
+                        const auto sn = msg_pair(fsk_cn, fsk_en, value(fs_list, sid, "Name"));
+                        if (!sid || sn.cn.empty()) continue;
+                        if (!skills.cn.empty()) { skills.cn += " · "; skills.en += " · "; }
+                        skills.cn += sn.cn + (slv ? " Lv." + std::to_string(slv) : "");
+                        skills.en += sn.en + (slv ? " Lv." + std::to_string(slv) : "");
+                    }
+                }
+                if (!tgt.cn.empty() || !skills.cn.empty())
+                    g.gimmicks.push_back({std::move(tgt), std::move(skills), cleared});
+                else g.other = true;
+            } else {
+                g.other = true;
+            }
         }
         // Do not flatten compound conditions into unconditional environment checks.
-        if (!used || value(conditions, list, "Premise") || (used > 1 && g.tide)) {
-            g.tide = 0;
-            g.other = true;
-        }
+        if (!used) g.other = true;
+        if (!used || g.any_of || (used > 1 && g.tide)) g.tide = 0;
     };
     std::map<uint32_t, Text> map_areas;
     for (uint32_t i = 0; i < maps.count; ++i) {

@@ -583,7 +583,7 @@ void WorldPanel::draw_talks(const Canvas &c, Rect r, float alpha) const {
         heading = tr("全局素材", "Materials");
         const auto it = index.materials.find(material_page.id);
         if (it != index.materials.end() && material_visible(it->second))
-            heading += "    /    " + it->second.name.get(ui::hub_english()) + "   #" + std::to_string(it->first);
+            heading += "    /    " + world::format_material_name(it->second, ui::hub_english());
         if (material_page.id && material_page.site == size_t(-1) && material_routes.ticket)
             heading += tr("   ·   路线核对中", "   ·   Checking routes");
         if (!material_page.id)

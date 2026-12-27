@@ -15,6 +15,59 @@ inline GatheringRank gathering_rank(const GatheringSite &s, Match match, bool ca
     return {path, gate, int(travel), path == 0 ? length : 0.f, -int(s.weight), s.row};
 }
 
+inline std::string format_material_name(const Material &m, bool en) {
+    const auto &name = m.name.get(en);
+    const auto &tag = m.tag.get(en);
+    if (tag.empty()) return name;
+    return en ? name + " (" + tag + ")" : name + "（" + tag + "）";
+}
+
+inline std::string format_site_type(const GatheringSite &s, bool en) {
+    const auto &type = s.type.get(en);
+    const auto &skill = s.skill.get(en);
+    if (s.salvage || skill.empty() || skill == type) return type;
+    if (type.empty()) return skill;
+    return en ? type + " (" + skill + ")" : type + "（" + skill + "）";
+}
+
+inline std::string format_condition_env(const EnvironmentIndex &env, uint32_t map, const SpawnConditions &g, bool en) {
+    std::string out;
+    auto add = [&](const std::string &part) {
+        if (part.empty()) return;
+        if (!out.empty()) out += " · ";
+        out += part;
+    };
+    const auto climate = env.climates.find(map);
+    const auto *area = climate == env.climates.end() ? nullptr : &climate->second;
+    auto mask_names = [&](const auto &labels, uint32_t mask, bool slots) {
+        std::string result;
+        for (size_t i = 0; i < labels.size(); ++i) {
+            if (!(mask & (1u << i))) continue;
+            if (slots && area && !area->ids[i]) continue;
+            const auto &name = labels[i].get(en);
+            if (name.empty()) return std::string{};
+            bool dup = false;
+            for (size_t j = 0; j < i; ++j)
+                if ((mask & (1u << j)) && labels[j].get(en) == name) dup = true;
+            if (dup) continue;
+            if (!result.empty()) result += "/";
+            result += name;
+        }
+        return result;
+    };
+    if (g.env_time) {
+        const auto label = g.env_time <= 255 ? mask_names(env.times, g.env_time, false) : std::string{};
+        add(label.empty() ? (en ? "Specific time" : "特定时段") : label);
+    }
+    if (g.env_weather) {
+        const auto label = area && g.env_weather <= 31 ? mask_names(area->weather, g.env_weather, true) : std::string{};
+        add(label.empty() ? (en ? "Specific weather" : "特定天气") : label);
+    }
+    if (g.env_tide && !g.tide)
+        add(g.env_tide == 1 ? (en ? "High tide" : "涨潮") : (en ? "Low tide" : "退潮"));
+    return out;
+}
+
 // The common archive and bilingual message banks already belong to load_index.
 // Keep placement masks on the pop even when several pops use one yield table.
 inline void load_materials(Index &index, const Bytes &common, const Bytes &gmk, const Bytes &cn, const Bytes &en,
@@ -60,12 +113,14 @@ inline void load_materials(Index &index, const Bytes &common, const Bytes &gmk, 
             site.maximum = table.number(row, "randitmPopMax");
             const auto category = table.number(row, "categoryName");
             const auto fs = table.number(row, "FSID");
+            if (fs >= skill.first && fs - skill.first < skill.count) {
+                const auto msg = skill.number(fs - skill.first, "Name");
+                site.skill = {label(skills_cn, msg), label(skills_en, msg)};
+            }
             if (category)
                 site.type = {label(types_cn, category), label(types_en, category)};
-            else if (fs >= skill.first && fs - skill.first < skill.count) {
-                const auto msg = skill.number(fs - skill.first, "Name");
-                site.type = {label(skills_cn, msg), label(skills_en, msg)};
-            }
+            else if (!site.skill.cn.empty() || !site.skill.en.empty())
+                site.type = site.skill;
             // The four native weights do not always total 100. Do not normalize
             // or present them as success rates, even on a single-item point.
             std::map<uint32_t, uint32_t> weights;
@@ -209,15 +264,35 @@ inline void load_materials(Index &index, const Bytes &common, const Bytes &gmk, 
         read_rewards("FLD_QuestListMercenaries", "fld_quest_mercenaries");
     }
     Table shops, stock;
-    if (!shops.load(common, "MNU_ShopList") || !stock.load(common, "MNU_ShopNormal")) return;
-    for (uint32_t i = 0; i < shops.count; ++i) {
-        const auto id = shops.number(i, "TableID");
-        if (shops.number(i, "ShopType") != 0 || id < stock.first || id - stock.first >= stock.count) continue;
-        for (int j = 1; j <= 15; ++j) {
-            auto col = j <= 10 ? "DefItem" + std::to_string(j) : "Addtem" + std::to_string(j - 10);
-            auto it = items.find(stock.number(id - stock.first, col.c_str()));
-            if (it != items.end()) (j <= 10 ? it->second.shop : it->second.extra) = true;
+    if (shops.load(common, "MNU_ShopList") && stock.load(common, "MNU_ShopNormal")) {
+        for (uint32_t i = 0; i < shops.count; ++i) {
+            const auto id = shops.number(i, "TableID");
+            if (shops.number(i, "ShopType") != 0 || id < stock.first || id - stock.first >= stock.count) continue;
+            for (int j = 1; j <= 15; ++j) {
+                auto col = j <= 10 ? "DefItem" + std::to_string(j) : "Addtem" + std::to_string(j - 10);
+                auto it = items.find(stock.number(id - stock.first, col.c_str()));
+                if (it != items.end()) (j <= 10 ? it->second.shop : it->second.extra) = true;
+            }
         }
+    }
+    // Disambiguate same-named materials by campaign/placement instead of raw #ID.
+    std::map<std::string, int> cn_counts, en_counts;
+    for (const auto &[id, item] : items) {
+        if (!item.name.cn.empty()) ++cn_counts[item.name.cn];
+        if (!item.name.en.empty()) ++en_counts[item.name.en];
+    }
+    for (auto &[id, item] : items) {
+        const bool dup = (!item.name.cn.empty() && cn_counts[item.name.cn] > 1) ||
+                         (!item.name.en.empty() && en_counts[item.name.en] > 1);
+        if (!dup) continue;
+        bool has_main = false, has_torna = false;
+        for (const auto &s : item.sites) (s.torna ? has_torna : has_main) = true;
+        if (item.drop < index.drops.size())
+            for (const auto &src : index.drops[item.drop].sources)
+                (index.entries[src.entryIndex].torna ? has_torna : has_main) = true;
+        if (has_torna && !has_main) item.tag = {"伊拉", "Torna"};
+        else if (has_main && !has_torna) item.tag = {"本篇", "Main"};
+        else if (!has_main && !has_torna) item.tag = {"未放置", "Unused"};
     }
 }
 } // namespace xc2::guide::world

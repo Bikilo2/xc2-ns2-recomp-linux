@@ -54,6 +54,11 @@ inline std::vector<uint32_t> page_ids(const Bytes &b) {
 inline std::string plain(const std::string &s) {
     std::string out;
     for (size_t i = 0; i < s.size();) {
+        if (s[i] == '\\' && i + 1 < s.size() && (s[i + 1] == '[' || s[i + 1] == ']')) {
+            out += s[i + 1];
+            i += 2;
+            continue;
+        }
         if (s[i] == '[') {
             const auto end = s.find(']', i);
             if (end != std::string::npos) {

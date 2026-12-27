@@ -365,8 +365,7 @@ std::vector<WorldPanel::TalkLine> WorldPanel::material_lines() const {
                     if (drop_visible(src)) ++drops;
             if ((material_page.filter == 1 && !local) || (material_page.filter == 2 && !drops) ||
                 (material_page.filter == 3 && !salvage)) continue;
-            std::string text = item.name.get(en);
-            if (free_view && !count && !salvage && !drops) text += "   #" + std::to_string(key);
+            std::string text = world::format_material_name(item, en);
             if (!item.category.get(en).empty()) text += "   ·   " + item.category.get(en);
             if (salvage) text += tr("     打捞 ", "     Salvage ") + std::to_string(salvage);
             if (local) text += tr("     本区 ", "     Here ") + std::to_string(local);
@@ -402,6 +401,16 @@ std::vector<WorldPanel::TalkLine> WorldPanel::material_lines() const {
         if (a.kind == nav::RouteKind::Partial) return s + tr("分段通行", "Staged route");
         return s + tr("步行 ", "Walk ") + std::to_string(int(a.length + .5f)) + " m";
     };
+    auto site_landmark = [&](const world::GatheringSite &s, const Approach &a) -> const world::Landmark * {
+        const world::Landmark *lm = nullptr;
+        if (auto group = index.landmarks.find(s.map); group != index.landmarks.end())
+            for (const auto &v : group->second) {
+                if (a.landing && v.row == a.landing) return &v;
+                if (!a.landing && (free_view || live_prog.discovered(v.row)) &&
+                    (!lm || distance(v.pos, s.point) < distance(lm->pos, s.point))) lm = &v;
+            }
+        return lm;
+    };
     const auto k = material_page.site;
     if (k < item.sites.size()) {
         const auto &s = item.sites[k];
@@ -413,26 +422,72 @@ std::vector<WorldPanel::TalkLine> WorldPanel::material_lines() const {
         const bool can_pin = map && live_prog.in_game && s.torna == field.torna() && a.checked &&
             (a.landing || map == s.map);
         add(route(k), can_pin ? A::Pin : A::Info, k, can_pin ? kCyan : kAmber);
-        const world::Landmark *lm = nullptr;
-        if (auto group = index.landmarks.find(s.map); group != index.landmarks.end())
-            for (const auto &v : group->second) {
-                if (a.landing && v.row == a.landing) { lm = &v; break; }
-                if (!a.landing && (free_view || live_prog.discovered(v.row)) &&
-                    (!lm || distance(v.pos, s.point) < distance(lm->pos, s.point))) lm = &v;
-            }
+        const world::Landmark *lm = site_landmark(s, a);
         add(lm ? (a.landing ? tr("出发  ", "Start  ") : tr("附近  ", "Near  ")) +
             world::format_landmark_path(s.area, *lm, en) : s.area.get(en), A::Info, 0, kGold);
         if (!a.action.empty() && index.talk_actions.contains(a.action))
             add(tr("途经  ·  ", "Via  ·  ") + index.talk_actions.at(a.action).get(en), A::Info, 0, kGold);
         if (s.salvage)
-            add(tr("打捞  ·  ", "Salvage  ·  ") + s.type.get(en) + "    #" + std::to_string(s.row));
-        else add(s.type.get(en) + "    #" + std::to_string(s.row) + tr("    物品权重 ", "    Item weight ") +
-            std::to_string(s.weight) + tr("    点位总抽取配置 ", "    Site draw range ") +
-            std::to_string(s.minimum) + "–" + std::to_string(s.maximum));
+            add(tr("打捞点  ·  ", "Salvage point  ·  ") + s.type.get(en));
+        else {
+            add(tr("采集点  ·  ", "Gathering site  ·  ") + world::format_site_type(s, en) +
+                tr("    物品权重 ", "    Item weight ") + std::to_string(s.weight) +
+                tr("    点位总抽取配置 ", "    Site draw range ") +
+                std::to_string(s.minimum) + "–" + std::to_string(s.maximum));
+            if (!s.skill.get(en).empty())
+                add(tr("关联技能  ·  ", "Field skill  ·  ") + s.skill.get(en) +
+                    tr("（触发追加产出，采集本身无等级门槛）", " (bonus yield, no level gate)"), A::Info, 0, kMint);
+        }
         const auto note = gathering_note(index, s, map, en, now);
         add(note.text.empty() ? tr("未见额外环境限制", "No listed environmental restriction") : note.text,
             A::Info, 0, note.match == world::Match::No ? kAmber : kWhite);
-        if (s.condition) add(tr("另有出现条件，当前是否满足待确认", "Additional appearance conditions are unverified."), A::Info, 0, kAmber);
+        if (s.condition) {
+            if (auto cit = index.environment.conditions.find(s.condition); cit != index.environment.conditions.end()) {
+                const auto &g = cit->second;
+                for (const auto &gmk : g.gimmicks) {
+                    std::string line = tr("机关条件  ·  ", "Gimmick  ·  ");
+                    line += gmk.cleared ? tr("清除", "Clear ") : tr("未清除", "Before clearing ");
+                    if (!gmk.target.get(en).empty()) line += gmk.target.get(en);
+                    if (!gmk.skills.get(en).empty())
+                        line += en ? " (" + gmk.skills.get(en) + ")" : "（" + gmk.skills.get(en) + "）";
+                    add(std::move(line), A::Info, 0, kGold);
+                }
+                for (const auto &fs : g.field_skills)
+                    add(tr("技能条件  ·  ", "Skill  ·  ") + fs.get(en), A::Info, 0, kGold);
+                for (const auto &ci : g.items) {
+                    std::string line = tr("道具条件  ·  ", "Item  ·  ");
+                    line += ci.count == 0 ? tr("未持有 ", "Do not hold ") : tr("持有 ", "Hold ");
+                    line += ci.name.get(en);
+                    if (ci.count > 1) line += " × " + std::to_string(ci.count);
+                    add(std::move(line), A::Info, 0, kGold);
+                }
+                const auto &qs = s.torna ? g.quests_torna : g.quests_main;
+                if (!qs.empty()) {
+                    std::string names;
+                    for (const auto &q : qs) {
+                        if (!names.empty()) names += " / ";
+                        names += q.get(en);
+                    }
+                    add(tr("任务条件  ·  ", "Quest  ·  ") + names, A::Info, 0, kGold);
+                } else if (g.quest) {
+                    add(tr("任务条件  ·  指定任务阶段", "Quest  ·  Specific quest stage"), A::Info, 0, kGold);
+                }
+                if (g.story) add(tr("主线条件  ·  指定主线进度区间", "Story  ·  Specific story progress"), A::Info, 0, kGold);
+                if (g.party) add(tr("队伍条件  ·  指定队员在队", "Party  ·  Specific party members"), A::Info, 0, kGold);
+                if (auto env_text = world::format_condition_env(index.environment, s.map, g, en); !env_text.empty())
+                    add(tr("附加环境条件  ·  ", "Condition environment  ·  ") + env_text, A::Info, 0, kGold);
+                if (g.flag) add(tr("进度条件  ·  特定事件或进度旗标", "Progress  ·  Specific event flag"), A::Info, 0, kGold);
+                if (g.exclusion) add(tr("排除条件  ·  存在互斥主线或任务状态", "Exclusions  ·  Mutually exclusive story/quest state"), A::Info, 0, kGold);
+                if (g.other) add(tr("其他出现条件  ·  尚待进一步核实", "Other condition  ·  Unverified"), A::Info, 0, kGold);
+                add(g.any_of ? tr("满足以上任一出现条件即可，当前是否满足待确认。",
+                                  "Any one appearance condition above applies; live state is unverified.")
+                             : tr("以上出现条件当前是否满足待确认。",
+                                  "Whether these appearance conditions are met is unverified."),
+                    A::Info, 0, kAmber);
+            } else {
+                add(tr("另有出现条件，当前是否满足待确认", "Additional appearance conditions are unverified."), A::Info, 0, kAmber);
+            }
+        }
         if (s.salvage)
             add(tr("部分打捞分支可能产出，气瓶与挑战条件待确认。", "Possible in some branches. Cylinder and challenge requirements unknown."), A::Info, 0, kDim);
         else add(tr("权重不是掉率，点位抽取次数包含其他物品。", "Weights are not rates. Draws include other items."), A::Info, 0, kDim);
@@ -456,11 +511,49 @@ std::vector<WorldPanel::TalkLine> WorldPanel::material_lines() const {
                                                      a.kind, a.checked, a.length), match});
     }
     std::stable_sort(choices.begin(), choices.end(), [](const Choice &a, const Choice &b) { return a.rank < b.rank; });
+    std::vector<std::string> base_labels;
+    base_labels.reserve(choices.size());
+    std::map<std::string, int> label_totals, label_seen;
     for (const auto &c : choices) {
         const auto &s = item.sites[c.site];
-        std::string text = (s.salvage ? tr("打捞  ", "Salvage  ") : "") + s.area.get(en) + "  ·  " + s.type.get(en) + "  #" + std::to_string(s.row);
+        const auto a = approach(c.site);
+        const auto *lm = site_landmark(s, a);
+        const std::string kind = world::format_site_type(s, en);
+        std::string base = (s.salvage ? tr("打捞  ", "Salvage  ") : "") + s.area.get(en);
+        if (lm && !lm->name.get(en).empty() && lm->name.get(en) != kind && lm->name.get(en) != s.area.get(en))
+            base += " · " + lm->name.get(en);
+        if (!kind.empty()) base += " · " + kind;
+        ++label_totals[base];
+        base_labels.push_back(std::move(base));
+    }
+    for (size_t idx = 0; idx < choices.size(); ++idx) {
+        const auto &c = choices[idx];
+        const auto &s = item.sites[c.site];
+        const auto a = approach(c.site);
+        std::string text = base_labels[idx];
+        if (label_totals[base_labels[idx]] > 1) {
+            const int seq = ++label_seen[base_labels[idx]];
+            text += " (" + std::to_string(seq) + ")";
+        }
+        bool tagged_action = false;
         if (c.match == world::Match::No) text += tr("   环境不符", "   Mismatch");
-        else if (std::get<1>(c.rank)) text += tr("   有条件", "   Conditional");
+        else if (s.condition) {
+            if (auto cit = index.environment.conditions.find(s.condition); cit != index.environment.conditions.end()) {
+                const auto &g = cit->second;
+                if (!g.gimmicks.empty()) { text += tr("   需机关", "   Gimmick"); tagged_action = true; }
+                else if (!g.items.empty()) text += tr("   需道具", "   Item");
+                else if (!g.field_skills.empty()) text += tr("   需技能", "   Skill");
+                else if (g.quest) text += tr("   需任务", "   Quest");
+                else if (g.story) text += tr("   主线条件", "   Story");
+                else text += tr("   有条件", "   Conditional");
+            } else {
+                text += tr("   有条件", "   Conditional");
+            }
+        } else if (std::get<1>(c.rank)) {
+            text += tr("   有条件", "   Conditional");
+        }
+        if (!tagged_action && !a.action.empty() && index.talk_actions.contains(a.action))
+            text += tr("   途经机关", "   Via action");
         text += "    " + route(c.site);
         if (!s.salvage) text += tr("    权重 ", "    Weight ") + std::to_string(s.weight);
         const bool best = lines.empty() && std::get<0>(c.rank) < 2 && !std::get<1>(c.rank);

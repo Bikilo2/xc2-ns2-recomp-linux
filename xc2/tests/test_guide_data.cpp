@@ -1105,6 +1105,41 @@ static void test_gathering_rank() {
     s.weather = 4;
     assert(local < rank(K::Complete, 1));
     assert(rank(K::Complete, 1, Match::Yes) < local);
+
+    Material m{};
+    m.name = {"拼图木", "Puzzlewood"};
+    assert(format_material_name(m, false) == "拼图木");
+    m.tag = {"伊拉", "Torna"};
+    assert(format_material_name(m, false) == "拼图木（伊拉）");
+    assert(format_material_name(m, true) == "Puzzlewood (Torna)");
+
+    GatheringSite g{};
+    g.type = {"古老的矿床", "Ancient Ore"};
+    g.skill = {"矿物学", "Mineralogy"};
+    assert(format_site_type(g, false) == "古老的矿床（矿物学）");
+    assert(format_site_type(g, true) == "Ancient Ore (Mineralogy)");
+    g.type = g.skill;
+    assert(format_site_type(g, false) == "矿物学");
+    g.salvage = true;
+    g.type = {"飞船坪", "Flight Deck"};
+    assert(format_site_type(g, false) == "飞船坪");
+
+    EnvironmentIndex env;
+    env.times[6] = {"晚霞", "Evening"};
+    env.climates[6].weather[0] = {"雨", "Rain"};
+    env.climates[6].ids = {3, 0, 0, 0, 21};
+    SpawnConditions sc{};
+    sc.env_time = 64;
+    sc.env_weather = 1;
+    sc.env_tide = 2;
+    sc.items.push_back({{"探测器·银", "Silver Detector"}, 1});
+    sc.gimmicks.push_back({{"以太瘴气", "Ether Miasma"}, {"以太操作 Lv.2", "Ether Lv.2"}, true});
+    sc.flag = true;
+    env.conditions[50] = sc;
+    assert(format_condition_env(env, 6, sc, false) == "晚霞 · 雨 · 退潮");
+    const auto sn = spawn_note(env, 6, 256, 255, 50, false, false, false, {});
+    assert(sn.text.find("机关") != std::string::npos && sn.text.find("道具") != std::string::npos &&
+           sn.text.find("旗标") != std::string::npos && sn.text.find("其他条件") == std::string::npos);
 }
 
 int main() {
@@ -1122,6 +1157,7 @@ int main() {
     test_p3_team_draft_and_active_party();
     assert(plain("[System:Color name=x ]Test[/System:Color]\r\n[ML:icon icon=ZR ]") == "Test\n[ZR]");
     assert(plain("[other] or [") == "[other] or [");
+    assert(plain("激活\\[光天化日\\]") == "激活[光天化日]");
     Bytes b(164);
     std::memcpy(b.data(), "SB  ", 4);
     b[4] = 2;
