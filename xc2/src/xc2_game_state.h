@@ -65,7 +65,8 @@ FieldState field_state();
 
 // GameApplet publishes these correlated values in a single atomic load/store.
 // No map (0) is distinct from paused gameplay on a valid map.
-struct FieldFrame {
+// Aligned to its size: a 4-byte aligned std::atomic of 8 bytes needs libatomic with Debian 12's clang.
+struct alignas(8) FieldFrame {
     uint32_t map_id = 0;
     FieldBlock block = FieldBlock::NoGameState;
     bool in_battle = false;
