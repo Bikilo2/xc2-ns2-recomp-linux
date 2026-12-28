@@ -68,7 +68,7 @@ To keep the codebase maintainable and faithful to the original game, we draw a c
 
 ## Differences to upstream
 
-This repository is a fork of [weile10000/xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp) and is kept in step with it (upstream `main` is merged in, including its v0.5.1). What the fork adds:
+This repository is a fork of [weile10000/xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp) and is kept in step with it (upstream `main` is merged in, including its v0.6.0). What the fork adds:
 
 | Area | What is different |
 |---|---|
@@ -77,7 +77,7 @@ This repository is a fork of [weile10000/xc2-ns2-recomp](https://github.com/weil
 | **Releases** | Pushing a `v*` tag builds the AppImage and the Windows package in CI and publishes both (`.github/workflows/release.yml`). Both launchers check **this** repository for updates |
 | **Launcher** | German and French translation, dark theme, optional Discord Rich Presence, names of the add-ons (DLC) found in your dump, Set up is asked for again when the launcher carries a different runtime |
 | **Linux graphics & media** | **FSR 3.1** built in, 4K AV1 hardware decoding through Vulkan Video / NVDEC, HDR detection |
-| **Game UI** | German F1 menu, F2 Hub and Graphics Tuner, Chinese menu font on Linux, navigation markers hidden in cutscenes and while an NPC speech bubble is shown |
+| **Game UI** | German F1 menu, F2 Hub and Graphics Tuner, sound for the F2 Voice Studio on Linux, Chinese menu font on Linux, navigation markers hidden in cutscenes and while an NPC speech bubble is shown |
 | **Amiibo** | `.bin` dumps from an `amiibo/` folder are presented as scanned tags (`[amiibo] bin`, `dir`, `pick`) |
 | **Build** | Experimental Windows cross-build from Linux with clang-cl and xwin ([docs/BUILD.md](docs/BUILD.md), section 8) |
 

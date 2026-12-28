@@ -68,7 +68,7 @@
 
 ## 与上游的差异
 
-本仓库是 [weile10000/xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp) 的分支，并持续合并上游 `main`（含 v0.5.1）。分支额外提供：
+本仓库是 [weile10000/xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp) 的分支，并持续合并上游 `main`（含 v0.6.0）。分支额外提供：
 
 | 方面 | 差异 |
 |---|---|

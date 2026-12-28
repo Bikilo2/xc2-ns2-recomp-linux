@@ -68,7 +68,7 @@ Damit der Code wartbar bleibt und dem Originalspiel treu ist, wird klar zwischen
 
 ## Unterschiede zu Upstream
 
-Dieses Repository ist ein Fork von [weile10000/xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp) und wird mit ihm abgeglichen (Upstream-`main` wird eingemergt, einschließlich v0.5.1). Das fügt der Fork hinzu:
+Dieses Repository ist ein Fork von [weile10000/xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp) und wird mit ihm abgeglichen (Upstream-`main` wird eingemergt, einschließlich v0.6.0). Das fügt der Fork hinzu:
 
 | Bereich | Was anders ist |
 |---|---|

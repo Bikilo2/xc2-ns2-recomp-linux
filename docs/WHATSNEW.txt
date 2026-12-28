@@ -1,3 +1,23 @@
+XC2 NS2 Recomp v0.6.1
+============================================================
+
+本版本 = 上游 v0.6.0 + Linux 分支。两个启动器都从本仓库检查更新。
+- F2 全景枢纽新增德语（游戏语言为德语时默认显示；怪物、道具、地区与武器名称取自游戏德语文本）。
+- Linux：F2 Voice Studio 有声音了。
+- 与上游的差异见 RELEASE-NOTES.md。
+
+------------------------------------------------------------
+What's New in v0.6.1
+------------------------------------------------------------
+
+This release is upstream v0.6.0 plus the Linux fork. Both launchers check this repository for updates.
+- The F2 Hub is now in German too (default for a German game; monster, item, area and weapon names
+  come from the game's German text).
+- Linux: the F2 Voice Studio has sound.
+- RELEASE-NOTES.md lists the differences to upstream. Upstream's own v0.6.0 overview follows.
+
+============================================================
+
 XC2 NS2 Recomp v0.6.0 — The Conduit Opens
 门扉开启（Conduit）· v0.6.0 更新速览
 ============================================================
