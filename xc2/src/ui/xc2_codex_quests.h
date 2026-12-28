@@ -825,7 +825,10 @@ inline void load_quests(Index &index, const Bytes &common, const Bytes &gmk, con
             }
         }
     }
-    for (const auto &[sid, sh] : index.shops.shops) {
+    for (const auto &shop_entry : index.shops.shops) {
+        // Plain variables, not a structured binding: Debian 12's clang cannot capture one in a lambda.
+        const auto sid = shop_entry.first;
+        const auto &sh = shop_entry.second;
         auto link_cond_shops = [&](uint32_t cond_id) {
             if (!cond_id) return;
             auto cit = index.shops.conditions.find(cond_id);
