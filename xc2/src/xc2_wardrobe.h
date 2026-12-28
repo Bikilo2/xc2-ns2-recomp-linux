@@ -3,6 +3,10 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
+#include <vector>
+#include "xc2_wardrobe_logic.h"
+#include "nxrt/abi.h"
 
 namespace nxrt::play {
 struct GameChoice;
@@ -10,8 +14,17 @@ struct GameChoice;
 
 namespace xc2::wardrobe {
 
-// Hooks the game's outfit pickers (Driver f_71003420d0, Blade f_7100341b50) and the GameApplet tick that reloads
-// party models after a change. Call after xc2::party::arm_301 (both wrap GameApplet::update).
+struct ModLook {
+    Kind kind;
+    uint32_t id;
+    std::string key, value, model, en, zh;
+};
+// Copy only after game-thread publication. No Guest access on the UI thread.
+bool published_looks(std::vector<ModLook>& out);
+
+// GameActions polls on the game thread. No independent party reload here.
+uint64_t poll_changes(::Ctx* c);
+bool affects(uint64_t dirty, Kind kind, uint32_t id);
 void arm_301(uint64_t main_base);
 
 // The per-character rows for F1 > Gameplay, shown under the [xc2] wardrobe toggle.

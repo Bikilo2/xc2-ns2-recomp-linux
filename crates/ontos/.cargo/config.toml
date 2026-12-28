@@ -1,0 +1,7 @@
+# Match xc2_rt.dll's static MSVC runtime (/MT) for both Rust and C/C++ build-script dependencies (e.g. intel_tex_2).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+CFLAGS_x86_64_pc_windows_msvc = "/MT"
+CXXFLAGS_x86_64_pc_windows_msvc = "/MT"

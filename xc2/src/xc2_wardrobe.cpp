@@ -4,9 +4,8 @@
 // The game asks two functions which outfit a character wears: f_71003420d0 (Driver: the equipped accessories) and
 // f_7100341b50 (Blade: Poppi's parts, the equipped Aux Cores, then the New Style option for Pyra and Mythra). Both
 // return a model path such as "bl/bl110101", or null for the character's own model. Entry hooks answer for the
-// characters picked in F1 > Gameplay instead; nothing is equipped and the save is never written.
-// A change is shown at once through the game's own "outfit changed" listeners (f_7100327970 Driver, f_7100327570
-// Blade), which reload a party member's model only when it differs from the current one.
+// characters picked in the Fitting Room instead; nothing is equipped and the save is never written.
+// GameActions combines outfit and weapon changes before reloading field models.
 
 #include "xc2_wardrobe.h"
 
@@ -321,8 +320,6 @@ std::atomic<bool> g_blade_hook_seen{false};
 
 // Owned by the GameApplet tick.
 uint64_t g_dirty = 0;  // bit i: character i (0..13 stock, 14..45 dynamic) may need its model reloaded
-int g_config_countdown = 0;
-nxrt::GuestFn g_orig_game_applet_update = nullptr;
 
 static_assert(kTotalCharacterSlots <= 64, "g_dirty is a 64-bit mask");
 
@@ -559,90 +556,6 @@ void sync_config(bool mark_dirty) {
     g_enabled.store(on, std::memory_order_release);
 }
 
-// Reloads the party's models once the field can take a party change; others pick their outfit when they next appear.
-void apply_dirty(::Ctx* c) {
-    if (!g_dirty) return;
-    if (game::field_state().block != game::FieldBlock::None || game::queued_party_tasks() != 0) return;
-    const uint64_t req = game::request_buffer_below_sp(c);
-    if (!req) return;
-
-    const ::Ctx saved = *c;
-    c->x[31] = req;
-    const game::GameMode mode = game::query_game_mode(c);
-    if (mode.in_battle) {
-        *c = saved;
-        return;
-    }
-    if (mode.ira) {
-        g_dirty = 0;  // Torna's cast is left stock
-        *c = saved;
-        return;
-    }
-
-    game::fill_party_request(c, req);
-    uint64_t in_party = 0;
-    const bool mods_ready = g_mods_ready.load(std::memory_order_acquire);
-    for (int s = 0; s < 3; ++s) {
-        const uint64_t slot = req + static_cast<uint64_t>(s) * 20ull;
-        uint32_t driver = 0;
-        read_guest(slot, driver);
-        if (driver == 0) break;
-        const bool mythra_active = (driver == kRexDriverId) && game::is_mythra_active_on_rex(c);
-        if (const int i = find_character(Kind::Driver, driver); i >= 0) {
-            in_party |= 1ull << i;
-        } else if (mods_ready) {
-            if (const int d = find_dynamic_character(Kind::Driver, driver); d >= 0)
-                in_party |= 1ull << (kCharacterCount + static_cast<size_t>(d));
-        }
-        for (int b = 0; b < 3; ++b) {
-            uint16_t blade = 0;
-            read_guest(slot + 8ull + static_cast<uint64_t>(b) * 2ull, blade);
-            const uint16_t display_blade = resolve_display_blade_id(driver, blade, mythra_active);
-            if (const int i = find_character(Kind::Blade, display_blade); i >= 0) {
-                in_party |= 1ull << i;
-            } else if (mods_ready) {
-                if (const int d = find_dynamic_character(Kind::Blade, display_blade); d >= 0)
-                    in_party |= 1ull << (kCharacterCount + static_cast<size_t>(d));
-            }
-        }
-    }
-
-    g_dirty &= in_party;
-    if (g_dirty) {
-        // The game's own outfit listeners only run in its main menu, so queue their party reload directly.
-        for (size_t i = 0; i < kCharacterCount; ++i) {
-            if (g_dirty & (1ull << i)) NXLOG_I("wardrobe", "%s: model reload", kCharacters[i].name_en);
-        }
-        const size_t dyn_count = mods_ready ? g_dynamic_count.load(std::memory_order_acquire) : 0;
-        for (size_t d = 0; d < dyn_count; ++d) {
-            if (g_dirty & (1ull << (kCharacterCount + d)))
-                NXLOG_I("wardrobe", "%s: model reload", g_dynamic_chars[d].name_en.c_str());
-        }
-        g_dirty = 0;
-        c->x[0] = req + 0x120ull;
-        nxrt::dispatch_call(c, g_main_base + 0x31c420ull);  // keep the party's positions
-        c->x[0] = req;
-        nxrt::dispatch_call(c, g_main_base + 0x63ddb0ull);  // enqueuePartyChange(req)
-        NXLOG_I("wardrobe", "party reload queued (task=%u)", static_cast<uint32_t>(c->x[0]));
-    }
-    *c = saved;
-}
-
-void wrap_game_applet_update(::Ctx* c) {
-    if (c) {
-        // Mod slots are discovered here, not at arm: by the first tick the config file, romfs mod overlay, and
-        // bdat tables all exist. ensure_mod_slots is cheap after latching; publish runs safely on the game thread.
-        ensure_mod_slots(c);
-        if (g_f1_publish_pending) publish_mod_options();
-        if (--g_config_countdown <= 0) {
-            g_config_countdown = 10;
-            sync_config(true);
-        }
-        apply_dirty(c);
-    }
-    if (g_orig_game_applet_update) g_orig_game_applet_update(c);
-}
-
 // ---- F1 rows --------------------------------------------------------------------------------------------------------
 
 constexpr const char* kRowDescZh =
@@ -787,6 +700,21 @@ F1Rows& f1_rows() {
 
 }  // namespace
 
+uint64_t poll_changes(::Ctx* c) {
+    ensure_mod_slots(c);
+    if (g_f1_publish_pending) publish_mod_options();
+    sync_config(true);
+    return std::exchange(g_dirty, 0);
+}
+
+bool affects(uint64_t dirty, Kind kind, uint32_t id) {
+    if (!id || !dirty) return false;
+    if (const int i = find_character(kind, id); i >= 0) return (dirty & (1ull << i)) != 0;
+    if (!g_mods_ready.load(std::memory_order_acquire)) return false;
+    const int d = find_dynamic_character(kind, id);
+    return d >= 0 && (dirty & (1ull << (kCharacterCount + d))) != 0;
+}
+
 const nxrt::play::GameChoice* f1_choices(unsigned* count) {
     const F1Rows& r = f1_rows();
     if (count) *count = static_cast<unsigned>(r.rows.size());
@@ -799,15 +727,28 @@ void bind_f1_choices(nxrt::play::GameChoice* dst, unsigned count) {
     sync_bound_f1_choices();
 }
 
+bool published_looks(std::vector<ModLook>& out) {
+    if (!g_mods_ready.load(std::memory_order_acquire)) return false;
+    out.clear();
+    auto append = [&](const auto& ch, const auto& mods) {
+        for (const auto& m : mods)
+            out.push_back({ch.kind, ch.id, ch.key, m.identity, m.model_path, m.name_en, m.name_zh});
+    };
+    for (size_t i = 0; i < kCharacterCount; ++i) append(kCharacters[i], g_mods[i]);
+    for (size_t i = 0; i < g_dynamic_count.load(std::memory_order_acquire); ++i)
+        append(g_dynamic_chars[i], g_dynamic_chars[i].mods);
+    return true;
+}
+
 void arm_301(uint64_t main_base) {
     g_main_base = main_base;
     game::set_main_base(main_base);
     for (auto& p : g_pick) p.store(kPickGame, std::memory_order_relaxed);
     for (auto& p : g_logged_pick) p.store(0xff, std::memory_order_relaxed);
-    // (ensure_mod_slots runs on the first game tick - see wrap_game_applet_update: it needs both the config
+    // (ensure_mod_slots runs on the first game tick - see poll_changes: it needs both the config
     // and the romfs mod overlay, which postdate the arm.)
     sync_config(false);
-    NXLOG_I("wardrobe", "wardrobe=%s ([xc2] wardrobe; F1 > Gameplay toggles it live)",
+    NXLOG_I("wardrobe", "wardrobe=%s ([xc2] wardrobe)",
             g_enabled.load(std::memory_order_relaxed) ? "on" : "off");
 
     nxrt::hook_add_entry(main_base + 0x3420d0ull, hook_driver_outfit);
@@ -815,17 +756,9 @@ void arm_301(uint64_t main_base) {
 
     nxrt::hook_add_mid(main_base + 0x28eb8ull, guard_identity_reload);  // wardrobe mod slot: null model-table guard on the reload (needs midhook site)
 
-    const uint64_t va = main_base + 0x149250ull;  // GameApplet::update (already wrapped by the party switch)
-    g_orig_game_applet_update = nxrt::fn_lookup(va);
-    if (g_orig_game_applet_update) {
-        nxrt::fn_register(va, wrap_game_applet_update);
-        NXLOG_I("wardrobe", "outfit hooks armed (Driver 0x%llx, Blade 0x%llx)",
-                static_cast<unsigned long long>(main_base + 0x3420d0ull),
-                static_cast<unsigned long long>(main_base + 0x341b50ull));
-    } else {
-        NXLOG_W("wardrobe", "GameApplet::update 0x%llx NOT found in dispatch table; live changes need a reload",
-                static_cast<unsigned long long>(va));
-    }
+    NXLOG_I("wardrobe", "outfit hooks armed (Driver 0x%llx, Blade 0x%llx)",
+            static_cast<unsigned long long>(main_base + 0x3420d0ull),
+            static_cast<unsigned long long>(main_base + 0x341b50ull));
 }
 
 }  // namespace xc2::wardrobe

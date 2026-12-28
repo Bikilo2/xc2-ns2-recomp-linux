@@ -237,6 +237,13 @@ inline uint16_t resolve_display_blade_id(uint32_t driver_id, uint16_t blade_id, 
     return blade_id;
 }
 
+// A dual field companion is absent from the native request. Only match it
+// alongside Rex's actual Aegis slot. Never substitute it into the request.
+inline uint16_t resolve_companion_blade_id(uint32_t driver, uint16_t raw, uint16_t companion) {
+    if (driver != kRexDriverId || raw != kPyraBladeId) return 0;
+    return companion == kPyraBladeId || companion == kMythraBladeId ? companion : 0;
+}
+
 // ---- dynamic wardrobe rows (any Blade or Driver without stock costumes) ---------------------------------------------
 // Shown in F1 > Gameplay > Wardrobe ONLY when a mod for that character is dropped into wardrobe/.
 // Each row has options: 0 = "game" (Unchanged), 1 + j = mods[j] (no Classic option since there are no stock outfits).

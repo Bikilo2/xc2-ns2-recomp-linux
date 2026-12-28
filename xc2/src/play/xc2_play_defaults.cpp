@@ -10,6 +10,7 @@
 #include "camera/xc2_freecam.h"
 #include "xc2_gfx_enhance.h"
 #include "xc2_wardrobe.h"
+#include "ui/xc2_quick_hub.h"
 #include "xc2_weapon_transmog.h"
 
 namespace xc2::play {
@@ -278,6 +279,8 @@ const nxrt::play::GameToggle kXc2Toggles[] = {
         "衣橱已关闭（服装由游戏决定）",
         "Wardrobe off (outfits follow the game)",
         true,
+        nullptr,
+        xc2::ui::legacy_appearance_ui,
     },
     {
         "wpn_transmog",
@@ -298,6 +301,7 @@ const nxrt::play::GameToggle kXc2Toggles[] = {
         "Weapon Transmog off (follow Core Chips)",
         true,
         xc2::weapon_transmog::draw_f1_ui,
+        xc2::ui::legacy_appearance_ui,
     },
     {
         "freecam",

@@ -28,6 +28,12 @@ struct DeltaAcc {
 };
 DeltaAcc g_delta;
 
+struct WheelAcc {
+    std::mutex mu;
+    MouseWheelDelta sum;
+};
+WheelAcc g_wheel;
+
 struct PadTable {
     std::mutex mu;
     std::vector<GamepadInfo> pads;
@@ -111,6 +117,20 @@ MouseDelta mouse_delta_take() {
 MouseDelta mouse_delta_peek() {
     std::lock_guard<std::mutex> lk(g_delta.mu);
     return g_delta.sum;
+}
+
+void mouse_wheel_add(double dx, double dy) {
+    std::lock_guard<std::mutex> lk(g_wheel.mu);
+    g_wheel.sum.dx += dx;
+    g_wheel.sum.dy += dy;
+    ++g_wheel.sum.events;
+}
+
+MouseWheelDelta mouse_wheel_take() {
+    std::lock_guard<std::mutex> lk(g_wheel.mu);
+    const MouseWheelDelta out = g_wheel.sum;
+    g_wheel.sum = MouseWheelDelta{};
+    return out;
 }
 
 // ---- gamepads -----------------------------------------------------------------------------------------------------

@@ -29,6 +29,7 @@
 #include "nxrt/frame_limiter.h"
 #include "nxrt/gfx.h"
 #include "nxrt/input.h"
+#include "nxrt/input_arbiter.h"
 #include "nxrt/input_source.h"
 #include "nxrt/log.h"
 #include "nxrt/nvn_backend.h"
@@ -37,12 +38,12 @@
 #include "play_types.h"
 
 #include "camera/xc2_freecam.h"
+#include "ui/xc2_quick_hub.h"
 #include "voice/xc2_voice_overlay.h"
 #include "xc2_gfx_enhance.h"
 #include "xc2_nav_overlay.h"
 #include "xc2_party_switch.h"
 #include "xc2_prompts.h"
-#include "xc2_weapon_transmog.h"
 
 namespace xc2::input {
 namespace {
@@ -181,6 +182,9 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     const bool cursor_wanted = nxrt::play::overlay_wants_cursor();
     xc2::freecam::sync_config();
     xc2::freecam::poll_input(focused, menu_blocked, cursor_wanted);
+    const bool freecam_block = xc2::freecam::blocks_game_input();
+    nxrt::input::global_arbiter().set_layer_active(
+        nxrt::input::InputLayerId::CameraTool, freecam_block, nxrt::input::LayerPolicy::modal_all());
     const bool freecam_mouse = xc2::freecam::wants_mouse_capture();
     const bool want_mouse = (mouse_cam || freecam_mouse) && own != nullptr && focused && !menu_blocked && !cursor_wanted;
     if (want_mouse != mouse_held) {
@@ -198,7 +202,6 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
                 focused ? "keys go to the game" : "the game does not have the focus: keys are ignored");
     }
     if (focused && !menu_blocked) {
-        const bool freecam_block = xc2::freecam::blocks_game_input();
         // The keyboard and mouse buttons are not read here: play mode's binding engine owns them (kXc2SettingsText at the
         // top of this file, rebindable in the F1 page). PlaySource would merge the engine's output itself, but this source
         // replaces PlaySource on purpose (see the set_input_source call below), so ask the engine directly.
@@ -322,7 +325,10 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         f3_was_down = f3;
         static bool f4_was_down = false;
         const bool f4 = down(VK_F4) || tapped(VK_F4);
-        if (f4 && !f4_was_down) nxrt::play::toggle_picker();
+        if (f4 && !f4_was_down && !xc2::ui::quick_hub_open() &&
+            !nxrt::input::global_arbiter().has_higher_active_layer(nxrt::input::InputLayerId::ModalOverlay)) {
+            nxrt::play::toggle_picker();
+        }
         f4_was_down = f4;
         static bool f5_was_down = false;
         const bool f5 = down(VK_F5) || tapped(VK_F5);
@@ -351,7 +357,6 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         {
             xc2::party::sync_enabled();
             xc2::gfx_enhance::sync_config();
-            xc2::weapon_transmog::sync_config();
             static bool party_act_init = false;
             static uint64_t party_act_prev[4] = {};
             static constexpr nxrt::play::Act kPartyActs[4] = {
@@ -421,7 +426,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     // it. Left button down = one finger at the pointer, scaled from the window's client area to the 1280x720 touch screen.
     // XC2_NO_TOUCH=1 turns it off.
     static const bool touch_off = std::getenv("XC2_NO_TOUCH") != nullptr;
-    if (!touch_off && focused && own && !menu_blocked) {
+    if (!touch_off && focused && own && !menu_blocked && !freecam_block) {
 #ifdef NXRT_LINUX
         POINT pt{};
         int cw = 0, ch = 0, mx = 0, my = 0;
@@ -651,7 +656,8 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             xc2::nav::toggle();
             nav_pad_mask |= chord_f3;
         }
-        if ((pb & chord_f4) == chord_f4 && (fresh_pb & chord_f4)) {
+        if ((pb & chord_f4) == chord_f4 && (fresh_pb & chord_f4) && !xc2::ui::quick_hub_open() &&
+            !nxrt::input::global_arbiter().has_higher_active_layer(nxrt::input::InputLayerId::ModalOverlay)) {
             nxrt::play::toggle_picker();
             nav_pad_mask |= chord_f4;
         }
@@ -682,15 +688,102 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         }
     }
     const uint64_t menu_mask = nxrt::play::note_external_pad(b_all, sx, sy, rx, ry) | nav_pad_mask | leader_chord.pad_mask;
+    // ConduitRT QuickHub input polling (F2 toggle, D-Pad/Stick/KBM/Mouse thin mapping; strictly gated by [xc2] ui_conduit).
+    if (xc2::ui::quick_hub_enabled()) {
+        static auto s_hub_prev_t = std::chrono::steady_clock::now();
+        const auto hub_now_t = std::chrono::steady_clock::now();
+        const float hub_dt = std::clamp(std::chrono::duration<float>(hub_now_t - s_hub_prev_t).count(), 0.001f, 0.05f);
+        s_hub_prev_t = hub_now_t;
+
+        xc2::ui::RawHubPoll hp{};
+        hp.focused = focused;
+        hp.dt_sec = hub_dt;
+        hp.f2_down = focused && (down(VK_F2) || tapped(VK_F2));
+        // Always drain accumulated mouse wheel notches while QuickHub is enabled so stale gameplay scrolls
+        // never jump the list when F2 opens; forward only while QuickHub is open and F1 debug menu is closed.
+        const nxrt::input::MouseWheelDelta wheel = nxrt::input::mouse_wheel_take();
+        if (xc2::ui::quick_hub_open() && focused) {
+            hp.esc_down = down(VK_ESCAPE) || tapped(VK_ESCAPE);
+            hp.enter_down = down(VK_RETURN) || down(VK_SPACE);
+            hp.up_down = down(VK_UP) || down('W') || ((pb & btn(kBtnUp)) != 0);
+            hp.down_down = down(VK_DOWN) || down('S') || ((pb & btn(kBtnDown)) != 0);
+            hp.left_down = down(VK_LEFT) || down('A') || ((pb & btn(kBtnLeft)) != 0);
+            hp.right_down = down(VK_RIGHT) || down('D') || ((pb & btn(kBtnRight)) != 0);
+            hp.language_down = down('G');
+            hp.tab_prev_down = down('Q') || ((pb & btn(kBtnL)) != 0);
+            hp.tab_next_down = down('E') || down(VK_TAB) || ((pb & btn(kBtnR)) != 0);
+            hp.action_x_down = down('N') || ((pb & btn(kBtnX)) != 0);
+            hp.action_y_down = down(VK_DELETE) || ((pb & btn(kBtnY)) != 0);
+            hp.action_l_down = down('L') || ((pb & btn(kBtnMinus)) != 0);
+            hp.pad_a_down = (pb & btn(kBtnA)) != 0;
+            hp.pad_b_down = (pb & btn(kBtnB)) != 0;
+            hp.stick_lx = static_cast<int16_t>(std::clamp(px, -32767, 32767));
+            hp.stick_ly = static_cast<int16_t>(std::clamp(py, -32767, 32767));
+            hp.stick_rx = static_cast<int16_t>(std::clamp(rx, -32767, 32767));
+            hp.stick_ry = static_cast<int16_t>(std::clamp(ry, -32767, 32767));
+            hp.pad_zl_down = (pb & btn(kBtnZL)) != 0;
+            hp.pad_zr_down = (pb & btn(kBtnZR)) != 0;
+            hp.pad_ls_down = (pb & btn(kBtnStickL)) != 0;
+            hp.pad_rs_down = (pb & btn(kBtnStickR)) != 0;
+            hp.reset_view_down = down('R');
+            hp.pure_view_down = down('H');
+            hp.hud_hide_down = down('U');
+            hp.screenshot_down = down('P');
+            hp.voice_drawer_down = down('V');
+            if (own) {
+                POINT pt{};
+                int cw = 0, ch = 0;
+#ifdef NXRT_LINUX
+                int mx = 0, my = 0;
+                bool lmb = false;
+                if (nxrt::platform::mouse_client(&mx, &my, &cw, &ch, &lmb)) {
+                    pt.x = mx;
+                    pt.y = my;
+                }
+#else
+                RECT rc{};
+                if (::GetCursorPos(&pt) && ::ScreenToClient(own, &pt) && ::GetClientRect(own, &rc)) {
+                    cw = rc.right - rc.left;
+                    ch = rc.bottom - rc.top;
+                }
+#endif
+                if (cw > 0 && ch > 0 && pt.x >= 0 && pt.y >= 0 && pt.x < cw && pt.y < ch) {
+                    hp.mouse_valid = true;
+                    hp.mouse_nx = static_cast<float>(pt.x) / static_cast<float>(cw);
+                    hp.mouse_ny = static_cast<float>(pt.y) / static_cast<float>(ch);
+                }
+            }
+            hp.mouse_left_down = down(VK_LBUTTON);
+            hp.mouse_right_down = down(VK_RBUTTON);
+            hp.mouse_middle_down = down(VK_MBUTTON);
+            hp.mouse_wheel_y = static_cast<float>(wheel.dy);
+        }
+        xc2::ui::poll_quick_hub_input(hp);
+    }
+    // Synchronous lock-free InputArbiter routing before writing Guest Npad slots 0 & 9:
+    // eliminates main-thread <-> 5 ms HID-thread 1-tick race, handles cross-device closes (e.g. Esc while holding A),
+    // enforces stick deadzone re-arm, and isolates CameraTool (Freecam) from gamepad input.
+    static uint64_t arb_seq = 0;
+    nxrt::input::RawInputSample raw_sample{};
+    raw_sample.seq = ++arb_seq;
+    raw_sample.pad_buttons = b_all;
+    raw_sample.lx = static_cast<int16_t>(std::clamp(sx, -32767, 32767));
+    raw_sample.ly = static_cast<int16_t>(std::clamp(sy, -32767, 32767));
+    raw_sample.rx = static_cast<int16_t>(std::clamp(rx, -32767, 32767));
+    raw_sample.ry = static_cast<int16_t>(std::clamp(ry, -32767, 32767));
+    raw_sample.window_focused = focused;
+    const nxrt::input::ArbitratedOutput arb_out = nxrt::input::global_arbiter().route(raw_sample);
     if (menu_blocked) return;
-    const uint64_t b = b_all & ~menu_mask;
-    if (!b && !sx && !sy && !rx && !ry) return;
+    const uint64_t b = arb_out.game_pad_buttons & ~menu_mask;
+    const int gs_x = arb_out.game_lx, gs_y = arb_out.game_ly;
+    const int gr_x = arb_out.game_rx, gr_y = arb_out.game_ry;
+    if (!b && !gs_x && !gs_y && !gr_x && !gr_y) return;
     // player 1 and the handheld entry the service also fills (XC2 asks for both)
     for (uint32_t slot : {0u, 9u}) {
         NpadInput &p = out.npad[slot];
         p.buttons |= b;
-        if (sx || sy) { p.left.x = sx; p.left.y = sy; }
-        if (rx || ry) { p.right.x = rx; p.right.y = ry; }
+        if (gs_x || gs_y) { p.left.x = gs_x; p.left.y = gs_y; }
+        if (gr_x || gr_y) { p.right.x = gr_x; p.right.y = gr_y; }
     }
 }
 

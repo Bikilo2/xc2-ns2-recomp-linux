@@ -288,6 +288,7 @@ POSIX code under `third_party/fefw-recomp/runtime/src/os/posix/` (selected by `N
 * Packages: `clang ninja-build cmake SDL3-devel vulkan-headers vulkan-loader-devel libdav1d-devel libvorbis-devel libogg-devel libvpx-devel`.
 * Runtime and tests: configure `third_party/fefw-recomp/runtime` with `-DNXRT_GAMES=xc2ns2 -DNXRT_TEST_GAME=xc2ns2`, outside the checkout. Run the
   tests with `LC_ALL=en_US.UTF-8` (the language defaults follow the locale).
+* Rust: the game build compiles `crates/ontos` (the F2 model parser) with `cargo`, so a Rust toolchain (https://rustup.rs) is needed.
 * Game: `xc2/release/linux/CMakeLists.txt` builds one static `xc2_boot` from your own lifted sources (`-DXC2_LIFT_DIR=<lift output>`).
 * Run: `tools/run/play-linux.sh` (reads `XC2_LINUX_BIN`, `XC2_LINUX_RUN`, `XC2_EXEFS`). Keep a separate copy of the shader cache for Linux.
 * ASTC textures: `python3 tools/setup/xc2_setup_linux.py --stage-astcenc . <cache folder>` fetches the decoder's sources (Set up does it by itself).

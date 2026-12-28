@@ -88,20 +88,41 @@ add_library(xc2_rt SHARED
     "${XC2_ROOT}/xc2/src/xc2_nav_mesh.cpp"
     "${XC2_ROOT}/xc2/src/xc2_party_overlay.cpp"
     "${XC2_ROOT}/xc2/src/xc2_game_state.cpp"
+    "${XC2_ROOT}/xc2/src/xc2_game_actions.cpp"
     "${XC2_ROOT}/xc2/src/xc2_party_switch.cpp"
     "${XC2_ROOT}/xc2/src/xc2_wardrobe.cpp"
     "${XC2_ROOT}/xc2/src/xc2_weapon_transmog.cpp"
     "${XC2_ROOT}/xc2/src/xc2_gfx_enhance.cpp"
     "${XC2_ROOT}/xc2/src/xc2_prompts.cpp"
     "${XC2_ROOT}/xc2/src/xc2_toon_grad.cpp"
+    "${XC2_ROOT}/xc2/src/saves/xc2_save_slots.cpp"
+    "${XC2_ROOT}/xc2/src/studio/xc2_model_studio.cpp"
+    "${XC2_ROOT}/xc2/src/ui/xc2_codex_shared.cpp"
+    "${XC2_ROOT}/xc2/src/ui/xc2_codex_tracker.cpp"
+    "${XC2_ROOT}/xc2/src/ui/xc2_fitting_room.cpp"
+    "${XC2_ROOT}/xc2/src/ui/xc2_guide.cpp"
+    "${XC2_ROOT}/xc2/src/ui/xc2_guide_links.cpp"
+    "${XC2_ROOT}/xc2/src/ui/xc2_guide_talks.cpp"
+    "${XC2_ROOT}/xc2/src/ui/xc2_guide_shops.cpp"
+    "${XC2_ROOT}/xc2/src/ui/xc2_guide_quests.cpp"
+    "${XC2_ROOT}/xc2/src/ui/xc2_guide_travel.cpp"
+    "${XC2_ROOT}/xc2/src/ui/xc2_guide_field.cpp"
+    "${XC2_ROOT}/xc2/src/ui/xc2_guide_monsters.cpp"
+    "${XC2_ROOT}/xc2/src/ui/xc2_guide_showcase.cpp"
+    "${XC2_ROOT}/xc2/src/ui/xc2_guide_viewport.cpp"
+    "${XC2_ROOT}/xc2/src/ui/xc2_studio_viewport.cpp"
+    "${XC2_ROOT}/xc2/src/ui/xc2_atlas_cache.cpp"
+    "${XC2_ROOT}/xc2/src/ui/xc2_quick_hub.cpp"
     "${XC2_ROOT}/xc2/src/voice/xc2_voice_db.cpp"
     "${XC2_ROOT}/xc2/src/voice/xc2_voice_director.cpp"
     "${XC2_ROOT}/xc2/src/voice/xc2_voice_renderer.cpp"
     "${XC2_ROOT}/xc2/src/voice/xc2_voice_hooks.cpp"
     "${XC2_ROOT}/xc2/src/voice/xc2_voice_overlay.cpp"
+    "${XC2_ROOT}/xc2/src/voice/xc2_voice_player.cpp"
     src/xc2_rt.def)
 target_include_directories(xc2_rt PRIVATE
     "${XC2_ROOT}/xc2/src"
+    "${XC2_ROOT}/crates/ontos/include"
     "${NXRT_RECOMP_INCLUDE}"
     "${FEFW}/runtime/include"
     "${FEFW}/runtime/games"
@@ -113,10 +134,21 @@ target_include_directories(xc2_rt PRIVATE
     "${GFX}/_deps/vma-src/include"
     "${GFX}/_deps/sdl3-src/include")
 target_compile_definitions(xc2_rt PRIVATE XC2_RT_DLL=1 XC2_MODULES_7=1 XC2_BUILD_STAMP="${XC2_BUILD_STAMP}")
+if(NXRT_FFMPEG_DIR AND EXISTS "${NXRT_FFMPEG_DIR}/include/libavcodec/avcodec.h")
+    target_include_directories(xc2_rt PRIVATE "${NXRT_FFMPEG_DIR}/include")
+    target_compile_definitions(xc2_rt PRIVATE XC2_HAVE_FFMPEG=1)
+endif()
 # libvorbis reaches the DLL through nxrt: runtime/cmake/media_deps.cmake links it PUBLIC, and nxrt is linked below.
+
+set(ONTOS_LIB "${XC2_ROOT}/crates/ontos/target/x86_64-pc-windows-msvc/release/conduit_ontos.lib")
+if(NOT EXISTS "${ONTOS_LIB}")
+    message(FATAL_ERROR "Missing ${ONTOS_LIB}. Build crates/ontos first: cargo build --release --target x86_64-pc-windows-msvc --lib")
+endif()
 
 target_link_libraries(xc2_rt PRIVATE
     nxrt_game_xc2ns2_core nxrt_gfx nxrt
+    "${ONTOS_LIB}"
+    ws2_32 userenv bcrypt ntdll
     kernel32 user32 gdi32 winmm imm32 ole32 oleaut32 version uuid advapi32 setupapi shell32 dinput8 psapi)
 # No /DEBUG: a release DLL should not carry a PDB path. /HIGHENTROPYVA:NO keeps the guest ranges at 0x71_0000_0000
 # free, which is what the runtime needs to map the game's address space.

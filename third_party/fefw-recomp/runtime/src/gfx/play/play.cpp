@@ -1896,6 +1896,21 @@ uint64_t create_hud_texture_bc7(uint32_t w, uint32_t h, const void* bc7_linear, 
     return st.overlay ? st.overlay->create_hud_texture_bc7(w, h, bc7_linear, bytes) : 0;
 }
 
+uint64_t create_hud_texture_rgba8(uint32_t w, uint32_t h, const void* rgba8, size_t bytes) {
+    G& st = g();
+    return st.overlay ? st.overlay->create_hud_texture_rgba8(w, h, rgba8, bytes) : 0;
+}
+
+uint64_t register_external_hud_texture(uint64_t vk_image_view) {
+    G& st = g();
+    return st.overlay ? st.overlay->register_external_hud_texture(vk_image_view) : 0;
+}
+
+void destroy_hud_texture(uint64_t handle) {
+    G& st = g();
+    if (st.overlay) st.overlay->destroy_hud_texture(handle);
+}
+
 void set_external_mouse_capture(bool on) {
     const bool was = g_external_mouse.exchange(on, std::memory_order_relaxed);
     // Hand the pointer back cleanly on the way out: the caller captures it again on its own terms.

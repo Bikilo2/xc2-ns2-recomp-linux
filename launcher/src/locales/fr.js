@@ -108,7 +108,8 @@ export const fr = {
     'play.importVoiceTitle': 'Choisissez un pack de sous-titres local (.zip ou .json)',
     'play.importVoiceDone': 'Packs de sous-titres importés : {packs}',
     'play.openVoiceDir': 'Ouvrir le dossier des sous-titres',
-    'play.footer': 'Dans le jeu, F1 ouvre la page de réglages : fenêtre et taille, upscaling, HDR, son, manette, compteur de fps (F10) et plein écran (F11). Ce que vous y changez est enregistré dans controls.ini et s’applique le plus souvent tout de suite ; les paramètres de cette page sont écrits dans nxrt.ini et prennent effet au prochain démarrage.',
+    'play.footer': 'En jeu : F1 ouvre les réglages en direct (affichage, upscaling, HDR, son, manette), F10 le compteur de fps, F11 le plein écran.',
+    'play.footerF2': 'NOUVEAU · En jeu, F2 ouvre le Conduit Hub : plusieurs emplacements de sauvegarde, World Codex à 10 onglets avec navigation, studio 3D/voix et cabine d’essayage en direct.',
 
     'mods.title': 'Mods',
     'mods.lead': 'Gérez l’ordre de chargement, les options des mods, les correctifs de code ExeFS et les cheats.',

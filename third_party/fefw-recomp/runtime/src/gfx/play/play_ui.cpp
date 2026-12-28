@@ -2015,7 +2015,7 @@ void tab_gameplay(const LiveStatus& live, Page& p, float bottom_h) {
         bool any = false;
         for (unsigned i = 0; i < gd->toggle_count; ++i) {
             const GameToggle& t = gd->toggles[i];
-            if (t.id && t.section && t.key && t.experimental == experimental) {
+            if (t.id && t.section && t.key && t.experimental == experimental && (!t.visible || t.visible())) {
                 any = true;
                 break;
             }
@@ -2024,7 +2024,7 @@ void tab_gameplay(const LiveStatus& live, Page& p, float bottom_h) {
         card_group(zh_group, en_group);
         for (unsigned i = 0; i < gd->toggle_count; ++i) {
             const GameToggle& t = gd->toggles[i];
-            if (!t.id || !t.section || !t.key || t.experimental != experimental) continue;
+            if (!t.id || !t.section || !t.key || t.experimental != experimental || (t.visible && !t.visible())) continue;
             bool val = config_get_bool(t.section, t.key, t.default_val);
             const char* lzh = t.label_zh ? t.label_zh : t.key;
             const char* len = t.label_en ? t.label_en : lzh;

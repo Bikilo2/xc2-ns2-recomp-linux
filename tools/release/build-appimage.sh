@@ -93,7 +93,7 @@ nuget/Microsoft.IO.RecyclableMemoryStream.txt 7d6aa3550cf7aeb25ef542f616d8ead585
 stage="$work/stage"
 cache="$work/cache"
 payload="$stage/payload/repo"
-payload_dirs=(xc2 third_party config tools/setup tools/shader tools/mods tools/pbr tools/voice/extract_bdat_speakers.py tools/analysis tools/run tools/report.py docs/BUILD.md docs/WHATSNEW.txt LICENSE LICENSE.nxnative.MIT THIRD_PARTY_NOTICES.md licenses README.md README.de.md README.zh.md)
+payload_dirs=(xc2 crates third_party config tools/setup tools/shader tools/mods tools/pbr tools/voice/extract_bdat_speakers.py tools/analysis tools/run tools/report.py docs/BUILD.md docs/WHATSNEW.txt LICENSE LICENSE.nxnative.MIT THIRD_PARTY_NOTICES.md licenses README.md README.de.md README.zh.md)
 
 version="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$repo/launcher/src-tauri/tauri.conf.json" | head -1)"
 stamp="$(git -C "$repo" describe --tags --always 2>/dev/null || git -C "$repo" rev-parse --short HEAD)"

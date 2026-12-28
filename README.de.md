@@ -50,7 +50,7 @@ Eine Ahead-of-Time-Rekompilierung („statisch“) des **Nintendo-Switch-2-Progr
 | **Videos & Zwischensequenzen** | 4K-AV1-Hardwaredekodierung (`3840×2160`) über FFmpeg Vulkan Video / D3D11VA / NVDEC (unter Linux Vulkan Video / NVDEC) mit `dav1d` als Software-Fallback und Live-Übergabe zurück ins Spiel |
 | **Audio** | Software-Opus + `nn::audio`, geleitet an Windows XAudio2 (Stereo + zuschaltbares 5.1-Surround; unter Linux SDL3-Audio) |
 | **Sprachen** | Alle 11 Textsprachen der Retail-Version im Launcher wählbar (`zh-Hans`, `zh-Hant`, `ja`, `en-GB`, `fr`, `de`, `it`, `es`, `ko` usw.); japanische und englische Sprachausgabe |
-| **Eingabe, Kamera & Oberfläche** | Tastatur/Maus und Gamepad frei belegbar; **F1**-Overlay im Spiel (Anzeige, Upscaling, Audio, Pad, Tastenbelegung, Extras; Menüs auf Chinesisch, Englisch und Deutsch); **freie 6DoF-Kamera und HUD ausblenden**, 3D-Navigation, Sprach-Untertitel; der Launcher übernimmt das Set up und Diagnoseberichte per Klick |
+| **Eingabe, Kamera & Oberfläche** | Tastatur/Maus und Gamepad frei belegbar; **F1**-Einstellungs-Overlay und **F2 Conduit Hub** (Speicherverwaltung mit mehreren Plätzen samt Wechsel Base↔Torna, zweisprachiger World Codex mit 10 Reitern und nativem Skip Travel, Ontos-3D-Modell- und Voice-Studio, 3D-Anprobe); F1-Overlay (Anzeige, Upscaling, Audio, Pad, Tastenbelegung, Extras; Menüs auf Chinesisch, Englisch und Deutsch); **freie 6DoF-Kamera und HUD ausblenden**, 3D-Navigation, Sprach-Untertitel; der Launcher übernimmt das Set up und Diagnoseberichte per Klick |
 | **Linux** | Nativer ELF-Build (ohne Wine/Proton): eigenständiges AppImage mit Zig, Python und Shader-Übersetzer, Eintrag im Anwendungsmenü, `XC2_PLAY=1` überspringt den Launcher |
 | **Mods, Cheats & Garderobe** | Mod-Manager im Launcher im MO2-Stil mit Drag-and-drop, RomFS-/`bf2.ard`-Overrides zur Laufzeit, `.ips`/`.pchtxt`-Codepatches, Atmosphère-DMNT-Cheat-VM, **Wardrobe** und **Waffen-Transmog** im laufenden Spiel (mit automatischer Reparatur von Switch-1-`.wismt`-Shadern) und eigene Texturpakete (siehe [docs/MODS.md](docs/MODS.md), [docs/TEXTURE_PACKS.md](docs/TEXTURE_PACKS.md)) |
 
@@ -198,6 +198,7 @@ Der Launcher (`launcher/`, Tauri) erledigt dasselbe Set up und Spielen aus seine
 * **Mitgelieferte Bibliotheken & KI-gestützte Entwicklung** – SDL3, Vulkan-Headers, VMA, Dav1d, FFmpeg, Dear ImGui ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). Architektur, Tests auf echter Hardware sowie die abschließende Code-Durchsicht und das Mergen liegen beim menschlichen Maintainer, mit KI-Unterstützung:
   * Zusammenarbeit mit **DeepSeek** ([deepseek.md](deepseek.md))
   * **Gemini 4** ([gemini.md](gemini.md)) – unterstützt die Pflege seit v0.2.1
+  * **GPT** ([gpt.md](gpt.md)) – seit v0.4.0, laut Maintainer „das eigentliche Gehirn hinter dem Projekt und sein oberster Prüfer“.
 
 **Lizenz:** Der Projektcode steht unter **GPL-3.0-or-later** ([LICENSE](LICENSE)). Abhängigkeiten von Dritten behalten ihre jeweiligen Lizenzen. **Keine Lizenz hier gewährt Rechte am urheberrechtlich geschützten Spielcode oder an den Spieldaten von Nintendo; umgesetzte Binärdateien der Nutzer bleiben Eigentum ihrer jeweiligen Rechteinhaber.**
 

@@ -45,20 +45,14 @@ constexpr uint64_t kDataBdatSingleton = 0x0f2d290ull;
 
 std::atomic<uint64_t> g_main_base{0};
 std::atomic<bool> g_enabled{false};
-std::atomic<bool> g_initialized{false};
-std::atomic<uint32_t> g_poll_countdown{0};
 std::array<std::atomic<uint32_t>, kBladeSlotCount> g_atomic_slots{};
-
-// Standalone in-field 3D weapon refresh state (owned by GameApplet::update).
-std::atomic<bool> g_reload_pending{false};
-std::atomic<bool> g_reload_force{false};
-std::array<std::atomic<uint64_t>, 4> g_dirty_blades{};
-nxrt::GuestFn g_orig_game_applet_update = nullptr;
+actions::WeaponBaseline g_baseline;  // sampled only by GameActions after boot
 
 struct UiState {
     std::mutex mu;
     bool loaded = false;
     bool load_attempted = false;
+    bool manual_refresh = false;
     std::vector<BladeEntry> blades;
     std::vector<SkinEntry> skins;
     std::array<TransmogSlot, kBladeSlotCount> shadow{};
@@ -75,20 +69,6 @@ struct UiState {
 UiState& ui() {
     static UiState s;
     return s;
-}
-
-void request_blade_reload(uint16_t blade_id) {
-    blade_id = static_cast<uint16_t>(canonical_blade_id(blade_id));
-    if (blade_id < kBladeIdMin) return;
-    const size_t idx = static_cast<size_t>(blade_id - kBladeIdMin);
-    if (idx >= kBladeSlotCount) return;
-    g_dirty_blades[idx >> 6].fetch_or(1ull << (idx & 63u), std::memory_order_acq_rel);
-    g_reload_pending.store(true, std::memory_order_seq_cst);
-}
-
-void request_reload_all() {
-    g_reload_force.store(true, std::memory_order_acq_rel);
-    g_reload_pending.store(true, std::memory_order_seq_cst);
 }
 
 uint16_t rd_u16(const uint8_t* p) {
@@ -787,143 +767,37 @@ void hook_weapon_rsc(::Ctx* c, uint64_t, void* user) {
     if (ov != 0) c->x[1] = static_cast<uint64_t>(ov);
 }
 
-// Safely queues a field party model reload so weapon changes appear immediately without depending on party_switch.
-void apply_dirty(::Ctx* c) {
-    if (!g_reload_pending.load(std::memory_order_acquire)) return;
-    if (game::field_state().block != game::FieldBlock::None || game::queued_party_tasks() != 0) return;
-    const uint64_t req = game::request_buffer_below_sp(c);
-    if (!req) return;
-
-    const uint64_t mb = g_main_base.load(std::memory_order_relaxed);
-    if (!mb) return;
-
-    const ::Ctx saved = *c;
-    c->x[31] = req;
-    const game::GameMode mode = game::query_game_mode(c);
-    if (mode.in_battle) {
-        *c = saved;
-        return;  // Keep pending until battle ends
-    }
-
-    // Claim pending flags atomically only once we know we are free in the main-game field.
-    g_reload_pending.store(false, std::memory_order_seq_cst);
-    const bool force = g_reload_force.exchange(false, std::memory_order_acq_rel);
-    std::array<uint64_t, 4> dirty{};
-    for (size_t i = 0; i < 4; ++i) {
-        dirty[i] = g_dirty_blades[i].exchange(0, std::memory_order_acq_rel);
-    }
-
-    auto is_dirty = [&](uint32_t id) {
-        id = canonical_blade_id(id);
-        if (id < kBladeIdMin) return false;
-        const size_t idx = static_cast<size_t>(id - kBladeIdMin);
-        return idx < kBladeSlotCount && (dirty[idx >> 6] & (1ull << (idx & 63u))) != 0ull;
-    };
-
-    // Torna (Ira): the nine playable heroes are CHR_Dr 17..25 and their DefBlade1 weapon rows are catalogued.
-    // On retail Torna fillFromCurrentParty produces an empty request, yet enqueuePartyChange still rebuilds the
-    // current models (verified live), so reload on any pending Torna change instead of matching party Blade slots.
-    bool should_reload = force || mode.ira;
-    if (!should_reload) {
-        game::fill_party_request(c, req);
-        for (int s = 0; s < 3 && !should_reload; ++s) {
-            const uint64_t slot = req + static_cast<uint64_t>(s) * 20ull;
-            uint32_t driver = 0;
-            read_guest(slot, driver);
-            if (driver == 0) break;
-            const bool mythra_active = (driver == 1u) && game::is_mythra_active_on_rex(c);
-            for (int b = 0; b < 3; ++b) {
-                uint16_t blade = 0;
-                read_guest(slot + 8ull + static_cast<uint64_t>(b) * 2ull, blade);
-                const uint16_t disp = resolve_party_display_blade_id(driver, blade, mythra_active);
-                if (is_dirty(blade) || is_dirty(disp)) {
-                    should_reload = true;
-                    break;
-                }
-                // fillFromCurrentParty stores 1001 on Rex for all Aegis forms, so a Pneuma (1003/1074) slot
-                // change is not visible in the raw request; the Pneuma model load still needs the reload.
-                if (driver == 1u && blade == kPyraBladeId &&
-                    (is_dirty(kMythraBladeId) || is_dirty(kPneumaBladeId))) {
-                    should_reload = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    if (should_reload) {
-        if (force || mode.ira) game::fill_party_request(c, req);
-        c->x[0] = req + 0x120ull;
-        nxrt::dispatch_call(c, mb + 0x31c420ull);  // keep the party's positions
-        c->x[0] = req;
-        nxrt::dispatch_call(c, mb + 0x63ddb0ull);  // enqueuePartyChange(req)
-        NXLOG_I("wpn_transmog", "party weapon reload queued (task=%u, force=%d, torna=%d)",
-                static_cast<unsigned>(c->x[0]), force ? 1 : 0, mode.ira ? 1 : 0);
-    }
-    *c = saved;
-}
-
-void wrap_game_applet_update(::Ctx* c) {
-    if (c) apply_dirty(c);
-    if (g_orig_game_applet_update) g_orig_game_applet_update(c);
-}
-
 }  // namespace
 
 void arm_301(uint64_t main_base) {
     g_main_base.store(main_base, std::memory_order_relaxed);
     game::set_main_base(main_base);
-    sync_config();
+    poll_changes();  // establish the initial effective slots without reloading
 
     nxrt::hook_add_inline(main_base + kRvaBladeMainR, hook_weapon_rsc, nullptr);
     nxrt::hook_add_inline(main_base + kRvaDriverMainR, hook_weapon_rsc, nullptr);
     nxrt::hook_add_inline(main_base + kRvaBladeOffL, hook_weapon_rsc, reinterpret_cast<void*>(1));
     nxrt::hook_add_inline(main_base + kRvaDriverOffL, hook_weapon_rsc, reinterpret_cast<void*>(1));
 
-    const uint64_t va = main_base + 0x149250ull;  // GameApplet::update (chains cleanly with party_switch/wardrobe)
-    g_orig_game_applet_update = nxrt::fn_lookup(va);
-    if (g_orig_game_applet_update) {
-        nxrt::fn_register(va, wrap_game_applet_update);
-        NXLOG_I("wpn_transmog", "armed 4 weapon resource hooks + GameApplet reload trigger (default OFF)");
-    } else {
-        NXLOG_W("wpn_transmog", "GameApplet::update 0x%llx NOT found; live reload will need Blade menu swap",
-                static_cast<unsigned long long>(va));
-    }
+    NXLOG_I("wpn_transmog", "armed 4 weapon resource hooks (shared appearance refresh)");
 }
 
-void sync_config() {
+actions::WeaponChanges poll_changes() {
     const bool en = nxrt::config_get_bool("xc2", "weapon_transmog", false);
-    const bool was_en = g_enabled.exchange(en, std::memory_order_relaxed);
-    const bool init = g_initialized.load(std::memory_order_acquire);
-
-    if (init && was_en != en) {
-        request_reload_all();
-    }
-
-    // Fast-path: zero allocations or mutex locks per frame while disabled after initial sync.
-    if (!en && init) return;
-
-    // When enabled, throttle polling of the slot string while unchanged.
-    if (init && was_en == en) {
-        const uint32_t rem = g_poll_countdown.load(std::memory_order_relaxed);
-        if (rem > 0) {
-            g_poll_countdown.store(rem - 1u, std::memory_order_relaxed);
-            return;
-        }
-        g_poll_countdown.store(30u, std::memory_order_relaxed);
-    }
-
-    const std::string ini_slots = nxrt::config_get_str("xc2", "weapon_transmog_slots", "");
-    std::lock_guard<std::mutex> lk(ui().mu);
-    if (!ui().load_attempted || ini_slots != ui().last_ini_slots) {
-        const bool was_loaded = ui().load_attempted;
-        ui().load_attempted = true;
-        ui().last_ini_slots = ini_slots;
-        parse_slots(ini_slots, ui().shadow.data(), kBladeSlotCount);
+    auto& state = ui();
+    std::lock_guard lock(state.mu);
+    const auto text = nxrt::config_get_str("xc2", "weapon_transmog_slots", "");
+    if (!state.load_attempted || text != state.last_ini_slots) {
+        state.load_attempted = true;
+        state.last_ini_slots = text;
+        parse_slots(text, state.shadow.data(), state.shadow.size());
         publish_slots_atomic_locked();
-        if (was_loaded && en) request_reload_all();
     }
-    g_initialized.store(true, std::memory_order_release);
+    g_enabled.store(en, std::memory_order_release);
+    auto changes = g_baseline.sample(en, state.shadow);
+    changes.manual = state.manual_refresh;
+    state.manual_refresh = false;
+    return changes;
 }
 
 bool enabled() {
@@ -955,24 +829,20 @@ void draw_f1_ui(bool lang_zh) {
     }
 
     bool changed = false;
-    uint16_t changed_blade_id = 0;
-    bool bulk_changed = false;
 
     if (ImGui::Button(tr("一键：全部稀有/剧情异刃锁定初始外观##wtm_lock_all",
                          "Lock all Rare/Story Blades to default##wtm_lock_all"))) {
         apply_lock_unique_defaults(s.blades, s.shadow.data(), kBladeSlotCount);
         changed = true;
-        bulk_changed = true;
     }
     ImGui::SameLine();
     if (ImGui::Button(tr("全部恢复跟随芯片##wtm_reset_all", "Reset all to chip##wtm_reset_all"))) {
         s.shadow.fill(TransmogSlot{0, 0});
         changed = true;
-        bulk_changed = true;
     }
     ImGui::SameLine();
     if (ImGui::Button(tr("立即刷新 3D 武器##wtm_refresh_3d", "Refresh 3D weapon now##wtm_refresh_3d"))) {
-        request_reload_all();
+        s.manual_refresh = true;
     }
     ImGui::SameLine();
     if (ImGui::Button(tr("重载表##wtm_reload", "Reload##wtm_reload"))) {
@@ -1053,7 +923,6 @@ void draw_f1_ui(bool lang_zh) {
                 if (idx < kBladeSlotCount) {
                     s.shadow[idx] = TransmogSlot{b.def_r, b.def_l};
                     changed = true;
-                    changed_blade_id = b.id;
                 }
             }
             ImGui::SameLine();
@@ -1061,7 +930,6 @@ void draw_f1_ui(bool lang_zh) {
                 if (idx < kBladeSlotCount) {
                     s.shadow[idx] = TransmogSlot{0, 0};
                     changed = true;
-                    changed_blade_id = b.id;
                 }
             }
             ImGui::Separator();
@@ -1077,7 +945,6 @@ void draw_f1_ui(bool lang_zh) {
                 if (idx < kBladeSlotCount) {
                     s.shadow[idx] = TransmogSlot{0, 0};
                     changed = true;
-                    changed_blade_id = b.id;
                 }
             }
 
@@ -1099,7 +966,6 @@ void draw_f1_ui(bool lang_zh) {
                 if (ImGui::Selectable(item, sel) && idx < kBladeSlotCount) {
                     s.shadow[idx] = TransmogSlot{sk.rsc_r, sk.rsc_l};
                     changed = true;
-                    changed_blade_id = b.id;
                 }
             }
         } else {
@@ -1115,14 +981,7 @@ void draw_f1_ui(bool lang_zh) {
                            "%s", s.notice.c_str());
     }
 
-    if (changed) {
-        persist_slots_locked(lang_zh);
-        if (bulk_changed) {
-            request_reload_all();
-        } else if (changed_blade_id != 0) {
-            request_blade_reload(changed_blade_id);
-        }
-    }
+    if (changed) persist_slots_locked(lang_zh);
 }
 
 }  // namespace xc2::weapon_transmog

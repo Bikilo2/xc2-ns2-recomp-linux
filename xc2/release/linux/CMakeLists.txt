@@ -63,6 +63,19 @@ if(XC2_SPLIT_RT)
 endif()
 add_subdirectory("${FEFW}/runtime" runtime)
 
+# The model parser behind the F2 Studio and Codex is a Rust static library (crates/ontos), as in the Windows release. cargo decides
+# what is out of date, so the target always runs; its output stays in the build folder.
+find_program(XC2_CARGO cargo HINTS "$ENV{HOME}/.cargo/bin")
+if(NOT XC2_CARGO)
+    message(FATAL_ERROR "cargo not found: crates/ontos needs a Rust toolchain (https://rustup.rs)")
+endif()
+set(ONTOS_LIB "${CMAKE_BINARY_DIR}/ontos/release/libconduit_ontos.a")
+add_custom_target(xc2_ontos
+    COMMAND "${XC2_CARGO}" build --release --lib --manifest-path "${XC2_ROOT}/crates/ontos/Cargo.toml" --target-dir "${CMAKE_BINARY_DIR}/ontos"
+    BYPRODUCTS "${ONTOS_LIB}"
+    USES_TERMINAL VERBATIM)
+find_package(Threads REQUIRED)
+
 if(XC2_SPLIT_RT)
     set(X "${XC2_ROOT}/xc2/src")
     add_library(xc2_rt SHARED ${XC2_BOOT_SOURCES})
@@ -78,7 +91,9 @@ if(XC2_SPLIT_RT)
     target_compile_options(xc2_rt PRIVATE -fno-strict-aliasing -ffp-contract=off -mcx16 -mfma -fPIC -fno-omit-frame-pointer -fms-extensions
                            -Wno-unused-parameter -Wno-missing-field-initializers -Wno-unknown-pragmas -Wno-deprecated-declarations
                            "SHELL:-include ${FEFW}/runtime/src/os/posix/include/nxrt_crt_compat.h")
-    target_link_libraries(xc2_rt PRIVATE nxrt_game_xc2ns2_core nxrt_gfx nxrt)
+    add_dependencies(xc2_rt xc2_ontos)
+    target_include_directories(xc2_rt PRIVATE "${XC2_ROOT}/crates/ontos/include")
+    target_link_libraries(xc2_rt PRIVATE nxrt_game_xc2ns2_core nxrt_gfx nxrt "${ONTOS_LIB}" Threads::Threads ${CMAKE_DL_LIBS} m)
     # The lifted code in the player's exe imports what src/xc2_rt.def lists on Windows. Those functions sit in static archives nothing in the
     # library itself references, so the linker would drop them: -u keeps each one, and a shared object exports everything it keeps.
     file(STRINGS "${XC2_ROOT}/xc2/release/src/xc2_rt.def" _def_lines)
@@ -129,6 +144,8 @@ target_compile_options(xc2_boot PRIVATE -fno-strict-aliasing -ffp-contract=off -
                        "SHELL:-include ${FEFW}/runtime/src/os/posix/include/nxrt_crt_compat.h")
 # Everything lifted is compiled without -fPIC defaults being an issue: the executable is position independent, and the guest ranges
 # (0x71_0000_0000 and up) stay free because the loader places a PIE near 0x55..., far below them.
-target_link_libraries(xc2_boot PRIVATE nxrt_game_xc2ns2_core nxrt_gfx nxrt)
+add_dependencies(xc2_boot xc2_ontos)
+target_include_directories(xc2_boot PRIVATE "${XC2_ROOT}/crates/ontos/include")
+target_link_libraries(xc2_boot PRIVATE nxrt_game_xc2ns2_core nxrt_gfx nxrt "${ONTOS_LIB}" Threads::Threads ${CMAKE_DL_LIBS} m)
 # -rdynamic: host frames are named through dladdr (runtime/src/os/posix/symbols_posix.cpp).
 target_link_options(xc2_boot PRIVATE -rdynamic)

@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include "../xc2_lvb_anchors.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace xc2::guide {
+using Bytes = std::vector<uint8_t>;
+using Point = nav::NavVec3;
+struct Lesson {
+    std::string title;
+    std::vector<std::string> pages;
+};
+struct Book {
+    std::vector<Lesson> lessons;
+};
+
+using lvb::anchors;
+using lvb::word;
+
+// Only recognize the two literal-push forms preceding tutorial text calls.
+// No guest code is executed, including battle setup and control flow.
+inline std::vector<uint32_t> page_ids(const Bytes &b) {
+    if (b.size() < 64 || std::memcmp(b.data(), "SB  ", 4) || b[4] != 2)
+        return {};
+    const size_t code = word(b, 8), names = word(b, 12), pool = word(b, 16);
+    if (code < 64 || code + 12 > names || names >= pool || pool + 8 > b.size())
+        return {};
+    const size_t end = code + 12 + word(b, code + 8);
+    const size_t count = word(b, pool + 4);
+    if (end > names || count > (b.size() - pool - 8) / 4)
+        return {};
+    std::vector<uint32_t> ids;
+    for (size_t i = code + 13; i + 3 < end; ++i) {
+        if ((b[i] != 1 && b[i] != 2) || b[i + 1] != 3 || b[i + 2] != 0x4d)
+            continue;
+        const uint8_t arg = b[i - 1];
+        if (i >= code + 14 && b[i - 2] == 8) {
+            if (arg >= count)
+                return {};
+            ids.push_back(word(b, pool + 8 + arg * 4));
+        } else if (arg >= 3 && arg <= 7) {
+            ids.push_back(arg - 1u);
+        }
+    }
+    return ids;
+}
+
+inline std::string plain(const std::string &s) {
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        if (s[i] == '\\' && i + 1 < s.size() && (s[i + 1] == '[' || s[i + 1] == ']')) {
+            out += s[i + 1];
+            i += 2;
+            continue;
+        }
+        if (s[i] == '[') {
+            const auto end = s.find(']', i);
+            if (end != std::string::npos) {
+                auto tag = s.substr(i + 1, end - i - 1);
+                if (tag.starts_with("ML:icon icon=")) {
+                    const auto key = tag.substr(13);
+                    out += "[" + key.substr(0, key.find(' ')) + "]";
+                } else if (tag.starts_with("ML:Dash")) {
+                    out += "—";
+                } else if (!tag.starts_with("System:") && !tag.starts_with("/System:")) {
+                    out += s.substr(i, end + 1 - i);
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        if (s[i] != '\r')
+            out += s[i];
+        ++i;
+    }
+    return out;
+}
+
+// Worker only. Gathering data is indexed once in the shared world catalog.
+inline Book load_lessons(const std::string &lang) {
+    Bytes ms, common, blob;
+    Book out;
+    if (!nav::read_archive_file("/bdat/" + lang + "/common_ms.bdat", ms) ||
+        !nav::read_archive_file("/bdat/common.bdat", common))
+        return out;
+    nav::ArchiveTable names, data;
+    if (!names.load(ms, "menu_tutorial") || !data.load(common, "MNU_Tutorial"))
+        return out;
+    for (uint32_t i = 0; i < data.count; ++i) {
+        const auto script = data.text(i, "script_file");
+        if (!script.starts_with("tut_btl") || script.size() != 9 ||
+            !nav::read_archive_file("/script/jp/" + script + ".sb", blob))
+            continue;
+        Lesson l;
+        for (auto id : page_ids(blob)) {
+            auto raw = names.text(id - names.first, "name");
+            auto msg = plain(raw);
+            if (msg.empty()) {
+                l.pages.clear();
+                break;
+            }
+            if (l.title.empty()) {
+                auto begin = raw.find("[System:Color");
+                if (begin != std::string::npos)
+                    begin = raw.find(']', begin);
+                if (begin != std::string::npos) {
+                    const auto end = raw.find("[/System:Color]", begin);
+                    if (end != std::string::npos) {
+                        auto title = plain(raw.substr(begin + 1, end - begin - 1));
+                        if (title.find_first_of("[\n") == std::string::npos)
+                            l.title = title;
+                    }
+                }
+            }
+            l.pages.push_back(std::move(msg));
+        }
+        if (l.pages.empty())
+            continue;
+        if (l.title.empty())
+            l.title = l.pages[0].substr(0, l.pages[0].find('\n'));
+        // Short editorial navigation labels, independent of localized lesson text.
+        if (lang == "gb") {
+            static constexpr const char *topics[] = {"Targeting and drawing weapons",
+                                                     "Auto-attack rhythm",
+                                                     "Charging Arts",
+                                                     "HP Potions",
+                                                     "Enraged enemies",
+                                                     "Driver and Blade Affinity",
+                                                     "Charging Specials",
+                                                     "Blade Combo routes",
+                                                     "Chaining Specials",
+                                                     "Blade Arts and buffs",
+                                                     "Weaknesses and allies",
+                                                     "Fire and water",
+                                                     "Special levels",
+                                                     "Responding to allies",
+                                                     "Managing aggro",
+                                                     "Combo finishers and seals",
+                                                     "Level IV Specials",
+                                                     "Focus attacks",
+                                                     "From Break to Topple",
+                                                     "Driver Combos",
+                                                     "Chain Attacks and orbs",
+                                                     "Max Affinity and Party Gauge",
+                                                     "Joint Specials",
+                                                     "Attack cancelling",
+                                                     "Combo level reminder",
+                                                     "Special battle tactics"};
+            const auto num = data.first + i;
+            if (num && num <= sizeof(topics) / sizeof(*topics))
+                l.title = topics[num - 1];
+        } else if (lang == "cn") {
+            static constexpr const char *topics[] = {
+                "锁定目标与拔刀",       "自动攻击的三段节奏",     "武技与充能",         "拾取回复瓶",
+                "敌人的愤怒状态",       "御刃者与异刃的牵绊",     "积累必杀技",         "异刃连击路线",
+                "衔接下一次必杀技",     "异刃武技与增益",         "属性弱点与队友支援", "火与水的连击",
+                "连击所需的必杀技等级", "响应队友的连击请求",     "仇恨与队伍分工",     "连击终结与封印",
+                "四级必杀技",           "切换目标与集中攻击",     "破防后接倒地",       "御刃者连击",
+                "连锁攻击与属性球",     "牵绊与队伍槽满时的强化", "三人必杀技",         "取消攻击的时机",
+                "连击等级再提示",       "特殊战斗中的必杀技"};
+            const auto num = data.first + i;
+            if (num && num <= sizeof(topics) / sizeof(*topics))
+                l.title = topics[num - 1];
+        }
+        l.title = script.substr(7) + "   " + l.title;
+        out.lessons.push_back(std::move(l));
+    }
+    return out;
+}
+} // namespace xc2::guide

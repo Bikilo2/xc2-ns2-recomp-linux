@@ -1,5 +1,9 @@
 # Modifications to fefw-recomp
 
+2026-12-26 — Added an optional visibility predicate for Gameplay toggles and their child controls in play_types.h and play_ui.cpp. Updated the generated configuration reference.
+
+2026-12-26 — Added a read-only mounted RomFS file probe and reader in `runtime/include/nxrt/services.h` and `runtime/src/services/fs.cpp` so the model viewer can preview virtual wardrobe slots.
+
 This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original GitHub repository now returns **404 / removed**; this vendored copy is preserved and maintained self-contained inside the Xenoblade Chronicles 2 NS2E recomp project). Upstream base and provenance: [UPSTREAM.md](UPSTREAM.md).
 
 | | |
@@ -21,6 +25,12 @@ This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original Gi
 
 | `file` | date | change |
 |---|---|---|
+| `runtime/src/os/posix/include/mmsystem.h` | 2026-12-28 | Linux: the waveOut names the F2 Voice Studio player uses are declared; `waveOutOpen` fails, so the player takes its silent path (subtitles and synthetic lip-sync, no sound) |
+| `runtime/docs/CONFIG.md` | 2026-12-26 | Regenerated via `tools/ci/config_table.py --emit` after adding `[xc2] hub_expanded` (`NXRT_XC2_HUB_EXPANDED`, default `false`) for the F2 Quick Hub Standard/Fullscreen-Expand toggle (and `[xc2] codex_free_view` on 2026-12-25). |
+| `runtime/include/nxrt/{overlay.h,play.h,overlay_canvas.h}` + `runtime/src/gfx/{overlay.cpp,play/play.cpp,extras/overlay_surface_pool.cpp}` | 2026-12-25 | Add game-agnostic `register_external_hud_texture(uint64_t vk_image_view)` (wrapping caller-owned `VkImageView` without taking image ownership) and `register_pre_canvas_render_hook()` invoked inside `OverlaySurfacePool::render_and_composite()` before canvas rasterization, enabling zero-extra-submit offscreen 3D model viewports inside ConduitRT modal canvases. |
+| `runtime/include/nxrt/input.h` + `runtime/src/gfx/{input.cpp,platform.cpp}` + `runtime/src/gfx/extras/overlay_surface_pool.{h,cpp}` | 2026-12-22 | (1) Add game-agnostic `nxrt::input::mouse_wheel_add()` / `mouse_wheel_take()` scroll accumulator fed from `SDL_EVENT_MOUSE_WHEEL` in `platform.cpp` so ConduitRT modal overlays handle mouse wheel scrolling cleanly; (2) upgrade `OverlaySurfacePool` to record `ImDrawList::IdxBuffer.Size` per `SdfCommand` and interleave Uber-SDF and ImGui text batches in strict submission painter's order, preventing background card text from bleeding over modal scrims/dialogs within the same canvas layer. |
+| `runtime/include/nxrt/{gfx.h,overlay.h,play.h}` + `runtime/src/gfx/{vk_renderer.cpp,overlay.cpp,play/play.cpp}` | 2026-12-22 | Add game-agnostic `create_hud_texture_rgba8()` / `destroy_hud_texture()` helpers on `Overlay` / `nxrt::play` and GPU-blitted `Renderer::capture_next_frame_scaled()` (e.g. 320x180 centered aspect-matched readback via `vkCmdBlitImage2`) so ConduitRT UI surfaces (e.g. save-slot thumbnails) capture & display thumbnails in milliseconds without full-resolution readback stalls or VRAM leaks. |
+| `runtime/include/nxrt/{input_arbiter.h,overlay_canvas.h}` + `runtime/src/services/input_arbiter.cpp` + `runtime/src/gfx/extras/{overlay_surface_pool.{h,cpp},conduit_ui_shaders.inc}` + `runtime/src/gfx/overlay.cpp` + `runtime/scripts/gen_conduit_ui_shaders.py` + `runtime/tests/test_input_arbiter.cpp` | 2026-12-22 | ConduitRT Step 1 game-agnostic player-UI foundation (`exp/ui-conduit`): (1) add lock-free `nxrt::input::InputArbiter` with strict layer priority (`SoftKeyboard > DebugMenu > ModalOverlay > CameraTool > ChordHook > Game`), cross-device release latch, and stick deadzone re-arming (+ unit test `input_arbiter`), wired into `overlay.cpp` to also fix F4 Picker A-key leak and F1/F4 concurrent opening; (2) add `OverlaySurfacePool` (`RGBA16F` Linear Rec.709 Premultiplied Multi-Canvas RTT, Linear Premultiplied ImGui text pipeline, 96 B PushConstant analytic `UberSdfPipeline`, and exact linear SDR/HDR10/scRGB compositor running AFTER `HUDLessColor` capture and BEFORE F1 ImGui, zero GPU cost when idle) with `spirv-val`-verified `conduit_ui_shaders.inc`. |
 | `runtime/tests/test_posix_shim.cpp` | 2026-12-22 | the children that crash on purpose leave no core dump and start no crash handler (abrt, systemd-coredump) |
 | `runtime/src/os/posix/win32_shim.cpp` + `runtime/tests/test_posix_shim.cpp` | 2026-12-22 | the system language also comes from `LC_MESSAGES`, before `LANG`; a test for it |
 | `tools/shaders/harness/Program.cs` | 2026-12-22 | a block that cannot be read is reported as an error and no longer ends the batch |
@@ -694,6 +704,10 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
 ## retain contact shadows behind character blockers
 
 - Use bounded character thickness for point-light contact shadows on scene surfaces. Regenerate the contact-shadow shader.
+
+## 2026-12-23 - Fence-deferred async scaled frame capture (`vk_renderer.cpp`)
+
+- `runtime/src/gfx/vk_renderer.cpp`: defer GPU readback of small `capture_next_frame_scaled()` captures (windowed, memory-only) onto the submitting frame slot's existing fence (`AsyncCap` / `harvest_async_cap()` in `begin_frame()`, cleaned up on swapchain recreate and `destroy_all()`), eliminating the ~85 ms `vkWaitForFences` present hitch during Quick Hub open and background Auto-Save.
 
 ## 2026-12-27 - AMD frame pacing with FSR 3 frame generation
 

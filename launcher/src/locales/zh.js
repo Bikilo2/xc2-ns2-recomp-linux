@@ -106,7 +106,8 @@ export const zh = {
     'play.importVoiceTitle': '选择本地语音字幕包（.zip 或 .json）',
     'play.importVoiceDone': '已导入语音字幕包：{packs}',
     'play.openVoiceDir': '打开字幕目录',
-    'play.footer': '游戏内：F1 打开设置页——窗口与尺寸、超分、HDR、音频、手柄、帧率监控（F10）与全屏（F11）。那里改的值存进 controls.ini，多数立即生效；本页设置写入 nxrt.ini，下次启动生效。',
+    'play.footer': '游戏内：F1 打开实时设置（画质、超分、HDR、音频、手柄），F10 帧率监控，F11 全屏。',
+    'play.footerF2': 'NEW · 游戏内按 F2 打开 Conduit 枢纽：多槽位存档、10 标签世界百科与导航、3D/语音鉴赏室及实时试衣间。',
 
     'mods.title': '模组',
     'mods.lead': '管理加载优先级、模组可选项、ExeFS 代码补丁与作弊码。',

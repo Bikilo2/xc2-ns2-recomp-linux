@@ -115,7 +115,8 @@ export const en = {
     'play.importVoiceTitle': 'Select a local voice subtitle pack (.zip or .json)',
     'play.importVoiceDone': 'Imported voice subtitle pack(s): {packs}',
     'play.openVoiceDir': 'Open subtitles folder',
-    'play.footer': 'In the game: F1 opens the settings page - window and size, upscaling, HDR, audio, pad, the FPS counter (F10) and fullscreen (F11). What you change there is saved to controls.ini and mostly applies at once; the settings on this page write nxrt.ini and take effect at the next start.',
+    'play.footer': 'In-game: F1 opens live settings (display, upscaling, HDR, audio, pad), F10 FPS counter, F11 fullscreen.',
+    'play.footerF2': 'NEW · Press F2 in-game for the Conduit Hub: multi-slot saves, 10-tab World Codex & routing, 3D/Voice Studio, and live Fitting Room.',
 
     'mods.title': 'Mods',
     'mods.lead': 'Manage load order, mod options, ExeFS code patches, and cheats.',

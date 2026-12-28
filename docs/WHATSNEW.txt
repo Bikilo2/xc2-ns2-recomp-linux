@@ -1,23 +1,74 @@
-XC2 NS2 Recomp v0.5.2 — Linux 合并版
+XC2 NS2 Recomp v0.6.0 — The Conduit Opens
+门扉开启（Conduit）· v0.6.0 更新速览
 ============================================================
 
-本版本基于上游 v0.5.1，合入 Linux 分支的全部改动，并改为由 CI 自动构建发布。
-两个启动器都从本仓库检查更新。
+本版本基于上游 v0.6.0，合入 Linux 分支的全部改动，由 CI 自动构建发布。
+两个启动器都从本仓库检查更新。下文为上游 v0.6.0 的更新说明。
 
-1. Linux
-   - 修复 0.5.1 的 Linux 版无法启动游戏（libxc2_rt.so 缺少自由相机函数）；
-     Set up 现在会检查运行时是否完整，发布前也会在干净容器中试运行 AppImage。
-   - 4K AV1 影片通过 Vulkan Video / NVDEC 硬件解码（dav1d 软解兜底）。
-   - 内建 FSR 3.1，无需另外下载；新增 HDR 检测。
-   - 隐藏窗口不再拖慢游戏；绘制不再等待磁盘记录新管线。
-   - 启动器工具可在 AppImage 内使用：日志按钮打开当前会话日志，
-     能找到游戏写出的报告。
+在 v0.5.0 铺设的架构地基之上，全新的 Conduit（F2 全景枢纽）正式上线：
+一切增强都为让热爱这款游戏的玩家更完整、更愉快地体验旅程，同时严格保留
+你关掉全部改进、享受原汁原味魅力的权利。
 
-2. 启动器
-   - 新增法语翻译（中文、英文、德文、法文）。
-   - Play 与 Set up 页面按名称列出 dump 中检测到的追加内容（DLC）。
-   - Discord Rich Presence 默认关闭，需要填写你自己的 Discord 应用 ID。
+1. 现代多槽位存档管理器 & Quick Hub（F2）
+   - 多槽位手动存读档 + 定时自动存档 + 统一 15 份安全轮转备份。
+   - 标题界面直接读档，支持本篇与《黄金之国伊拉》无缝热切换。
+   - 帧尾 Fence 异步回读缩略图（消除 ~85 ms 卡顿），支持界面内中/英即切。
 
-3. 发布
-   - 推送 v* 标签即由 CI 构建并发布 AppImage 与 Windows 包。
-   - Windows 启动器同样从本仓库检查更新。
+2. 世界百科 World Codex（F2 · 全 10 标签双语图鉴 + 原生导航）
+   - 基于本地 3.0.1 归档实时解析（零游戏数据分发），覆盖怪物/珍稀种、
+     素材/采集、收纳包/晶片/商铺/权利书、任务/佣兵团/伊拉人和之力、
+     异刃牵绊圆环/牵绊对话与战斗教学。
+   - 严格防剧透门控，支持直接唤起原版快速旅行确认框并接力 3D 导航。
+
+3. Ontos 3D 鉴赏室、Voice Studio 与实时 3D 试衣间（F2）
+   - 自研免 spch 加载器（基于 xc3_lib/xc3_model 0.23.0）+ 独立 Vulkan
+     4x MSAA 视口，展示全量御刃者、65 异刃、304 武器与普通怪物，支持
+     PBR/M3 光照、.mot 动作、微表情、动态镜头与纯净 PNG 截图。
+   - Voice Studio 语音试听（实时 RMS 口型同步 + 双语字幕）与 F2 实时
+     3D 试衣间（换装/武器幻化预览、多角色批量应用与预设恢复）。
+
+4. 11 项稳定性、帧率、显示与 PBR 渲染修复 + GitHub Discussions 上线
+   - 帧限制器休眠（#279）、无锁 fps_follow（#268）、FSR 3 补帧禁 Anti-Lag 2
+     （#269/#276）、AMD 集显大池按需导入（#245/#154/#274）、Win32 全屏对齐
+     （#277）、野外切领队坐标修复（#271）、自动对焦 DoF（#273）、暗室眼部
+     与角色阴影（#270）、体积雾闪烁/光球修复（#272）及 #278/#281 诊断增强。
+   - 正式开启 GitHub Discussions，明确主线边界与社区 Mod/金手指交流区。
+
+* 完整说明、升级提示、致谢与已知问题请查看同目录下的 RELEASE-NOTES.md
+
+------------------------------------------------------------
+What's New in v0.6.0 (Quick Overview)
+------------------------------------------------------------
+
+Building on the decoupling laid in v0.5.0, the Conduit (F2) gateway is now
+live—designed to let fans enjoy Alrest more completely and joyfully while
+strictly preserving your right to toggle everything off for a stock run.
+
+1. Modern Multi-Slot Save Manager & Quick Hub (F2)
+   - Multi-slot manual saves, periodic auto-saves, and 15-backup rotation.
+   - Title-screen loading & Base <-> Torna hot-loading without restarting.
+   - Fence-deferred async thumbnails (~85 ms hitch removed) + live EN/ZH switch.
+
+2. World Codex (F2 · 10-Tab Bilingual Encyclopedia & Native Navigation)
+   - Parsed live from your own local 3.0.1 archive (zero game data shipped):
+     Monsters/Uniques, Materials/Gathering, Pouch/Chips/Shops/Deeds, Quests/
+     Merc/Torna Community, Blade Affinity/Heart-to-Hearts, and Battle Lessons.
+   - Spoiler-safe visibility gates + native Skip Travel hand-off & 3D routing.
+
+3. Ontos 3D Studio, Voice Studio & Live 3D Fitting Room (F2)
+   - Custom spch-free loader (built on xc3_lib/xc3_model 0.23.0) + dedicated
+     Vulkan 4x MSAA viewport for all Drivers, 65 Blades, 304 Weapons, and
+     normal monsters, with PBR/M3 lighting, .mot playback, micro-expressions,
+     dynamic camera, and clean PNG capture.
+   - Voice Studio with live RMS lip-sync & bilingual subtitles, plus live 3D
+     Fitting Room preview, multi-character batch apply, and team presets.
+
+4. 11 Stability, Pacing, Display & PBR Fixes + GitHub Discussions
+   - Frame-limiter sleep (#279), lock-free fps_follow (#268), FSR 3 FG
+     Anti-Lag 2 suppression (#269/#276), AMD iGPU lazy pool imports
+     (#245/#154/#274), Win32 fullscreen snap (#277), field leader-switch warp
+     fix (#271), auto-focus DoF (#273), dark-room eyes & shadows (#270),
+     volumetric fog/orbs (#272), plus #278/#281 diagnostics.
+   - Official GitHub Discussions launched with clear mainline scope.
+
+* Full release notes, upgrade steps, credits & known issues: see RELEASE-NOTES.md

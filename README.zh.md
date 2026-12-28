@@ -50,7 +50,7 @@
 | **4K 影片与过场** | FFmpeg Vulkan Video / D3D11VA / NVDEC 硬件解码 4K AV1 影片（Linux 为 Vulkan Video / NVDEC；`dav1d` 软解兜底），叠加实时过场可无缝交还场景 |
 | **音频** | 软件 Opus 解码 + `nn::audio` 路由至 Windows XAudio2（立体声 + 可选 5.1 环绕声；Linux 使用 SDL3 音频） |
 | **多语言支持** | 启动器直接切换零售 3.0.1 自带的全部 11 种文本语言（含简繁中文、日、英、法、德、意、西、韩等）；支持日/英双语语音 |
-| **操作、镜头与交互** | 键鼠与手柄自定义重映射；游戏内按 **F1** 呼出实时设置浮层（菜单支持中、英、德文）；支持 **6DoF 自由镜头与隐藏 HUD**、3D 导航、语音字幕；启动器负责前置配置与一键诊断打包 |
+| **操作、镜头与交互** | 键鼠与手柄自定义重映射；游戏内按 **F1** 呼出设置浮层（菜单支持中、英、德文）、按 **F2** 呼出 **Conduit 全景枢纽**（多槽位存档与本篇/伊拉热切换、全 10 标签双语世界百科与原生快速旅行导航、Ontos 3D 模型与语音鉴赏室、实时 3D 试衣间）；支持 **6DoF 自由镜头与隐藏 HUD**、3D 导航、语音字幕；启动器负责前置配置与一键诊断打包 |
 | **Linux** | 原生 ELF 构建（无需 Wine / Proton）：自包含 AppImage（内置 Zig、Python 与着色器翻译器）、自动添加应用菜单入口、`XC2_PLAY=1` 可跳过启动器直接游玩 |
 | **MOD、金手指与衣橱** | MO2 风格启动器模组管理（拖拽导入、RomFS/`bf2.ard` 运行时覆写、`.ips`/`.pchtxt` 代码补丁、Atmosphère DMNT 金手指虚拟机）、实时 **衣橱换装（Wardrobe）** 与 **武器幻化**（自动修复 Switch 1 `.wismt` 着色器）以及高清材质包（详见 [docs/MODS.md](docs/MODS.md#中文)、[docs/TEXTURE_PACKS.md](docs/TEXTURE_PACKS.md)） |
 
@@ -198,6 +198,7 @@ tools/release/build-appimage.sh --container            # 自包含 AppImage（�
 * **依赖与 AI 辅助研发** —— SDL3、Vulkan-Headers、VMA、dav1d、FFmpeg、Dear ImGui 等第三方库见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。项目架构设计、实机测试与代码审查合入均由人类维护者主导把关，AI 协作如下：
   * 开发过程与 **DeepSeek** 结对协作（[deepseek.md](deepseek.md)）
   * **Gemini 4**（[gemini.md](gemini.md)）—— 自 v0.2.1 版本起辅助项目维护
+  * **GPT**（[gpt.md](gpt.md)）—— 自 v0.4.0 起参与项目。维护者称 GPT 为“项目的真正大脑和最高审计师”。
 
 **开源许可：** 本项目自有代码采用 **GPL-3.0-or-later**（[LICENSE](LICENSE)）；第三方组件保留其各自许可。**此处任何许可均不授予任天堂游戏代码或资源的任何权利；由玩家自行构建产出的举升二进制文件不属于本仓库分发内容，权利仍归原权利方所有。**
 

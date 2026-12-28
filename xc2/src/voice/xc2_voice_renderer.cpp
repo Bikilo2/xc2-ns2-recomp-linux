@@ -8,8 +8,7 @@
 #include <vector>
 
 #include "nxrt/log.h"
-#include "nxrt/play.h"
-#include "../xc2_nav_mesh.h"
+#include "ui/xc2_atlas_cache.h"
 
 namespace xc2::voice {
 namespace {
@@ -127,160 +126,41 @@ int menu_face_cell_for(uint16_t speaker_id) {
 }
 
 struct PortraitAtlas {
-    bool tried = false;
-    uint64_t face_tex = 0;        // /menu/image/face.wilay (2048x6656, 8x26 cells of 256x256)
-    uint32_t face_cols = 8;
-    uint32_t face_rows = 26;
-    uint64_t btl_face_tex = 0;    // /menu/image/btl_face.wilay (2048x2048, 8x8 cells of 256x256; cell 8 = Master Driver Rex)
-    uint32_t btl_face_cols = 8;
-    uint32_t btl_face_rows = 8;
-    uint64_t torna_tex = 0;       // /menu/image/dlc3_btl_face.wilay (2048x512, 8x2 cells of 256x256)
-    uint32_t torna_cols = 8;
-    uint32_t torna_rows = 2;
-    uint64_t mnu_face_tex = 0;    // /menu/image/mnu_face.wilay (1536x2304, BC7, 8x12 cells of 192x192)
-    uint32_t mnu_face_cols = 8;   // the Expansion Pass and Switch 2 Edition blades only have a portrait here
-    uint32_t mnu_face_rows = 12;
-
-    static uint32_t rd32(const uint8_t* p) {
-        uint32_t v = 0;
-        std::memcpy(&v, p, 4);
-        return v;
-    }
-
-    static bool untile_and_upload_wilay(const char* path, uint32_t cell, uint64_t& out_tex, uint32_t& out_cols,
-                                       uint32_t& out_rows) {
-        std::vector<uint8_t> raw;
-        if (!xc2::nav::read_archive_file(path, raw) || raw.size() < 0x1040) return false;
-        // Locate trailing LBIM footer (40 bytes at end of file)
-        if (std::memcmp(raw.data() + raw.size() - 4, "LBIM", 4) != 0) return false;
-        const uint8_t* lb = raw.data() + raw.size() - 0x28;
-        const uint32_t img_sz = rd32(lb + 0x00);
-        const uint32_t w      = rd32(lb + 0x08);
-        const uint32_t h      = rd32(lb + 0x0C);
-        const uint32_t fmt    = rd32(lb + 0x18);
-        // 68 = RGBA_DXT5 (BC3), 77 = BPTC_UNORM (BC7): the menu face atlas is the only BC7 one of the four.
-        if ((fmt != 68u && fmt != 77u) || w < cell || h < cell || (w & 3u) || (h & 3u)) return false;
-        if (0x1000ull + img_sz > raw.size()) return false;
-
-        const uint32_t bw = w / 4u;
-        const uint32_t bh = h / 4u;
-        const size_t lin_bytes = static_cast<size_t>(bw) * static_cast<size_t>(bh) * 16ull;
-        if (img_sz < lin_bytes) return false;
-
-        const uint32_t gobs_x = (bw * 16u + 63u) / 64u;
-        uint32_t bh_gobs = 16u;
-        while (bh_gobs > 1u && (bh_gobs / 2u) * 8u >= bh) bh_gobs /= 2u;
-        const uint32_t gob_h = 8u * bh_gobs;
-        const size_t block_bytes = 512ull * bh_gobs;
-
-        const uint8_t* src = raw.data() + 0x1000;
-        std::vector<uint8_t> lin(lin_bytes, 0);
-        for (uint32_t y = 0; y < bh; ++y) {
-            const uint32_t by = y / gob_h;
-            const uint32_t gy = (y % gob_h) / 8u;
-            const uint32_t ly = y & 7u;
-            for (uint32_t bx = 0; bx < bw; ++bx) {
-                const uint32_t x_byte = bx * 16u;
-                const uint32_t gx = x_byte / 64u;
-                const uint32_t lx = x_byte & 63u;
-                const uint32_t gob_off =
-                    ((lx & 0x20u) >> 5) * 256u +
-                    ((ly & 0x06u) >> 1) * 64u +
-                    ((lx & 0x10u) >> 4) * 32u +
-                    (ly & 1u) * 16u +
-                    (lx & 0x0Fu);
-                const size_t src_off = (static_cast<size_t>(by) * gobs_x + gx) * block_bytes +
-                                       static_cast<size_t>(gy) * 512ull + gob_off;
-                if (src_off + 16ull <= img_sz) {
-                    std::memcpy(lin.data() + (static_cast<size_t>(y) * bw + bx) * 16ull, src + src_off, 16);
-                }
-            }
-        }
-
-        out_tex = fmt == 77u ? nxrt::play::create_hud_texture_bc7(w, h, lin.data(), lin.size())
-                             : nxrt::play::create_hud_texture_bc3(w, h, lin.data(), lin.size());
-        if (!out_tex) return false;
-        out_cols = w / cell;
-        out_rows = h / cell;
-        NXLOG_I(kTag, "loaded portrait atlas %s (%ux%u, %ux%u cells)", path, w, h, out_cols, out_rows);
-        return true;
-    }
-
-    void ensure_loaded() {
-        if (tried) return;
-        tried = true;
-        untile_and_upload_wilay("/menu/image/face.wilay", 256u, face_tex, face_cols, face_rows);
-        untile_and_upload_wilay("/menu/image/btl_face.wilay", 256u, btl_face_tex, btl_face_cols, btl_face_rows);
-        untile_and_upload_wilay("/menu/image/dlc3_btl_face.wilay", 256u, torna_tex, torna_cols, torna_rows);
-        untile_and_upload_wilay("/menu/image/mnu_face.wilay", 192u, mnu_face_tex, mnu_face_cols, mnu_face_rows);
-    }
-
     bool lookup(uint16_t speaker_id, bool rex_master_driver, PortraitUV& out) {
-        ensure_loaded();
+        xc2::ui::AtlasCellUV uv{};
         // Auto-switch Rex (VoiceID=1) to Master Driver outfit portrait (btl_face.wilay cell 8)
         // once main scenario reaches >= 7060 (Ch.7 climax awakening / Ch.8+); zero spoilers before Ch.8.
-        if (speaker_id == 1 && rex_master_driver && btl_face_tex && btl_face_cols > 0 && btl_face_rows > 0) {
-            constexpr uint32_t kMasterRexCell = 8;
-            const uint32_t col = kMasterRexCell % btl_face_cols;
-            const uint32_t row = kMasterRexCell / btl_face_cols;
-            const float pad_u = 0.03f / static_cast<float>(btl_face_cols);
-            const float pad_v = 0.03f / static_cast<float>(btl_face_rows);
-            out.tex_id = btl_face_tex;
-            out.u0 = static_cast<float>(col) / static_cast<float>(btl_face_cols) + pad_u;
-            out.v0 = static_cast<float>(row) / static_cast<float>(btl_face_rows) + pad_v;
-            out.u1 = static_cast<float>(col + 1) / static_cast<float>(btl_face_cols) - pad_u;
-            out.v1 = static_cast<float>(row + 1) / static_cast<float>(btl_face_rows) - pad_v;
-            return true;
+        if (speaker_id == 1 && rex_master_driver) {
+            if (xc2::ui::compute_cell_uv(xc2::ui::acquire_wilay("/menu/image/btl_face.wilay"), 256u, 8u, 0.03f, uv)) {
+                out = {uv.tex_handle, uv.u0, uv.v0, uv.u1, uv.v1};
+                return true;
+            }
         }
         // Torna: The Golden Country (701..709) -> dlc3_btl_face.wilay (8x2 grid)
-        if (speaker_id >= 701 && speaker_id <= 709 && torna_tex && torna_cols > 0 && torna_rows > 0) {
-            const uint32_t idx = static_cast<uint32_t>(speaker_id - 701);
-            const uint32_t col = idx % torna_cols;
-            const uint32_t row = idx / torna_cols;
-            // Slight 3% inset avoids bleeding from adjacent cells under linear filtering
-            const float pad_u = 0.03f / static_cast<float>(torna_cols);
-            const float pad_v = 0.03f / static_cast<float>(torna_rows);
-            out.tex_id = torna_tex;
-            out.u0 = static_cast<float>(col) / static_cast<float>(torna_cols) + pad_u;
-            out.v0 = static_cast<float>(row) / static_cast<float>(torna_rows) + pad_v;
-            out.u1 = static_cast<float>(col + 1) / static_cast<float>(torna_cols) - pad_u;
-            out.v1 = static_cast<float>(row + 1) / static_cast<float>(torna_rows) - pad_v;
-            return true;
+        if (speaker_id >= 701 && speaker_id <= 709) {
+            if (xc2::ui::compute_cell_uv(xc2::ui::acquire_wilay("/menu/image/dlc3_btl_face.wilay"),
+                                         256u, static_cast<uint32_t>(speaker_id - 701), 0.03f, uv)) {
+                out = {uv.tex_handle, uv.u0, uv.v0, uv.u1, uv.v1};
+                return true;
+            }
         }
         // Expansion Pass / Switch 2 Edition blades -> mnu_face.wilay (8x12 grid of 192x192, BC7).
-        // The artwork is a diamond inside each cell, so only its inscribed square is sampled (0.145 inset).
-        if (const int mc = menu_face_cell_for(speaker_id);
-            mc >= 0 && mnu_face_tex && mnu_face_cols > 0 && mnu_face_rows > 0) {
-            const uint32_t idx = static_cast<uint32_t>(mc);
-            const uint32_t col = idx % mnu_face_cols;
-            const uint32_t row = idx / mnu_face_cols;
-            if (row < mnu_face_rows) {
-                constexpr float kInset = 0.145f;
-                const float iu = kInset / static_cast<float>(mnu_face_cols);
-                const float iv = kInset / static_cast<float>(mnu_face_rows);
-                out.tex_id = mnu_face_tex;
-                out.u0 = static_cast<float>(col) / static_cast<float>(mnu_face_cols) + iu;
-                out.v0 = static_cast<float>(row) / static_cast<float>(mnu_face_rows) + iv;
-                out.u1 = static_cast<float>(col + 1) / static_cast<float>(mnu_face_cols) - iu;
-                out.v1 = static_cast<float>(row + 1) / static_cast<float>(mnu_face_rows) - iv;
+        if (const int mc = menu_face_cell_for(speaker_id); mc >= 0) {
+            if (xc2::ui::compute_cell_uv(xc2::ui::acquire_wilay("/menu/image/mnu_face.wilay"),
+                                         192u, static_cast<uint32_t>(mc), 0.145f, uv)) {
+                out = {uv.tex_handle, uv.u0, uv.v0, uv.u1, uv.v1};
                 return true;
             }
         }
         // Base game Drivers & Story/Rare Blades -> face.wilay (8x26 grid)
-        if (!face_tex || face_cols == 0 || face_rows == 0) return false;
-        int cell = face_cell_for(speaker_id);
+        const int cell = face_cell_for(speaker_id);
         if (cell < 0) return false;
-        const uint32_t col = static_cast<uint32_t>(cell) % face_cols;
-        const uint32_t row = static_cast<uint32_t>(cell) / face_cols;
-        if (row >= face_rows) return false;
-        const float pad_u = 0.03f / static_cast<float>(face_cols);
-        const float pad_v = 0.03f / static_cast<float>(face_rows);
-        out.tex_id = face_tex;
-        out.u0 = static_cast<float>(col) / static_cast<float>(face_cols) + pad_u;
-        out.v0 = static_cast<float>(row) / static_cast<float>(face_rows) + pad_v;
-        out.u1 = static_cast<float>(col + 1) / static_cast<float>(face_cols) - pad_u;
-        out.v1 = static_cast<float>(row + 1) / static_cast<float>(face_rows) - pad_v;
-        return true;
+        if (xc2::ui::compute_cell_uv(xc2::ui::acquire_wilay("/menu/image/face.wilay"),
+                                     256u, static_cast<uint32_t>(cell), 0.03f, uv)) {
+            out = {uv.tex_handle, uv.u0, uv.v0, uv.u1, uv.v1};
+            return true;
+        }
+        return false;
     }
 };
 

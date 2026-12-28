@@ -50,7 +50,7 @@ An ahead-of-time ("static") recompilation of the **Nintendo Switch 2 program of 
 | **Movies & Cutscenes** | 4K AV1 (`3840×2160`) hardware decoding via FFmpeg Vulkan Video / D3D11VA / NVDEC (Vulkan Video / NVDEC on Linux) with `dav1d` software fallback and live cutscene hand-back |
 | **Audio** | Software Opus + `nn::audio` routed to Windows XAudio2 (stereo + opt-in 5.1 surround; SDL3 audio on Linux) |
 | **Languages** | All 11 retail text languages selectable in the launcher (`zh-Hans`, `zh-Hant`, `ja`, `en-GB`, `fr`, `de`, `it`, `es`, `ko`, etc.); Japanese & English voices |
-| **Input, Camera & UI** | Keyboard/mouse and gamepad remapping; live **F1** in-game overlay (display, upscaling, audio, pad, keybindings, extras; Chinese, English and German menus); **6DoF Free Camera & Hide HUD**, 3D navigation, voice subtitles; launcher handles setup and one-click diagnostic reports |
+| **Input, Camera & UI** | Keyboard/mouse and gamepad remapping; live **F1** settings overlay and **F2 Conduit Hub** (multi-slot save manager with Base↔Torna hot-load, 10-tab bilingual World Codex with native Skip Travel routing, Ontos 3D Model & Voice Studio, live 3D Fitting Room; F1 menu in Chinese, English and German); **6DoF Free Camera & Hide HUD**, 3D navigation, voice subtitles; launcher handles setup and one-click diagnostic reports |
 | **Linux** | Native ELF build (no Wine/Proton): self-contained AppImage with bundled Zig, Python and shader translator, desktop menu entry, `XC2_PLAY=1` to skip the launcher |
 | **Mods, Cheats & Wardrobe** | MO2-style launcher Mod Manager with drag-and-drop intake, RomFS/`bf2.ard` runtime overrides, `.ips`/`.pchtxt` code patches, Atmosphère DMNT Cheats VM, live **Wardrobe** & **Weapon Transmog** (with automatic Switch 1 `.wismt` shader repair), and custom Texture Packs (see [docs/MODS.md](docs/MODS.md), [docs/TEXTURE_PACKS.md](docs/TEXTURE_PACKS.md)) |
 
@@ -198,6 +198,7 @@ The launcher (`launcher/`, Tauri) does the same Set up and Play from its window:
 * **Vendored Libraries & AI-Assisted Development** — SDL3, Vulkan-Headers, VMA, Dav1d, FFmpeg, Dear ImGui ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). Architecture, on-hardware testing, and final code review/merging are led by the human maintainer, with AI assistance:
   * Paired with **DeepSeek** ([deepseek.md](deepseek.md))
   * **Gemini 4** ([gemini.md](gemini.md)) — assisting maintenance starting from v0.2.1
+  * **GPT** ([gpt.md](gpt.md)) — since v0.4.0, “the real brains behind the project and its chief auditor,” in the maintainer’s words.
 
 **Licence:** Project code is licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)). Third-party dependencies retain their respective licences. **No licence here grants any rights to Nintendo's copyrighted game code or assets; lifted user binaries remain the property of their respective rights holders.**
 

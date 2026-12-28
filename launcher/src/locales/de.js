@@ -115,7 +115,8 @@ export const de = {
     'play.importVoiceTitle': 'Wähle ein lokales Sprach-Untertitelpaket (.zip oder .json)',
     'play.importVoiceDone': 'Sprach-Untertitelpaket(e) importiert: {packs}',
     'play.openVoiceDir': 'Untertitel-Ordner öffnen',
-    'play.footer': 'Im Spiel: F1 öffnet die Einstellungsseite - Fenster und Größe, Hochskalierung, HDR, Audio, Controller, den FPS-Zähler (F10) und Vollbild (F11). Was du dort änderst, wird in controls.ini gespeichert und wirkt meist sofort; die Einstellungen auf dieser Seite schreiben nxrt.ini und gelten ab dem nächsten Start.',
+    'play.footer': 'Im Spiel: F1 öffnet die Live-Einstellungen (Anzeige, Hochskalierung, HDR, Audio, Controller), F10 den FPS-Zähler, F11 das Vollbild.',
+    'play.footerF2': 'NEU · Drücke im Spiel F2 für den Conduit Hub: mehrere Speicherplätze, World Codex mit 10 Reitern und Navigation, 3D-/Sprach-Studio und Live-Anprobe.',
 
     'mods.title': 'Mods',
     'mods.lead': 'Verwalte Ladereihenfolge, Mod-Optionen, ExeFS-Code-Patches und Cheats.',

@@ -169,7 +169,7 @@ jobs:
             exit 0
           }
           $hit = $changed | Where-Object {
-            $_ -match '^(third_party/fefw-recomp/runtime/|xc2/src/|xc2/release/|\.github/workflows/ci\.yml)'
+            $_ -match '^(third_party/fefw-recomp/runtime/|xc2/src/|xc2/release/|crates/|\.github/workflows/ci\.yml)'
           }
           if ($hit) {
             Write-Host "C++/CMake changes detected:"; $hit | ForEach-Object { Write-Host "  $_" }
@@ -232,6 +232,16 @@ jobs:
         shell: pwsh
         run: |
           & build/ci/nxrt_tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # xc2_rt.dll links the F2 model parser (crates/ontos), which xc2/release expects to be built already.
+      - name: Build the ontos library
+        working-directory: crates/ontos
+        if: steps.changes.outputs.run == 'true'
+        shell: pwsh
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo build --release --lib --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Configure xc2_rt (release DLL)
@@ -331,10 +341,13 @@ jobs:
           VK_DRIVER_FILES: /dev/null
         run: |
           set -eu
-          gpu='gfx_device|gfx_overlay|gfx_present|gfx_scene|gfx_platform|play_pad_live'
+          gpu='gfx_conduit_ui|gfx_device|gfx_overlay|gfx_present|gfx_scene|gfx_platform|play_pad_live'
           nvn='gfx_nvn_(dlss|mask_clear|pool_import|present_pass|prewarm|scene_clear|scene_state|scene_texture|shaderint|subgroup|texgpu)'
           timing='gfx_limiter|gfx_pacing'
           ctest --test-dir build/runtime --output-on-failure --no-tests=error -j4 -E "^($gpu|$nvn|$timing)\$"
+
+      - name: Install Rust (crates/ontos is linked into libxc2_rt.so)
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Link libxc2_rt.so
         run: |

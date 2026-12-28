@@ -34,15 +34,18 @@
 
 #include "nxrt/config.h"
 #include "nxrt/gauge.h"
+#include "nxrt/input_arbiter.h"
 #include "nxrt/input_source.h"
 #include "nxrt/log.h"
 #include "nxrt/nvn.h"
 #include "nxrt/nvn_backend.h"
+#include "nxrt/overlay_canvas.h"
 #include "nxrt/platform.h"
 #include "nxrt/services_api.h"
 #include "extras/framegen.h"
 #include "extras/nav_ribbon.h"
 #include "extras/overlay_composite.h"
+#include "extras/overlay_surface_pool.h"
 #include "extras/pbr_overlay.h"
 #include "fps_stats.h"
 
@@ -397,6 +400,8 @@ struct Overlay::Impl {
     VkFormat color_format = VK_FORMAT_UNDEFINED;
     bool hdr = false;                 // HDR swapchain: the overlay is drawn into an RGBA8 target and composited (draw)
     extras::OverlayComposite composite;
+    extras::OverlaySurfacePool surface_pool;
+    bool surface_pool_ok = false;
     extras::NavRibbonPass nav_ribbon;
     bool nav_ribbon_ok = false;
     RibbonSink ribbon_sink;
@@ -671,6 +676,7 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
             NXLOG_W(kTag, "HDR overlay composite failed to initialise: the overlay is drawn straight into the HDR swapchain (colours will look wrong)");
         }
     }
+    s.surface_pool_ok = s.surface_pool.init(*ctx.device);
     s.nav_ribbon_ok = s.nav_ribbon.init(*ctx.device);
     const std::string key = config_get_str("gfx", "overlay_key", "F1");
     if (const SDL_Scancode sc = SDL_GetScancodeFromName(key.c_str()); sc != SDL_SCANCODE_UNKNOWN) s.toggle_sc = sc;
@@ -953,7 +959,11 @@ Overlay::~Overlay() {
             impl_->hud_tex_sampler = VK_NULL_HANDLE;
         }
     }
+    input::global_arbiter().set_layer_active(input::InputLayerId::DebugMenu, false);
+    input::global_arbiter().set_layer_active(input::InputLayerId::ModalOverlay, false);
+    input::global_arbiter().set_layer_active(input::InputLayerId::SoftKeyboard, false);
     impl_->nav_ribbon.shutdown();
+    impl_->surface_pool.shutdown();
     impl_->composite.shutdown();
     if (impl_->backend_ready) ImGui_ImplVulkan_Shutdown();
     if (impl_->imgui) ImGui::DestroyContext(impl_->imgui);
@@ -964,6 +974,7 @@ void Overlay::set_visible(bool v) {
     Impl& s = *impl_;
     if (s.visible == v) return;
     s.visible = v;
+    input::global_arbiter().set_layer_active(input::InputLayerId::DebugMenu, v, input::LayerPolicy::modal_all());
     if (v) {
         s.restore_relative = platform::has_window() && platform::relative_mouse();
         if (s.restore_relative) platform::set_relative_mouse(false);
@@ -1394,8 +1405,17 @@ void Overlay::Impl::draw_keyboard(double now_s) {
     if (closed) clear_imgui_input(imgui);
 }
 
-bool Overlay::keyboard_open() const { return impl_->kb_poll(); }
-bool Overlay::blocks_game() const { return impl_->visible || impl_->picker_open.load(std::memory_order_relaxed) || impl_->kb_poll(); }
+bool Overlay::keyboard_open() const {
+    const bool open = impl_->kb_poll();
+    input::global_arbiter().set_layer_active(input::InputLayerId::SoftKeyboard, open, input::LayerPolicy::modal_all());
+    return open;
+}
+bool Overlay::blocks_game() const {
+    const bool kb = impl_->kb_poll();
+    input::global_arbiter().set_layer_active(input::InputLayerId::SoftKeyboard, kb, input::LayerPolicy::modal_all());
+    return impl_->visible || impl_->picker_open.load(std::memory_order_relaxed) || kb
+        || input::global_arbiter().is_layer_active(input::InputLayerId::ModalOverlay);
+}
 void Overlay::set_keyboard_abxy(bool by_label) { impl_->kb_by_label.store(by_label, std::memory_order_relaxed); }
 void Overlay::set_choice_confirm(bool south_confirms, bool by_label) {
     impl_->ch_south_confirms.store(south_confirms, std::memory_order_relaxed);
@@ -1581,7 +1601,10 @@ bool Overlay::handle_event(const input::Event& e) {
             io.AddMouseWheelEvent(e.u.wheel.dx, e.u.wheel.dy);
             consumed = io.WantCaptureMouse;
             break;
-        case EventType::WindowFocusLost: io.AddFocusEvent(false); break;
+        case EventType::WindowFocusLost:
+            io.AddFocusEvent(false);
+            input::global_arbiter().on_focus_lost_or_device_reset();
+            break;
         case EventType::WindowFocusGained: io.AddFocusEvent(true); break;
         default: break;
     }
@@ -2230,7 +2253,8 @@ void Overlay::draw(const FrameInfo& f) {
     const bool ptr_on = s.ptr_show.load(std::memory_order_relaxed) && (s.ptr_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
     const bool kb_on = s.kb_poll();
     const bool hud_on = s.has_hud_cb.load(std::memory_order_relaxed);
-    if (!s.visible && !p_open && !pbr_on && !counter_on && !note_on && !ptr_on && !kb_on && !hud_on) {
+    const bool conduit_on = s.surface_pool_ok && !kb_on && has_registered_canvases();
+    if (!s.visible && !p_open && !pbr_on && !counter_on && !note_on && !ptr_on && !kb_on && !hud_on && !conduit_on) {
         s.last_frame = now;
         s.counter_was_on = false;
         return;
@@ -2258,7 +2282,7 @@ void Overlay::draw(const FrameInfo& f) {
     }
     // a screenshot leaves the counter out unless asked for; with the menu hidden there is then nothing to draw
     const bool show_counter = counter_on && (s.counter_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
-    if (!s.visible && !p_open && !pbr_on && !show_counter && !note_on && !ptr_on && !kb_on && !hud_on) {
+    if (!s.visible && !p_open && !pbr_on && !show_counter && !note_on && !ptr_on && !kb_on && !hud_on && !conduit_on) {
         s.last_frame = now;
         return;
     }
@@ -2443,6 +2467,17 @@ void Overlay::draw(const FrameInfo& f) {
     }
     ImGui::Render();
 
+    // ConduitRT Multi-Canvas RTT (RGBA16F Linear Premultiplied + Uber-SDF): rendered & composited AFTER
+    // HUDLessColor capture (FSR 3 FG safe) and BEFORE F1 debug/settings ImGui so F1 always stays on top.
+    if (conduit_on) {
+        const extras::HdrState hs = extras::hdr_state();
+        const extras::OutputKind okind = f.hdr_output ? s.ctx.renderer->output_kind() : extras::OutputKind::Sdr8;
+        const uint64_t font_tid = static_cast<uint64_t>(ImGui::GetIO().Fonts->TexRef.GetTexID());
+        s.surface_pool.render_and_composite(
+            f.cmd, f.image, f.view, f.format, f.extent, f.slot, f.frame_number,
+            okind, hs.paper_white_nits, hs.peak_nits, ImGui::GetFont(), font_tid);
+    }
+
     // one dynamic-rendering pass that draws the 3D nav ribbon (with scene depth occlusion) and ImGui draw data into view
     auto render_into = [&](VkImageView view, VkFormat target_fmt, VkAttachmentLoadOp load) {
         VkRenderingAttachmentInfo att = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -2504,15 +2539,23 @@ void Overlay::set_picker(PickerCallbacks cb) {
 void Overlay::toggle_picker() {
     if (!impl_) return;
     Impl& s = *impl_;
-    const bool now_open = !s.picker_open.load(std::memory_order_relaxed);
+    const bool was_open = s.picker_open.load(std::memory_order_relaxed);
+    const bool now_open = !was_open;
+    if (now_open && input::global_arbiter().has_higher_active_layer(input::InputLayerId::ModalOverlay)) {
+        return;  // never open Picker concurrently under F1 DebugMenu or SoftKeyboard
+    }
     s.picker_open.store(now_open, std::memory_order_relaxed);
+    input::global_arbiter().set_layer_active(input::InputLayerId::ModalOverlay, now_open, input::LayerPolicy::modal_all());
     if (now_open) {
         s.picker_needs_refresh.store(true, std::memory_order_relaxed);
         s.picker_last_refresh_s = -1e9;
         s.picker_restore_relative = platform::has_window() && platform::relative_mouse();
         if (s.picker_restore_relative) platform::set_relative_mouse(false);
     } else {
-        if (s.picker_restore_relative && platform::has_window()) platform::set_relative_mouse(true);
+        s.hold_on_hide.store(true);  // prevent A/B/Esc close press from leaking to the game
+        if (s.restore_relative || s.picker_restore_relative) {
+            if (s.picker_restore_relative && platform::has_window()) platform::set_relative_mouse(true);
+        }
         s.picker_restore_relative = false;
         std::lock_guard<std::mutex> lk(s.mu);
         clear_imgui_input(s.imgui);
@@ -2614,6 +2657,130 @@ uint64_t Overlay::create_hud_texture_bc3(uint32_t w, uint32_t h, const void* bc3
 
 uint64_t Overlay::create_hud_texture_bc7(uint32_t w, uint32_t h, const void* bc7_linear, size_t bytes) {
     return create_hud_texture_bc(w, h, bc7_linear, bytes, static_cast<uint32_t>(VK_FORMAT_BC7_UNORM_BLOCK), "BC7");
+}
+
+uint64_t Overlay::create_hud_texture_rgba8(uint32_t w, uint32_t h, const void* rgba8, size_t bytes) {
+    if (!impl_ || !impl_->backend_ready || !impl_->ctx.device || !rgba8 || w == 0 || h == 0) return 0;
+    const size_t expected = static_cast<size_t>(w) * static_cast<size_t>(h) * 4ull;
+    if (bytes < expected) return 0;
+
+    Impl& s = *impl_;
+    Device& dev = *s.ctx.device;
+    std::lock_guard<std::mutex> tlk(s.hud_tex_mu);
+
+    if (!s.hud_tex_sampler) {
+        VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.maxLod = 0.0f;
+        if (vkCreateSampler(dev.device(), &sci, nullptr, &s.hud_tex_sampler) != VK_SUCCESS) {
+            return 0;
+        }
+    }
+
+    gfx::ImageDesc id;
+    id.format = VK_FORMAT_R8G8B8A8_UNORM;
+    id.width = w;
+    id.height = h;
+    id.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    id.name = "hud_rgba8";
+    gfx::Image img;
+    if (dev.create_image(id, &img) != VK_SUCCESS) return 0;
+
+    gfx::Buffer staging;
+    if (dev.create_buffer(expected, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, gfx::MemoryUse::Upload, &staging, "hud_rgba8_stage") != VK_SUCCESS) {
+        dev.destroy_image(img);
+        return 0;
+    }
+    if (!staging.mapped) {
+        dev.destroy_buffer(staging);
+        dev.destroy_image(img);
+        return 0;
+    }
+    std::memcpy(staging.mapped, rgba8, expected);
+    dev.flush_buffer(staging);
+
+    dev.submit_once([&](VkCommandBuffer cb) {
+        VkImageMemoryBarrier2 b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+        b.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        b.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = img.image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.imageMemoryBarrierCount = 1;
+        di.pImageMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(cb, &di);
+
+        VkBufferImageCopy reg = {};
+        reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg.imageExtent = {w, h, 1};
+        vkCmdCopyBufferToImage(cb, staging.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+
+        b.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        b.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        b.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        vkCmdPipelineBarrier2(cb, &di);
+    });
+    dev.destroy_buffer(staging);
+
+    VkDescriptorSet ds = ImGui_ImplVulkan_AddTexture(s.hud_tex_sampler, img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!ds) {
+        dev.destroy_image(img);
+        return 0;
+    }
+    s.hud_textures.push_back({img, ds});
+    return reinterpret_cast<uint64_t>(ds);
+}
+
+uint64_t Overlay::register_external_hud_texture(uint64_t vk_image_view) {
+    if (!vk_image_view || !impl_ || !impl_->backend_ready || !impl_->ctx.device) return 0;
+    Impl& s = *impl_;
+    Device& dev = *s.ctx.device;
+    std::lock_guard<std::mutex> tlk(s.hud_tex_mu);
+
+    if (!s.hud_tex_sampler) {
+        VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.maxLod = 0.0f;
+        if (vkCreateSampler(dev.device(), &sci, nullptr, &s.hud_tex_sampler) != VK_SUCCESS) {
+            return 0;
+        }
+    }
+
+    VkImageView view = reinterpret_cast<VkImageView>(vk_image_view);
+    VkDescriptorSet ds = ImGui_ImplVulkan_AddTexture(s.hud_tex_sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!ds) return 0;
+    s.hud_textures.push_back({gfx::Image{}, ds});
+    return reinterpret_cast<uint64_t>(ds);
+}
+
+void Overlay::destroy_hud_texture(uint64_t handle) {
+    if (!handle || !impl_ || !impl_->ctx.device) return;
+    Impl& s = *impl_;
+    Device& dev = *s.ctx.device;
+    std::lock_guard<std::mutex> tlk(s.hud_tex_mu);
+    const VkDescriptorSet target = reinterpret_cast<VkDescriptorSet>(handle);
+    for (auto it = s.hud_textures.begin(); it != s.hud_textures.end(); ++it) {
+        if (it->ds == target) {
+            dev.wait_idle();
+            ImGui_ImplVulkan_RemoveTexture(it->ds);
+            if (it->img) dev.destroy_image(it->img);
+            s.hud_textures.erase(it);
+            return;
+        }
+    }
 }
 
 }  // namespace nxrt::gfx

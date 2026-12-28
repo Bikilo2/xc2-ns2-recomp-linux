@@ -22,6 +22,9 @@ public:
     const SpeakerInfo* find_speaker(uint16_t id) const;
     const CueEntry*    find_cue(const char* event_name, uint32_t cue_id) const;
 
+    const std::unordered_map<uint16_t, SpeakerInfo>& speakers() const { return speakers_; }
+    const std::unordered_map<std::string, CueEntry>& cues() const { return cues_; }
+
     size_t speaker_count() const { return speakers_.size(); }
     size_t cue_count() const { return cues_.size(); }
 
