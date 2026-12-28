@@ -678,7 +678,7 @@ void WorldPanel::route_talk(const world::Talk &t) {
     journey.map = site->map;
     journey.talk = t.id;
     journey.talk_state = state;
-    journey.reservation = nav::reserve_world_pin("待抵达 · " + t.name.cn, "Pending · " + t.name.en);
+    journey.reservation = nav::reserve_world_pin("待抵达 · " + t.name.cn, xc2::ui::loc("Pending · ") + t.name.en);
     saves::TravelRequest req{};
     req.visit = field.token;
     req.serial = journey.serial;

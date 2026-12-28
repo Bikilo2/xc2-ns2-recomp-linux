@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "ui/xc2_hub_language.h"
 #include "xc2_guide_data.h"
 #include "../env/xc2_world_env_debug.h"
 #include "../xc2_wardrobe_logic.h"
@@ -16,7 +17,14 @@ namespace xc2::guide::world {
 using Table = nav::ArchiveTable;
 struct Text {
     std::string cn, en;
-    const std::string &get(bool english) const { return english ? en : cn; }
+    // German wording of the Hub's own labels, kept beside the English so the language chips switch it live.
+    // Empty for archive names, which follow the title's language.
+    std::string de;
+    const std::string &get(bool english) const {
+        if (!english)
+            return cn;
+        return !de.empty() && xc2::ui::hub_german() ? de : en;
+    }
 };
 enum class Target { Spawn, Patrol, Grave };
 enum class Evidence { Missing, Ambiguous, Invalid, Static, Observed };
@@ -151,7 +159,7 @@ inline SpawnNote spawn_note(const EnvironmentIndex &env, uint32_t map, uint32_t 
     const bool live = map && now.map == map;
     if (time != 256) {
         const auto label = time <= 255 ? names(env.times, time, false) : std::string{};
-        add(label.empty() ? (en ? "Time ?" : "时段待核") : label);
+        add(label.empty() ? (en ? xc2::ui::loc("Time ?") : "时段待核") : label);
         compare(time, live && !label.empty() ? now.time_mask : 0);
         if (live && now.time_mask) {
             char clock[16]{};
@@ -161,7 +169,7 @@ inline SpawnNote spawn_note(const EnvironmentIndex &env, uint32_t map, uint32_t 
     }
     if (weather != 255) {
         const auto label = area && weather <= 31 ? names(area->weather, weather, true) : std::string{};
-        add(label.empty() ? (en ? "Weather ?" : "天气待核") : label);
+        add(label.empty() ? (en ? xc2::ui::loc("Weather ?") : "天气待核") : label);
         uint32_t valid = 0;
         if (live && area && !label.empty())
             for (unsigned i = 0; i < 5; ++i)
@@ -175,36 +183,36 @@ inline SpawnNote spawn_note(const EnvironmentIndex &env, uint32_t map, uint32_t 
         compare(weather, valid);
     }
     if (gates.tide) {
-        add(gates.tide == 1 ? (en ? "High tide" : "涨潮") : (en ? "Low tide" : "退潮"));
+        add(gates.tide == 1 ? (en ? xc2::ui::loc("High tide") : "涨潮") : (en ? xc2::ui::loc("Low tide") : "退潮"));
         compare(gates.tide, live ? now.tide : 0);
         if (live && now.tide) {
             if (!current.empty()) current += " ";
-            current += now.tide == 1 ? (en ? "High tide" : "涨潮") : (en ? "Low tide" : "退潮");
+            current += now.tide == 1 ? (en ? xc2::ui::loc("High tide") : "涨潮") : (en ? xc2::ui::loc("Low tide") : "退潮");
         }
     }
     if (story || gates.story) add(en ? "Story" : "主线");
-    if (quest || gates.quest) add(en ? "Quest" : "任务");
-    if (gates.party) add(en ? "Party" : "队伍");
-    if (!gates.gimmicks.empty()) add(en ? "Gimmick" : "机关");
-    if (!gates.field_skills.empty()) add(en ? "Field skill" : "场景技能");
+    if (quest || gates.quest) add(en ? xc2::ui::loc("Quest") : "任务");
+    if (gates.party) add(en ? xc2::ui::loc("Party") : "队伍");
+    if (!gates.gimmicks.empty()) add(en ? xc2::ui::loc("Gimmick") : "机关");
+    if (!gates.field_skills.empty()) add(en ? xc2::ui::loc("Field skill") : "场景技能");
     if (!gates.items.empty()) add(en ? "Item" : "道具");
-    if (gates.flag) add(en ? "Flag" : "旗标");
-    if (gates.exclusion) add(en ? "Exclusions" : "排除条件");
-    if (gates.other) add(en ? "Other" : "其他条件");
+    if (gates.flag) add(en ? xc2::ui::loc("Flag") : "旗标");
+    if (gates.exclusion) add(en ? xc2::ui::loc("Exclusions") : "排除条件");
+    if (gates.other) add(en ? xc2::ui::loc("Other") : "其他条件");
     if (!out.text.empty()) out.text = (en ? "Spawn  " : "出现  ") + out.text;
     if (live && compared) {
         out.match = mismatch ? Match::No : unknown ? Match::Unknown : Match::Yes;
-        std::string status = (en ? "Now " : "当前 ") + current;
-        if (mismatch) status += en ? " (mismatch)" : "（不符）";
-        else if (!unknown) status += en ? " (fits, check spawn)" : "（环境相符，刷新待查）";
-        else status += en ? " (partial)" : "（部分未知）";
+        std::string status = (en ? xc2::ui::loc("Now ") : "当前 ") + current;
+        if (mismatch) status += en ? xc2::ui::loc(" (mismatch)") : "（不符）";
+        else if (!unknown) status += en ? xc2::ui::loc(" (fits, check spawn)") : "（环境相符，刷新待查）";
+        else status += en ? xc2::ui::loc(" (partial)") : "（部分未知）";
         add(status);
     }
     if (area && area->tidal && !gates.tide) {
         if (live && now.tide)
-            add(now.tide == 1 ? (en ? "Access: high tide" : "通行参考：当前涨潮")
-                              : (en ? "Access: low tide" : "通行参考：当前退潮"));
-        else add(en ? "Tides may affect access" : "潮位可能影响通行");
+            add(now.tide == 1 ? (en ? xc2::ui::loc("Access: high tide") : "通行参考：当前涨潮")
+                              : (en ? xc2::ui::loc("Access: low tide") : "通行参考：当前退潮"));
+        else add(en ? xc2::ui::loc("Tides may affect access") : "潮位可能影响通行");
     }
     return out;
 }
@@ -1433,7 +1441,7 @@ inline Index load_index() {
         !maps.load(common, "FLD_maplist") || !graves.load(gmk, "FLD_GravePopList") ||
         !nav::read_archive_file("/bdat/cn/common_ms.bdat", ms_cn) || !cn.load(ms_cn, "fld_enemyname") ||
         !areas_cn.load(ms_cn, "fld_mapinfo") ||
-        !nav::read_archive_file("/bdat/gb/common_ms.bdat", ms_gb) || !en.load(ms_gb, "fld_enemyname") ||
+        !nav::read_archive_file(nav::latin_message_path(), ms_gb) || !en.load(ms_gb, "fld_enemyname") ||
         !areas_en.load(ms_gb, "fld_mapinfo"))
         return {};
 
@@ -1795,7 +1803,7 @@ inline Index load_index() {
                 if (id) climate.weather[slot] = label(value(weather, id, "msg"));
             }
             climate.ids[4] = 21; // 3.0.1 getMapWeatherId default slot
-            climate.weather[4] = {"晴天", "Clear"};
+            climate.weather[4] = {"晴天", "Clear", xc2::ui::hub_german_text("Clear")};
             const auto area_id = maps.number(i, "nameID");
             if (area_id) {
                 Text a{
@@ -2265,7 +2273,7 @@ inline Index load_index() {
                 d.torna = (chr_dr.number(r, "IraParam") != 0u);
                 d.name = ms_pair(dr_cn, dr_en, chr_dr.number(r, "Name"));
                 if (d.name.cn.empty()) continue;
-                d.outfits.push_back({m1, {}, {"经典造型", "Classic"}, true, false});
+                d.outfits.push_back({m1, {}, {"经典造型", "Classic", xc2::ui::hub_german_text("Classic")}, true, false});
                 append_wardrobe_outfits(wardrobe::Kind::Driver, did, d.outfits);
                 d.base_motion = chr_dr.text(r, "Motion");
                 if (!mot_ok(d.base_motion)) d.base_motion.clear();
@@ -2365,7 +2373,7 @@ inline Index load_index() {
                 b.torna = (sp.group == BladeGroup::TornaVanguard);
                 b.element = static_cast<uint8_t>(chr_bl.number(br, "Atr"));
                 if (sp.override_cn && sp.override_en) {
-                    b.name = {sp.override_cn, sp.override_en};
+                    b.name = {sp.override_cn, sp.override_en, xc2::ui::hub_german_text(sp.override_en)};
                 } else if (sp.torna_dr_id && sp.torna_dr_id >= chr_dr.first &&
                            sp.torna_dr_id - chr_dr.first < chr_dr.count) {
                     b.name = ms_pair(dr_cn, dr_en, chr_dr.number(sp.torna_dr_id - chr_dr.first, "Name"));
@@ -2379,17 +2387,17 @@ inline Index load_index() {
                 if (b.name.cn.empty()) continue;
                 blade_names_by_id[b.id] = b.name;
 
-                b.outfits.push_back({m1, {}, {"经典造型", "Classic"}, true, false});
+                b.outfits.push_back({m1, {}, {"经典造型", "Classic", xc2::ui::hub_german_text("Classic")}, true, false});
                 append_wardrobe_outfits(wardrobe::Kind::Blade, b.id, b.outfits);
                 // Story/special alternate models present in bf2.arh (Pandoria glasses off, Herald unmasked, Corvin alt, Torna Mythra Massive Melee)
                 if (b.id == 1010u && model_ok("bl/bl000902"))
-                    b.outfits.push_back({"bl/bl000902", {}, {"摘下眼镜", "No Glasses"}, false, false});
+                    b.outfits.push_back({"bl/bl000902", {}, {"摘下眼镜", "No Glasses", xc2::ui::hub_german_text("No Glasses")}, false, false});
                 if (b.id == 1040u && model_ok("bl/bl900001"))
-                    b.outfits.push_back({"bl/bl900001", {}, {"失控真身", "Berserk Form"}, false, false});
+                    b.outfits.push_back({"bl/bl900001", {}, {"失控真身", "Berserk Form", xc2::ui::hub_german_text("Berserk Form")}, false, false});
                 if (b.id == 1108u && model_ok("bl/bl400202"))
-                    b.outfits.push_back({"bl/bl400202", {}, {"剧情造型", "Story Variant"}, false, false});
+                    b.outfits.push_back({"bl/bl400202", {}, {"剧情造型", "Story Variant", xc2::ui::hub_german_text("Story Variant")}, false, false});
                 if (b.id == 1129u && model_ok("pc/pc710601"))
-                    b.outfits.push_back({"pc/pc710601", {}, {"多人战斗专用服装", "Massive Melee"}, false, false});
+                    b.outfits.push_back({"pc/pc710601", {}, {"多人战斗专用服装", "Massive Melee", xc2::ui::hub_german_text("Massive Melee")}, false, false});
 
                 b.base_motion = chr_bl.text(br, "Motion");
                 if (!mot_ok(b.base_motion)) b.base_motion.clear();
@@ -2473,11 +2481,11 @@ inline Index load_index() {
                 for (uint32_t bid = 1127u; bid <= 1132u; ++bid) torna_blade_set.insert(bid);
 
                 auto common_body_label = [](const std::string &model) -> Text {
-                    if (model.rfind("bl/bl2001", 0) == 0) return {"男性", "Male"};
-                    if (model.rfind("bl/bl2002", 0) == 0) return {"女性", "Female"};
-                    if (model.rfind("bl/bl2003", 0) == 0) return {"巨汉", "Brute"};
-                    if (model.rfind("bl/bl2004", 0) == 0) return {"兽型", "Beast"};
-                    return {"通用", "Common"};
+                    if (model.rfind("bl/bl2001", 0) == 0) return {"男性", "Male", xc2::ui::hub_german_text("Male")};
+                    if (model.rfind("bl/bl2002", 0) == 0) return {"女性", "Female", xc2::ui::hub_german_text("Female")};
+                    if (model.rfind("bl/bl2003", 0) == 0) return {"巨汉", "Brute", xc2::ui::hub_german_text("Brute")};
+                    if (model.rfind("bl/bl2004", 0) == 0) return {"兽型", "Beast", xc2::ui::hub_german_text("Beast")};
+                    return {"通用", "Common", xc2::ui::hub_german_text("Common")};
                 };
 
                 for (uint32_t br = 0; br < chr_bl.count; ++br) {
@@ -2528,7 +2536,7 @@ inline Index load_index() {
                         "普通异刃 · " + body.cn + " [" + wcn + "] #" + std::to_string(bid),
                         "Common · " + body.en + " [" + wen + "] #" + std::to_string(bid),
                     };
-                    cb.outfits.push_back({m1, {}, {"经典造型", "Classic"}, true, false});
+                    cb.outfits.push_back({m1, {}, {"经典造型", "Classic", xc2::ui::hub_german_text("Classic")}, true, false});
                     cb.base_motion = chr_bl.text(br, "Motion");
                     if (!mot_ok(cb.base_motion)) cb.base_motion.clear();
                     const std::string vmot = make_vanguard_motion_stem(cb.base_motion);
@@ -2672,9 +2680,10 @@ inline Index load_index() {
                 if (!rr && !rl) return;
                 Text wname = !dw_name.cn.empty() ? dw_name : owner;
                 Text tag{owner.cn.empty() ? "专属武器" : ("专属 · " + owner.cn),
-                         owner.en.empty() ? "Signature" : ("Signature · " + owner.en)};
+                         owner.en.empty() ? "Signature" : ("Signature · " + owner.en),
+                         owner.en.empty() ? xc2::ui::hub_german_text("Signature") : ("Signatur · " + owner.en)};
                 if (is_rare_generic_dw && !owner.cn.empty() && !dw_name.cn.empty()) {
-                    wname = {owner.cn + "的专属武器", owner.en + "'s Signature"};
+                    wname = {owner.cn + "的专属武器", owner.en + "'s Signature", "Signaturwaffe: " + owner.en};
                 }
                 add_weapon_skin(wt, rr, rl, true, owner_id, is_driver, owner, dmg, crit, grd, wname, tag);
             };
@@ -2723,7 +2732,7 @@ inline Index load_index() {
                         src.en += " +";
                     }
                 } else {
-                    src = {"初始武器", "Default"};
+                    src = {"初始武器", "Default", xc2::ui::hub_german_text("Default")};
                 }
                 add_weapon_skin(wt, rr, rl, false, 0u, false, Text{},
                                 static_cast<uint16_t>(itm_wpn.number(i, "Damage")),
@@ -2761,7 +2770,7 @@ inline Index load_index() {
                 uint8_t role = 0;
                 uint32_t dummy_mot = 0;
                 Text nm = wt_info(wt, role, dummy_mot);
-                if (nm.cn.empty()) nm = {"类型 " + std::to_string(wt), "Type " + std::to_string(wt)};
+                if (nm.cn.empty()) nm = {"类型 " + std::to_string(wt), "Type " + std::to_string(wt), "Typ " + std::to_string(wt)};
                 sc.weapon_types.push_back({wt, role, std::move(nm)});
             }
 

@@ -100,4 +100,8 @@ bool read_archive_file(const std::string& lower_path, std::vector<uint8_t>& out)
 // Fast O(1) existence check against the loaded bf2.arh index (zero disk/decompression I/O).
 bool archive_file_exists(const std::string& lower_path);
 
+
+// The Latin-script message table for archive names: the game's German one for a German title, else English.
+const char* latin_message_path();
+
 }  // namespace xc2::nav

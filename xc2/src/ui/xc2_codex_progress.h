@@ -3,6 +3,7 @@
 // and independent sidecar kill-counter JSON persistence (<save_root>_codex/progress.json).
 // Zero Guest dependencies; never mutates any .sav file.
 #pragma once
+#include "ui/xc2_hub_language.h"
 
 #ifndef _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
 #define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING
@@ -965,7 +966,7 @@ inline UnlockResult evaluate_driver_unlock(uint32_t driver_id, bool is_torna_dri
         }
         return {false,
                 "进入《黄金之国伊拉》或本篇推进至第 7 章后解锁",
-                "Unlocks in Torna DLC or Chapter 7 of the main story"};
+                xc2::ui::loc("Unlocks in Torna DLC or Chapter 7 of the main story")};
     }
     switch (driver_id) {
         case 1: case 2: case 4: case 7: case 8:
@@ -973,15 +974,15 @@ inline UnlockResult evaluate_driver_unlock(uint32_t driver_id, bool is_torna_dri
         case 5:  // Vandham
             if (prog.valid && (prog.chapter >= 3u || prog.ng_plus || prog.driver_joined(5u)))
                 return {true, {}, {}};
-            return {false, "本篇推进至第 3 章后解锁", "Unlocks in Chapter 3"};
+            return {false, "本篇推进至第 3 章后解锁", xc2::ui::loc("Unlocks in Chapter 3")};
         case 6:  // Morag
             if (prog.valid && (prog.chapter >= 4u || prog.ng_plus || prog.driver_joined(6u)))
                 return {true, {}, {}};
-            return {false, "本篇推进至第 4 章后解锁", "Unlocks in Chapter 4"};
+            return {false, "本篇推进至第 4 章后解锁", xc2::ui::loc("Unlocks in Chapter 4")};
         case 3:  // Zeke
             if (prog.valid && (prog.chapter >= 5u || prog.ng_plus || prog.driver_joined(3u)))
                 return {true, {}, {}};
-            return {false, "本篇推进至第 5 章后解锁", "Unlocks in Chapter 5"};
+            return {false, "本篇推进至第 5 章后解锁", xc2::ui::loc("Unlocks in Chapter 5")};
         default:
             return {true, {}, {}};
     }
@@ -994,7 +995,7 @@ inline UnlockResult evaluate_driver_outfit_unlock(uint32_t driver_id, const std:
         if (prog.valid && (prog.chapter >= 8u || prog.ng_plus)) return {true, {}, {}};
         return {false,
                 "本篇推进至第 8 章或二周目后解锁（莱克斯觉醒造型）",
-                "Unlocks in Chapter 8 or New Game+ (Master Driver)"};
+                xc2::ui::loc("Unlocks in Chapter 8 or New Game+ (Master Driver)")};
     }
     return {true, {}, {}};
 }
@@ -1012,45 +1013,45 @@ inline UnlockResult evaluate_blade_unlock(uint32_t blade_id, guide::world::Blade
     if (blade_id == 1002u) {  // Mythra
         if (prog.is_torna || (prog.valid && (prog.chapter >= 3u || prog.ng_plus)))
             return {true, {}, {}};
-        return {false, "推进至第 3 章、进入伊拉篇或持有该异刃后解锁", "Unlocks in Chapter 3, Torna, or once owned"};
+        return {false, "推进至第 3 章、进入伊拉篇或持有该异刃后解锁", xc2::ui::loc("Unlocks in Chapter 3, Torna, or once owned")};
     }
     if (blade_id == 1006u || blade_id == 1008u || blade_id == 1009u) {  // Poppi QT / Brighid / Aegaeon
         if (prog.valid && (prog.chapter >= 4u || prog.ng_plus))
             return {true, {}, {}};
-        return {false, "本篇推进至第 4 章或持有该异刃后解锁", "Unlocks in Chapter 4 or once owned"};
+        return {false, "本篇推进至第 4 章或持有该异刃后解锁", xc2::ui::loc("Unlocks in Chapter 4 or once owned")};
     }
     if (blade_id == 1010u) {  // Pandoria
         if (prog.valid && (prog.chapter >= 5u || prog.ng_plus))
             return {true, {}, {}};
-        return {false, "本篇推进至第 5 章或持有该异刃后解锁", "Unlocks in Chapter 5 or once owned"};
+        return {false, "本篇推进至第 5 章或持有该异刃后解锁", xc2::ui::loc("Unlocks in Chapter 5 or once owned")};
     }
     if (blade_id == 1014u) {  // Roc
         if (prog.valid && (prog.chapter >= 6u || prog.ng_plus))
             return {true, {}, {}};
-        return {false, "本篇推进至第 6 章或持有该异刃后解锁", "Unlocks in Chapter 6 or once owned"};
+        return {false, "本篇推进至第 6 章或持有该异刃后解锁", xc2::ui::loc("Unlocks in Chapter 6 or once owned")};
     }
     if (blade_id == 1011u) {  // Nia (Blade)
         if (prog.valid && (prog.chapter >= 7u || prog.ng_plus))
             return {true, {}, {}};
-        return {false, "本篇推进至第 7 章或二周目后解锁", "Unlocks in Chapter 7 or New Game+"};
+        return {false, "本篇推进至第 7 章或二周目后解锁", xc2::ui::loc("Unlocks in Chapter 7 or New Game+")};
     }
     if (blade_id == 1003u || blade_id == 1007u) {  // Pneuma / Poppi QTpi
         if (prog.valid && (prog.chapter >= 8u || prog.ng_plus))
             return {true, {}, {}};
-        return {false, "本篇推进至第 8 章或二周目后解锁", "Unlocks in Chapter 8 or New Game+"};
+        return {false, "本篇推进至第 8 章或二周目后解锁", xc2::ui::loc("Unlocks in Chapter 8 or New Game+")};
     }
     if (group == BG::TornaNg || (blade_id >= 1042u && blade_id <= 1048u)) {
         if (prog.valid && prog.ng_plus) return {true, {}, {}};
-        return {false, "二周目（NG+）或同调持有该异刃后解锁", "Unlocks in New Game+ or upon resonating"};
+        return {false, "二周目（NG+）或同调持有该异刃后解锁", xc2::ui::loc("Unlocks in New Game+ or upon resonating")};
     }
     if (group == BG::TornaVanguard || (blade_id >= 1127u && blade_id <= 1132u)) {
         if (prog.is_torna || (prog.valid && (prog.chapter >= 7u || prog.ng_plus)))
             return {true, {}, {}};
-        return {false, "进入《黄金之国伊拉》或本篇推进至第 7 章后解锁", "Unlocks in Torna DLC or Chapter 7"};
+        return {false, "进入《黄金之国伊拉》或本篇推进至第 7 章后解锁", xc2::ui::loc("Unlocks in Torna DLC or Chapter 7")};
     }
     if (group == BG::Rare || group == BG::Dlc) {
         if (prog.valid && prog.ng_plus) return {true, {}, {}};
-        return {false, "同调/获得该异刃或进入二周目后解锁", "Unlocks upon resonating or in New Game+"};
+        return {false, "同调/获得该异刃或进入二周目后解锁", xc2::ui::loc("Unlocks upon resonating or in New Game+")};
     }
     return {true, {}, {}};
 }
@@ -1060,15 +1061,15 @@ inline UnlockResult evaluate_blade_outfit_unlock(uint32_t blade_id, const std::s
     if (free_view) return {true, {}, {}};
     if (model_path == "bl/bl000902") {  // Pandoria without glasses
         if (prog.valid && (prog.chapter >= 8u || prog.ng_plus)) return {true, {}, {}};
-        return {false, "本篇推进至第 8 章或二周目后解锁（彩歌摘镜造型）", "Unlocks in Chapter 8 or New Game+ (No Glasses)"};
+        return {false, "本篇推进至第 8 章或二周目后解锁（彩歌摘镜造型）", xc2::ui::loc("Unlocks in Chapter 8 or New Game+ (No Glasses)")};
     }
     if (model_path == "bl/bl900001") {  // Herald berserk form
         if (prog.owns_blade(1040u) || (prog.valid && prog.ng_plus)) return {true, {}, {}};
-        return {false, "获得异刃「产土」或二周目后解锁（失控真身）", "Unlocks after obtaining Herald or in New Game+"};
+        return {false, "获得异刃「产土」或二周目后解锁（失控真身）", xc2::ui::loc("Unlocks after obtaining Herald or in New Game+")};
     }
     if (model_path == "bl/bl400202") {  // Corvin story variant
         if (prog.owns_blade(1108u) || (prog.valid && prog.ng_plus)) return {true, {}, {}};
-        return {false, "获得异刃「十字」或二周目后解锁（剧情造型）", "Unlocks after obtaining Corvin or in New Game+"};
+        return {false, "获得异刃「十字」或二周目后解锁（剧情造型）", xc2::ui::loc("Unlocks after obtaining Corvin or in New Game+")};
     }
     (void)blade_id;
     return {true, {}, {}};
@@ -1130,7 +1131,7 @@ inline UnlockResult evaluate_monster_unlock(const guide::world::Entry& e,
         } else if (prog.valid && prog.is_torna && e.scenarioMin > prog.scenario_flag) {
             return {false,
                     "推进《黄金之国伊拉》剧情或遭遇/讨伐该怪物后解锁",
-                    "Unlocks further in Torna DLC or upon encounter/defeat"};
+                    xc2::ui::loc("Unlocks further in Torna DLC or upon encounter/defeat")};
         }
     }
     return {true, {}, {}};

@@ -16,6 +16,8 @@ std::string language() {
         return "gb";
     if (choice == ui::HubLanguage::Chinese)
         return "cn";
+    if (choice == ui::HubLanguage::German)
+        return "ge";
     using L = nxrt::services::Language;
     switch (nxrt::services::profile().language) {
     case L::Japanese:
@@ -660,7 +662,7 @@ void WorldPanel::route_material() {
         journey.material = id;
         journey.salvage = s.salvage;
         journey.pop = s.row;
-        journey.reservation = nav::reserve_world_pin("待抵达 · " + item.name.cn, "Pending · " + item.name.en);
+        journey.reservation = nav::reserve_world_pin("待抵达 · " + item.name.cn, xc2::ui::loc("Pending · ") + item.name.en);
         saves::TravelRequest req{};
         req.visit = field.token;
         req.serial = journey.serial;

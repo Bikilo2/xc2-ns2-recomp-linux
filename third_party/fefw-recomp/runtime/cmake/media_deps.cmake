@@ -75,8 +75,9 @@ else()
     target_compile_definitions(nxrt PRIVATE NXRT_HAVE_DAV1D=0)
 endif()
 
-# FFmpeg's hardware decoders for the films on Linux (src/media/video_ffmpeg.cpp): Vulkan Video on every vendor and NVDEC on NVIDIA. Windows
-# points NXRT_FFMPEG_DIR at a prebuilt shared FFmpeg (CMakeLists.txt); here the two libraries are built from the pinned release, static and
+# FFmpeg's hardware decoders for the films on Linux (src/media/video_ffmpeg.cpp): Vulkan Video on every vendor and NVDEC on NVIDIA; and its
+# Opus decoder (with libswresample, which it needs) for a game's own voice player. Windows
+# points NXRT_FFMPEG_DIR at a prebuilt shared FFmpeg (CMakeLists.txt); here the three libraries are built from the pinned release, static and
 # cut down to what the film path uses. LGPL-2.1-or-later (no --enable-gpl). The drivers are opened at run time, so the result needs neither
 # libvulkan nor libcuda to start, and without them the CPU decoders (dav1d, libvpx) take over as before. The assembly is left out: the CPU
 # side of these decoders only parses headers.
@@ -115,18 +116,18 @@ if(NXRT_LINUX AND NXRT_LINUX_FFMPEG AND NXRT_BUILD_GFX AND NOT NXRT_FFMPEG_DIR)
         CONFIGURE_COMMAND "${CMAKE_COMMAND}" -E env "PKG_CONFIG_PATH=${_ff}/install/lib/pkgconfig" <SOURCE_DIR>/configure
             "--prefix=${_ff}/install" "--cc=${CMAKE_C_COMPILER}" "--extra-cflags=-I${CMAKE_BINARY_DIR}/_deps/vulkan_headers-src/include"
             --enable-static --disable-shared --enable-pic --disable-debug --disable-programs --disable-doc --disable-autodetect --disable-x86asm
-            --disable-everything --disable-avdevice --disable-avfilter --disable-avformat --disable-swscale --disable-swresample --disable-network
+            --disable-everything --disable-avdevice --disable-avfilter --disable-avformat --disable-swscale --disable-network
             --enable-vulkan --enable-ffnvcodec --enable-cuda --enable-nvdec
-            --enable-decoder=av1,vp9,vp8 --enable-hwaccel=av1_vulkan,vp9_vulkan,av1_nvdec,vp9_nvdec,vp8_nvdec
+            --enable-swresample --enable-decoder=av1,vp9,vp8,opus --enable-hwaccel=av1_vulkan,vp9_vulkan,av1_nvdec,vp9_nvdec,vp8_nvdec
         BUILD_COMMAND "${NXRT_MAKE}" -s "-j${_ff_jobs}"
         INSTALL_COMMAND "${NXRT_MAKE}" -s install
-        BUILD_BYPRODUCTS "${_ff}/install/lib/libavcodec.a" "${_ff}/install/lib/libavutil.a")
+        BUILD_BYPRODUCTS "${_ff}/install/lib/libavcodec.a" "${_ff}/install/lib/libswresample.a" "${_ff}/install/lib/libavutil.a")
     file(MAKE_DIRECTORY "${_ff}/install/include")
     add_dependencies(nxrt nxrt_ffmpeg)
     target_include_directories(nxrt SYSTEM PRIVATE "${_ff}/install/include")
     target_compile_definitions(nxrt PRIVATE NXRT_HAVE_FFMPEG=1)
     # --exclude-libs: a shared object linked from these (libxc2_rt.so) must not export another copy of the av_* names
-    target_link_libraries(nxrt PUBLIC "${_ff}/install/lib/libavcodec.a" "${_ff}/install/lib/libavutil.a" m)
-    target_link_options(nxrt INTERFACE "LINKER:--exclude-libs,libavcodec.a:libavutil.a")
+    target_link_libraries(nxrt PUBLIC "${_ff}/install/lib/libavcodec.a" "${_ff}/install/lib/libswresample.a" "${_ff}/install/lib/libavutil.a" m)
+    target_link_options(nxrt INTERFACE "LINKER:--exclude-libs,libavcodec.a:libswresample.a:libavutil.a")
     message(STATUS "nxrt: hardware film decoders from FFmpeg 9.0.3 (Vulkan Video, NVDEC), built from source")
 endif()

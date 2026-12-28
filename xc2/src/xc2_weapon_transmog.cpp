@@ -426,7 +426,7 @@ bool load_catalog_from_bdat(uint64_t main_base,
 
     // Read ZH + EN localization tables from player's bf2.arh (zero shipped data).
     const HostMsBundle host_zh = load_host_ms_bundle("/bdat/cn/common_ms.bdat", "/bdat/tw/common_ms.bdat");
-    const HostMsBundle host_en = load_host_ms_bundle("/bdat/gb/common_ms.bdat", "/bdat/us/common_ms.bdat");
+    const HostMsBundle host_en = load_host_ms_bundle(xc2::nav::latin_message_path(), "/bdat/us/common_ms.bdat");
 
     const BdatCol wt_name_col = find_bdat_col(itm_wt, "Name");
     auto lookup_wt_pair = [&](uint32_t wt) -> std::pair<std::string, std::string> {

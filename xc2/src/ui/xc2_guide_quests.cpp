@@ -107,17 +107,17 @@ int eval_qcond(const world::ShopCondition &c, const world::QuestCatalog &qc,
 }
 
 const char *qstatus_tag(int v, bool en) {
-    if (v == 1) return en ? "Met" : "已满足";
-    if (v == 0) return en ? "Unmet" : "未满足";
-    return en ? "Unverified" : "待确认";
+    if (v == 1) return en ? xc2::ui::loc("Met") : "已满足";
+    if (v == 0) return en ? xc2::ui::loc("Unmet") : "未满足";
+    return en ? xc2::ui::loc("Unverified") : "待确认";
 }
 
 std::string quest_state_text(int st, bool is_merc, bool en) {
-    if (st < 0) return en ? "Unverified" : "待确认";
-    if (st == 0) return is_merc ? (en ? "Not done" : "未完成") : (en ? "Not started" : "未接取");
-    if (st == 1) return is_merc ? (en ? "Dispatched" : "派遣中") : (en ? "Active" : "进行中");
-    if (st == 2) return en ? "Completed" : "已完成";
-    return en ? "Completed (Route B)" : "已完成（分支 B）";
+    if (st < 0) return en ? xc2::ui::loc("Unverified") : "待确认";
+    if (st == 0) return is_merc ? (en ? xc2::ui::loc("Not done") : "未完成") : (en ? xc2::ui::loc("Not started") : "未接取");
+    if (st == 1) return is_merc ? (en ? xc2::ui::loc("Dispatched") : "派遣中") : (en ? xc2::ui::loc("Active") : "进行中");
+    if (st == 2) return en ? xc2::ui::loc("Completed") : "已完成";
+    return en ? xc2::ui::loc("Completed (Route B)") : "已完成（分支 B）";
 }
 
 uint32_t quest_state_color(int st) {
@@ -153,24 +153,24 @@ std::string WorldPanel::quest_cond_summary(const world::ShopCondition &c, bool e
         out += s;
     };
     if (c.community_lv_min)
-        add((en ? "Community Lv." : "人和之力 Lv.") + std::to_string(c.community_lv_min) + (en ? "+" : " 起"));
+        add((en ? xc2::ui::loc("Community Lv.") : "人和之力 Lv.") + std::to_string(c.community_lv_min) + (en ? "+" : " 起"));
     if (c.merc_rank_min)
-        add((en ? "Merc Lv." : "佣兵团 Lv.") + std::to_string(c.merc_rank_min) + (en ? "+" : " 起"));
+        add((en ? xc2::ui::loc("Merc Lv.") : "佣兵团 Lv.") + std::to_string(c.merc_rank_min) + (en ? "+" : " 起"));
     if (c.scen_min) {
-        if (c.scen_min >= 11000u) add(en ? "Torna story" : "伊拉主线进度");
-        else add((en ? "Ch." : "第 ") + std::to_string(std::max(1u, c.scen_min / 1000u)) + (en ? "+" : " 章起"));
+        if (c.scen_min >= 11000u) add(en ? xc2::ui::loc("Torna story") : "伊拉主线进度");
+        else add((en ? xc2::ui::loc("Ch.") : "第 ") + std::to_string(std::max(1u, c.scen_min / 1000u)) + (en ? "+" : " 章起"));
     }
     for (const auto &sq : c.quests) {
         const auto *qe = index.quests.find(sq.quest_id, sq.is_torna);
         const bool vis = free_view || (qe && quest_visible(*qe));
-        add(vis && !sq.title.get(en).empty() ? sq.title.get(en) : (en ? "Locked quest" : "未解锁任务"));
+        add(vis && !sq.title.get(en).empty() ? sq.title.get(en) : (en ? xc2::ui::loc("Locked quest") : "未解锁任务"));
     }
     for (const auto &ci : c.items) {
         const bool held = live_prog.precious_owned(ci.item_id) == 1 || live_prog.pouch_owned_count(ci.item_id) > 0;
         if (!free_view && ci.is_contract && !held && !merc_open) {
-            add(en ? "Shop contract" : "商铺契约书");
+            add(en ? xc2::ui::loc("Shop contract") : "商铺契约书");
         } else {
-            add((ci.count == 0u ? (en ? "Without " : "未持有") : "") + ci.name.get(en));
+            add((ci.count == 0u ? (en ? xc2::ui::loc("Without ") : "未持有") : "") + ci.name.get(en));
         }
     }
     if (c.talk_id) {
@@ -179,12 +179,12 @@ std::string WorldPanel::quest_cond_summary(const world::ShopCondition &c, bool e
             for (const auto &t : index.talks)
                 if (t.id == c.talk_id && talk_visible(t)) { vis = true; break; }
         }
-        add(vis && !c.talk_name.get(en).empty() ? c.talk_name.get(en) : (en ? "Locked Heart-to-Heart" : "未解锁牵绊对话"));
+        add(vis && !c.talk_name.get(en).empty() ? c.talk_name.get(en) : (en ? xc2::ui::loc("Locked Heart-to-Heart") : "未解锁牵绊对话"));
     }
-    if (c.has_party) add(en ? "Party" : "队伍编成");
-    if (c.ach_set) add(en ? "Affinity" : "牵绊环");
-    if (c.env_time || c.env_weather || c.env_tide) add(en ? "Time/Env" : "环境时段");
-    if (c.has_flag || c.has_other) add(en ? "Progress" : "进度条件");
+    if (c.has_party) add(en ? xc2::ui::loc("Party") : "队伍编成");
+    if (c.ach_set) add(en ? xc2::ui::loc("Affinity") : "牵绊环");
+    if (c.env_time || c.env_weather || c.env_tide) add(en ? xc2::ui::loc("Time/Env") : "环境时段");
+    if (c.has_flag || c.has_other) add(en ? xc2::ui::loc("Progress") : "进度条件");
     return out;
 }
 
@@ -485,7 +485,7 @@ void WorldPanel::route_quest() {
         journey.quest_uid = quest_page.quest_uid;
         journey.community_flag = quest_page.community_flag;
         journey.pop = anc->pop_row;
-        journey.reservation = nav::reserve_world_pin("待抵达 · " + label_cn, "Pending · " + label_en);
+        journey.reservation = nav::reserve_world_pin("待抵达 · " + label_cn, xc2::ui::loc("Pending · ") + label_en);
         saves::TravelRequest req{};
         req.visit = field.token;
         req.serial = journey.serial;

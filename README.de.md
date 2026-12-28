@@ -50,7 +50,7 @@ Eine Ahead-of-Time-Rekompilierung („statisch“) des **Nintendo-Switch-2-Progr
 | **Videos & Zwischensequenzen** | 4K-AV1-Hardwaredekodierung (`3840×2160`) über FFmpeg Vulkan Video / D3D11VA / NVDEC (unter Linux Vulkan Video / NVDEC) mit `dav1d` als Software-Fallback und Live-Übergabe zurück ins Spiel |
 | **Audio** | Software-Opus + `nn::audio`, geleitet an Windows XAudio2 (Stereo + zuschaltbares 5.1-Surround; unter Linux SDL3-Audio) |
 | **Sprachen** | Alle 11 Textsprachen der Retail-Version im Launcher wählbar (`zh-Hans`, `zh-Hant`, `ja`, `en-GB`, `fr`, `de`, `it`, `es`, `ko` usw.); japanische und englische Sprachausgabe |
-| **Eingabe, Kamera & Oberfläche** | Tastatur/Maus und Gamepad frei belegbar; **F1**-Einstellungs-Overlay und **F2 Conduit Hub** (Speicherverwaltung mit mehreren Plätzen samt Wechsel Base↔Torna, zweisprachiger World Codex mit 10 Reitern und nativem Skip Travel, Ontos-3D-Modell- und Voice-Studio, 3D-Anprobe); F1-Overlay (Anzeige, Upscaling, Audio, Pad, Tastenbelegung, Extras; Menüs auf Chinesisch, Englisch und Deutsch); **freie 6DoF-Kamera und HUD ausblenden**, 3D-Navigation, Sprach-Untertitel; der Launcher übernimmt das Set up und Diagnoseberichte per Klick |
+| **Eingabe, Kamera & Oberfläche** | Tastatur/Maus und Gamepad frei belegbar; **F1**-Einstellungs-Overlay und **F2 Conduit Hub** (Speicherverwaltung mit mehreren Plätzen samt Wechsel Base↔Torna, zweisprachiger World Codex mit 10 Reitern und nativem Skip Travel, Ontos-3D-Modell- und Voice-Studio, 3D-Anprobe; auch auf Deutsch); F1-Overlay (Anzeige, Upscaling, Audio, Pad, Tastenbelegung, Extras; Menüs auf Chinesisch, Englisch und Deutsch); **freie 6DoF-Kamera und HUD ausblenden**, 3D-Navigation, Sprach-Untertitel; der Launcher übernimmt das Set up und Diagnoseberichte per Klick |
 | **Linux** | Nativer ELF-Build (ohne Wine/Proton): eigenständiges AppImage mit Zig, Python und Shader-Übersetzer, Eintrag im Anwendungsmenü, `XC2_PLAY=1` überspringt den Launcher |
 | **Mods, Cheats & Garderobe** | Mod-Manager im Launcher im MO2-Stil mit Drag-and-drop, RomFS-/`bf2.ard`-Overrides zur Laufzeit, `.ips`/`.pchtxt`-Codepatches, Atmosphère-DMNT-Cheat-VM, **Wardrobe** und **Waffen-Transmog** im laufenden Spiel (mit automatischer Reparatur von Switch-1-`.wismt`-Shadern) und eigene Texturpakete (siehe [docs/MODS.md](docs/MODS.md), [docs/TEXTURE_PACKS.md](docs/TEXTURE_PACKS.md)) |
 
@@ -77,7 +77,7 @@ Dieses Repository ist ein Fork von [weile10000/xc2-ns2-recomp](https://github.co
 | **Releases** | Ein gepushter `v*`-Tag baut AppImage und Windows-Paket in der CI und veröffentlicht beide (`.github/workflows/release.yml`). Beide Launcher suchen Updates in **diesem** Repository |
 | **Launcher** | Deutsche und französische Übersetzung, dunkles Design, optionale Discord Rich Presence, Namen der in deinem Dump gefundenen Zusatzinhalte (DLC), Set up wird erneut verlangt, wenn der Launcher eine andere Laufzeit mitbringt |
 | **Linux-Grafik & -Medien** | **FSR 3.1** eingebaut, 4K-AV1-Hardwaredekodierung über Vulkan Video / NVDEC, HDR-Erkennung |
-| **Spiel-Oberfläche** | Deutsches F1-Menü und Graphics Tuner, chinesische Menüschrift unter Linux, Navigationsmarker in Zwischensequenzen und während einer NPC-Sprechblase ausgeblendet |
+| **Spiel-Oberfläche** | Deutsches F1-Menü, F2 Hub und Graphics Tuner, chinesische Menüschrift unter Linux, Navigationsmarker in Zwischensequenzen und während einer NPC-Sprechblase ausgeblendet |
 | **Amiibo** | `.bin`-Dumps aus einem Ordner `amiibo/` werden als gescannte Tags angeboten (`[amiibo] bin`, `dir`, `pick`) |
 | **Build** | Experimenteller Windows-Cross-Build unter Linux mit clang-cl und xwin ([docs/BUILD.md](docs/BUILD.md), Abschnitt 8) |
 
@@ -105,7 +105,7 @@ Ohne Wine oder Proton: Das Spiel läuft als natives Linux-Programm, und das AppI
 2. **Set up:** Wähle deinen eigenen 3.0.1-Dump und klicke auf **Set up**. Dein Spiel wird auf deinem Rechner umgesetzt und kompiliert, nach `~/.local/share/xc2-ns2-recomp/play` (beim ersten Mal etwa 4–5 Minuten; im AppImage stecken keine Spieldaten).
 3. **Spielen:** Nach dem Set up öffnet der Launcher auf **Play**. `XC2_PLAY=1 ./XC2-launcher-*.AppImage` startet das Spiel direkt (praktisch für Steam-Startoptionen; mit `XC2_SAFE_MODE=1` werden Mods übersprungen).
 
-Launcher und F1-Menü im Spiel gibt es auf Chinesisch, Englisch und Deutsch; der Launcher zusätzlich auf Französisch. Aus einem Checkout bauen: [docs/BUILD.md](docs/BUILD.md), Abschnitte 7 und 7.2 (`tools/setup/install-deps-linux.sh` installiert die Pakete unter Fedora und Debian / Ubuntu).
+Launcher sowie F1- und F2-Menü im Spiel gibt es auf Chinesisch, Englisch und Deutsch; der Launcher zusätzlich auf Französisch. Aus einem Checkout bauen: [docs/BUILD.md](docs/BUILD.md), Abschnitte 7 und 7.2 (`tools/setup/install-deps-linux.sh` installiert die Pakete unter Fedora und Debian / Ubuntu).
 
 <details>
 <summary><strong>Was du bereitstellen musst, Speicherorte, Tastenkürzel im Spiel &amp; Fehlerberichte</strong></summary>

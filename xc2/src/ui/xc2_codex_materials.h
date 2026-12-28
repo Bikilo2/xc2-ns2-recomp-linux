@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "ui/xc2_hub_language.h"
 
 namespace xc2::guide::world {
 // Only a complete path has a comparable total distance. Keep known mismatches
@@ -57,14 +58,14 @@ inline std::string format_condition_env(const EnvironmentIndex &env, uint32_t ma
     };
     if (g.env_time) {
         const auto label = g.env_time <= 255 ? mask_names(env.times, g.env_time, false) : std::string{};
-        add(label.empty() ? (en ? "Specific time" : "特定时段") : label);
+        add(label.empty() ? (en ? xc2::ui::loc("Specific time") : "特定时段") : label);
     }
     if (g.env_weather) {
         const auto label = area && g.env_weather <= 31 ? mask_names(area->weather, g.env_weather, true) : std::string{};
-        add(label.empty() ? (en ? "Specific weather" : "特定天气") : label);
+        add(label.empty() ? (en ? xc2::ui::loc("Specific weather") : "特定天气") : label);
     }
     if (g.env_tide && !g.tide)
-        add(g.env_tide == 1 ? (en ? "High tide" : "涨潮") : (en ? "Low tide" : "退潮"));
+        add(g.env_tide == 1 ? (en ? xc2::ui::loc("High tide") : "涨潮") : (en ? xc2::ui::loc("Low tide") : "退潮"));
     return out;
 }
 
@@ -290,9 +291,9 @@ inline void load_materials(Index &index, const Bytes &common, const Bytes &gmk, 
         if (item.drop < index.drops.size())
             for (const auto &src : index.drops[item.drop].sources)
                 (index.entries[src.entryIndex].torna ? has_torna : has_main) = true;
-        if (has_torna && !has_main) item.tag = {"伊拉", "Torna"};
-        else if (has_main && !has_torna) item.tag = {"本篇", "Main"};
-        else if (!has_main && !has_torna) item.tag = {"未放置", "Unused"};
+        if (has_torna && !has_main) item.tag = {"伊拉", "Torna", xc2::ui::hub_german_text("Torna")};
+        else if (has_main && !has_torna) item.tag = {"本篇", "Main", xc2::ui::hub_german_text("Main")};
+        else if (!has_main && !has_torna) item.tag = {"未放置", "Unused", xc2::ui::hub_german_text("Unused")};
     }
 }
 } // namespace xc2::guide::world

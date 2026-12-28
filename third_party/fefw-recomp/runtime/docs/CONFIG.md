@@ -475,15 +475,6 @@ Rules:
 | `amiibo` | `dir` | `amiibo` | `NXRT_AMIIBO_DIR` | `src/services/amiibo_file.cpp` | Folder with amiibo dumps (`.bin`, 532, 540 or 572 bytes), relative to the working directory; sub-folders are fine. |
 | `amiibo` | `bin` | (empty) | `NXRT_AMIIBO_BIN` | `src/services/amiibo_file.cpp` | One dump to present every time, without a question. Empty: the folder is used. |
 | `amiibo` | `pick` | `true` | `NXRT_AMIIBO_PICK` | `src/services/amiibo_file.cpp` | A browser over the game asks for the file when the folder holds more than one; off takes the newest file. |
-<<<<<<< HEAD
-=======
-| `xc2` | `shadow_enhance` | `false` | `NXRT_XC2_SHADOW_ENHANCE` | `xc2/src/xc2_gfx_enhance.cpp` | Master toggle for cascaded environment shadow (up to 4K when enabled at boot), dedicated character shadow (up to 4K live), and full-res screen-space shadow enhancements (3.0.1). Default off. |
-| `xc2` | `shadow_res_mode` | `2` | `NXRT_XC2_SHADOW_RES_MODE` | `xc2/src/xc2_gfx_enhance.cpp` | Environment CSM resolution preset when `[xc2] shadow_enhance` was enabled at boot: `0` vanilla, `1` 2048/2048/2048, `2` 4096/2048/2048, `3` 4096/4096/4096. |
-| `xc2` | `char_shadow_mode` | `2` | `NXRT_XC2_CHAR_SHADOW_MODE` | `xc2/src/xc2_gfx_enhance.cpp` | Dedicated character shadow map (`CharShadowMgr`) resolution preset (`0` vanilla, `1` all-2048, `2` player 4096 / others 2048, `3` all-4096); rebuilds live without restart. |
-| `xc2` | `shadow_full_res` | `true` | `NXRT_XC2_SHADOW_FULL_RES` | `xc2/src/xc2_gfx_enhance.cpp` | Clear the half-resolution screen-space shadow flag (`[env+0x60c] = 0`) when `[xc2] shadow_enhance` is active. |
-| `xc2` | `weapon_transmog` | `false` | `NXRT_XC2_WEAPON_TRANSMOG` | `xc2/src/xc2_weapon_transmog.cpp` | Enable live per-Blade weapon skin overrides (reads decrypted guest BDAT tables for Blade names and weapon models; purely visual, never edits Core Chips or saves). Default off; F1 > Gameplay toggles live and reveals the dual-pane Blade/weapon selector. |
-| `xc2` | `weapon_transmog_slots` | empty | `NXRT_XC2_WEAPON_TRANSMOG_SLOTS` | `xc2/src/xc2_weapon_transmog.cpp` | Saved per-Blade weapon transmog overrides (`<blade_id>:<rsc_r>,<rsc_l>;...`) written by the F1 > Gameplay Weapon Transmog selector while `[xc2] weapon_transmog` is enabled. |
->>>>>>> 95b9dcf (feat(xc2): add runtime-BDAT dual-pane weapon transmog in F1 Gameplay)
 
 ### Audio notes
 

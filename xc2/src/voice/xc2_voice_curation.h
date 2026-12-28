@@ -3,6 +3,7 @@
 // and Wwise AKPK / BKHD-HIRC / WEM-Opus binary header parsers (header-only, unit-testable).
 #pragma once
 
+#include "ui/xc2_hub_language.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -192,23 +193,23 @@ inline VoicePoseHint pose_hint_for_kk(uint8_t kk) {
 }
 
 inline const char* kk_tag_label(uint8_t kk, bool is_official_menu, bool en) {
-    if (is_official_menu) return en ? "Featured" : "精选";
-    if (kk == 44u) return en ? "Banter" : "闲聊";
-    if (kk == 84u || kk == 85u || kk == 86u || kk == 93u) return en ? "Bond" : "羁绊";
-    if (kk == 90u || kk == 73u) return en ? "Resonance" : "同调";
-    if (kk == 88u) return en ? "Pouch" : "喜爱";
-    if (kk == 34u || kk == 35u || kk == 40u) return en ? "Special" : "必杀";
-    if (kk == 39u) return en ? "Art" : "武技";
-    if (kk == 5u || kk == 4u || kk == 2u) return en ? "Engage" : "开战";
-    if (kk == 31u || kk == 33u || kk == 21u || kk == 26u) return en ? "Tactical" : "战意";
-    if (kk == 45u || kk == 14u || kk == 7u || kk == 8u) return en ? "Alert" : "警戒";
-    if (kk == 57u || kk == 58u || kk == 59u || kk == 61u || kk == 62u) return en ? "World" : "旅途";
-    if (kk == 94u || kk == 95u || kk == 96u || kk == 97u) return en ? "Time" : "时辰";
-    if (kk == 66u || kk == 67u || kk == 69u || kk == 71u) return en ? "Merc" : "佣兵";
-    if (kk == 74u || kk == 68u) return en ? "Skill" : "特技";
-    if (kk == 1u || kk == 48u || kk == 49u) return en ? "Growth" : "成长";
-    if (kk == 6u || kk == 38u || kk == 50u) return en ? "Vocal" : "声效";
-    return en ? "Daily" : "日常";
+    if (is_official_menu) return en ? xc2::ui::loc("Featured") : "精选";
+    if (kk == 44u) return en ? xc2::ui::loc("Banter") : "闲聊";
+    if (kk == 84u || kk == 85u || kk == 86u || kk == 93u) return en ? xc2::ui::loc("Bond") : "羁绊";
+    if (kk == 90u || kk == 73u) return en ? xc2::ui::loc("Resonance") : "同调";
+    if (kk == 88u) return en ? xc2::ui::loc("Pouch") : "喜爱";
+    if (kk == 34u || kk == 35u || kk == 40u) return en ? xc2::ui::loc("Special") : "必杀";
+    if (kk == 39u) return en ? xc2::ui::loc("Art") : "武技";
+    if (kk == 5u || kk == 4u || kk == 2u) return en ? xc2::ui::loc("Engage") : "开战";
+    if (kk == 31u || kk == 33u || kk == 21u || kk == 26u) return en ? xc2::ui::loc("Tactical") : "战意";
+    if (kk == 45u || kk == 14u || kk == 7u || kk == 8u) return en ? xc2::ui::loc("Alert") : "警戒";
+    if (kk == 57u || kk == 58u || kk == 59u || kk == 61u || kk == 62u) return en ? xc2::ui::loc("World") : "旅途";
+    if (kk == 94u || kk == 95u || kk == 96u || kk == 97u) return en ? xc2::ui::loc("Time") : "时辰";
+    if (kk == 66u || kk == 67u || kk == 69u || kk == 71u) return en ? xc2::ui::loc("Merc") : "佣兵";
+    if (kk == 74u || kk == 68u) return en ? xc2::ui::loc("Skill") : "特技";
+    if (kk == 1u || kk == 48u || kk == 49u) return en ? xc2::ui::loc("Growth") : "成长";
+    if (kk == 6u || kk == 38u || kk == 50u) return en ? xc2::ui::loc("Vocal") : "声效";
+    return en ? xc2::ui::loc("Daily") : "日常";
 }
 
 // Build curated & grouped voice catalog for a single speaker from read-only VoiceDatabase cues.
@@ -423,7 +424,7 @@ inline CuratedSpeakerVoices build_pack_only_voices(
 
         const int seq = ++tag_seq[is_menu ? 255u : kk];
         const char* tlbl = kk_tag_label(kk, is_menu, en);
-        std::string fallback_title = std::string(tlbl) + (en ? " Voice #" : "语音 #") + std::to_string(seq);
+        std::string fallback_title = std::string(tlbl) + (en ? xc2::ui::loc(" Voice #") : "语音 #") + std::to_string(seq);
 
         CuratedVoiceLine line{};
         line.event_name       = ev;

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "ui/xc2_hub_german.h"
+
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -9,18 +11,31 @@
 namespace xc2::ui {
 // Follow the title's language for archive content until the player makes a choice.
 // A Hub override is session-local and never alters guest language or save metadata.
-enum class HubLanguage { Follow, Chinese, English };
+enum class HubLanguage { Follow, Chinese, English, German };
 inline std::atomic<HubLanguage> hub_language{HubLanguage::Follow};
 // Set for a title language that is not Chinese: the Hub's own labels, which exist in Chinese and English only, are then
 // English while Follow still picks the archive content in the title's language.
 inline std::atomic<bool> hub_follow_english{false};
+// Set for a German title language: Follow then shows the Hub in German.
+inline std::atomic<bool> hub_follow_german{false};
+inline bool hub_german() {
+    const auto choice = hub_language.load();
+    return choice == HubLanguage::German || (choice == HubLanguage::Follow && hub_follow_german.load());
+}
+// True for every Latin-script Hub language: German shares the English layout and archive-name branches, and
+// only the Hub's own wording differs (loc / tr).
 inline bool hub_english() {
     const auto choice = hub_language.load();
-    return choice == HubLanguage::English || (choice == HubLanguage::Follow && hub_follow_english.load());
+    return choice == HubLanguage::English || choice == HubLanguage::German ||
+           (choice == HubLanguage::Follow && (hub_follow_english.load() || hub_follow_german.load()));
+}
+// The English branch of a two-language choice, as German when the Hub is German.
+inline const char *loc(const char *en) {
+    return hub_german() ? hub_german_text(en) : en;
 }
 std::string hub_save_area(uint32_t jump_id, bool torna, const std::string &original);
 inline const char *tr(const char *zh, const char *en) {
-    return hub_english() ? en : zh;
+    return hub_english() ? loc(en) : zh;
 }
 
 // Existing save snapshots and notifications retain the original producer's strings.
@@ -197,7 +212,7 @@ inline std::string hub_message(std::string_view input) {
         bool matched = false;
         for (const auto &p : hub_phrases) {
             if (input.front() == p.original.front() && input.starts_with(p.original)) {
-                out += p.english;
+                out += loc(p.english.data()); // literals, so NUL-terminated
                 input.remove_prefix(p.original.size());
                 matched = true;
                 break;

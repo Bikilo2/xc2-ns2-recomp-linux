@@ -201,7 +201,7 @@ void WorldPanel::start_travel() {
     journey.pop = e.isUnique ? e.pop : e.sites[site].pop;
     journey.target = target;
     journey.segment = segment;
-    journey.reservation = nav::reserve_world_pin("待抵达 · " + e.name.cn, "Pending · " + e.name.en);
+    journey.reservation = nav::reserve_world_pin("待抵达 · " + e.name.cn, xc2::ui::loc("Pending · ") + e.name.en);
 
     const auto *cand = active_travel_candidate();
     const auto *lm = selected_landmark();

@@ -217,6 +217,8 @@ runtime_licence() {   # runtime_licence <library> <file>: the licence text of th
     elif command -v rpm >/dev/null; then
         pkg="$(rpm -qf --qf '%{NAME}\n' "$real" | head -1)"
         rpm -qL "$pkg" | xargs -r cat > "$2" || true
+        # some packages ship the text as documentation, not as %license (Fedora's libogg)
+        [ -s "$2" ] || rpm -ql "$pkg" | grep -E '/(COPYING|LICEN[CS]E)[^/]*$' | xargs -r cat > "$2" || true
     elif command -v pacman >/dev/null; then
         pkg="$(pacman -Qoq "$real")"
         cat "/usr/share/licenses/$pkg"/* > "$2" || true

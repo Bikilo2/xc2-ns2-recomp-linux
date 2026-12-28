@@ -138,8 +138,11 @@ int main() {
     for (float sc : {0.5f, 1.f, 2.f}) {
         const Rect2D bar{100, 70, 932*sc, 34*sc};
         const auto exp = expand_button(bar, sc);
-        const auto zh = language_button(bar, false, sc);
-        const auto en = language_button(bar, true, sc);
+        const auto zh = language_button(bar, 0, sc);
+        const auto en = language_button(bar, 1, sc);
+        const auto de = language_button(bar, 2, sc);
+        EXPECT_TRUE(de.x > en.x + en.w);
+        EXPECT_TRUE(de.x + de.w <= bar.x + bar.w);
         // Expand button sits cleanly to the left of "[G / R3]" + "中文 / EN"
         EXPECT_TRUE(exp.x + exp.w <= zh.x - 68.f * sc);
         // 3, 4, and 5 top-level Hub tabs must all stay strictly left of Expand + "[G / R3]" + "中文 / EN"
@@ -162,6 +165,20 @@ int main() {
     }
     hub_language.store(HubLanguage::Chinese);
     EXPECT_TRUE(hub_message("自动保存 02") == "自动保存 02");
+    // German: looked up by the English text, sharing the English layout branches, with English as the fallback.
+    hub_language.store(HubLanguage::German);
+    EXPECT_TRUE(hub_german() && hub_english());
+    EXPECT_TRUE(std::string_view(tr("取消", "Cancel")) == "Abbrechen");
+    EXPECT_TRUE(std::string_view(loc("not in the table")) == "not in the table");
+    EXPECT_TRUE(hub_message("自动保存 02") == "Auto 02");
+    EXPECT_TRUE(hub_message("战斗中无法保存") == "Im Kampf kein Speichern.");
+    for (size_t i = 1; i < std::size(hub_german_table); ++i)
+        EXPECT_TRUE(std::string_view(hub_german_table[i - 1].en) < hub_german_table[i].en);
+    hub_language.store(HubLanguage::Follow);
+    hub_follow_german.store(true);
+    EXPECT_TRUE(hub_german() && hub_english());
+    hub_follow_german.store(false);
+    EXPECT_TRUE(!hub_german());
     test_21x9_safe_rect_hit_test();
     test_wrap_and_scroll();
     test_repeater_and_stick_gate();

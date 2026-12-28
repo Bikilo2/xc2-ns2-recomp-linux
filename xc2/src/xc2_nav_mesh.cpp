@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "xc2_nav_mesh.h"
+#include "nxrt/services.h"
 #include "xc2_lvb_anchors.h"
 
 #include <algorithm>
@@ -2310,6 +2311,13 @@ bool read_archive_file(const std::string& lower_path, std::vector<uint8_t>& out)
     }
     // Archive reads own their stream. Never stall path updates while inflating a guide table.
     return read_ard_entry(path, entry, out);
+}
+
+const char* latin_message_path() {
+    constexpr const char* kGerman = "/bdat/ge/common_ms.bdat";
+    return nxrt::services::profile().language == nxrt::services::Language::German && archive_file_exists(kGerman)
+               ? kGerman
+               : "/bdat/gb/common_ms.bdat";
 }
 
 bool archive_file_exists(const std::string& lower_path) {

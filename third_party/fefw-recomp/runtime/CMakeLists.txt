@@ -133,6 +133,9 @@ if(NXRT_BUILD_TESTS)
     foreach(g ${NXRT_GROUPS})
         add_test(NAME ${g} COMMAND nxrt_tests ${g} WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
         set_tests_properties(${g} PROPERTIES TIMEOUT 120)
+        if(NXRT_LINUX)   # the language tests expect an English system; the port takes the language from the locale
+            set_tests_properties(${g} PROPERTIES ENVIRONMENT "LC_ALL=C.UTF-8;LANGUAGE=")
+        endif()
     endforeach()
     message(STATUS "nxrt test groups: ${NXRT_GROUPS}")
 

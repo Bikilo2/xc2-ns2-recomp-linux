@@ -2,6 +2,7 @@
 // F2 World Codex P4E: Main/Mini/Blade/Torna Quests, Mercenary Missions, and Torna Community (Hitonowa).
 #pragma once
 
+#include "ui/xc2_hub_language.h"
 #include <deque>
 #include <set>
 
@@ -19,19 +20,19 @@ inline bool quest_is_placeholder(const std::string &s) {
 
 inline const char *quest_kind_label(QuestKind k, bool en) {
     switch (k) {
-    case QuestKind::Side:  return en ? "Side Quest"  : "本篇支线";
-    case QuestKind::Blade: return en ? "Blade Quest" : "异刃任务";
-    case QuestKind::Merc:  return en ? "Merc Mission": "佣兵团任务";
-    case QuestKind::Torna: return en ? "Torna Quest" : "伊拉支线";
+    case QuestKind::Side:  return en ? xc2::ui::loc("Side Quest")  : "本篇支线";
+    case QuestKind::Blade: return en ? xc2::ui::loc("Blade Quest") : "异刃任务";
+    case QuestKind::Merc:  return en ? xc2::ui::loc("Merc Mission"): "佣兵团任务";
+    case QuestKind::Torna: return en ? xc2::ui::loc("Torna Quest") : "伊拉支线";
     }
-    return en ? "Quest" : "任务";
+    return en ? xc2::ui::loc("Quest") : "任务";
 }
 
 inline Text community_area_text(uint8_t area_num) {
     switch (area_num) {
-    case 1: return {"古拉（伊拉）", "Gormott (Torna)"};
-    case 2: return {"伊拉王国", "Kingdom of Torna"};
-    case 3: return {"王都阿莱塔", "Auresco"};
+    case 1: return {"古拉（伊拉）", "Gormott (Torna)", xc2::ui::hub_german_text("Gormott (Torna)")};
+    case 2: return {"伊拉王国", "Kingdom of Torna", xc2::ui::hub_german_text("Kingdom of Torna")};
+    case 3: return {"王都阿莱塔", "Auresco", xc2::ui::hub_german_text("Auresco")};
     default: return {};
     }
 }
@@ -41,7 +42,7 @@ inline Text quest_element_text(uint32_t atr) {
         {"", ""}, {"火", "Fire"}, {"水", "Water"}, {"风", "Wind"}, {"土", "Earth"},
         {"雷", "Electric"}, {"冰", "Ice"}, {"光", "Light"}, {"暗", "Dark"},
     }};
-    if (atr >= 1u && atr < kElm.size()) return {kElm[atr].first, kElm[atr].second};
+    if (atr >= 1u && atr < kElm.size()) return {kElm[atr].first, kElm[atr].second, xc2::ui::hub_german_text(kElm[atr].second)};
     return {};
 }
 
@@ -204,7 +205,8 @@ inline void load_quests(Index &index, const Bytes &common, const Bytes &gmk, con
         if (chk(tres_tbl, ms_tres)) return true;
         if (chk(prec_tbl, ms_prec) || chk(prec_ira_tbl, ms_prec)) {
             out.is_contract = out.name.cn.find("契约书") != std::string::npos ||
-                              out.name.en.find("Contract") != std::string::npos;
+                              out.name.en.find("Contract") != std::string::npos ||
+                                    out.name.en.find("Vertrag") != std::string::npos;
             return true;
         }
         if (chk(crys_tbl, ms_crys)) return true;
@@ -420,24 +422,26 @@ inline void load_quests(Index &index, const Bytes &common, const Bytes &gmk, con
         const uint32_t r = rbid - req_bl.first;
         const auto cnt = req_bl.number(r, "RequestNumber");
         if (!cnt) return {};
-        std::string cns, ens;
-        auto add = [&](const std::string &c, const std::string &e) {
+        std::string cns, ens, des;
+        auto add = [&](const std::string &c, const std::string &e, const std::string &d = {}) {
             if (c.empty() && e.empty()) return;
             if (!cns.empty()) cns += " ";
             if (!ens.empty()) ens += " ";
+            if (!des.empty()) des += " ";
             cns += c;
             ens += e;
+            des += d.empty() ? e : d;
         };
         const auto race = req_bl.number(r, "RequestRace");
-        if (race == 1u) add("人型", "Humanoid");
-        else if (race == 2u) add("动物型", "Animal");
+        if (race == 1u) add("人型", "Humanoid", xc2::ui::hub_german_text("Humanoid"));
+        else if (race == 2u) add("动物型", "Animal", xc2::ui::hub_german_text("Animal"));
         const auto gender = req_bl.number(r, "RequestGender");
-        if (gender == 1u) add("男性型", "Male");
-        else if (gender == 2u) add("女性型", "Female");
+        if (gender == 1u) add("男性型", "Male", xc2::ui::hub_german_text("Male"));
+        else if (gender == 2u) add("女性型", "Female", xc2::ui::hub_german_text("Female"));
         const auto atr = req_bl.number(r, "RequestAtr");
         if (atr) {
             const auto et = quest_element_text(atr);
-            if (!et.cn.empty()) add(et.cn + "属性", et.en);
+            if (!et.cn.empty()) add(et.cn + "属性", et.en, et.de);
         }
         const auto wcat = req_bl.number(r, "RequestCategory");
         if (wcat && has(wpn_type_tbl, wcat)) {
@@ -453,10 +457,11 @@ inline void load_quests(Index &index, const Bytes &common, const Bytes &gmk, con
                 add(fn.cn + lv, fn.en + lv);
             }
         }
-        if (cns.empty()) { cns = "任意异刃"; ens = "Any Blade"; }
+        if (cns.empty()) { cns = "任意异刃"; ens = "Any Blade"; des = xc2::ui::hub_german_text("Any Blade"); }
         cns += " ×" + std::to_string(cnt);
         ens += " x" + std::to_string(cnt);
-        return {std::move(cns), std::move(ens)};
+        des += " x" + std::to_string(cnt);
+        return {std::move(cns), std::move(ens), std::move(des)};
     };
 
     // Generic loader for a FLD_QuestList* table + its matching FLD_QuestTask* table.

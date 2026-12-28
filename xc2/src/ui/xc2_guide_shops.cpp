@@ -110,9 +110,9 @@ int eval_shop_condition(const world::ShopCondition &c, const codex::LiveProgress
 }
 
 const char *status_tag(int v, bool en) {
-    if (v == 1) return en ? "Met" : "已满足";
-    if (v == 0) return en ? "Unmet" : "未满足";
-    return en ? "Unverified" : "待确认";
+    if (v == 1) return en ? xc2::ui::loc("Met") : "已满足";
+    if (v == 0) return en ? xc2::ui::loc("Unmet") : "未满足";
+    return en ? xc2::ui::loc("Unverified") : "待确认";
 }
 
 } // namespace
@@ -148,18 +148,18 @@ std::string WorldPanel::shop_cond_brief(const world::ShopCondition &c, bool en) 
     for (const auto &ci : c.items) {
         const int ok = eval_cond_item(ci, live_prog);
         if (!free_view && ci.is_contract && ok == 0 && !merc_open) {
-            add(en ? "Shop Contract" : "商铺契约书");
+            add(en ? xc2::ui::loc("Shop Contract") : "商铺契约书");
         } else if (ci.count == 0u) {
-            add((en ? "Without " : "未持有") + ci.name.get(en));
+            add((en ? xc2::ui::loc("Without ") : "未持有") + ci.name.get(en));
         } else {
             add(ci.name.get(en));
         }
     }
     if (c.merc_rank_min)
-        add((en ? "Merc Lv." : "佣兵团 Lv.") + std::to_string(c.merc_rank_min));
+        add((en ? xc2::ui::loc("Merc Lv.") : "佣兵团 Lv.") + std::to_string(c.merc_rank_min));
     if (c.scen_min) {
-        if (c.scen_min >= 11000u) add(en ? "Torna story" : "伊拉主线");
-        else add((en ? "Ch." : "第 ") + std::to_string(std::max(1u, c.scen_min / 1000u)) + (en ? "+" : " 章起"));
+        if (c.scen_min >= 11000u) add(en ? xc2::ui::loc("Torna story") : "伊拉主线");
+        else add((en ? xc2::ui::loc("Ch.") : "第 ") + std::to_string(std::max(1u, c.scen_min / 1000u)) + (en ? "+" : " 章起"));
     }
     if (c.talk_id) {
         bool vis = free_view;
@@ -167,17 +167,17 @@ std::string WorldPanel::shop_cond_brief(const world::ShopCondition &c, bool en) 
             for (const auto &t : index.talks)
                 if (t.id == c.talk_id && talk_visible(t)) { vis = true; break; }
         }
-        add(vis && !c.talk_name.get(en).empty() ? c.talk_name.get(en) : (en ? "Heart-to-Heart" : "指定牵绊对话"));
+        add(vis && !c.talk_name.get(en).empty() ? c.talk_name.get(en) : (en ? xc2::ui::loc("Heart-to-Heart") : "指定牵绊对话"));
     }
     for (const auto &q : c.quests) {
         const auto *qe = index.quests.find(q.quest_id, q.is_torna);
         const bool vis = free_view || (qe && quest_visible(*qe));
-        add(vis && !q.title.get(en).empty() ? q.title.get(en) : (en ? "Quest" : "指定任务"));
+        add(vis && !q.title.get(en).empty() ? q.title.get(en) : (en ? xc2::ui::loc("Quest") : "指定任务"));
     }
-    if (c.has_party) add(en ? "Party" : "队伍编成");
-    if (c.ach_set) add(en ? "Affinity" : "牵绊环");
-    if (c.env_time || c.env_weather || c.env_tide) add(en ? "Time/Env" : "环境时段");
-    if (c.has_flag || c.has_other) add(en ? "Progress" : "进度条件");
+    if (c.has_party) add(en ? xc2::ui::loc("Party") : "队伍编成");
+    if (c.ach_set) add(en ? xc2::ui::loc("Affinity") : "牵绊环");
+    if (c.env_time || c.env_weather || c.env_tide) add(en ? xc2::ui::loc("Time/Env") : "环境时段");
+    if (c.has_flag || c.has_other) add(en ? xc2::ui::loc("Progress") : "进度条件");
     return out;
 }
 
@@ -414,7 +414,7 @@ void WorldPanel::route_shop() {
         journey.torna = npc->torna;
         journey.shop = sh.id;
         journey.pop = npc->pop_row;
-        journey.reservation = nav::reserve_world_pin("待抵达 · " + sh.name.cn, "Pending · " + sh.name.en);
+        journey.reservation = nav::reserve_world_pin("待抵达 · " + sh.name.cn, xc2::ui::loc("Pending · ") + sh.name.en);
         saves::TravelRequest req{};
         req.visit = field.token;
         req.serial = journey.serial;
@@ -532,7 +532,7 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
                 if (vi) switcher += " / ";
                 switcher += vn.area.get(en);
                 if (vn.scen_min || (vn.scen_max && vn.scen_max < 10048u)) {
-                    switcher += en ? " (story)" : "（分剧情阶段）";
+                    switcher += en ? xc2::ui::loc(" (story)") : "（分剧情阶段）";
                 }
             }
             add(std::move(switcher), A::ShopNpcCycle, sh.id, kCyan);
@@ -593,7 +593,7 @@ std::vector<WorldPanel::TalkLine> WorldPanel::shop_lines() const {
                                     : tr("待确认", "Unverified");
                 dstat += tr("    ｜    上架条件：必购商品各买至少 1 次", "    |    Condition: buy each required item once");
                 if (excl_cnt)
-                    dstat += en ? " (excludes " + std::to_string(excl_cnt) + " special)"
+                    dstat += en ? xc2::ui::loc(" (excludes ") + std::to_string(excl_cnt) + xc2::ui::loc(" special)")
                                 : "（不含 " + std::to_string(excl_cnt) + " 件特殊追加商品）";
                 add(std::move(dstat), A::Info, 0, owned == 1 ? kMint : kCyan);
 

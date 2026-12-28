@@ -1040,7 +1040,7 @@ void StudioViewportController::draw(const Canvas& c, Rect vr, float s, float alp
         for (int fi = 0; fi < 4; ++fi) {
             const auto f = static_cast<voice::VoiceFilter>(fi);
             const size_t cnt = cur_voices_.indices_for(f).size();
-            std::string tlbl = std::string(en ? kTabEN[fi] : kTabCN[fi]);
+            std::string tlbl = std::string(en ? xc2::ui::loc(kTabEN[fi]) : kTabCN[fi]);
             if (fi == static_cast<int>(voice_filter_)) {
                 tlbl += " " + std::to_string(cnt);
             }
@@ -1228,7 +1228,7 @@ void StudioViewportController::draw(const Canvas& c, Rect vr, float s, float alp
     for (int ci = 0; ci < 5; ++ci) {
         const bool avail = has_clips && ((st.avail_cats & (1u << ci)) != 0);
         const bool is_cur = avail && (st.active_cat == ci);
-        sdf::mini_pill(c, w.anim_cat[static_cast<size_t>(ci)], cat_lbls[ci], is_cur, alpha, avail);
+        sdf::mini_pill(c, w.anim_cat[static_cast<size_t>(ci)], en ? xc2::ui::loc(cat_lbls[ci]) : cat_lbls[ci], is_cur, alpha, avail);
     }
     sdf::mini_pill(c, w.anim_collapse, "-", false, alpha);
 }

@@ -225,21 +225,22 @@ inline HubLayout compute_hub_layout(const Rect2D& safe_rect, float sc, float ope
     return L;
 }
 
-inline Rect2D language_button(const Rect2D& bar, bool english, float sc) {
-    return {bar.x + bar.w - (english ? 66.f : 136.f) * sc, bar.y, 66.f * sc, bar.h};
+// index: 0 中文, 1 EN, 2 DE.
+inline Rect2D language_button(const Rect2D& bar, int index, float sc) {
+    return {bar.x + bar.w - (150.f - 51.f * static_cast<float>(index)) * sc, bar.y, 48.f * sc, bar.h};
 }
 
-// Right-aligned Standard/Fullscreen-Expand toggle placed cleanly to the left of "[G / R3] 中文 EN".
+// Right-aligned Standard/Fullscreen-Expand toggle placed cleanly to the left of "[G / R3] 中文 EN DE".
 inline Rect2D expand_button(const Rect2D& bar, float sc) {
-    return {bar.x + bar.w - 284.f * sc, bar.y, 74.f * sc, bar.h};
+    return {bar.x + bar.w - 298.f * sc, bar.y, 74.f * sc, bar.h};
 }
 
 inline Rect2D compute_tab_rect(const Rect2D& tab_bar, int idx, int count, float sc) {
     if (count <= 0 || idx < 0 || idx >= count) return {};
     const float gap = 8.f * sc;
     const float max_tab_w = 210.f * sc;
-    // Reserve right-hand controls ("[展开/还原]" + "[G / R3]" + "中文" + "EN") so tabs never overlap them.
-    const float right_reserve = 296.f * sc;
+    // Reserve right-hand controls ("[展开/还原]" + "[G / R3]" + "中文" + "EN" + "DE") so tabs never overlap them.
+    const float right_reserve = 310.f * sc;
     const float usable_w = (std::max)(80.f * sc, tab_bar.w - right_reserve);
     const float avail = usable_w - gap * static_cast<float>(count - 1);
     const float tab_w = (std::min)(max_tab_w, (std::max)(72.f * sc, avail / static_cast<float>(count)));

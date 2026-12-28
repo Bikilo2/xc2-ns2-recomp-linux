@@ -50,7 +50,7 @@ An ahead-of-time ("static") recompilation of the **Nintendo Switch 2 program of 
 | **Movies & Cutscenes** | 4K AV1 (`3840×2160`) hardware decoding via FFmpeg Vulkan Video / D3D11VA / NVDEC (Vulkan Video / NVDEC on Linux) with `dav1d` software fallback and live cutscene hand-back |
 | **Audio** | Software Opus + `nn::audio` routed to Windows XAudio2 (stereo + opt-in 5.1 surround; SDL3 audio on Linux) |
 | **Languages** | All 11 retail text languages selectable in the launcher (`zh-Hans`, `zh-Hant`, `ja`, `en-GB`, `fr`, `de`, `it`, `es`, `ko`, etc.); Japanese & English voices |
-| **Input, Camera & UI** | Keyboard/mouse and gamepad remapping; live **F1** settings overlay and **F2 Conduit Hub** (multi-slot save manager with Base↔Torna hot-load, 10-tab bilingual World Codex with native Skip Travel routing, Ontos 3D Model & Voice Studio, live 3D Fitting Room; F1 menu in Chinese, English and German); **6DoF Free Camera & Hide HUD**, 3D navigation, voice subtitles; launcher handles setup and one-click diagnostic reports |
+| **Input, Camera & UI** | Keyboard/mouse and gamepad remapping; live **F1** settings overlay and **F2 Conduit Hub** (multi-slot save manager with Base↔Torna hot-load, 10-tab bilingual World Codex with native Skip Travel routing, Ontos 3D Model & Voice Studio, live 3D Fitting Room; F1 menu and F2 Hub in Chinese, English and German); **6DoF Free Camera & Hide HUD**, 3D navigation, voice subtitles; launcher handles setup and one-click diagnostic reports |
 | **Linux** | Native ELF build (no Wine/Proton): self-contained AppImage with bundled Zig, Python and shader translator, desktop menu entry, `XC2_PLAY=1` to skip the launcher |
 | **Mods, Cheats & Wardrobe** | MO2-style launcher Mod Manager with drag-and-drop intake, RomFS/`bf2.ard` runtime overrides, `.ips`/`.pchtxt` code patches, Atmosphère DMNT Cheats VM, live **Wardrobe** & **Weapon Transmog** (with automatic Switch 1 `.wismt` shader repair), and custom Texture Packs (see [docs/MODS.md](docs/MODS.md), [docs/TEXTURE_PACKS.md](docs/TEXTURE_PACKS.md)) |
 
@@ -77,7 +77,7 @@ This repository is a fork of [weile10000/xc2-ns2-recomp](https://github.com/weil
 | **Releases** | Pushing a `v*` tag builds the AppImage and the Windows package in CI and publishes both (`.github/workflows/release.yml`). Both launchers check **this** repository for updates |
 | **Launcher** | German and French translation, dark theme, optional Discord Rich Presence, names of the add-ons (DLC) found in your dump, Set up is asked for again when the launcher carries a different runtime |
 | **Linux graphics & media** | **FSR 3.1** built in, 4K AV1 hardware decoding through Vulkan Video / NVDEC, HDR detection |
-| **Game UI** | German F1 menu and Graphics Tuner, Chinese menu font on Linux, navigation markers hidden in cutscenes and while an NPC speech bubble is shown |
+| **Game UI** | German F1 menu, F2 Hub and Graphics Tuner, Chinese menu font on Linux, navigation markers hidden in cutscenes and while an NPC speech bubble is shown |
 | **Amiibo** | `.bin` dumps from an `amiibo/` folder are presented as scanned tags (`[amiibo] bin`, `dir`, `pick`) |
 | **Build** | Experimental Windows cross-build from Linux with clang-cl and xwin ([docs/BUILD.md](docs/BUILD.md), section 8) |
 
@@ -105,7 +105,7 @@ No Wine or Proton: the game runs as a native Linux program, and the AppImage car
 2. **Set up** — choose your own 3.0.1 dump and click **Set up**. Your game is lifted and compiled on your machine into `~/.local/share/xc2-ns2-recomp/play` (about 4–5 minutes on the first run; no game data is in the AppImage).
 3. **Play** — the launcher opens on **Play** once setup is done. `XC2_PLAY=1 ./XC2-launcher-*.AppImage` starts the game directly (handy for Steam launch options; add `XC2_SAFE_MODE=1` to skip mods).
 
-The launcher and the in-game F1 menu come in Chinese, English and German; the launcher also in French. Building from a checkout instead: [docs/BUILD.md](docs/BUILD.md), sections 7 and 7.2 (`tools/setup/install-deps-linux.sh` installs the packages on Fedora and Debian / Ubuntu).
+The launcher and the in-game F1 and F2 menus come in Chinese, English and German; the launcher also in French. Building from a checkout instead: [docs/BUILD.md](docs/BUILD.md), sections 7 and 7.2 (`tools/setup/install-deps-linux.sh` installs the packages on Fedora and Debian / Ubuntu).
 
 <details>
 <summary><strong>What you must supply, save locations, in-game hotkeys &amp; bug reports</strong></summary>

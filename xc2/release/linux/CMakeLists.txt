@@ -92,6 +92,11 @@ if(XC2_SPLIT_RT)
                            -Wno-unused-parameter -Wno-missing-field-initializers -Wno-unknown-pragmas -Wno-deprecated-declarations
                            "SHELL:-include ${FEFW}/runtime/src/os/posix/include/nxrt_crt_compat.h")
     add_dependencies(xc2_rt xc2_ontos)
+    if(TARGET nxrt_ffmpeg)   # the F2 voice player decodes its Opus lines with the FFmpeg the runtime builds
+        add_dependencies(xc2_rt nxrt_ffmpeg)
+        target_include_directories(xc2_rt SYSTEM PRIVATE "${CMAKE_BINARY_DIR}/ffmpeg/install/include")
+        target_compile_definitions(xc2_rt PRIVATE XC2_HAVE_FFMPEG=1)
+    endif()
     target_include_directories(xc2_rt PRIVATE "${XC2_ROOT}/crates/ontos/include")
     target_link_libraries(xc2_rt PRIVATE nxrt_game_xc2ns2_core nxrt_gfx nxrt "${ONTOS_LIB}" Threads::Threads ${CMAKE_DL_LIBS} m)
     # The lifted code in the player's exe imports what src/xc2_rt.def lists on Windows. Those functions sit in static archives nothing in the
@@ -145,6 +150,11 @@ target_compile_options(xc2_boot PRIVATE -fno-strict-aliasing -ffp-contract=off -
 # Everything lifted is compiled without -fPIC defaults being an issue: the executable is position independent, and the guest ranges
 # (0x71_0000_0000 and up) stay free because the loader places a PIE near 0x55..., far below them.
 add_dependencies(xc2_boot xc2_ontos)
+if(TARGET nxrt_ffmpeg)   # the F2 voice player decodes its Opus lines with the FFmpeg the runtime builds
+    add_dependencies(xc2_boot nxrt_ffmpeg)
+    target_include_directories(xc2_boot SYSTEM PRIVATE "${CMAKE_BINARY_DIR}/ffmpeg/install/include")
+    target_compile_definitions(xc2_boot PRIVATE XC2_HAVE_FFMPEG=1)
+endif()
 target_include_directories(xc2_boot PRIVATE "${XC2_ROOT}/crates/ontos/include")
 target_link_libraries(xc2_boot PRIVATE nxrt_game_xc2ns2_core nxrt_gfx nxrt "${ONTOS_LIB}" Threads::Threads ${CMAKE_DL_LIBS} m)
 # -rdynamic: host frames are named through dladdr (runtime/src/os/posix/symbols_posix.cpp).

@@ -33,7 +33,7 @@ uint32_t element_color(uint8_t atr) {
 const char *element_name(uint8_t atr, bool en) {
     static constexpr const char *cn[] = {"无", "火", "水", "风", "地", "雷", "冰", "光", "暗"};
     static constexpr const char *gb[] = {"None", "Fire", "Water", "Wind", "Earth", "Electric", "Ice", "Light", "Dark"};
-    return atr < 9 ? (en ? gb[atr] : cn[atr]) : (en ? "None" : "无");
+    return atr < 9 ? (en ? xc2::ui::loc(gb[atr]) : cn[atr]) : (en ? xc2::ui::loc("None") : "无");
 }
 
 uint8_t element_weakness(uint8_t atr) {
@@ -43,12 +43,12 @@ uint8_t element_weakness(uint8_t atr) {
 
 const char *item_kind_label(world::ItemKind k, bool en) {
     switch (k) {
-    case world::ItemKind::Accessory:   return en ? "Accessory"   : "饰品";
-    case world::ItemKind::Chip:        return en ? "Core Chip"   : "晶片";
-    case world::ItemKind::AuxCore:     return en ? "Aux Core"    : "辅助核心";
-    case world::ItemKind::Crystal:     return en ? "Crystal"     : "核心水晶";
-    case world::ItemKind::Collectible: return en ? "Collectible" : "收藏";
-    case world::ItemKind::KeyItem:     return en ? "Key Item"    : "贵重品";
+    case world::ItemKind::Accessory:   return en ? xc2::ui::loc("Accessory")   : "饰品";
+    case world::ItemKind::Chip:        return en ? xc2::ui::loc("Core Chip")   : "晶片";
+    case world::ItemKind::AuxCore:     return en ? xc2::ui::loc("Aux Core")    : "辅助核心";
+    case world::ItemKind::Crystal:     return en ? xc2::ui::loc("Crystal")     : "核心水晶";
+    case world::ItemKind::Collectible: return en ? xc2::ui::loc("Collectible") : "收藏";
+    case world::ItemKind::KeyItem:     return en ? xc2::ui::loc("Key Item")    : "贵重品";
     }
     return "";
 }
@@ -60,9 +60,9 @@ std::string format_combo_bits(uint16_t mask, bool en) {
     for (int b = 0; b < 6; ++b) {
         if (!(mask & (1u << b))) continue;
         if (!out.empty()) out += " · ";
-        out += en ? gb[b] : cn[b];
+        out += en ? xc2::ui::loc(gb[b]) : cn[b];
     }
-    return out.empty() ? (en ? "None" : "无") : out;
+    return out.empty() ? (en ? xc2::ui::loc("None") : "无") : out;
 }
 
 std::string format_prob(uint16_t permille) {
@@ -77,10 +77,10 @@ std::string format_prob(uint16_t permille) {
 
 const char *role_name(uint8_t role, bool en) {
     switch (role) {
-    case 1: return en ? "TNK" : "防御";
-    case 2: return en ? "ATK" : "攻击";
-    case 3: return en ? "HLR" : "回复";
-    default: return en ? "Other" : "其他";
+    case 1: return en ? xc2::ui::loc("TNK") : "防御";
+    case 2: return en ? xc2::ui::loc("ATK") : "攻击";
+    case 3: return en ? xc2::ui::loc("HLR") : "回复";
+    default: return en ? xc2::ui::loc("Other") : "其他";
     }
 }
 
@@ -96,11 +96,11 @@ uint32_t role_color(uint8_t role) {
 const char *blade_group_name(world::BladeGroup g, bool en) {
     switch (g) {
     case world::BladeGroup::Story:         return en ? "Story"         : "主线异刃";
-    case world::BladeGroup::Rare:          return en ? "Rare"          : "稀有异刃";
+    case world::BladeGroup::Rare:          return en ? xc2::ui::loc("Rare")          : "稀有异刃";
     case world::BladeGroup::TornaNg:       return en ? "Torna NG+"     : "伊拉组织";
     case world::BladeGroup::Dlc:           return en ? "DLC"           : "DLC 联动";
     case world::BladeGroup::TornaVanguard: return en ? "Torna"         : "伊拉先锋";
-    case world::BladeGroup::Common:        return en ? "Common"        : "普通异刃";
+    case world::BladeGroup::Common:        return en ? xc2::ui::loc("Common")        : "普通异刃";
     }
     return "";
 }

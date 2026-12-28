@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "ui/xc2_hub_language.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -9,15 +10,15 @@ namespace xc2::guide::world {
 
 inline const char *shop_item_kind_label(ShopItemKind k, bool en) {
     switch (k) {
-    case ShopItemKind::Pouch:     return en ? "Pouch"      : "收纳包";
-    case ShopItemKind::Chip:      return en ? "Core Chip"  : "晶片";
-    case ShopItemKind::Accessory: return en ? "Accessory"  : "饰品";
-    case ShopItemKind::Cylinder:  return en ? "Cylinder"   : "气瓶";
+    case ShopItemKind::Pouch:     return en ? xc2::ui::loc("Pouch")      : "收纳包";
+    case ShopItemKind::Chip:      return en ? xc2::ui::loc("Core Chip")  : "晶片";
+    case ShopItemKind::Accessory: return en ? xc2::ui::loc("Accessory")  : "饰品";
+    case ShopItemKind::Cylinder:  return en ? xc2::ui::loc("Cylinder")   : "气瓶";
     case ShopItemKind::Info:      return en ? "Info"       : "情报";
-    case ShopItemKind::Treasure:  return en ? "Treasure"   : "宝物";
-    case ShopItemKind::KeyItem:   return en ? "Key Item"   : "贵重品";
-    case ShopItemKind::Crystal:   return en ? "Crystal"    : "核心水晶";
-    case ShopItemKind::AuxCore:   return en ? "Aux Core"   : "辅助核心";
+    case ShopItemKind::Treasure:  return en ? xc2::ui::loc("Treasure")   : "宝物";
+    case ShopItemKind::KeyItem:   return en ? xc2::ui::loc("Key Item")   : "贵重品";
+    case ShopItemKind::Crystal:   return en ? xc2::ui::loc("Crystal")    : "核心水晶";
+    case ShopItemKind::AuxCore:   return en ? xc2::ui::loc("Aux Core")   : "辅助核心";
     default:                      return en ? "Item"       : "道具";
     }
 }
@@ -382,7 +383,8 @@ inline void load_shops(Index &index, const Bytes &common, const Bytes &gmk, cons
                         ci.quests = qit->second;
                     ci.is_contract = !ci.merc_missions.empty() ||
                                      ci.name.cn.find("契约书") != std::string::npos ||
-                                     ci.name.en.find("Contract") != std::string::npos;
+                                     ci.name.en.find("Contract") != std::string::npos ||
+                                    ci.name.en.find("Vertrag") != std::string::npos;
                     out.items.push_back(std::move(ci));
                 } else {
                     out.has_other = true;
@@ -483,9 +485,9 @@ inline void load_shops(Index &index, const Bytes &common, const Bytes &gmk, cons
         if (auto cit = icon_cats.find(sh.icon_id); cit != icon_cats.end()) {
             sh.category = cit->second;
         } else if (stype == 1u) {
-            sh.category = {"手艺 / 交换", "Craft / Exchange"};
+            sh.category = {"手艺 / 交换", "Craft / Exchange", xc2::ui::hub_german_text("Craft / Exchange")};
         } else {
-            sh.category = {"杂货商铺", "Specialty Shop"};
+            sh.category = {"杂货商铺", "Specialty Shop", xc2::ui::hub_german_text("Specialty Shop")};
         }
         for (int dk = 0; dk < 5; ++dk)
             sh.discounts[dk] = static_cast<uint8_t>(shop_list.number(i, ("Discount" + std::to_string(dk + 1)).c_str()));
@@ -583,7 +585,7 @@ inline void load_shops(Index &index, const Bytes &common, const Bytes &gmk, cons
                          shop_change.number(crow, ("AddCondition" + ks).c_str()));
             }
             if (!sh.crafts.empty()) {
-                if (sh.torna && sh.area.cn.empty()) sh.area = {"伊拉营地", "Torna Camp"};
+                if (sh.torna && sh.area.cn.empty()) sh.area = {"伊拉营地", "Torna Camp", xc2::ui::hub_german_text("Torna Camp")};
                 cat.shops.emplace(sid, std::move(sh));
             }
         }

@@ -298,7 +298,7 @@ void WorldPanel::pin_direct_entry(const world::Entry &e) {
         return;
     }
     const auto cn = e.name.cn + tag_cn;
-    const auto en = e.name.en + tag_en;
+    const auto en = e.name.en + xc2::ui::loc(tag_en);
     if (saves::codex_field().token != field.token ||
         !nav::pin_world(field.token, e.resource, pos->x, pos->y, pos->z, cn, en)) {
         ui::push_toast(tr("暂时无法导航", "Cannot pin here"),
@@ -898,7 +898,7 @@ void WorldPanel::draw_monsters(const Canvas &c, const WorldLayout &w, const Layo
             const int row_i = bi >= 3 ? (bi - 3) : bi;
             const float bx = x + col_i * (col_w + 12 * s);
             const float by = info_y + (29.f + row_i * 21.f) * s;
-            ui::sdf::label(c, bx, by, 12, kDim, en ? bars[bi].en : bars[bi].cn, 34 * s);
+            ui::sdf::label(c, bx, by, 12, kDim, en ? xc2::ui::loc(bars[bi].en) : bars[bi].cn, 34 * s);
             const float bar_x = bx + 36 * s;
             const float bar_w = col_w - 86 * s;
             ui::sdf::stat_bar(c, bar_x, by + 5 * s, bar_w, 7 * s,

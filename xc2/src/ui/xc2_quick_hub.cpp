@@ -45,7 +45,7 @@ std::shared_ptr<SaveAreas> load_areas() {
     if (!nav::read_archive_file("/bdat/common.bdat", common) || !maps.load(common, "FLD_maplist"))
         return result;
     for (int i = 0; i < 2; ++i) {
-        if (!nav::read_archive_file(i ? "/bdat/gb/common_ms.bdat" : "/bdat/cn/common_ms.bdat", ms) ||
+        if (!nav::read_archive_file(i ? nav::latin_message_path() : "/bdat/cn/common_ms.bdat", ms) ||
             !messages.load(ms, "fld_mapinfo")) continue;
         for (auto table : {"SYS_MapJumpList", "SYS_MapJumpEvList"}) {
             if (!jumps.load(common, table)) continue;
@@ -342,9 +342,9 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
         tabs.reserve(s.modules.size());
         for (const auto& m : s.modules) {
             const bool english = hub_english();
-            tabs.push_back({english && m.title_en ? m.title_en : (m.title ? m.title : "Module"),
-                            english && m.subtitle_en ? m.subtitle_en : (m.subtitle ? m.subtitle : ""),
-                            english && m.footer_en ? m.footer_en : m.footer_hint});
+            tabs.push_back({english && m.title_en ? loc(m.title_en) : (m.title ? m.title : "Module"),
+                            english && m.subtitle_en ? loc(m.subtitle_en) : (m.subtitle ? m.subtitle : ""),
+                            english && m.footer_en ? loc(m.footer_en) : m.footer_hint});
         }
         if (!s.modules.empty()) active_draw = s.modules[static_cast<size_t>(active)].on_draw;
     }
@@ -382,11 +382,12 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
                (expanded ? 0x8CF2FFFFu : 0xA8C8DA00u) | a_byte, ename);
     }
 
-    const auto left = logic::language_button(L.tab_bar, false, sc);
+    const auto left = logic::language_button(L.tab_bar, 0, sc);
     c.text(left.x - 64.f * sc, left.y + 9.f * sc, 13.f * sc, 0x94BDD500u | a_byte, "[G / R3]");
-    for (bool english : {false, true}) {
-        const auto r = logic::language_button(L.tab_bar, english, sc);
-        const bool selected = hub_english() == english;
+    const int current = hub_german() ? 2 : (hub_english() ? 1 : 0);
+    for (int i = 0; i < 3; ++i) {
+        const auto r = logic::language_button(L.tab_bar, i, sc);
+        const bool selected = current == i;
         nxrt::gfx::SdfDrawParams chip{};
         chip.x = r.x; chip.y = r.y; chip.w = r.w; chip.h = r.h;
         chip.mode = nxrt::gfx::SdfMode::ChamferBox;
@@ -395,7 +396,7 @@ void draw_quick_hub(const nxrt::gfx::CanvasBuildCtx& c) {
         chip.fill_rgba1 = selected ? 0x102F4AFFu : 0x071526E0u;
         chip.border_rgba = selected ? 0xF5D27AFFu : 0x4A85A388u;
         c.emit_sdf(chip);
-        const char* name = english ? "EN" : "中文";
+        const char* name = i == 0 ? "中文" : (i == 1 ? "EN" : "DE");
         float w = 0, h = 0;
         c.measure_text(15.f * sc, name, &w, &h);
         c.text(r.x + (r.w-w)*.5f, r.y + (r.h-h)*.5f, 15.f * sc,
@@ -514,6 +515,7 @@ void init_quick_hub(nxrt::gfx::Renderer* renderer) {
     const auto language = nxrt::services::profile().language;
     hub_language.store(language == L::AmericanEnglish || language == L::BritishEnglish
                        ? HubLanguage::English : HubLanguage::Follow);
+    hub_follow_german.store(language == L::German);
     hub_follow_english.store(language != L::SimplifiedChinese && language != L::TraditionalChinese &&
                              language != L::Chinese && language != L::Taiwanese);
     nxrt::gfx::CanvasDesc toast_desc{};
@@ -905,7 +907,9 @@ void tick_quick_hub(float dt_sec) {
             }
 
             if (qa.language || (qa.pad_rs_click && !is_codex_tab)) {
-                hub_language.store(hub_english() ? HubLanguage::Chinese : HubLanguage::English);
+                hub_language.store(hub_german()    ? HubLanguage::Chinese
+                                   : hub_english() ? HubLanguage::German
+                                                   : HubLanguage::English);
                 continue;
             }
             if (qa.tab_prev && ntabs > 1) {
@@ -933,12 +937,16 @@ void tick_quick_hub(float dt_sec) {
                     }
                     continue;
                 }
-                if (logic::point_in_rect(mx, my, logic::language_button(L.tab_bar, false, sc))) {
+                if (logic::point_in_rect(mx, my, logic::language_button(L.tab_bar, 0, sc))) {
                     hub_language.store(HubLanguage::Chinese);
                     continue;
                 }
-                if (logic::point_in_rect(mx, my, logic::language_button(L.tab_bar, true, sc))) {
+                if (logic::point_in_rect(mx, my, logic::language_button(L.tab_bar, 1, sc))) {
                     hub_language.store(HubLanguage::English);
+                    continue;
+                }
+                if (logic::point_in_rect(mx, my, logic::language_button(L.tab_bar, 2, sc))) {
+                    hub_language.store(HubLanguage::German);
                     continue;
                 }
                 bool hit_tab = false;

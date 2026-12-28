@@ -293,7 +293,7 @@ POSIX code under `third_party/fefw-recomp/runtime/src/os/posix/` (selected by `N
 * Run: `tools/run/play-linux.sh` (reads `XC2_LINUX_BIN`, `XC2_LINUX_RUN`, `XC2_EXEFS`). Keep a separate copy of the shader cache for Linux.
 * ASTC textures: `python3 tools/setup/xc2_setup_linux.py --stage-astcenc . <cache folder>` fetches the decoder's sources (Set up does it by itself).
   Without them pass `-DNXRT_ASTC2BC7=OFF`: the game's ASTC textures are then never prepared, so such a build is only good for checks.
-* Films are decoded on the GPU: CMake builds FFmpeg 9.0.3 from its pinned release with only the AV1, VP9 and VP8 decoders for Vulkan Video and NVDEC (static,
+* Films are decoded on the GPU: CMake builds FFmpeg 9.0.3 from its pinned release with only the AV1, VP9 and VP8 decoders for Vulkan Video and NVDEC, plus the Opus decoder for the F2 Voice Studio (static,
   LGPL; needs `make` and `pkg-config`). `-DNXRT_LINUX_FFMPEG=OFF` leaves it out; without a capable driver the CPU decodes with dav1d. `[media] hwdec_backend`
   = `auto` tries `vulkan`, then `cuda` on NVIDIA.
 * HDR: `[hdr] mode = auto` follows the desktop's HDR switch on Wayland. X11 has no such query; `mode = on` forces HDR where the driver offers it.
